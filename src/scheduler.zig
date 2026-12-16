@@ -1,0 +1,408 @@
+//! Window-system integration hooks, phase-locked `VsyncPacer`, and lazy
+//! double-buffered `RasterThread` frame scheduler.
+
+const std = @import("std");
+const geom = @import("geom.zig");
+const compositor = @import("compositor.zig");
+
+pub const ProcAddressFn = *const fn (name: [*:0]const u8, ctx: ?*anyopaque) callconv(.c) ?*anyopaque;
+
+pub const BackendDesc = union(enum) {
+    metal,
+    gles: struct {
+        get_proc_address: ProcAddressFn,
+        proc_ctx: ?*anyopaque = null,
+    },
+    headless,
+};
+
+pub const PresentTelemetry = struct {
+    window_id: u32,
+    frame_seq: u64,
+    submit_ns: u64 = 0,
+    swap_ns: u64 = 0,
+    present_done_ns: u64 = 0,
+    skipped_ui_raster: bool = false,
+    ok: bool = true,
+};
+
+pub const FramePacket = struct {
+    window_id: u32,
+    phys_w: i32,
+    phys_h: i32,
+    frame_seq: u64,
+    submit_ns: u64 = 0,
+    swap_interval: i32 = 1,
+    plan: compositor.CompositePlan,
+};
+
+pub const RasterHooks = struct {
+    ctx: *anyopaque,
+    makeCurrent: ?*const fn (ctx: *anyopaque, window_id: ?u32) void = null,
+    setSwapInterval: ?*const fn (ctx: *anyopaque, window_id: u32, interval: i32) void = null,
+    presentPlan: *const fn (ctx: *anyopaque, packet: *const FramePacket) bool,
+    swapBuffers: ?*const fn (ctx: *anyopaque, window_id: u32) void = null,
+    onFramePresented: ?*const fn (ctx: *anyopaque, telemetry: PresentTelemetry) void = null,
+};
+
+pub const VsyncPacer = struct {
+    period_ns: u64 = 16_666_667,
+    last_present_ns: ?u64 = null,
+    active: bool = false,
+
+    pub fn initHz(hz: f64) VsyncPacer {
+        var p: VsyncPacer = .{};
+        p.setRefreshHz(hz);
+        return p;
+    }
+
+    pub fn setRefreshHz(self: *VsyncPacer, hz: f64) void {
+        if (!std.math.isFinite(hz) or hz <= 1.0) return;
+        const clamped = std.math.clamp(hz, 15.0, 500.0);
+        self.period_ns = @intFromFloat(@round(1_000_000_000.0 / clamped));
+    }
+
+    pub fn recordPresent(self: *VsyncPacer, present_done_ns: u64) void {
+        self.last_present_ns = present_done_ns;
+    }
+
+    pub fn timeUntilNextVsyncNs(self: *const VsyncPacer, now_ns: u64) u64 {
+        const anchor = self.last_present_ns orelse return self.period_ns;
+        if (now_ns <= anchor) return anchor - now_ns;
+        const elapsed = now_ns - anchor;
+        const rem = elapsed % self.period_ns;
+        return self.period_ns - rem;
+    }
+
+    pub fn nextDisplayTimeNs(self: *const VsyncPacer, now_ns: u64) u64 {
+        return now_ns + self.timeUntilNextVsyncNs(now_ns);
+    }
+};
+
+pub const RasterStats = struct {
+    frames_submitted: u64 = 0,
+    frames_presented: u64 = 0,
+    frames_coalesced: u64 = 0,
+    ui_raster_skipped: u64 = 0,
+    in_flight: u32 = 0,
+};
+
+/// Dedicated raster thread with lazy worker creation and bounded double-buffered
+/// per-window coalescing (`<= 2` in-flight per window). When an unstarted frame
+/// is superseded by a newer submission for the same window, dirty regions and
+/// `ui_dirty` flags are unioned so skipped intermediate frames never drop damage.
+pub const RasterThread = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    hooks: RasterHooks,
+
+    mu: std.Io.Mutex = .init,
+    work_cv: std.Io.Condition = .init,
+    done_cv: std.Io.Condition = .init,
+
+    pending: std.ArrayListUnmanaged(FramePacket) = .empty,
+    active_window: ?u32 = null,
+    bound_window: ?u32 = null,
+    started: bool = false,
+    stopping: bool = false,
+    thread: std.Thread = undefined,
+
+    in_flight_atomic: std.atomic.Value(u32) = .init(0),
+    frames_submitted: std.atomic.Value(u64) = .init(0),
+    frames_presented: std.atomic.Value(u64) = .init(0),
+    frames_coalesced: std.atomic.Value(u64) = .init(0),
+    ui_raster_skipped: std.atomic.Value(u64) = .init(0),
+
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, hooks: RasterHooks) RasterThread {
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .hooks = hooks,
+        };
+    }
+
+    pub fn deinit(self: *RasterThread) void {
+        self.stop();
+        self.mu.lockUncancelable(self.io);
+        for (self.pending.items) |*pkt| pkt.plan.deinit(self.gpa);
+        self.pending.deinit(self.gpa);
+        self.pending = .empty;
+        self.mu.unlock(self.io);
+    }
+
+    pub fn isStarted(self: *RasterThread) bool {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return self.started;
+    }
+
+    pub fn stats(self: *const RasterThread) RasterStats {
+        return .{
+            .frames_submitted = self.frames_submitted.load(.acquire),
+            .frames_presented = self.frames_presented.load(.acquire),
+            .frames_coalesced = self.frames_coalesced.load(.acquire),
+            .ui_raster_skipped = self.ui_raster_skipped.load(.acquire),
+            .in_flight = self.in_flight_atomic.load(.acquire),
+        };
+    }
+
+    /// Submit ownership of `packet` (including `packet.plan`) to the raster thread.
+    /// On error, `packet.plan` is freed before returning.
+    pub fn submit(self: *RasterThread, packet: FramePacket) !void {
+        var incoming = packet;
+        var evicted_plan: ?compositor.CompositePlan = null;
+        defer if (evicted_plan) |*old| old.deinit(self.gpa);
+
+        self.mu.lockUncancelable(self.io);
+
+        if (self.stopping) {
+            self.mu.unlock(self.io);
+            incoming.plan.deinit(self.gpa);
+            return error.Stopped;
+        }
+
+        if (!self.started) {
+            self.thread = std.Thread.spawn(.{}, workerMain, .{self}) catch {
+                self.mu.unlock(self.io);
+                incoming.plan.deinit(self.gpa);
+                return error.ThreadSpawnFailed;
+            };
+            self.started = true;
+        }
+
+        for (self.pending.items) |*slot| {
+            if (slot.window_id == incoming.window_id) {
+                coalescePlans(&slot.plan, &incoming.plan);
+                evicted_plan = slot.plan;
+                slot.* = incoming;
+                _ = self.frames_submitted.fetchAdd(1, .monotonic);
+                _ = self.frames_coalesced.fetchAdd(1, .monotonic);
+                self.work_cv.signal(self.io);
+                self.mu.unlock(self.io);
+                return;
+            }
+        }
+
+        self.pending.append(self.gpa, incoming) catch |err| {
+            self.mu.unlock(self.io);
+            incoming.plan.deinit(self.gpa);
+            return err;
+        };
+        _ = self.in_flight_atomic.fetchAdd(1, .release);
+        _ = self.frames_submitted.fetchAdd(1, .monotonic);
+        self.work_cv.signal(self.io);
+        self.mu.unlock(self.io);
+    }
+
+    /// Drop any unstarted frame for `window_id` and wait for any active raster pass
+    /// on `window_id` to complete before OS window destruction.
+    pub fn drainWindow(self: *RasterThread, window_id: u32) void {
+        var dropped: ?compositor.CompositePlan = null;
+        defer if (dropped) |*p| p.deinit(self.gpa);
+
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        for (self.pending.items, 0..) |*pkt, idx| {
+            if (pkt.window_id == window_id) {
+                dropped = pkt.plan;
+                _ = self.pending.orderedRemove(idx);
+                _ = self.in_flight_atomic.fetchSub(1, .release);
+                break;
+            }
+        }
+        while (self.active_window == window_id) {
+            self.done_cv.waitUncancelable(self.io, &self.mu);
+        }
+    }
+
+    pub fn drainAll(self: *RasterThread) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        while (self.pending.items.len > 0 or self.active_window != null) {
+            self.done_cv.waitUncancelable(self.io, &self.mu);
+        }
+    }
+
+    pub fn stop(self: *RasterThread) void {
+        var dropped: std.ArrayListUnmanaged(compositor.CompositePlan) = .empty;
+        defer {
+            for (dropped.items) |*p| p.deinit(self.gpa);
+            dropped.deinit(self.gpa);
+        }
+
+        var thread_to_join: ?std.Thread = null;
+        {
+            self.mu.lockUncancelable(self.io);
+            if (!self.started) {
+                self.stopping = true;
+                self.mu.unlock(self.io);
+                return;
+            }
+            if (!self.stopping) {
+                self.stopping = true;
+                for (self.pending.items) |pkt| {
+                    dropped.append(self.gpa, pkt.plan) catch {
+                        var copy = pkt.plan;
+                        copy.deinit(self.gpa);
+                    };
+                    _ = self.in_flight_atomic.fetchSub(1, .release);
+                }
+                self.pending.clearRetainingCapacity();
+                thread_to_join = self.thread;
+                self.work_cv.broadcast(self.io);
+            }
+            self.mu.unlock(self.io);
+        }
+
+        if (thread_to_join) |t| {
+            t.join();
+            self.mu.lockUncancelable(self.io);
+            self.started = false;
+            self.mu.unlock(self.io);
+        }
+    }
+
+    fn workerMain(self: *RasterThread) void {
+        while (true) {
+            var pkt: FramePacket = undefined;
+            {
+                self.mu.lockUncancelable(self.io);
+                while (self.pending.items.len == 0 and !self.stopping) {
+                    self.work_cv.waitUncancelable(self.io, &self.mu);
+                }
+                if (self.pending.items.len == 0 and self.stopping) {
+                    if (self.bound_window != null) {
+                        if (self.hooks.makeCurrent) |mc| mc(self.hooks.ctx, null);
+                        self.bound_window = null;
+                    }
+                    self.done_cv.broadcast(self.io);
+                    self.mu.unlock(self.io);
+                    return;
+                }
+                pkt = self.pending.orderedRemove(0);
+                self.active_window = pkt.window_id;
+                self.mu.unlock(self.io);
+            }
+
+            if (self.hooks.makeCurrent) |mc| {
+                if (self.bound_window != pkt.window_id) {
+                    mc(self.hooks.ctx, pkt.window_id);
+                    self.bound_window = pkt.window_id;
+                }
+            }
+            if (self.hooks.setSwapInterval) |si| {
+                si(self.hooks.ctx, pkt.window_id, pkt.swap_interval);
+            }
+
+            const skipped_ui = pkt.plan.canSkipUiRaster();
+            if (skipped_ui) _ = self.ui_raster_skipped.fetchAdd(1, .monotonic);
+
+            const ok = self.hooks.presentPlan(self.hooks.ctx, &pkt);
+            if (ok) {
+                if (self.hooks.swapBuffers) |sb| sb(self.hooks.ctx, pkt.window_id);
+                _ = self.frames_presented.fetchAdd(1, .monotonic);
+            }
+
+            pkt.plan.deinit(self.gpa);
+
+            if (self.hooks.onFramePresented) |cb| {
+                cb(self.hooks.ctx, .{
+                    .window_id = pkt.window_id,
+                    .frame_seq = pkt.frame_seq,
+                    .skipped_ui_raster = skipped_ui,
+                    .ok = ok,
+                });
+            }
+
+            self.mu.lockUncancelable(self.io);
+            self.active_window = null;
+            _ = self.in_flight_atomic.fetchSub(1, .release);
+            self.done_cv.broadcast(self.io);
+            self.mu.unlock(self.io);
+        }
+    }
+};
+
+/// Union dirty regions, `ui_dirty`, `full_repaint`, and `backdrop_halo_px` across a
+/// superseded pending frame so coalescing never loses damage from an intermediate UI frame.
+pub fn coalescePlans(older: *const compositor.CompositePlan, newer: *compositor.CompositePlan) void {
+    newer.ui_dirty = older.ui_dirty or newer.ui_dirty;
+    newer.full_repaint = older.full_repaint or newer.full_repaint;
+    newer.backdrop_halo_px = @max(older.backdrop_halo_px, newer.backdrop_halo_px);
+    if (newer.full_repaint) {
+        newer.damage = compositor.DamageList.fromSingle(newer.viewport);
+    } else {
+        newer.damage.unionWith(older.damage);
+        newer.damage.clampToViewport(newer.viewport);
+    }
+}
+
+test "RasterThread lazy spawn, damage-preserving coalescing, and clean drain" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const Host = struct {
+        presented_count: std.atomic.Value(u32) = .init(0),
+        last_seq: std.atomic.Value(u64) = .init(0),
+
+        fn presentPlan(raw: *anyopaque, pkt: *const FramePacket) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.last_seq.store(pkt.frame_seq, .release);
+            return true;
+        }
+
+        fn onPresented(raw: *anyopaque, tel: PresentTelemetry) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (tel.ok) _ = self.presented_count.fetchAdd(1, .acq_rel);
+        }
+    };
+
+    var host: Host = .{};
+    var rt = RasterThread.init(gpa, io, .{
+        .ctx = &host,
+        .presentPlan = Host.presentPlan,
+        .onFramePresented = Host.onPresented,
+    });
+    defer rt.deinit();
+
+    // Zero threads before first submission.
+    try std.testing.expect(!rt.isStarted());
+
+    const vp = geom.Rect{ .x = 0, .y = 0, .w = 800, .h = 600 };
+    var tree: compositor.LayerTree = .{};
+    defer tree.deinit(gpa);
+    _ = try tree.addRoot(gpa);
+
+    var seq: u64 = 1;
+    while (seq <= 8) : (seq += 1) {
+        const dmg = compositor.DamageResult{
+            .damage = compositor.DamageList.fromSingle(.{ .x = @floatFromInt(seq * 10), .y = 10, .w = 30, .h = 30 }),
+            .ui_dirty = true,
+            .full_repaint = false,
+        };
+        const plan = try compositor.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
+        try rt.submit(.{
+            .window_id = 1,
+            .phys_w = 800,
+            .phys_h = 600,
+            .frame_seq = seq,
+            .plan = plan,
+        });
+    }
+
+    rt.drainAll();
+    try std.testing.expect(rt.isStarted());
+    try std.testing.expectEqual(@as(u64, 8), host.last_seq.load(.acquire));
+    const st = rt.stats();
+    try std.testing.expectEqual(@as(u64, 8), st.frames_submitted);
+    try std.testing.expectEqual(@as(u64, st.frames_presented + st.frames_coalesced), st.frames_submitted);
+    try std.testing.expectEqual(@as(u32, 0), st.in_flight);
+}
+
+test "VsyncPacer phase alignment" {
+    var pacer = VsyncPacer.initHz(60.0);
+    pacer.recordPresent(100_000_000);
+    const wait = pacer.timeUntilNextVsyncNs(105_000_000);
+    try std.testing.expect(wait > 11_000_000 and wait < 12_000_000);
+}

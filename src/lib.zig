@@ -1,0 +1,226 @@
+//! zig-render — windowing-agnostic retained 2D vector, rich-typography, and
+//! zero-copy external-texture GPU compositing engine for Zig 0.17+.
+//!
+//! Layers:
+//! - `geom`: 2D primitives (`Point`, `Size`, `Rect`, `RRect`, `Mat2D`, `Color`, `ColorSpace`).
+//! - `canvas`: Backend-agnostic `Recorder`, `DisplayList`, `PathBuilder`, `Texture`,
+//!   and `FontContext` / `ParagraphBuilder` / `Paragraph` typography handles.
+//! - `external_texture`: OS-level `PlatformBuffer` (`NV12`, `BGRA8`, `RGBA8` across
+//!   `IOSurface`, `DXGI`, `DMABUF`, `AHardwareBuffer`, and `cpu`), `ImportCaps`, and
+//!   generational latest-wins `ExternalTextureRegistry`.
+//! - `compositor`: Flat pointer-free `LayerTree`, multi-rect `DamageTracker`
+//!   (`MAX_DAMAGE_RECTS = 4`), `CompositePlan` (`.present_underlay` zero-copy fast path
+//!   vs. `.inline_dl` optical fallback), and 64px-aligned dirty-tile `PartialPlan`.
+//! - `scheduler`: `VsyncPacer` and lazy double-buffered `RasterThread`.
+
+const std = @import("std");
+const build_options = @import("build_options");
+
+pub const geom = @import("geom.zig");
+pub const canvas = @import("canvas.zig");
+pub const external_texture = @import("external_texture.zig");
+pub const compositor = @import("compositor.zig");
+pub const scheduler = @import("scheduler.zig");
+
+pub const active_backend = build_options.backend;
+
+// Top-level convenience re-exports.
+pub const Point = geom.Point;
+pub const Size = geom.Size;
+pub const ISize = geom.ISize;
+pub const Rect = geom.Rect;
+pub const CornerRadii = geom.CornerRadii;
+pub const RRect = geom.RRect;
+pub const LayerTransform = geom.LayerTransform;
+pub const Mat2D = geom.Mat2D;
+pub const Color = geom.Color;
+pub const BlendMode = geom.BlendMode;
+pub const Sampling = geom.Sampling;
+pub const Rotation = geom.Rotation;
+pub const ColorMatrix = geom.ColorMatrix;
+pub const ColorRange = geom.ColorRange;
+pub const ColorSpace = geom.ColorSpace;
+pub const BackdropFilter = geom.BackdropFilter;
+
+pub const FontWeight = canvas.FontWeight;
+pub const FontStyle = canvas.FontStyle;
+pub const TextAlign = canvas.TextAlign;
+pub const TextStyle = canvas.TextStyle;
+pub const ParagraphMetrics = canvas.ParagraphMetrics;
+pub const LineMetric = canvas.LineMetric;
+pub const FontContext = canvas.FontContext;
+pub const ParagraphBuilder = canvas.ParagraphBuilder;
+pub const Paragraph = canvas.Paragraph;
+pub const PathBuilder = canvas.PathBuilder;
+pub const Path = canvas.Path;
+pub const Texture = canvas.Texture;
+pub const BoxShadow = canvas.BoxShadow;
+pub const ExternalTextureCommand = canvas.ExternalTextureCommand;
+pub const DisplayList = canvas.DisplayList;
+pub const Recorder = canvas.Recorder;
+
+pub const ExternalStreamId = external_texture.ExternalStreamId;
+pub const BufferFormat = external_texture.BufferFormat;
+pub const DmabufPlane = external_texture.DmabufPlane;
+pub const CpuPlanes = external_texture.CpuPlanes;
+pub const PlatformBuffer = external_texture.PlatformBuffer;
+pub const ImportCaps = external_texture.ImportCaps;
+pub const ExternalFrame = external_texture.ExternalFrame;
+pub const ExternalTextureRegistry = external_texture.ExternalTextureRegistry;
+
+pub const LayerId = compositor.LayerId;
+pub const LayerKind = compositor.LayerKind;
+pub const LayerNode = compositor.LayerNode;
+pub const LayerTree = compositor.LayerTree;
+pub const DamageList = compositor.DamageList;
+pub const DamageResult = compositor.DamageResult;
+pub const DamageTracker = compositor.DamageTracker;
+pub const ExternalCompositeMode = compositor.ExternalCompositeMode;
+pub const CompositePlan = compositor.CompositePlan;
+pub const PartialPlan = compositor.PartialPlan;
+pub const computePartialPlan = compositor.computePartialPlan;
+
+pub const BackendDesc = scheduler.BackendDesc;
+pub const PresentTelemetry = scheduler.PresentTelemetry;
+pub const FramePacket = scheduler.FramePacket;
+pub const RasterHooks = scheduler.RasterHooks;
+pub const VsyncPacer = scheduler.VsyncPacer;
+pub const RasterThread = scheduler.RasterThread;
+
+test "end-to-end pipeline: ExternalTextureRegistry -> LayerTree -> CompositePlan -> RasterThread retirement" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const PresenterSim = struct {
+        reg: *ExternalTextureRegistry,
+        ui_rasters: std.atomic.Value(u32) = .init(0),
+        video_composites: std.atomic.Value(u32) = .init(0),
+
+        fn presentPlan(raw: *anyopaque, pkt: *const FramePacket) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (!pkt.plan.canSkipUiRaster()) {
+                _ = self.ui_rasters.fetchAdd(1, .monotonic);
+            }
+            for (pkt.plan.external_slots) |slot| {
+                if (self.reg.acquireForPresent(slot.cmd.stream, pkt.frame_seq) != null) {
+                    _ = self.video_composites.fetchAdd(1, .monotonic);
+                }
+            }
+            return true;
+        }
+
+        fn onPresented(raw: *anyopaque, tel: PresentTelemetry) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (tel.ok) self.reg.onFramePresented(tel.frame_seq);
+        }
+    };
+
+    var ext_reg = ExternalTextureRegistry.init(gpa, io);
+    defer ext_reg.deinit();
+
+    var sim = PresenterSim{ .reg = &ext_reg };
+    var raster = RasterThread.init(gpa, io, .{
+        .ctx = &sim,
+        .presentPlan = PresenterSim.presentPlan,
+        .onFramePresented = PresenterSim.onPresented,
+    });
+    defer raster.deinit();
+
+    const stream = try ext_reg.register();
+    defer ext_reg.unregister(stream);
+
+    var released_frames = std.atomic.Value(u32).init(0);
+    const releaseCb = struct {
+        fn cb(raw: ?*anyopaque) callconv(.c) void {
+            const counter: *std.atomic.Value(u32) = @ptrCast(@alignCast(raw.?));
+            _ = counter.fetchAdd(1, .acq_rel);
+        }
+    }.cb;
+
+    const viewport = Rect{ .x = 0, .y = 0, .w = 1280, .h = 720 };
+    const video_rect = Rect{ .x = 80, .y = 60, .w = 640, .h = 360 };
+
+    var ui_rec = Recorder.init(gpa, viewport);
+    defer ui_rec.deinit();
+    try ui_rec.fillRect(viewport, Color.hex(0x111827));
+    var ui_dl = try ui_rec.finish();
+    defer ui_dl.release();
+
+    var tree: LayerTree = .{};
+    defer tree.deinit(gpa);
+    var tracker: DamageTracker = .{};
+    defer tracker.deinit(gpa);
+
+    const y_plane: [4]u8 = @splat(16);
+    const uv_plane: [2]u8 = @splat(128);
+
+    // Frame 1: seed UI + NV12 frame #1 -> UI rasterizes once (1x backing seeded) + video composites.
+    try std.testing.expect(ext_reg.publish(stream, .{
+        .width = 2,
+        .height = 2,
+        .buffer = .{ .cpu = .{
+            .planes = .{ &y_plane, &uv_plane },
+            .strides = .{ 2, 2 },
+            .format = .nv12,
+        } },
+        .release = releaseCb,
+        .release_ctx = &released_frames,
+    }));
+
+    {
+        tree.clear();
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 10, .{ .dl = ui_dl, .local_bounds = viewport, .dl_gen = 1 });
+        _ = try tree.addExternalTexture(gpa, root, 20, .{
+            .cmd = .{ .stream = stream, .dst = video_rect },
+            .frame_gen = ext_reg.frameGen(stream),
+        });
+        const dmg = try tracker.compute(gpa, &tree, viewport);
+        const plan = try CompositePlan.build(gpa, &tree, dmg, viewport, 2.0);
+        try raster.submit(.{ .window_id = 1, .phys_w = 2560, .phys_h = 1440, .frame_seq = 1, .plan = plan });
+        raster.drainAll();
+    }
+
+    try std.testing.expectEqual(@as(u32, 1), sim.ui_rasters.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), sim.video_composites.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), released_frames.load(.acquire));
+
+    // Frame 2: publish NV12 frame #2 with static UI -> 0 additional UI rasters, frame #1 retired after present!
+    try std.testing.expect(ext_reg.publish(stream, .{
+        .width = 2,
+        .height = 2,
+        .buffer = .{ .cpu = .{
+            .planes = .{ &y_plane, &uv_plane },
+            .strides = .{ 2, 2 },
+            .format = .nv12,
+        } },
+        .release = releaseCb,
+        .release_ctx = &released_frames,
+    }));
+
+    {
+        tree.clear();
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 10, .{ .dl = ui_dl, .local_bounds = viewport, .dl_gen = 1 });
+        _ = try tree.addExternalTexture(gpa, root, 20, .{
+            .cmd = .{ .stream = stream, .dst = video_rect },
+            .frame_gen = ext_reg.frameGen(stream),
+        });
+        const dmg = try tracker.compute(gpa, &tree, viewport);
+        const plan = try CompositePlan.build(gpa, &tree, dmg, viewport, 2.0);
+        try raster.submit(.{ .window_id = 1, .phys_w = 2560, .phys_h = 1440, .frame_seq = 2, .plan = plan });
+        raster.drainAll();
+    }
+
+    try std.testing.expectEqual(@as(u32, 1), sim.ui_rasters.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), sim.video_composites.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), released_frames.load(.acquire));
+}
+
+test {
+    _ = geom;
+    _ = canvas;
+    _ = external_texture;
+    _ = compositor;
+    _ = scheduler;
+}
