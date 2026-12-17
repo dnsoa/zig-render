@@ -13,7 +13,14 @@ const geom = @import("geom.zig");
 const ext = @import("external_texture.zig");
 
 const use_impeller = build_options.backend == .impeller;
-const imp_bridge = if (use_impeller) @import("impeller_backend.zig") else struct {};
+const use_native = build_options.backend == .native;
+const use_gpu_bridge = use_impeller or use_native;
+const gpu_bridge = if (use_impeller)
+    @import("impeller_backend.zig")
+else if (use_native)
+    @import("native_backend.zig")
+else
+    struct {};
 
 pub const ExternalTextureCommand = struct {
     stream: ext.ExternalStreamId,
@@ -100,13 +107,18 @@ pub const FontContext = struct {
     pub fn init(gpa: std.mem.Allocator) FontContext {
         return .{
             .gpa = gpa,
-            .native_typo = if (comptime use_impeller) imp_bridge.typoCreate() else null,
+            .native_typo = if (comptime use_impeller)
+                gpu_bridge.typoCreate()
+            else if (comptime use_native)
+                gpu_bridge.typoCreate(gpa)
+            else
+                null,
         };
     }
 
     pub fn deinit(self: *FontContext) void {
-        if (comptime use_impeller) {
-            imp_bridge.typoRelease(self.native_typo);
+        if (comptime use_gpu_bridge) {
+            gpu_bridge.typoRelease(self.native_typo);
             self.native_typo = null;
         }
         for (self.registered_families.items) |name| {
@@ -118,8 +130,8 @@ pub const FontContext = struct {
 
     pub fn registerMemoryFont(self: *FontContext, font_bytes: []const u8, family_alias: []const u8) !void {
         if (font_bytes.len == 0 or family_alias.len == 0) return error.InvalidFontData;
-        if (comptime use_impeller) {
-            try imp_bridge.typoRegisterFont(self.native_typo, font_bytes, family_alias);
+        if (comptime use_gpu_bridge) {
+            try gpu_bridge.typoRegisterFont(self.native_typo, font_bytes, family_alias);
         }
         const owned = try self.gpa.dupe(u8, family_alias);
         errdefer self.gpa.free(owned);
@@ -155,8 +167,8 @@ pub const Paragraph = struct {
         if (self.inner) |p| {
             self.inner = null;
             if (p.refs.fetchSub(1, .acq_rel) == 1) {
-                if (comptime use_impeller) {
-                    imp_bridge.paragraphRelease(p.native_para);
+                if (comptime use_gpu_bridge) {
+                    gpu_bridge.paragraphRelease(p.native_para);
                 }
                 const gpa = p.gpa;
                 gpa.free(p.text);
@@ -191,9 +203,9 @@ pub const Paragraph = struct {
     pub fn hitTestByteOnLine(self: Paragraph, line_idx: usize, local_x: f32) usize {
         const p = self.inner orelse return 0;
         if (p.lines.len == 0) return 0;
-        if (comptime use_impeller) {
+        if (comptime use_gpu_bridge) {
             if (p.native_para) |np| {
-                return imp_bridge.paragraphHitTestByteOnLine(np, p.text, p.lines, line_idx, local_x);
+                return gpu_bridge.paragraphHitTestByteOnLine(np, p.text, p.lines, line_idx, local_x);
             }
         }
         const clamped_idx = @min(line_idx, p.lines.len - 1);
@@ -277,9 +289,9 @@ pub const ParagraphBuilder = struct {
     }
 
     pub fn build(self: *ParagraphBuilder, max_width: f32) !Paragraph {
-        if (comptime use_impeller) {
+        if (comptime use_gpu_bridge) {
             if (self.fonts.native_typo) |nt| {
-                return imp_bridge.paragraphBuild(
+                return gpu_bridge.paragraphBuild(
                     self.gpa,
                     nt,
                     self.span_ops.items,
@@ -412,8 +424,8 @@ pub const Path = struct {
         if (self.inner) |p| {
             self.inner = null;
             if (p.refs.fetchSub(1, .acq_rel) == 1) {
-                if (comptime use_impeller) {
-                    imp_bridge.pathRelease(p.native_path);
+                if (comptime use_gpu_bridge) {
+                    gpu_bridge.pathRelease(p.native_path);
                 }
                 const gpa = p.gpa;
                 gpa.free(p.ops);
@@ -491,10 +503,10 @@ pub const PathBuilder = struct {
             .{};
 
         var native_path: ?*anyopaque = null;
-        if (comptime use_impeller) {
-            native_path = try imp_bridge.pathCreate(owned, &b);
+        if (comptime use_gpu_bridge) {
+            native_path = try gpu_bridge.pathCreate(owned, &b);
         }
-        errdefer if (comptime use_impeller) imp_bridge.pathRelease(native_path);
+        errdefer if (comptime use_gpu_bridge) gpu_bridge.pathRelease(native_path);
 
         const inner = try self.gpa.create(Path.Inner);
         inner.* = .{
@@ -530,7 +542,7 @@ pub const Texture = struct {
         if (rgba.len != expected) return null;
 
         var cpu_copy: ?[]u8 = null;
-        if (comptime use_impeller) {
+        if (comptime use_gpu_bridge) {
             cpu_copy = gpa.dupe(u8, rgba) catch return null;
         }
 
@@ -592,8 +604,8 @@ pub const Texture = struct {
         if (self.inner) |t| {
             self.inner = null;
             if (t.refs.fetchSub(1, .acq_rel) == 1) {
-                if (comptime use_impeller) {
-                    imp_bridge.textureRelease(t.native_tex);
+                if (comptime use_gpu_bridge) {
+                    gpu_bridge.textureRelease(t.native_tex);
                 }
                 if (t.cpu_rgba) |buf| t.gpa.free(buf);
                 if (t.on_release) |cb| cb(t.release_ctx);
@@ -685,8 +697,8 @@ pub const DisplayList = struct {
         if (self.inner) |d| {
             self.inner = null;
             if (d.refs.fetchSub(1, .acq_rel) == 1) {
-                if (comptime use_impeller) {
-                    imp_bridge.displayListRelease(d.native_dl);
+                if (comptime use_gpu_bridge) {
+                    gpu_bridge.displayListRelease(d.native_dl);
                 }
                 const gpa = d.gpa;
                 for (d.ops) |*op| releaseOpHandles(op);
@@ -907,10 +919,10 @@ pub const Recorder = struct {
         errdefer if (owned_stops.len > 0) self.gpa.free(owned_stops);
 
         var native_dl: ?*anyopaque = null;
-        if (comptime use_impeller) {
-            native_dl = imp_bridge.displayListTryBuildStatic(self.cull_bounds, owned_ops, owned_stops);
+        if (comptime use_gpu_bridge) {
+            native_dl = gpu_bridge.displayListTryBuildStatic(self.cull_bounds, owned_ops, owned_stops);
         }
-        errdefer if (comptime use_impeller) imp_bridge.displayListRelease(native_dl);
+        errdefer if (comptime use_gpu_bridge) gpu_bridge.displayListRelease(native_dl);
 
         const inner = try self.gpa.create(DisplayList.Inner);
         // Transfer retained handle ownership from `self.ops` into `owned_ops`.

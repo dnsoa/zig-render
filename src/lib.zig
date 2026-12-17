@@ -25,7 +25,10 @@ pub const external_texture = @import("external_texture.zig");
 pub const compositor = @import("compositor.zig");
 pub const gles_compositor = @import("gles_compositor.zig");
 pub const scheduler = @import("scheduler.zig");
+pub const native_font = @import("native_font.zig");
+pub const native_2d = @import("native_2d.zig");
 pub const impeller_backend = if (build_options.backend == .impeller) @import("impeller_backend.zig") else struct {};
+pub const native_backend = if (build_options.backend == .native) @import("native_backend.zig") else struct {};
 
 pub const active_backend = build_options.backend;
 
@@ -173,7 +176,11 @@ pub const HeadlessEngine = struct {
     }
 };
 
-pub const Engine = if (build_options.backend == .impeller) impeller_backend.Engine else HeadlessEngine;
+pub const Engine = switch (build_options.backend) {
+    .impeller => impeller_backend.Engine,
+    .native => native_backend.Engine,
+    .headless => HeadlessEngine,
+};
 
 test "end-to-end pipeline: ExternalTextureRegistry -> LayerTree -> CompositePlan -> RasterThread retirement" {
     const gpa = std.testing.allocator;
@@ -310,7 +317,11 @@ test {
     _ = compositor;
     _ = gles_compositor;
     _ = scheduler;
+    _ = native_font;
+    _ = native_2d;
     if (build_options.backend == .impeller) {
         _ = impeller_backend;
+    } else if (build_options.backend == .native) {
+        _ = native_backend;
     }
 }

@@ -1,0 +1,1618 @@
+// Zero-Impeller Native Metal 2D Vector/SDF/Atlas/Blur Renderer & CoreText Typography Bridge.
+// Shared across macOS and iOS; compiled with -fobjc-arc under -Dbackend=native.
+
+#import <CoreFoundation/CoreFoundation.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <CoreText/CoreText.h>
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
+#import <TargetConditionals.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#import "metal_present.h"
+
+// ---- ABI-Locked GPU Structs (Must Match src/native_2d.zig) ------------------
+
+typedef struct ZrGpuVertex {
+  float pos[2];
+  float uv[2];
+  float color[4];
+  uint32_t prim_idx;
+  uint32_t _pad[3];
+} ZrGpuVertex;
+
+typedef struct ZrGpuClip {
+  float rect[4];
+  float radii[4];
+  float inv_mat[4];
+  float inv_trans[2];
+  float px_scale;
+  int32_t parent_idx;
+} ZrGpuClip;
+
+typedef struct ZrGpuPrim {
+  int32_t kind;
+  int32_t clip_idx;
+  float px_scale;
+  int32_t flags;
+  float rect[4];
+  float radii[4];
+  float color0[4];
+  float p0[4];
+  float p1[4];
+  float aux_rect[4];
+  float aux_radii[4];
+} ZrGpuPrim;
+
+enum {
+  ZR_CMD_DRAW_BATCH = 0,
+  ZR_CMD_PUSH_LAYER = 1,
+  ZR_CMD_POP_LAYER = 2,
+  ZR_CMD_BACKDROP_BLUR = 3,
+};
+
+enum {
+  ZR_TEX_NONE = 0,
+  ZR_TEX_GLYPH_ATLAS = 1,
+  ZR_TEX_GRAD_ATLAS = 2,
+  ZR_TEX_EXTERNAL_GPU = 3,
+  ZR_TEX_TRANSIENT = 4,
+};
+
+enum {
+  ZR_BLEND_SRC_OVER = 0,
+  ZR_BLEND_DST_OUT = 1,
+};
+
+typedef struct ZrGpuCmdC {
+  int32_t kind;
+  int32_t blend;
+  int32_t tex_kind;
+  int32_t sampling_nearest;
+  uint32_t first_vertex;
+  uint32_t vertex_count;
+  int32_t transient_idx;
+  int32_t clip_idx;
+  void* gpu_tex;
+  int32_t scissor[4];
+  int32_t rect_px[4];
+  float params[4];
+  uint32_t aux_prim_first_vert;
+  uint32_t aux_prim_vert_count;
+} ZrGpuCmdC;
+
+typedef struct ZrTransientTexDesc {
+  const uint8_t* rgba_ptr;
+  uint32_t width;
+  uint32_t height;
+  uint32_t stride;
+  uint32_t _pad;
+} ZrTransientTexDesc;
+
+_Static_assert(sizeof(ZrGpuVertex) == 48, "ZrGpuVertex must be 48 bytes");
+_Static_assert(sizeof(ZrGpuClip) == 64, "ZrGpuClip must be 64 bytes");
+_Static_assert(sizeof(ZrGpuPrim) == 128, "ZrGpuPrim must be 128 bytes");
+
+typedef struct Zr2DUniforms {
+  float target_origin[2];
+  float target_size[2];
+  float tex_uv_scale[2];
+  float _pad[2];
+} Zr2DUniforms;
+
+typedef struct ZrBlurUniforms {
+  float dst_size[2];
+  float inv_src_size[2];
+  float src_offset[2];
+  float src_min[2];
+  float src_max[2];
+  float dir[2];
+  float sigma;
+  int32_t radius;
+  float _pad[2];
+} ZrBlurUniforms;
+
+// ---- Inline MSL 2D Vector/SDF/Atlas & Separable Gaussian Blur Shaders -------
+
+static NSString* const kZrNative2DMslSource = @
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "\n"
+    "struct ZrGpuVertex {\n"
+    "  float2 pos;\n"
+    "  float2 uv;\n"
+    "  float4 color;\n"
+    "  uint prim_idx;\n"
+    "  uint _pad0; uint _pad1; uint _pad2;\n"
+    "};\n"
+    "\n"
+    "struct ZrGpuClip {\n"
+    "  float4 rect;\n"
+    "  float4 radii;\n"
+    "  float4 inv_mat;\n"
+    "  float2 inv_trans;\n"
+    "  float px_scale;\n"
+    "  int parent_idx;\n"
+    "};\n"
+    "\n"
+    "struct ZrGpuPrim {\n"
+    "  int kind;\n"
+    "  int clip_idx;\n"
+    "  float px_scale;\n"
+    "  int flags;\n"
+    "  float4 rect;\n"
+    "  float4 radii;\n"
+    "  float4 color0;\n"
+    "  float4 p0;\n"
+    "  float4 p1;\n"
+    "  float4 aux_rect;\n"
+    "  float4 aux_radii;\n"
+    "};\n"
+    "\n"
+    "struct Zr2DUniforms {\n"
+    "  float2 target_origin;\n"
+    "  float2 target_size;\n"
+    "  float2 tex_uv_scale;\n"
+    "  float2 _pad;\n"
+    "};\n"
+    "\n"
+    "struct VS2DOut {\n"
+    "  float4 pos [[position]];\n"
+    "  float2 uv;\n"
+    "  float4 color;\n"
+    "  uint prim_idx [[flat]];\n"
+    "};\n"
+    "\n"
+    "static float zrRRectSdf(float2 p, float4 rect, float4 radii) {\n"
+    "  float2 half_sz = max(rect.zw * 0.5, float2(0.0));\n"
+    "  float2 center = rect.xy + half_sz;\n"
+    "  float2 q = p - center;\n"
+    "  float r = (q.y < 0.0)\n"
+    "              ? ((q.x < 0.0) ? radii.x : radii.y)\n"
+    "              : ((q.x >= 0.0) ? radii.z : radii.w);\n"
+    "  r = clamp(r, 0.0, min(half_sz.x, half_sz.y));\n"
+    "  float2 d = abs(q) - half_sz + r;\n"
+    "  return min(max(d.x, d.y), 0.0) + length(max(d, 0.0)) - r;\n"
+    "}\n"
+    "\n"
+    "static float zrErf(float x) {\n"
+    "  float s = sign(x);\n"
+    "  float a = abs(x);\n"
+    "  float t = 1.0 + (0.278393 + (0.230389 + (0.000972 + 0.078108 * a) * a) * a) * a;\n"
+    "  float t2 = t * t;\n"
+    "  return s * (1.0 - 1.0 / (t2 * t2));\n"
+    "}\n"
+    "\n"
+    "static float zrBoxShadowCov(float2 lp, ZrGpuPrim prim) {\n"
+    "  float sigma = prim.p0.x;\n"
+    "  float sc = max(prim.px_scale, 1e-4);\n"
+    "  float raw = 0.0;\n"
+    "  if (sigma <= 0.1) {\n"
+    "    raw = clamp(0.5 - zrRRectSdf(lp, prim.rect, prim.radii) / sc, 0.0, 1.0);\n"
+    "  } else {\n"
+    "    float2 half_sz = max(prim.rect.zw * 0.5, float2(0.0));\n"
+    "    float2 q = lp - (prim.rect.xy + half_sz);\n"
+    "    float y_lo = max(-half_sz.y, q.y - 3.0 * sigma);\n"
+    "    float y_hi = min(half_sz.y, q.y + 3.0 * sigma);\n"
+    "    if (y_hi > y_lo) {\n"
+    "      float inv_s2 = 1.0 / (1.41421356 * sigma);\n"
+    "      float min_h = min(half_sz.x, half_sz.y);\n"
+    "      float step_y = (y_hi - y_lo) / 7.0;\n"
+    "      float acc = 0.0;\n"
+    "      for (int k = 0; k < 7; ++k) {\n"
+    "        float yy = y_lo + (float(k) + 0.5) * step_y;\n"
+    "        float ay = abs(yy);\n"
+    "        float rL = clamp((yy < 0.0) ? prim.radii.x : prim.radii.w, 0.0, min_h);\n"
+    "        float xL = -half_sz.x;\n"
+    "        if (ay > half_sz.y - rL) {\n"
+    "          float dy = ay - (half_sz.y - rL);\n"
+    "          xL = -(half_sz.x - rL + sqrt(max(0.0, rL * rL - dy * dy)));\n"
+    "        }\n"
+    "        float rR = clamp((yy < 0.0) ? prim.radii.y : prim.radii.z, 0.0, min_h);\n"
+    "        float xR = half_sz.x;\n"
+    "        if (ay > half_sz.y - rR) {\n"
+    "          float dy = ay - (half_sz.y - rR);\n"
+    "          xR = (half_sz.x - rR + sqrt(max(0.0, rR * rR - dy * dy)));\n"
+    "        }\n"
+    "        float ix = 0.5 * (zrErf((xR - q.x) * inv_s2) - zrErf((xL - q.x) * inv_s2));\n"
+    "        float zn = (yy - q.y) / sigma;\n"
+    "        acc += ix * exp(-0.5 * zn * zn);\n"
+    "      }\n"
+    "      raw = clamp(acc * step_y / (2.50662827 * sigma), 0.0, 1.0);\n"
+    "    }\n"
+    "  }\n"
+    "  if (prim.flags == 0) {\n"
+    "    float cut = clamp(0.5 + zrRRectSdf(lp, prim.aux_rect, prim.aux_radii) / sc, 0.0, 1.0);\n"
+    "    return raw * cut;\n"
+    "  } else {\n"
+    "    float mask = clamp(0.5 - zrRRectSdf(lp, prim.aux_rect, prim.aux_radii) / sc, 0.0, 1.0);\n"
+    "    return (1.0 - raw) * mask;\n"
+    "  }\n"
+    "}\n"
+    "\n"
+    "static float zrEvalClips(float2 root_px, int clip_idx, const device ZrGpuClip* clips) {\n"
+    "  float cov = 1.0;\n"
+    "  int ci = clip_idx;\n"
+    "  for (int i = 0; i < 8 && ci >= 0; ++i) {\n"
+    "    ZrGpuClip c = clips[ci];\n"
+    "    float2 lp = float2(\n"
+    "      c.inv_mat.x * root_px.x + c.inv_mat.z * root_px.y + c.inv_trans.x,\n"
+    "      c.inv_mat.y * root_px.x + c.inv_mat.w * root_px.y + c.inv_trans.y\n"
+    "    );\n"
+    "    float d = zrRRectSdf(lp, c.rect, c.radii);\n"
+    "    cov *= clamp(0.5 - d / max(c.px_scale, 1e-4), 0.0, 1.0);\n"
+    "    if (cov <= 0.0) return 0.0;\n"
+    "    ci = c.parent_idx;\n"
+    "  }\n"
+    "  return cov;\n"
+    "}\n"
+    "\n"
+    "vertex VS2DOut zr2dVS(\n"
+    "    uint vid [[vertex_id]],\n"
+    "    constant Zr2DUniforms& u [[buffer(0)]],\n"
+    "    const device ZrGpuVertex* verts [[buffer(1)]]) {\n"
+    "  ZrGpuVertex v = verts[vid];\n"
+    "  float2 local_px = v.pos - u.target_origin;\n"
+    "  float2 ndc = float2(\n"
+    "    (local_px.x / u.target_size.x) * 2.0 - 1.0,\n"
+    "    1.0 - (local_px.y / u.target_size.y) * 2.0\n"
+    "  );\n"
+    "  VS2DOut out;\n"
+    "  out.pos = float4(ndc, 0.0, 1.0);\n"
+    "  out.uv = v.uv;\n"
+    "  out.color = v.color;\n"
+    "  out.prim_idx = v.prim_idx;\n"
+    "  return out;\n"
+    "}\n"
+    "\n"
+    "fragment float4 zr2dFS(\n"
+    "    VS2DOut in [[stage_in]],\n"
+    "    constant Zr2DUniforms& u [[buffer(0)]],\n"
+    "    const device ZrGpuPrim* prims [[buffer(1)]],\n"
+    "    const device ZrGpuClip* clips [[buffer(2)]],\n"
+    "    texture2d<float> tex0 [[texture(0)]],\n"
+    "    sampler samp [[sampler(0)]]) {\n"
+    "  ZrGpuPrim prim = prims[in.prim_idx];\n"
+    "  float2 root_px = in.pos.xy + u.target_origin;\n"
+    "  float clip_cov = zrEvalClips(root_px, prim.clip_idx, clips);\n"
+    "  if (clip_cov <= 0.0) return float4(0.0);\n"
+    "\n"
+    "  float sc = max(prim.px_scale, 1e-4);\n"
+    "  float4 out_col = float4(0.0);\n"
+    "\n"
+    "  if (prim.kind == 0) {\n"
+    "    // solid_tri (premultiplied vertex color)\n"
+    "    out_col = in.color;\n"
+    "  } else if (prim.kind == 1) {\n"
+    "    // rrect_fill\n"
+    "    float d = zrRRectSdf(in.uv, prim.rect, prim.radii);\n"
+    "    float cov = clamp(0.5 - d / sc, 0.0, 1.0);\n"
+    "    out_col = prim.color0 * cov;\n"
+    "  } else if (prim.kind == 2) {\n"
+    "    // rrect_stroke\n"
+    "    float hw = max(prim.p0.x * 0.5, 0.0);\n"
+    "    float d = zrRRectSdf(in.uv, prim.rect, prim.radii);\n"
+    "    float cov = clamp(0.5 - (abs(d) - hw) / sc, 0.0, 1.0);\n"
+    "    out_col = prim.color0 * cov;\n"
+    "  } else if (prim.kind == 3) {\n"
+    "    // linear_grad\n"
+    "    float d = zrRRectSdf(in.uv, prim.rect, prim.radii);\n"
+    "    float cov = clamp(0.5 - d / sc, 0.0, 1.0);\n"
+    "    if (cov > 0.0) {\n"
+    "      float2 ab = prim.p0.zw - prim.p0.xy;\n"
+    "      float denom = max(dot(ab, ab), 1e-6);\n"
+    "      float t = clamp(dot(in.uv - prim.p0.xy, ab) / denom, 0.0, 1.0);\n"
+    "      float u_coord = (t * 255.0 + 0.5) / 256.0;\n"
+    "      out_col = tex0.sample(samp, float2(u_coord, prim.p1.y)) * (prim.p1.x * cov);\n"
+    "    }\n"
+    "  } else if (prim.kind == 4) {\n"
+    "    // radial_grad\n"
+    "    float d = zrRRectSdf(in.uv, prim.rect, prim.radii);\n"
+    "    float cov = clamp(0.5 - d / sc, 0.0, 1.0);\n"
+    "    if (cov > 0.0) {\n"
+    "      float t = clamp(length(in.uv - prim.p0.xy) / max(prim.p0.z, 1e-6), 0.0, 1.0);\n"
+    "      float u_coord = (t * 255.0 + 0.5) / 256.0;\n"
+    "      out_col = tex0.sample(samp, float2(u_coord, prim.p1.y)) * (prim.p1.x * cov);\n"
+    "    }\n"
+    "  } else if (prim.kind == 5) {\n"
+    "    // box_shadow\n"
+    "    float cov = zrBoxShadowCov(in.uv, prim);\n"
+    "    out_col = prim.color0 * cov;\n"
+    "  } else if (prim.kind == 6) {\n"
+    "    // line_capsule\n"
+    "    float2 pa = in.uv - prim.p0.xy;\n"
+    "    float2 ba = prim.p0.zw - prim.p0.xy;\n"
+    "    float denom = dot(ba, ba);\n"
+    "    float h = (denom > 1e-6) ? clamp(dot(pa, ba) / denom, 0.0, 1.0) : 0.0;\n"
+    "    float dist = length(pa - ba * h) - prim.p1.x;\n"
+    "    float cov = clamp(0.5 - dist / sc, 0.0, 1.0);\n"
+    "    out_col = prim.color0 * cov;\n"
+    "  } else if (prim.kind == 7) {\n"
+    "    // tex_rgba: flags==0 straight RGBA texture, flags==1 premul layer tex, flags==2 premul screen-space backdrop blur\n"
+    "    if (prim.flags == 2) {\n"
+    "      float d = zrRRectSdf(in.uv, prim.rect, prim.radii);\n"
+    "      float cov = clamp(0.5 - d / sc, 0.0, 1.0);\n"
+    "      if (cov > 0.0) {\n"
+    "        float2 half_texel = prim.p0.zw * 0.5;\n"
+    "        float2 norm_uv = clamp((root_px - prim.p0.xy) * prim.p0.zw, half_texel, 1.0 - half_texel);\n"
+    "        float2 tuv = norm_uv * u.tex_uv_scale;\n"
+    "        out_col = tex0.sample(samp, tuv) * (prim.color0.a * cov);\n"
+    "      }\n"
+    "    } else if (prim.flags == 1) {\n"
+    "      float4 c = tex0.sample(samp, in.uv * u.tex_uv_scale);\n"
+    "      out_col = c * prim.color0.a;\n"
+    "    } else {\n"
+    "      float4 c = tex0.sample(samp, in.uv * u.tex_uv_scale);\n"
+    "      float a = c.a * prim.color0.a;\n"
+    "      out_col = float4(c.rgb * a, a);\n"
+    "    }\n"
+    "  } else if (prim.kind == 8) {\n"
+    "    // glyph_mask: flags==0 monochrome coverage in .a, flags==1 premultiplied color emoji\n"
+    "    float4 s = tex0.sample(samp, in.uv);\n"
+    "    if (prim.flags != 0) {\n"
+    "      out_col = s * in.color.a;\n"
+    "    } else {\n"
+    "      out_col = in.color * s.a;\n"
+    "    }\n"
+    "  }\n"
+    "\n"
+    "  return out_col * clip_cov;\n"
+    "}\n"
+    "\n"
+    "struct ZrBlurUniforms {\n"
+    "  float2 dst_size;\n"
+    "  float2 inv_src_size;\n"
+    "  float2 src_offset;\n"
+    "  float2 src_min;\n"
+    "  float2 src_max;\n"
+    "  float2 dir;\n"
+    "  float sigma;\n"
+    "  int radius;\n"
+    "  float2 _pad;\n"
+    "};\n"
+    "\n"
+    "struct VSBlurOut {\n"
+    "  float4 pos [[position]];\n"
+    "  float2 px;\n"
+    "};\n"
+    "\n"
+    "vertex VSBlurOut zrBlurVS(uint vid [[vertex_id]], constant ZrBlurUniforms& b [[buffer(0)]]) {\n"
+    "  const float2 corners[6] = {\n"
+    "    float2(0.0, 0.0), float2(1.0, 0.0), float2(0.0, 1.0),\n"
+    "    float2(0.0, 1.0), float2(1.0, 0.0), float2(1.0, 1.0)\n"
+    "  };\n"
+    "  float2 c = corners[vid];\n"
+    "  VSBlurOut out;\n"
+    "  out.pos = float4(c.x * 2.0 - 1.0, 1.0 - c.y * 2.0, 0.0, 1.0);\n"
+    "  out.px = c * b.dst_size;\n"
+    "  return out;\n"
+    "}\n"
+    "\n"
+    "fragment float4 zrBlurFS(\n"
+    "    VSBlurOut in [[stage_in]],\n"
+    "    constant ZrBlurUniforms& b [[buffer(0)]],\n"
+    "    texture2d<float> srcTex [[texture(0)]],\n"
+    "    sampler samp [[sampler(0)]]) {\n"
+    "  float2 base_px = b.src_offset + in.pos.xy;\n"
+    "  if (b.radius <= 0 || b.sigma <= 0.1) {\n"
+    "    float2 p = clamp(base_px, b.src_min, b.src_max);\n"
+    "    return srcTex.sample(samp, p * b.inv_src_size);\n"
+    "  }\n"
+    "  float inv_2s2 = 0.5 / (b.sigma * b.sigma);\n"
+    "  float4 acc = srcTex.sample(samp, clamp(base_px, b.src_min, b.src_max) * b.inv_src_size);\n"
+    "  float w_sum = 1.0;\n"
+    "  int r = min(b.radius, 48);\n"
+    "  for (int i = 1; i <= r; ++i) {\n"
+    "    float fi = float(i);\n"
+    "    float w = exp(-fi * fi * inv_2s2);\n"
+    "    float2 p_pos = clamp(base_px + b.dir * fi, b.src_min, b.src_max);\n"
+    "    float2 p_neg = clamp(base_px - b.dir * fi, b.src_min, b.src_max);\n"
+    "    acc += (srcTex.sample(samp, p_pos * b.inv_src_size) +\n"
+    "            srcTex.sample(samp, p_neg * b.inv_src_size)) * w;\n"
+    "    w_sum += 2.0 * w;\n"
+    "  }\n"
+    "  return acc / w_sum;\n"
+    "}\n";
+
+#define ZR_MAX_LAYER_STACK 8
+
+@interface ZrMetalNative2D : NSObject
+@property(nonatomic, strong, nullable) id<MTLDevice> device;
+@property(nonatomic, strong, nullable) id<MTLRenderPipelineState> srcOverPso;
+@property(nonatomic, strong, nullable) id<MTLRenderPipelineState> dstOutPso;
+@property(nonatomic, strong, nullable) id<MTLRenderPipelineState> blurPso;
+@property(nonatomic, strong, nullable) id<MTLSamplerState> linearSampler;
+@property(nonatomic, strong, nullable) id<MTLSamplerState> nearestSampler;
+@property(nonatomic, strong, nullable) id<MTLTexture> whiteTex;
+@property(nonatomic, strong, nullable) id<MTLTexture> glyphTex;
+@property(nonatomic, strong, nullable) id<MTLTexture> gradTex;
+@property(nonatomic, strong, nullable) id<MTLTexture> blurPing;
+@property(nonatomic, strong, nullable) id<MTLTexture> blurPong;
+@property(nonatomic, assign) MTLPixelFormat psoFormat;
+@end
+
+@implementation ZrMetalNative2D {
+  id<MTLTexture> _layerPool[ZR_MAX_LAYER_STACK];
+}
+
+- (BOOL)ensurePipelinesForDevice:(id<MTLDevice>)dev format:(MTLPixelFormat)fmt {
+  if (dev == nil) return NO;
+  if (_device == dev && _psoFormat == fmt && _srcOverPso != nil && _dstOutPso != nil &&
+      _blurPso != nil && _linearSampler != nil && _nearestSampler != nil && _whiteTex != nil) {
+    return YES;
+  }
+
+  if (_device != dev) {
+    _glyphTex = nil;
+    _gradTex = nil;
+    _blurPing = nil;
+    _blurPong = nil;
+    for (int i = 0; i < ZR_MAX_LAYER_STACK; ++i) _layerPool[i] = nil;
+
+    MTLSamplerDescriptor* sdesc = [[MTLSamplerDescriptor alloc] init];
+    sdesc.sAddressMode = MTLSamplerAddressModeClampToEdge;
+    sdesc.tAddressMode = MTLSamplerAddressModeClampToEdge;
+    sdesc.minFilter = MTLSamplerMinMagFilterLinear;
+    sdesc.magFilter = MTLSamplerMinMagFilterLinear;
+    _linearSampler = [dev newSamplerStateWithDescriptor:sdesc];
+
+    sdesc.minFilter = MTLSamplerMinMagFilterNearest;
+    sdesc.magFilter = MTLSamplerMinMagFilterNearest;
+    _nearestSampler = [dev newSamplerStateWithDescriptor:sdesc];
+
+    MTLTextureDescriptor* wdesc =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                           width:1
+                                                          height:1
+                                                       mipmapped:NO];
+    wdesc.usage = MTLTextureUsageShaderRead;
+    _whiteTex = [dev newTextureWithDescriptor:wdesc];
+    const uint8_t white_px[4] = {255, 255, 255, 255};
+    [_whiteTex replaceRegion:MTLRegionMake2D(0, 0, 1, 1)
+                 mipmapLevel:0
+                   withBytes:white_px
+                 bytesPerRow:4];
+  }
+
+  NSError* err = nil;
+  MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+  id<MTLLibrary> lib = [dev newLibraryWithSource:kZrNative2DMslSource options:opts error:&err];
+  if (lib == nil) return NO;
+
+  id<MTLFunction> vs2d = [lib newFunctionWithName:@"zr2dVS"];
+  id<MTLFunction> fs2d = [lib newFunctionWithName:@"zr2dFS"];
+  id<MTLFunction> vsBlur = [lib newFunctionWithName:@"zrBlurVS"];
+  id<MTLFunction> fsBlur = [lib newFunctionWithName:@"zrBlurFS"];
+  if (vs2d == nil || fs2d == nil || vsBlur == nil || fsBlur == nil) return NO;
+
+  MTLRenderPipelineDescriptor* pdesc = [[MTLRenderPipelineDescriptor alloc] init];
+  pdesc.vertexFunction = vs2d;
+  pdesc.fragmentFunction = fs2d;
+  MTLRenderPipelineColorAttachmentDescriptor* att = pdesc.colorAttachments[0];
+  att.pixelFormat = fmt;
+  att.blendingEnabled = YES;
+  att.rgbBlendOperation = MTLBlendOperationAdd;
+  att.alphaBlendOperation = MTLBlendOperationAdd;
+  // Premultiplied SrcOver: out = src + dst * (1 - src.a)
+  att.sourceRGBBlendFactor = MTLBlendFactorOne;
+  att.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+  att.sourceAlphaBlendFactor = MTLBlendFactorOne;
+  att.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+  id<MTLRenderPipelineState> srcOver = [dev newRenderPipelineStateWithDescriptor:pdesc error:&err];
+  if (srcOver == nil) return NO;
+
+  // Premultiplied DestinationOut: out = dst * (1 - src.a)
+  att.sourceRGBBlendFactor = MTLBlendFactorZero;
+  att.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+  att.sourceAlphaBlendFactor = MTLBlendFactorZero;
+  att.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+  id<MTLRenderPipelineState> dstOut = [dev newRenderPipelineStateWithDescriptor:pdesc error:&err];
+  if (dstOut == nil) return NO;
+
+  MTLRenderPipelineDescriptor* bdesc = [[MTLRenderPipelineDescriptor alloc] init];
+  bdesc.vertexFunction = vsBlur;
+  bdesc.fragmentFunction = fsBlur;
+  bdesc.colorAttachments[0].pixelFormat = fmt;
+  bdesc.colorAttachments[0].blendingEnabled = NO;
+  id<MTLRenderPipelineState> blurPso = [dev newRenderPipelineStateWithDescriptor:bdesc error:&err];
+  if (blurPso == nil) return NO;
+
+  _device = dev;
+  _psoFormat = fmt;
+  _srcOverPso = srcOver;
+  _dstOutPso = dstOut;
+  _blurPso = blurPso;
+  return _linearSampler != nil && _nearestSampler != nil && _whiteTex != nil;
+}
+
+- (id<MTLTexture>)ensureLayerTexAtDepth:(int)depth
+                                  width:(int)w
+                                 height:(int)h
+                                 format:(MTLPixelFormat)fmt {
+  if (depth < 0 || depth >= ZR_MAX_LAYER_STACK || _device == nil || w <= 0 || h <= 0) return nil;
+  int allocW = (w + 63) & ~63;
+  int allocH = (h + 63) & ~63;
+  id<MTLTexture> cur = _layerPool[depth];
+  if (cur != nil && cur.pixelFormat == fmt &&
+      (int)cur.width >= allocW && (int)cur.height >= allocH) {
+    return cur;
+  }
+  if (cur != nil && cur.pixelFormat == fmt) {
+    if ((int)cur.width > allocW) allocW = (int)cur.width;
+    if ((int)cur.height > allocH) allocH = (int)cur.height;
+  }
+  MTLTextureDescriptor* desc =
+      [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                         width:(NSUInteger)allocW
+                                                        height:(NSUInteger)allocH
+                                                     mipmapped:NO];
+  desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+  desc.storageMode = MTLStorageModePrivate;
+  id<MTLTexture> tex = [_device newTextureWithDescriptor:desc];
+  _layerPool[depth] = tex;
+  return tex;
+}
+
+- (BOOL)ensureBlurTexturesWidth:(int)w height:(int)h format:(MTLPixelFormat)fmt {
+  if (_device == nil || w <= 0 || h <= 0) return NO;
+  int allocW = (w + 63) & ~63;
+  int allocH = (h + 63) & ~63;
+  if (_blurPing != nil && _blurPong != nil &&
+      _blurPing.pixelFormat == fmt &&
+      (int)_blurPing.width >= allocW && (int)_blurPing.height >= allocH) {
+    return YES;
+  }
+  if (_blurPing != nil && _blurPing.pixelFormat == fmt) {
+    if ((int)_blurPing.width > allocW) allocW = (int)_blurPing.width;
+    if ((int)_blurPing.height > allocH) allocH = (int)_blurPing.height;
+  }
+  MTLTextureDescriptor* desc =
+      [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                         width:(NSUInteger)allocW
+                                                        height:(NSUInteger)allocH
+                                                     mipmapped:NO];
+  desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+  desc.storageMode = MTLStorageModePrivate;
+  _blurPing = [_device newTextureWithDescriptor:desc];
+  _blurPong = [_device newTextureWithDescriptor:desc];
+  return _blurPing != nil && _blurPong != nil;
+}
+
+- (void)syncAtlasTexture:(id<MTLTexture> __strong*)ioTex
+                    rgba:(const uint8_t*)rgba
+                   width:(uint32_t)w
+                  height:(uint32_t)h
+                dirtyY0:(uint32_t)dirtyY0
+                dirtyY1:(uint32_t)dirtyY1 {
+  if (_device == nil || rgba == NULL || w == 0 || h == 0) return;
+  id<MTLTexture> tex = *ioTex;
+  BOOL recreated = NO;
+  if (tex == nil || (uint32_t)tex.width != w || (uint32_t)tex.height != h) {
+    MTLTextureDescriptor* desc =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                           width:w
+                                                          height:h
+                                                       mipmapped:NO];
+    desc.usage = MTLTextureUsageShaderRead;
+    tex = [_device newTextureWithDescriptor:desc];
+    *ioTex = tex;
+    recreated = YES;
+  }
+  if (tex == nil) return;
+  uint32_t y0 = recreated ? 0 : dirtyY0;
+  uint32_t y1 = recreated ? h : (dirtyY1 > h ? h : dirtyY1);
+  if (y1 > y0) {
+    [tex replaceRegion:MTLRegionMake2D(0, y0, w, y1 - y0)
+           mipmapLevel:0
+             withBytes:(rgba + (size_t)y0 * (size_t)w * 4u)
+           bytesPerRow:(size_t)w * 4u];
+  }
+}
+
+@end
+
+// ---- Exported Native Metal Texture & Frame Render C ABI ---------------------
+
+void* zrMetalNative2DCreate(void) {
+  void* result = NULL;
+  @autoreleasepool {
+    ZrMetalNative2D* r = [[ZrMetalNative2D alloc] init];
+    if (r != nil) result = (__bridge_retained void*)r;
+  }
+  return result;
+}
+
+void zrMetalNative2DDestroy(void* renderer_ptr) {
+  if (renderer_ptr != NULL) CFRelease(renderer_ptr);
+}
+
+void* zrMetalTexCreateRgba(const uint8_t* rgba, uint32_t width, uint32_t height) {
+  if (rgba == NULL || width == 0 || height == 0) return NULL;
+  void* result = NULL;
+  @autoreleasepool {
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    if (dev == nil) return NULL;
+    MTLTextureDescriptor* desc =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                           width:width
+                                                          height:height
+                                                       mipmapped:NO];
+    desc.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> tex = [dev newTextureWithDescriptor:desc];
+    if (tex != nil) {
+      [tex replaceRegion:MTLRegionMake2D(0, 0, width, height)
+             mipmapLevel:0
+               withBytes:rgba
+             bytesPerRow:(size_t)width * 4u];
+      result = (__bridge_retained void*)tex;
+    }
+  }
+  return result;
+}
+
+void zrMetalTexRelease(void* tex_ptr) {
+  if (tex_ptr != NULL) CFRelease(tex_ptr);
+}
+
+static id<MTLRenderCommandEncoder> zrOpen2DEncoder(id<MTLCommandBuffer> cb,
+                                                   id<MTLTexture> targetTex,
+                                                   BOOL clearTarget,
+                                                   id<MTLBuffer> vertBuf,
+                                                   id<MTLBuffer> primBuf,
+                                                   id<MTLBuffer> clipBuf) {
+  MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+  rp.colorAttachments[0].texture = targetTex;
+  rp.colorAttachments[0].loadAction = clearTarget ? MTLLoadActionClear : MTLLoadActionLoad;
+  rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+  rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+  id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+  if (enc != nil) {
+    if (vertBuf != nil) [enc setVertexBuffer:vertBuf offset:0 atIndex:1];
+    if (primBuf != nil) [enc setFragmentBuffer:primBuf offset:0 atIndex:1];
+    if (clipBuf != nil) [enc setFragmentBuffer:clipBuf offset:0 atIndex:2];
+  }
+  return enc;
+}
+
+static BOOL zrApplyScissor(id<MTLRenderCommandEncoder> enc,
+                           const int32_t sc[4],
+                           int originX,
+                           int originY,
+                           int targetW,
+                           int targetH) {
+  int x0 = sc[0] - originX;
+  int y0 = sc[1] - originY;
+  int x1 = x0 + sc[2];
+  int y1 = y0 + sc[3];
+  if (x0 < 0) x0 = 0;
+  if (y0 < 0) y0 = 0;
+  if (x1 > targetW) x1 = targetW;
+  if (y1 > targetH) y1 = targetH;
+  if (x1 <= x0 || y1 <= y0) return NO;
+  MTLScissorRect sr = {(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0)};
+  [enc setScissorRect:sr];
+  return YES;
+}
+
+int zrMetalNative2DRender(
+    void* renderer_ptr,
+    void* backing_ptr,
+    void* layer_ptr,
+    void* test_dest_ptr,
+    int full_w,
+    int full_h,
+    int is_tile,
+    int tile_w,
+    int tile_h,
+    const ZrMetalCopyRegion* regions,
+    int region_count,
+    const ZrMetalVideoQuad* quads,
+    int quad_count,
+    const ZrGpuVertex* verts,
+    uint32_t vert_count,
+    const ZrGpuPrim* prims,
+    uint32_t prim_count,
+    const ZrGpuClip* clips,
+    uint32_t clip_count,
+    const ZrGpuCmdC* cmds,
+    uint32_t cmd_count,
+    const uint8_t* glyph_rgba,
+    uint32_t glyph_w,
+    uint32_t glyph_h,
+    uint32_t glyph_dirty_y0,
+    uint32_t glyph_dirty_y1,
+    const uint8_t* grad_rgba,
+    uint32_t grad_w,
+    uint32_t grad_h,
+    uint32_t grad_dirty_rows,
+    const ZrTransientTexDesc* transients,
+    uint32_t transient_count) {
+  if (renderer_ptr == NULL || backing_ptr == NULL ||
+      (layer_ptr == NULL && test_dest_ptr == NULL) ||
+      full_w <= 0 || full_h <= 0) {
+    return 0;
+  }
+
+  int ok = 0;
+  @autoreleasepool {
+    ZrMetalNative2D* r = (__bridge ZrMetalNative2D*)renderer_ptr;
+    ZrMetalPartialBacking* b = (__bridge ZrMetalPartialBacking*)backing_ptr;
+
+    id<MTLDevice> dev = nil;
+    MTLPixelFormat fmt = MTLPixelFormatBGRA8Unorm;
+    zrResolveTarget(layer_ptr, test_dest_ptr, full_w, full_h, &dev, &fmt);
+    if (dev == nil) return 0;
+
+    if (is_tile) {
+      if (!b.backingValid || b.backingTexture == nil ||
+          b.fullWidth != full_w || b.fullHeight != full_h ||
+          b.device != dev || b.pixelFormat != fmt) {
+        b.backingValid = NO;
+        return 0;
+      }
+      if (tile_w <= 0 || tile_h <= 0 || regions == NULL || region_count <= 0) return 0;
+      if (![b ensureTileForDevice:dev format:fmt width:tile_w height:tile_h]) return 0;
+    } else {
+      if (![b ensureBackingForDevice:dev format:fmt width:full_w height:full_h]) return 0;
+    }
+
+    if (b.commandQueue == nil) {
+      b.commandQueue = [dev newCommandQueue];
+      if (b.commandQueue == nil) return 0;
+    }
+    if (![r ensurePipelinesForDevice:dev format:fmt]) return 0;
+
+    if (glyph_rgba != NULL && glyph_w > 0 && glyph_h > 0) {
+      id<MTLTexture> gTex = r.glyphTex;
+      [r syncAtlasTexture:&gTex
+                     rgba:glyph_rgba
+                    width:glyph_w
+                   height:glyph_h
+                  dirtyY0:glyph_dirty_y0
+                  dirtyY1:glyph_dirty_y1];
+      r.glyphTex = gTex;
+    }
+    if (grad_rgba != NULL && grad_w > 0 && grad_h > 0) {
+      id<MTLTexture> grTex = r.gradTex;
+      [r syncAtlasTexture:&grTex
+                     rgba:grad_rgba
+                    width:grad_w
+                   height:grad_h
+                  dirtyY0:0
+                  dirtyY1:grad_dirty_rows];
+      r.gradTex = grTex;
+    }
+
+    NSMutableArray<id<MTLTexture>>* transTexs = nil;
+    if (transients != NULL && transient_count > 0) {
+      transTexs = [NSMutableArray arrayWithCapacity:transient_count];
+      for (uint32_t i = 0; i < transient_count; ++i) {
+        const ZrTransientTexDesc* td = &transients[i];
+        if (td->rgba_ptr != NULL && td->width > 0 && td->height > 0) {
+          MTLTextureDescriptor* tdesc =
+              [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                 width:td->width
+                                                                height:td->height
+                                                             mipmapped:NO];
+          tdesc.usage = MTLTextureUsageShaderRead;
+          id<MTLTexture> t = [dev newTextureWithDescriptor:tdesc];
+          if (t != nil) {
+            uint32_t stride = td->stride >= td->width * 4u ? td->stride : td->width * 4u;
+            [t replaceRegion:MTLRegionMake2D(0, 0, td->width, td->height)
+                 mipmapLevel:0
+                   withBytes:td->rgba_ptr
+                 bytesPerRow:stride];
+            [transTexs addObject:t];
+            continue;
+          }
+        }
+        [transTexs addObject:r.whiteTex];
+      }
+    }
+
+    ZrGpuClip dummy_clip;
+    memset(&dummy_clip, 0, sizeof(dummy_clip));
+    dummy_clip.parent_idx = -1;
+
+    id<MTLBuffer> vertBuf = (vert_count > 0 && verts != NULL)
+        ? [dev newBufferWithBytes:verts
+                           length:(NSUInteger)vert_count * sizeof(ZrGpuVertex)
+                          options:MTLResourceStorageModeShared]
+        : nil;
+    id<MTLBuffer> primBuf = (prim_count > 0 && prims != NULL)
+        ? [dev newBufferWithBytes:prims
+                           length:(NSUInteger)prim_count * sizeof(ZrGpuPrim)
+                          options:MTLResourceStorageModeShared]
+        : nil;
+    id<MTLBuffer> clipBuf = (clip_count > 0 && clips != NULL)
+        ? [dev newBufferWithBytes:clips
+                           length:(NSUInteger)clip_count * sizeof(ZrGpuClip)
+                          options:MTLResourceStorageModeShared]
+        : [dev newBufferWithBytes:&dummy_clip
+                           length:sizeof(ZrGpuClip)
+                          options:MTLResourceStorageModeShared];
+
+    id<MTLCommandBuffer> cb = [b.commandQueue commandBuffer];
+    if (cb == nil) return 0;
+
+    id<MTLTexture> rootTarget = is_tile ? b.tileTexture : b.backingTexture;
+    int rootLogicW = is_tile ? (int)rootTarget.width : full_w;
+    int rootLogicH = is_tile ? (int)rootTarget.height : full_h;
+
+    typedef struct TargetStackEntry {
+      __unsafe_unretained id<MTLTexture> tex;
+      int origin_x;
+      int origin_y;
+      int logic_w;
+      int logic_h;
+    } TargetStackEntry;
+
+    TargetStackEntry stack[ZR_MAX_LAYER_STACK + 1];
+    int sp = 0;
+    int skipped_layers = 0;
+    stack[0].tex = rootTarget;
+    stack[0].origin_x = 0;
+    stack[0].origin_y = 0;
+    stack[0].logic_w = rootLogicW;
+    stack[0].logic_h = rootLogicH;
+
+    id<MTLRenderCommandEncoder> enc =
+        zrOpen2DEncoder(cb, rootTarget, YES, vertBuf, primBuf, clipBuf);
+    if (enc == nil) return 0;
+
+    for (uint32_t ci = 0; ci < cmd_count; ++ci) {
+      const ZrGpuCmdC* cmd = &cmds[ci];
+      if (cmd->kind == ZR_CMD_DRAW_BATCH) {
+        if (cmd->vertex_count == 0 || vertBuf == nil || primBuf == nil) continue;
+        TargetStackEntry cur = stack[sp];
+        int texW = (int)cur.tex.width;
+        int texH = (int)cur.tex.height;
+
+        MTLViewport vp = {0.0, 0.0, (double)texW, (double)texH, 0.0, 1.0};
+        [enc setViewport:vp];
+        if (!zrApplyScissor(enc, cmd->scissor, cur.origin_x, cur.origin_y, cur.logic_w, cur.logic_h)) {
+          continue;
+        }
+
+        [enc setRenderPipelineState:(cmd->blend == ZR_BLEND_DST_OUT) ? r.dstOutPso : r.srcOverPso];
+
+        Zr2DUniforms u;
+        u.target_origin[0] = (float)cur.origin_x;
+        u.target_origin[1] = (float)cur.origin_y;
+        u.target_size[0] = (float)texW;
+        u.target_size[1] = (float)texH;
+        u.tex_uv_scale[0] = 1.0f;
+        u.tex_uv_scale[1] = 1.0f;
+        u._pad[0] = 0.0f;
+        u._pad[1] = 0.0f;
+        [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
+        [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+
+        id<MTLTexture> bindTex = r.whiteTex;
+        if (cmd->tex_kind == ZR_TEX_GLYPH_ATLAS && r.glyphTex != nil) {
+          bindTex = r.glyphTex;
+        } else if (cmd->tex_kind == ZR_TEX_GRAD_ATLAS && r.gradTex != nil) {
+          bindTex = r.gradTex;
+        } else if (cmd->tex_kind == ZR_TEX_EXTERNAL_GPU && cmd->gpu_tex != NULL) {
+          bindTex = (__bridge id<MTLTexture>)cmd->gpu_tex;
+        } else if (cmd->tex_kind == ZR_TEX_TRANSIENT && transTexs != nil &&
+                   cmd->transient_idx >= 0 && (NSUInteger)cmd->transient_idx < transTexs.count) {
+          bindTex = transTexs[(NSUInteger)cmd->transient_idx];
+        }
+        [enc setFragmentTexture:bindTex atIndex:0];
+        [enc setFragmentSamplerState:(cmd->sampling_nearest ? r.nearestSampler : r.linearSampler)
+                             atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle
+                vertexStart:cmd->first_vertex
+                vertexCount:cmd->vertex_count];
+      } else if (cmd->kind == ZR_CMD_PUSH_LAYER) {
+        if (skipped_layers > 0 || sp >= ZR_MAX_LAYER_STACK) {
+          skipped_layers += 1;
+          continue;
+        }
+        int lw = cmd->rect_px[2];
+        int lh = cmd->rect_px[3];
+        if (lw <= 0 || lh <= 0) {
+          skipped_layers += 1;
+          continue;
+        }
+        id<MTLTexture> layerTex = [r ensureLayerTexAtDepth:sp width:lw height:lh format:fmt];
+        if (layerTex == nil) {
+          skipped_layers += 1;
+          continue;
+        }
+        [enc endEncoding];
+        sp += 1;
+        stack[sp].tex = layerTex;
+        stack[sp].origin_x = cmd->rect_px[0];
+        stack[sp].origin_y = cmd->rect_px[1];
+        stack[sp].logic_w = lw;
+        stack[sp].logic_h = lh;
+        enc = zrOpen2DEncoder(cb, layerTex, YES, vertBuf, primBuf, clipBuf);
+        if (enc == nil) return 0;
+      } else if (cmd->kind == ZR_CMD_POP_LAYER) {
+        if (skipped_layers > 0) {
+          skipped_layers -= 1;
+          continue;
+        }
+        if (sp <= 0) continue;
+        TargetStackEntry child = stack[sp];
+        sp -= 1;
+        TargetStackEntry parent = stack[sp];
+        [enc endEncoding];
+        enc = zrOpen2DEncoder(cb, parent.tex, NO, vertBuf, primBuf, clipBuf);
+        if (enc == nil) return 0;
+
+        if (cmd->aux_prim_vert_count >= 6 && vertBuf != nil && primBuf != nil) {
+          int texW = (int)parent.tex.width;
+          int texH = (int)parent.tex.height;
+          MTLViewport vp = {0.0, 0.0, (double)texW, (double)texH, 0.0, 1.0};
+          [enc setViewport:vp];
+          if (zrApplyScissor(enc, cmd->scissor, parent.origin_x, parent.origin_y, parent.logic_w, parent.logic_h)) {
+            [enc setRenderPipelineState:r.srcOverPso];
+
+            Zr2DUniforms u;
+            u.target_origin[0] = (float)parent.origin_x;
+            u.target_origin[1] = (float)parent.origin_y;
+            u.target_size[0] = (float)texW;
+            u.target_size[1] = (float)texH;
+            u.tex_uv_scale[0] = (float)child.logic_w / (float)child.tex.width;
+            u.tex_uv_scale[1] = (float)child.logic_h / (float)child.tex.height;
+            u._pad[0] = 0.0f;
+            u._pad[1] = 0.0f;
+            [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
+            [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+            [enc setFragmentTexture:child.tex atIndex:0];
+            [enc setFragmentSamplerState:r.linearSampler atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle
+                    vertexStart:cmd->aux_prim_first_vert
+                    vertexCount:6];
+          }
+        }
+      } else if (cmd->kind == ZR_CMD_BACKDROP_BLUR) {
+        TargetStackEntry cur = stack[sp];
+        int sx = cmd->rect_px[0] - cur.origin_x;
+        int sy = cmd->rect_px[1] - cur.origin_y;
+        int sw = cmd->rect_px[2];
+        int sh = cmd->rect_px[3];
+        if (sw <= 0 || sh <= 0) continue;
+        if (![r ensureBlurTexturesWidth:sw height:sh format:fmt]) continue;
+
+        [enc endEncoding];
+
+        float sigma = cmd->params[1];
+        int radius = (sigma > 0.1f) ? (int)ceilf(sigma * 3.0f) : 0;
+        if (radius > 48) radius = 48;
+
+        // Pass 1: Horizontal Gaussian blur from cur.tex[sx..sx+sw, sy..sy+sh] -> blurPing[0..sw, 0..sh]
+        {
+          MTLRenderPassDescriptor* brp = [MTLRenderPassDescriptor renderPassDescriptor];
+          brp.colorAttachments[0].texture = r.blurPing;
+          brp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+          brp.colorAttachments[0].storeAction = MTLStoreActionStore;
+          id<MTLRenderCommandEncoder> benc = [cb renderCommandEncoderWithDescriptor:brp];
+          if (benc == nil) return 0;
+          [benc setRenderPipelineState:r.blurPso];
+          MTLViewport bvp = {0.0, 0.0, (double)sw, (double)sh, 0.0, 1.0};
+          [benc setViewport:bvp];
+
+          ZrBlurUniforms bu;
+          memset(&bu, 0, sizeof(bu));
+          bu.dst_size[0] = (float)sw;
+          bu.dst_size[1] = (float)sh;
+          bu.inv_src_size[0] = 1.0f / (float)cur.tex.width;
+          bu.inv_src_size[1] = 1.0f / (float)cur.tex.height;
+          bu.src_offset[0] = (float)sx;
+          bu.src_offset[1] = (float)sy;
+          bu.src_min[0] = (float)sx + 0.5f;
+          bu.src_min[1] = (float)sy + 0.5f;
+          bu.src_max[0] = (float)(sx + sw) - 0.5f;
+          bu.src_max[1] = (float)(sy + sh) - 0.5f;
+          bu.dir[0] = 1.0f;
+          bu.dir[1] = 0.0f;
+          bu.sigma = sigma;
+          bu.radius = radius;
+          [benc setVertexBytes:&bu length:sizeof(bu) atIndex:0];
+          [benc setFragmentBytes:&bu length:sizeof(bu) atIndex:0];
+          [benc setFragmentTexture:cur.tex atIndex:0];
+          [benc setFragmentSamplerState:r.linearSampler atIndex:0];
+          [benc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+          [benc endEncoding];
+        }
+
+        // Pass 2: Vertical Gaussian blur from blurPing[0..sw, 0..sh] -> blurPong[0..sw, 0..sh]
+        {
+          MTLRenderPassDescriptor* brp = [MTLRenderPassDescriptor renderPassDescriptor];
+          brp.colorAttachments[0].texture = r.blurPong;
+          brp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+          brp.colorAttachments[0].storeAction = MTLStoreActionStore;
+          id<MTLRenderCommandEncoder> benc = [cb renderCommandEncoderWithDescriptor:brp];
+          if (benc == nil) return 0;
+          [benc setRenderPipelineState:r.blurPso];
+          MTLViewport bvp = {0.0, 0.0, (double)sw, (double)sh, 0.0, 1.0};
+          [benc setViewport:bvp];
+
+          ZrBlurUniforms bu;
+          memset(&bu, 0, sizeof(bu));
+          bu.dst_size[0] = (float)sw;
+          bu.dst_size[1] = (float)sh;
+          bu.inv_src_size[0] = 1.0f / (float)r.blurPing.width;
+          bu.inv_src_size[1] = 1.0f / (float)r.blurPing.height;
+          bu.src_offset[0] = 0.0f;
+          bu.src_offset[1] = 0.0f;
+          bu.src_min[0] = 0.5f;
+          bu.src_min[1] = 0.5f;
+          bu.src_max[0] = (float)sw - 0.5f;
+          bu.src_max[1] = (float)sh - 0.5f;
+          bu.dir[0] = 0.0f;
+          bu.dir[1] = 1.0f;
+          bu.sigma = sigma;
+          bu.radius = radius;
+          [benc setVertexBytes:&bu length:sizeof(bu) atIndex:0];
+          [benc setFragmentBytes:&bu length:sizeof(bu) atIndex:0];
+          [benc setFragmentTexture:r.blurPing atIndex:0];
+          [benc setFragmentSamplerState:r.linearSampler atIndex:0];
+          [benc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+          [benc endEncoding];
+        }
+
+        // Re-open cur.tex and composite rounded-clipped blurred backdrop (+ optional tint).
+        enc = zrOpen2DEncoder(cb, cur.tex, NO, vertBuf, primBuf, clipBuf);
+        if (enc == nil) return 0;
+
+        if (cmd->aux_prim_vert_count >= 6 && vertBuf != nil && primBuf != nil) {
+          int texW = (int)cur.tex.width;
+          int texH = (int)cur.tex.height;
+          MTLViewport vp = {0.0, 0.0, (double)texW, (double)texH, 0.0, 1.0};
+          [enc setViewport:vp];
+          if (zrApplyScissor(enc, cmd->scissor, cur.origin_x, cur.origin_y, cur.logic_w, cur.logic_h)) {
+            [enc setRenderPipelineState:r.srcOverPso];
+
+            Zr2DUniforms u;
+            u.target_origin[0] = (float)cur.origin_x;
+            u.target_origin[1] = (float)cur.origin_y;
+            u.target_size[0] = (float)texW;
+            u.target_size[1] = (float)texH;
+            u.tex_uv_scale[0] = (float)sw / (float)r.blurPong.width;
+            u.tex_uv_scale[1] = (float)sh / (float)r.blurPong.height;
+            u._pad[0] = 0.0f;
+            u._pad[1] = 0.0f;
+            [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
+            [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+            [enc setFragmentTexture:r.blurPong atIndex:0];
+            [enc setFragmentSamplerState:r.linearSampler atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle
+                    vertexStart:cmd->aux_prim_first_vert
+                    vertexCount:6];
+
+            if (cmd->aux_prim_vert_count >= 12) {
+              u.tex_uv_scale[0] = 1.0f;
+              u.tex_uv_scale[1] = 1.0f;
+              [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+              [enc setFragmentTexture:r.whiteTex atIndex:0];
+              [enc drawPrimitives:MTLPrimitiveTypeTriangle
+                      vertexStart:cmd->aux_prim_first_vert + 6
+                      vertexCount:6];
+            }
+          }
+        }
+      }
+    }
+
+    [enc endEncoding];
+
+    // Copy dirty tiles into persistent 1x backingTexture (or mark full seed backingValid).
+    if (is_tile) {
+      id<MTLTexture> tile = b.tileTexture;
+      if (tile != nil && region_count > 0) {
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        if (blit != nil) {
+          int tw = (int)tile.width;
+          int th = (int)tile.height;
+          int n = region_count > ZR_MAX_PARTIAL_REGIONS ? ZR_MAX_PARTIAL_REGIONS : region_count;
+          for (int i = 0; i < n; ++i) {
+            ZrMetalCopyRegion cr = regions[i];
+            if (cr.copy_w > 0 && cr.copy_h > 0 &&
+                cr.src_x >= 0 && cr.src_y >= 0 && cr.src_x + cr.copy_w <= tw &&
+                cr.src_y + cr.copy_h <= th &&
+                cr.dst_x >= 0 && cr.dst_y >= 0 && cr.dst_x + cr.copy_w <= full_w &&
+                cr.dst_y + cr.copy_h <= full_h) {
+              [blit copyFromTexture:tile
+                        sourceSlice:0
+                        sourceLevel:0
+                       sourceOrigin:MTLOriginMake((NSUInteger)cr.src_x, (NSUInteger)cr.src_y, 0)
+                         sourceSize:MTLSizeMake((NSUInteger)cr.copy_w, (NSUInteger)cr.copy_h, 1)
+                          toTexture:b.backingTexture
+                   destinationSlice:0
+                   destinationLevel:0
+                  destinationOrigin:MTLOriginMake((NSUInteger)cr.dst_x, (NSUInteger)cr.dst_y, 0)];
+            }
+          }
+          [blit endEncoding];
+        }
+      }
+    } else {
+      b.backingValid = YES;
+    }
+
+    // Acquire destination drawable / offscreen target and composite zero-copy video quads + 1x UI backing.
+    id<CAMetalDrawable> real = nil;
+    id<MTLTexture> dstTex = nil;
+    ZrOffscreenMetalDrawable* td = nil;
+
+    if (layer_ptr != NULL) {
+      CAMetalLayer* layer = (__bridge CAMetalLayer*)layer_ptr;
+      real = [layer nextDrawable];
+      if (real != nil && real.texture != nil &&
+          (int)real.texture.width == full_w && (int)real.texture.height == full_h) {
+        dstTex = real.texture;
+      }
+    } else if (test_dest_ptr != NULL) {
+      td = (__bridge ZrOffscreenMetalDrawable*)test_dest_ptr;
+      if (td.texture != nil &&
+          (int)td.texture.width == full_w && (int)td.texture.height == full_h) {
+        dstTex = td.texture;
+      }
+    }
+
+    if (dstTex != nil && b.backingValid) {
+      BOOL composited = NO;
+      if (quad_count > 0 && quads != NULL) {
+        composited = [b encodeVideoAndBackingComposite:cb
+                                                dstTex:dstTex
+                                                 quads:quads
+                                             quadCount:quad_count];
+      }
+      if (!composited) {
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        if (blit != nil) {
+          [blit copyFromTexture:b.backingTexture
+                    sourceSlice:0
+                    sourceLevel:0
+                   sourceOrigin:MTLOriginMake(0, 0, 0)
+                     sourceSize:MTLSizeMake((NSUInteger)full_w, (NSUInteger)full_h, 1)
+                      toTexture:dstTex
+               destinationSlice:0
+               destinationLevel:0
+              destinationOrigin:MTLOriginMake(0, 0, 0)];
+          [blit endEncoding];
+        }
+      }
+#if TARGET_OS_OSX
+      if (td != nil && dstTex.storageMode == MTLStorageModeManaged) {
+        id<MTLBlitCommandEncoder> syncBlit = [cb blitCommandEncoder];
+        if (syncBlit != nil) {
+          [syncBlit synchronizeResource:dstTex];
+          [syncBlit endEncoding];
+        }
+      }
+#endif
+      if (td != nil) td.waitCommandBuffer = cb;
+      if (real != nil) [cb presentDrawable:real];
+      [cb commit];
+      ok = 1;
+    }
+  }
+  return ok;
+}
+
+// ---- CoreText + CoreGraphics Typography & Glyph Rasterization Bridge --------
+
+typedef struct ZrCtShapedGlyph {
+  void* run_ct_font;
+  uint64_t font_hash;
+  uint32_t utf8_start;
+  uint32_t utf8_end;
+  float x;
+  float y;
+  float advance;
+  uint16_t glyph_id;
+  uint16_t is_color;
+} ZrCtShapedGlyph;
+
+typedef struct ZrCtGlyphBitmapInfo {
+  int32_t bearing_x;
+  int32_t bearing_y;
+  uint32_t width;
+  uint32_t height;
+  int32_t is_color;
+  int32_t _pad;
+} ZrCtGlyphBitmapInfo;
+
+_Static_assert(sizeof(ZrCtShapedGlyph) == 40, "ZrCtShapedGlyph must be 40 bytes");
+_Static_assert(sizeof(ZrCtGlyphBitmapInfo) == 24, "ZrCtGlyphBitmapInfo must be 24 bytes");
+
+void* zrCtRegisterFontBytes(const uint8_t* bytes, size_t len) {
+  if (bytes == NULL || len == 0) return NULL;
+  CFDataRef data = CFDataCreate(kCFAllocatorDefault, bytes, (CFIndex)len);
+  if (data == NULL) return NULL;
+  CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
+  CFRelease(data);
+  if (provider == NULL) return NULL;
+  CGFontRef cgFont = CGFontCreateWithDataProvider(provider);
+  CGDataProviderRelease(provider);
+  return (void*)cgFont;
+}
+
+void zrCtReleaseRef(void* cf_ref) {
+  if (cf_ref != NULL) CFRelease(cf_ref);
+}
+
+static CGFloat zrMapCtWeight(int weight_num) {
+  if (weight_num <= 100) return -0.8;
+  if (weight_num <= 200) return -0.6;
+  if (weight_num <= 300) return -0.4;
+  if (weight_num <= 400) return 0.0;
+  if (weight_num <= 500) return 0.23;
+  if (weight_num <= 600) return 0.3;
+  if (weight_num <= 700) return 0.4;
+  if (weight_num <= 800) return 0.56;
+  return 0.62;
+}
+
+void* zrCtCreateFont(const char* family_utf8,
+                     float size,
+                     int weight_num,
+                     int is_italic,
+                     void* custom_cgfont) {
+  CGFloat sz = size >= 1.0f ? (CGFloat)size : 1.0;
+  CGAffineTransform oblique =
+      is_italic ? CGAffineTransformMake(1.0, 0.0, 0.21, 1.0, 0.0, 0.0) : CGAffineTransformIdentity;
+
+  if (custom_cgfont != NULL) {
+    CTFontRef base = CTFontCreateWithGraphicsFont((CGFontRef)custom_cgfont, sz, NULL, NULL);
+    if (base == nil) return NULL;
+    if (is_italic) {
+      CTFontRef italicCopy = CTFontCreateCopyWithSymbolicTraits(
+          base, sz, NULL, kCTFontTraitItalic, kCTFontTraitItalic);
+      if (italicCopy != NULL) {
+        CFRelease(base);
+        return (void*)italicCopy;
+      }
+      CTFontRef slanted =
+          CTFontCreateWithGraphicsFont((CGFontRef)custom_cgfont, sz, &oblique, NULL);
+      if (slanted != NULL) {
+        CFRelease(base);
+        return (void*)slanted;
+      }
+    }
+    return (void*)base;
+  }
+
+  CTFontRef result = NULL;
+  @autoreleasepool {
+    NSString* fam = (family_utf8 != NULL && family_utf8[0] != '\0')
+                        ? [NSString stringWithUTF8String:family_utf8]
+                        : @"sans-serif";
+    BOOL genericSans = [fam isEqualToString:@"sans-serif"] ||
+                       [fam isEqualToString:@"system-ui"] ||
+                       [fam isEqualToString:@"-apple-system"];
+    if ([fam isEqualToString:@"monospace"]) {
+      fam = @"Menlo";
+    } else if ([fam isEqualToString:@"serif"]) {
+      fam = @"Times New Roman";
+    }
+
+    NSMutableDictionary* traits = [NSMutableDictionary dictionaryWithCapacity:2];
+    traits[(id)kCTFontWeightTrait] = @(zrMapCtWeight(weight_num));
+    if (is_italic) {
+      traits[(id)kCTFontSymbolicTrait] = @(kCTFontTraitItalic);
+    }
+
+    if (genericSans) {
+      CTFontRef sysBase = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, sz, NULL);
+      if (sysBase != NULL) {
+        CTFontDescriptorRef baseDesc = CTFontCopyFontDescriptor(sysBase);
+        CFRelease(sysBase);
+        if (baseDesc != NULL) {
+          CTFontDescriptorRef modDesc = CTFontDescriptorCreateCopyWithAttributes(
+              baseDesc, (__bridge CFDictionaryRef)@{(id)kCTFontTraitsAttribute : traits});
+          CFRelease(baseDesc);
+          if (modDesc != NULL) {
+            result = CTFontCreateWithFontDescriptor(modDesc, sz, NULL);
+            CFRelease(modDesc);
+          }
+        }
+      }
+    } else {
+      NSDictionary* attrs = @{
+        (id)kCTFontFamilyNameAttribute : fam,
+        (id)kCTFontTraitsAttribute : traits,
+      };
+      CTFontDescriptorRef desc =
+          CTFontDescriptorCreateWithAttributes((__bridge CFDictionaryRef)attrs);
+      if (desc != NULL) {
+        result = CTFontCreateWithFontDescriptor(desc, sz, NULL);
+        CFRelease(desc);
+      }
+    }
+
+    if (result == NULL) {
+      result = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, sz, NULL);
+    }
+    if (result != NULL && is_italic &&
+        (CTFontGetSymbolicTraits(result) & kCTFontTraitItalic) == 0) {
+      CTFontRef slanted = CTFontCreateCopyWithAttributes(result, sz, &oblique, NULL);
+      if (slanted != NULL) {
+        CFRelease(result);
+        result = slanted;
+      }
+    }
+  }
+  return (void*)result;
+}
+
+void zrCtFontGetMetrics(void* ct_font_ptr,
+                        float* out_ascent,
+                        float* out_descent,
+                        float* out_leading) {
+  if (ct_font_ptr == NULL) {
+    if (out_ascent) *out_ascent = 12.0f;
+    if (out_descent) *out_descent = 3.0f;
+    if (out_leading) *out_leading = 0.0f;
+    return;
+  }
+  CTFontRef f = (CTFontRef)ct_font_ptr;
+  if (out_ascent) *out_ascent = (float)CTFontGetAscent(f);
+  if (out_descent) *out_descent = (float)CTFontGetDescent(f);
+  if (out_leading) *out_leading = (float)CTFontGetLeading(f);
+}
+
+static uint64_t zrHashCtFont(CTFontRef f) {
+  uint64_t h = 14695981039346656037ULL;
+  CFStringRef ps = CTFontCopyPostScriptName(f);
+  if (ps != NULL) {
+    CFIndex n = CFStringGetLength(ps);
+    for (CFIndex i = 0; i < n; ++i) {
+      UniChar ch = CFStringGetCharacterAtIndex(ps, i);
+      h ^= (uint64_t)ch;
+      h *= 1099511628211ULL;
+    }
+    CFRelease(ps);
+  }
+  uint32_t sz_tenths = (uint32_t)llround(CTFontGetSize(f) * 10.0);
+  h ^= (uint64_t)sz_tenths;
+  h *= 1099511628211ULL;
+  CGAffineTransform m = CTFontGetMatrix(f);
+  uint32_t slant_bits = (uint32_t)llround(m.c * 1000.0 + 5000.0);
+  h ^= (uint64_t)slant_bits;
+  h *= 1099511628211ULL;
+  return h;
+}
+
+int zrCtShapeLine(void* base_ct_font,
+                  const uint8_t* utf8_ptr,
+                  size_t utf8_len,
+                  ZrCtShapedGlyph* out_glyphs,
+                  int max_glyphs,
+                  float* out_width) {
+  if (out_width) *out_width = 0.0f;
+  if (base_ct_font == NULL || utf8_ptr == NULL || utf8_len == 0) return 0;
+
+  int total_glyphs = 0;
+  @autoreleasepool {
+    NSString* str = [[NSString alloc] initWithBytes:utf8_ptr
+                                             length:utf8_len
+                                           encoding:NSUTF8StringEncoding];
+    if (str == nil || str.length == 0) return 0;
+
+    NSUInteger u16_len = str.length;
+    uint32_t* u16_to_u8 = (uint32_t*)malloc((u16_len + 1) * sizeof(uint32_t));
+    if (u16_to_u8 == NULL) return 0;
+
+    size_t b_idx = 0;
+    NSUInteger u_idx = 0;
+    while (b_idx < utf8_len && u_idx < u16_len) {
+      uint8_t lead = utf8_ptr[b_idx];
+      size_t seq = 1;
+      if ((lead & 0x80) == 0) {
+        seq = 1;
+      } else if ((lead & 0xE0) == 0xC0) {
+        seq = 2;
+      } else if ((lead & 0xF0) == 0xE0) {
+        seq = 3;
+      } else if ((lead & 0xF8) == 0xF0) {
+        seq = 4;
+      }
+      if (b_idx + seq > utf8_len) seq = utf8_len - b_idx;
+      u16_to_u8[u_idx] = (uint32_t)b_idx;
+      if (seq == 4 && u_idx + 1 < u16_len) {
+        u16_to_u8[u_idx + 1] = (uint32_t)b_idx;
+        u_idx += 2;
+      } else {
+        u_idx += 1;
+      }
+      b_idx += seq;
+    }
+    while (u_idx <= u16_len) {
+      u16_to_u8[u_idx] = (uint32_t)utf8_len;
+      u_idx += 1;
+    }
+
+    NSDictionary* attrs = @{(id)kCTFontAttributeName : (__bridge id)base_ct_font};
+    NSAttributedString* attrStr = [[NSAttributedString alloc] initWithString:str attributes:attrs];
+    CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)attrStr);
+    if (line == NULL) {
+      free(u16_to_u8);
+      return 0;
+    }
+
+    double typo_w = CTLineGetTypographicBounds(line, NULL, NULL, NULL);
+    if (out_width) *out_width = (float)(typo_w > 0.0 ? typo_w : 0.0);
+
+    CFArrayRef runs = CTLineGetGlyphRuns(line);
+    CFIndex run_count = CFArrayGetCount(runs);
+
+    for (CFIndex ri = 0; ri < run_count; ++ri) {
+      CTRunRef run = (CTRunRef)CFArrayGetValueAtIndex(runs, ri);
+      CFIndex g_count = CTRunGetGlyphCount(run);
+      if (g_count <= 0) continue;
+      total_glyphs += (int)g_count;
+    }
+
+    if (out_glyphs == NULL || total_glyphs > max_glyphs) {
+      CFRelease(line);
+      free(u16_to_u8);
+      return total_glyphs;
+    }
+
+    int out_i = 0;
+    for (CFIndex ri = 0; ri < run_count; ++ri) {
+      CTRunRef run = (CTRunRef)CFArrayGetValueAtIndex(runs, ri);
+      CFIndex g_count = CTRunGetGlyphCount(run);
+      if (g_count <= 0) continue;
+
+      CFDictionaryRef runAttrs = CTRunGetAttributes(run);
+      CTFontRef runFont = (CTFontRef)CFDictionaryGetValue(runAttrs, kCTFontAttributeName);
+      if (runFont == NULL) runFont = (CTFontRef)base_ct_font;
+      uint64_t fhash = zrHashCtFont(runFont);
+      uint16_t is_col =
+          (CTFontGetSymbolicTraits(runFont) & kCTFontTraitColorGlyphs) != 0 ? 1 : 0;
+
+      CFRange fullRange = CFRangeMake(0, g_count);
+      CGGlyph* glyphs = (CGGlyph*)malloc((size_t)g_count * sizeof(CGGlyph));
+      CGPoint* positions = (CGPoint*)malloc((size_t)g_count * sizeof(CGPoint));
+      CGSize* advances = (CGSize*)malloc((size_t)g_count * sizeof(CGSize));
+      CFIndex* indices = (CFIndex*)malloc((size_t)g_count * sizeof(CFIndex));
+      if (!glyphs || !positions || !advances || !indices) {
+        free(glyphs);
+        free(positions);
+        free(advances);
+        free(indices);
+        break;
+      }
+
+      CTRunGetGlyphs(run, fullRange, glyphs);
+      CTRunGetPositions(run, fullRange, positions);
+      CTRunGetAdvances(run, fullRange, advances);
+      CTRunGetStringIndices(run, fullRange, indices);
+      CFRange strRange = CTRunGetStringRange(run);
+      NSUInteger run_u16_end = (NSUInteger)(strRange.location + strRange.length);
+      if (run_u16_end > u16_len) run_u16_end = u16_len;
+
+      for (CFIndex gi = 0; gi < g_count; ++gi) {
+        NSUInteger c_u16 = (indices[gi] >= 0 && (NSUInteger)indices[gi] <= u16_len)
+                               ? (NSUInteger)indices[gi]
+                               : u16_len;
+        NSUInteger next_u16 = run_u16_end;
+        for (CFIndex kj = 0; kj < g_count; ++kj) {
+          NSUInteger cand = (indices[kj] >= 0) ? (NSUInteger)indices[kj] : u16_len;
+          if (cand > c_u16 && cand < next_u16) next_u16 = cand;
+        }
+        if (next_u16 < c_u16) next_u16 = c_u16;
+
+        ZrCtShapedGlyph* dst = &out_glyphs[out_i++];
+        dst->run_ct_font = (void*)CFRetain(runFont);
+        dst->font_hash = fhash;
+        dst->utf8_start = u16_to_u8[c_u16];
+        dst->utf8_end = u16_to_u8[next_u16];
+        dst->x = (float)positions[gi].x;
+        dst->y = (float)(-positions[gi].y);
+        dst->advance = (float)advances[gi].width;
+        dst->glyph_id = (uint16_t)glyphs[gi];
+        dst->is_color = is_col;
+      }
+
+      free(glyphs);
+      free(positions);
+      free(advances);
+      free(indices);
+    }
+
+    total_glyphs = out_i;
+    CFRelease(line);
+    free(u16_to_u8);
+  }
+  return total_glyphs;
+}
+
+int zrCtRasterizeGlyph(void* ct_font_ptr,
+                       uint16_t glyph_id,
+                       float raster_scale,
+                       int want_color,
+                       ZrCtGlyphBitmapInfo* out_info,
+                       uint8_t* out_rgba,
+                       size_t rgba_cap) {
+  if (ct_font_ptr == NULL || out_info == NULL) return 0;
+  memset(out_info, 0, sizeof(*out_info));
+
+  float sc = (raster_scale >= 0.25f && raster_scale <= 8.0f) ? raster_scale : 1.0f;
+  CTFontRef baseFont = (CTFontRef)ct_font_ptr;
+  CTFontRef scaledOwned = NULL;
+  CTFontRef font = baseFont;
+  if (fabsf(sc - 1.0f) > 0.01f) {
+    scaledOwned = CTFontCreateCopyWithAttributes(
+        baseFont, CTFontGetSize(baseFont) * (CGFloat)sc, NULL, NULL);
+    if (scaledOwned != NULL) font = scaledOwned;
+  }
+
+  CGGlyph g = (CGGlyph)glyph_id;
+  CGRect bbox = CTFontGetBoundingRectsForGlyphs(font, kCTFontOrientationHorizontal, &g, NULL, 1);
+  if (CGRectIsNull(bbox) || CGRectIsEmpty(bbox) || bbox.size.width <= 0.01 ||
+      bbox.size.height <= 0.01) {
+    if (scaledOwned != NULL) CFRelease(scaledOwned);
+    return 1; // Valid whitespace / zero-ink glyph.
+  }
+
+  int min_x = (int)floor(CGRectGetMinX(bbox)) - 1;
+  int max_x = (int)ceil(CGRectGetMaxX(bbox)) + 1;
+  int min_y = (int)floor(CGRectGetMinY(bbox)) - 1;
+  int max_y = (int)ceil(CGRectGetMaxY(bbox)) + 1;
+  int w = max_x - min_x;
+  int h = max_y - min_y;
+  if (w <= 0 || h <= 0 || w > 1024 || h > 1024) {
+    if (scaledOwned != NULL) CFRelease(scaledOwned);
+    return 1;
+  }
+
+  int is_col =
+      (want_color != 0 || (CTFontGetSymbolicTraits(font) & kCTFontTraitColorGlyphs) != 0) ? 1 : 0;
+  out_info->bearing_x = min_x;
+  out_info->bearing_y = -max_y;
+  out_info->width = (uint32_t)w;
+  out_info->height = (uint32_t)h;
+  out_info->is_color = is_col;
+
+  size_t needed = (size_t)w * (size_t)h * 4u;
+  if (out_rgba == NULL || rgba_cap < needed) {
+    if (scaledOwned != NULL) CFRelease(scaledOwned);
+    return 2; // Caller should resize buffer to `needed` and retry.
+  }
+
+  memset(out_rgba, 0, needed);
+  CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+  if (cs == NULL) {
+    if (scaledOwned != NULL) CFRelease(scaledOwned);
+    return 0;
+  }
+  CGContextRef ctx = CGBitmapContextCreate(
+      out_rgba,
+      (size_t)w,
+      (size_t)h,
+      8,
+      (size_t)w * 4u,
+      cs,
+      (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+  CGColorSpaceRelease(cs);
+  if (ctx == NULL) {
+    if (scaledOwned != NULL) CFRelease(scaledOwned);
+    return 0;
+  }
+
+  CGContextSetAllowsAntialiasing(ctx, true);
+  CGContextSetShouldAntialias(ctx, true);
+  CGContextSetAllowsFontSmoothing(ctx, false);
+  CGContextSetShouldSmoothFonts(ctx, false);
+  CGContextSetAllowsFontSubpixelPositioning(ctx, true);
+  CGContextSetShouldSubpixelPositionFonts(ctx, true);
+  CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
+
+  CGPoint pt = CGPointMake((CGFloat)(-min_x), (CGFloat)(-min_y));
+  CTFontDrawGlyphs(font, &g, &pt, 1, ctx);
+  CGContextRelease(ctx);
+  if (scaledOwned != NULL) CFRelease(scaledOwned);
+  return 1;
+}

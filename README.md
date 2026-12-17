@@ -9,6 +9,7 @@ A windowing-agnostic retained 2D vector, rich-typography, and zero-copy external
 - **Zero windowing lock-in**: Bring your own OS window or offscreen target via `BackendDesc`, `PresentTarget`, and `RasterHooks`. Zero dependency on GLFW, SDL, JS runtimes, CSS, or widget trees.
 - **Zero backend symbol leakage & lazy SDK fetching**: Public types (`Engine`, `DisplayList`, `Recorder`, `Path`, `Texture`, `Paragraph`, `FontContext`) expose zero `Impeller*`, `MTL*`, or `GL*` symbols.
   - `-Dbackend=headless` (default): `0` bytes of C/C++ GPU SDK downloads, deterministic 2D recording & UTF-8/CJK paragraph metrics, strict `std.testing.allocator` leak auditing.
+  - `-Dbackend=native`: `0` bytes of external C/C++ GPU SDK downloads — pure-Zig 2D vector/SDF/path-tessellation/gradient-atlas core (`src/native_2d.zig`), pure-Zig TrueType (`TTF`) outline rasterizer + Apple CoreText/CoreGraphics shaper & dynamic Shelf RGBA8 `GlyphAtlas` (`src/native_font.zig`), paired with native OS GPU drivers (Step 1 N1: Apple Metal on macOS/iOS; N2–N4 roadmap: OpenGL ES 3.0/EGL, Direct3D 11 + DirectWrite, Vulkan 1.1+ / CPU fallback).
   - `-Dbackend=impeller`: Lazily fetches **only** the active target's prebuilt Impeller `1.4.0` archive (plus prebuilt ANGLE `libEGL`/`libGLESv2` on Windows/macOS) with zero source patches, and exposes `installRuntimeLibs` for Windows DLL / macOS dylib staging.
 - **5-platform zero-copy external textures (`NV12` / `BGRA8` / `RGBA8`)**: `PlatformBuffer` models native OS handles (`IOSurface`, `DXGI` NT shared handle with `IDXGIKeyedMutex`, `DMABUF` with DRM modifiers, `AHardwareBuffer`, and `cpu` fallback). `ExternalTextureRegistry` provides generational ABA-safe stream slots, lock-free latest-wins publishing, and bounded in-flight retirement tied to GPU presentation callbacks.
 - **Dual-backend `PartialPresenter` & `VideoPresentCompositor`**:
@@ -25,7 +26,8 @@ A windowing-agnostic retained 2D vector, rich-typography, and zero-copy external
 
 - **R0 (Completed)**: Complete public IR/API contract, `-Dbackend=headless` deterministic 2D recorder & UTF-8 rich-paragraph metrics/hit-testing, `ExternalTextureRegistry`, `LayerTree` + `DamageTracker`, `CompositePlan`, `PartialPlan`, `RasterThread` + `VsyncPacer`, and 5-target cross-checks.
 - **R1 (Completed)**: `-Dbackend=impeller` integration with lazy per-target prebuilt Impeller `1.4.0` & ANGLE artifacts (`installRuntimeLibs`), unified `Engine`, dual-backend Metal (`IOSurface`) + GLES 3.0 (`GL_TEXTURE_EXTERNAL_OES` / ANGLE-D3D11 `IDXGIKeyedMutex`) `PartialPresenter` & `VideoPresentCompositor`, and hardware pixel-readback GPU tests across Apple Metal and ANGLE GLES 3.0 ([`docs/design.md`](docs/design.md)).
-- **R2 (Next)**: Downstream UI & media application migration to `zig-render` and optional lightweight `-Dbackend=native` SDF/glyph-atlas backend.
+- **N1 (Completed)**: `-Dbackend=native` Step 1 — zero-download backend-agnostic Native 2D vector/SDF/path/gradient compiler (`src/native_2d.zig`), pure-Zig TrueType (`TTF`) + Apple CoreText typography & Shelf RGBA8 `GlyphAtlas` (`src/native_font.zig`), and pure Apple Metal GPU backend (`native/metal_native.m` + `src/native_backend.zig`) with full `PartialPresenter`, separable two-pass Gaussian `BackdropFilter`, and zero-copy `IOSurface` `NV12`/`BGRA8`/`RGBA8`.
+- **N2–N4 (Next)**: Step-by-step `-Dbackend=native` expansion to OpenGL ES 3.0 + EGL (`N2`), Windows Direct3D 11 + DirectWrite (`N3`), and Vulkan 1.1+ / CPU software fallback (`N4`).
 
 ## Requirements
 
@@ -38,7 +40,11 @@ A windowing-agnostic retained 2D vector, rich-typography, and zero-copy external
 zig fmt --check build.zig build.zig.zon src
 zig build verify --summary all
 
-# Hardware GPU backend verification (lazily fetches active target's Impeller + ANGLE archives)
+# Zero-download Native GPU backend verification (pure Metal + CoreText/TTF + SDF/Atlas)
+zig build verify -Dbackend=native --summary all
+zig build test -Dbackend=native -Doptimize=ReleaseFast --summary all
+
+# Impeller GPU backend verification (lazily fetches active target's Impeller + ANGLE archives)
 zig build test -Dbackend=impeller --summary all
 zig build test -Dbackend=impeller -Doptimize=ReleaseFast --summary all
 zig build example -Dbackend=impeller --summary all
