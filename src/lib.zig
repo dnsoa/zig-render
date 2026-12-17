@@ -29,7 +29,9 @@ pub const native_font = @import("native_font.zig");
 pub const native_2d = @import("native_2d.zig");
 pub const native_gles = @import("native_gles.zig");
 pub const native_d3d11 = @import("native_d3d11.zig");
+pub const native_vulkan = @import("native_vulkan.zig");
 pub const D3d11OffscreenTarget = native_d3d11.D3d11OffscreenTarget;
+pub const VkOffscreenTarget = native_vulkan.VkOffscreenTarget;
 pub const impeller_backend = if (build_options.backend == .impeller) @import("impeller_backend.zig") else struct {};
 pub const native_backend = if (build_options.backend == .native) @import("native_backend.zig") else struct {};
 
@@ -100,6 +102,8 @@ pub const computePartialPlan = compositor.computePartialPlan;
 
 pub const ProcAddressFn = scheduler.ProcAddressFn;
 pub const BackendDesc = scheduler.BackendDesc;
+pub const VulkanImageTarget = scheduler.VulkanImageTarget;
+pub const VulkanSwapchainTarget = scheduler.VulkanSwapchainTarget;
 pub const PresentTarget = scheduler.PresentTarget;
 pub const PresentTelemetry = scheduler.PresentTelemetry;
 pub const FramePacket = scheduler.FramePacket;
@@ -152,6 +156,30 @@ pub const HeadlessEngine = struct {
 
     pub fn rawD3d11Device(_: *const HeadlessEngine) ?*anyopaque {
         return null;
+    }
+
+    pub fn createTextureVkImageView(_: *HeadlessEngine, _: u64, _: u32, _: u32) ?Texture {
+        return null;
+    }
+
+    pub fn rawVkInstance(_: *const HeadlessEngine) ?*anyopaque {
+        return null;
+    }
+
+    pub fn rawVkPhysicalDevice(_: *const HeadlessEngine) ?*anyopaque {
+        return null;
+    }
+
+    pub fn rawVkDevice(_: *const HeadlessEngine) ?*anyopaque {
+        return null;
+    }
+
+    pub fn rawVkQueue(_: *const HeadlessEngine) ?*anyopaque {
+        return null;
+    }
+
+    pub fn vkQueueFamilyIndex(_: *const HeadlessEngine) u32 {
+        return 0;
     }
 
     pub fn presentPacket(self: *HeadlessEngine, pkt: *const FramePacket, ext_reg: ?*ExternalTextureRegistry) bool {
@@ -331,6 +359,8 @@ test {
     _ = native_font;
     _ = native_2d;
     _ = native_gles;
+    _ = native_d3d11;
+    _ = native_vulkan;
     if (build_options.backend == .impeller) {
         _ = impeller_backend;
     } else if (build_options.backend == .native) {

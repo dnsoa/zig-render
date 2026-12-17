@@ -1557,7 +1557,7 @@ pub const Engine = struct {
                     .caps = gles_comp.detectImportCaps(gl, egl, g.egl_display),
                 };
             },
-            .d3d11 => return error.UnsupportedBackend,
+            .d3d11, .vulkan => return error.UnsupportedBackend,
         }
     }
 
@@ -1719,6 +1719,30 @@ pub const Engine = struct {
 
     pub fn rawD3d11Device(_: *const Engine) ?*anyopaque {
         return null;
+    }
+
+    pub fn createTextureVkImageView(_: *Engine, _: u64, _: u32, _: u32) ?canvas.Texture {
+        return null;
+    }
+
+    pub fn rawVkInstance(_: *const Engine) ?*anyopaque {
+        return null;
+    }
+
+    pub fn rawVkPhysicalDevice(_: *const Engine) ?*anyopaque {
+        return null;
+    }
+
+    pub fn rawVkDevice(_: *const Engine) ?*anyopaque {
+        return null;
+    }
+
+    pub fn rawVkQueue(_: *const Engine) ?*anyopaque {
+        return null;
+    }
+
+    pub fn vkQueueFamilyIndex(_: *const Engine) u32 {
+        return 0;
     }
 
     pub fn presentPacket(
