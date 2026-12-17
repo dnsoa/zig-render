@@ -8,152 +8,62 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const imp = @import("c_imp");
-const geom = @import("geom.zig");
-const canvas = @import("canvas.zig");
-const ext = @import("external_texture.zig");
-const compositor = @import("compositor.zig");
-const scheduler = @import("scheduler.zig");
-const gles_comp = @import("gles_compositor.zig");
+const geom = @import("../../core/geom.zig");
+const canvas = @import("../../core/ir.zig");
+const ext = @import("../../core/external_texture.zig");
+const compositor = @import("../../core/compositor.zig");
+const scheduler = @import("../../core/scheduler.zig");
+const gles_comp = @import("../gles_compositor.zig");
+const color_conv = @import("../../core/color.zig");
+const metal_ffi = @import("../../util/metal_ffi.zig");
 
 const is_apple_metal = builtin.target.os.tag == .macos or builtin.target.os.tag == .ios;
 
 extern "c" fn malloc(size: usize) ?*anyopaque;
 extern "c" fn free(ptr: ?*anyopaque) void;
 
-pub const ZrMetalCopyRegion = extern struct {
-    src_x: c_int = 0,
-    src_y: c_int = 0,
-    dst_x: c_int = 0,
-    dst_y: c_int = 0,
-    copy_w: c_int = 0,
-    copy_h: c_int = 0,
-};
-
-pub const ZrMetalVideoQuad = extern struct {
-    iosurface: ?*anyopaque = null,
-    cpu_plane0: ?[*]const u8 = null,
-    cpu_plane1: ?[*]const u8 = null,
-    stride0: u32 = 0,
-    stride1: u32 = 0,
-    tex_w: u32 = 0,
-    tex_h: u32 = 0,
-    format: c_int = 0,
-    color_matrix: c_int = 0,
-    full_range: c_int = 0,
-    rotation: c_int = 0,
-    mirror_x: c_int = 0,
-    sampling_nearest: c_int = 0,
-    dst_x: f32 = 0,
-    dst_y: f32 = 0,
-    dst_w: f32 = 0,
-    dst_h: f32 = 0,
-    clip_x: f32 = 0,
-    clip_y: f32 = 0,
-    clip_w: f32 = 0,
-    clip_h: f32 = 0,
-    radii: [4]f32 = .{ 0, 0, 0, 0 },
-};
-
-extern fn zrMetalPoolPush() ?*anyopaque;
-extern fn zrMetalPoolPop(pool: ?*anyopaque) void;
-extern fn zrMetalOffscreenCreate(width: c_int, height: c_int) ?*anyopaque;
-extern fn zrMetalOffscreenRelease(drawable: ?*anyopaque) void;
-extern fn zrMetalOffscreenReadRgba(drawable: ?*anyopaque, out_rgba: [*]u8, width: c_int, height: c_int) c_int;
-extern fn zrMetalBackingCreate() ?*anyopaque;
-extern fn zrMetalBackingDestroy(backing: ?*anyopaque) void;
-extern fn zrMetalBackingInvalidate(backing: ?*anyopaque, keep_w: c_int, keep_h: c_int) void;
-extern fn zrMetalBackingIsValid(backing: ?*anyopaque, full_w: c_int, full_h: c_int) c_int;
-extern fn zrMetalSeedDrawableCreate(
-    backing: ?*anyopaque,
-    layer: ?*anyopaque,
-    test_dest: ?*anyopaque,
-    full_w: c_int,
-    full_h: c_int,
-    quads: ?[*]const ZrMetalVideoQuad,
-    quad_count: c_int,
-) ?*anyopaque;
-extern fn zrMetalTileDrawableCreate(
-    backing: ?*anyopaque,
-    layer: ?*anyopaque,
-    test_dest: ?*anyopaque,
-    full_w: c_int,
-    full_h: c_int,
-    tile_w: c_int,
-    tile_h: c_int,
-    regions: [*]const ZrMetalCopyRegion,
-    region_count: c_int,
-    quads: ?[*]const ZrMetalVideoQuad,
-    quad_count: c_int,
-) ?*anyopaque;
-extern fn zrMetalPresentVideoOnly(
-    backing: ?*anyopaque,
-    layer: ?*anyopaque,
-    test_dest: ?*anyopaque,
-    full_w: c_int,
-    full_h: c_int,
-    quads: [*]const ZrMetalVideoQuad,
-    quad_count: c_int,
-) c_int;
-extern fn zrMetalStageIosurfaceToRgba(
-    iosurface: *anyopaque,
-    format: c_int,
-    color_matrix: c_int,
-    full_range: c_int,
-    dst_rgba: [*]u8,
-    dst_w: u32,
-    dst_h: u32,
-) c_int;
-extern fn zrIosurfaceCreateNv12(
-    width: u32,
-    height: u32,
-    y_src: ?[*]const u8,
-    y_stride: u32,
-    uv_src: ?[*]const u8,
-    uv_stride: u32,
-) ?*anyopaque;
-extern fn zrIosurfaceCreateBgra(
-    width: u32,
-    height: u32,
-    bgra_src: ?[*]const u8,
-    src_stride: u32,
-) ?*anyopaque;
-extern fn zrIosurfaceRelease(iosurface: ?*anyopaque) void;
+pub const ZrMetalCopyRegion = metal_ffi.ZrMetalCopyRegion;
+pub const ZrMetalVideoQuad = metal_ffi.ZrMetalVideoQuad;
+pub const formatToMetalCode = metal_ffi.formatToMetalCode;
+const zrMetalPoolPush = metal_ffi.zrMetalPoolPush;
+const zrMetalPoolPop = metal_ffi.zrMetalPoolPop;
+const zrMetalOffscreenRelease = metal_ffi.zrMetalOffscreenRelease;
+const zrMetalBackingCreate = metal_ffi.zrMetalBackingCreate;
+const zrMetalBackingDestroy = metal_ffi.zrMetalBackingDestroy;
+const zrMetalBackingInvalidate = metal_ffi.zrMetalBackingInvalidate;
+const zrMetalBackingIsValid = metal_ffi.zrMetalBackingIsValid;
+const zrMetalSeedDrawableCreate = metal_ffi.zrMetalSeedDrawableCreate;
+const zrMetalTileDrawableCreate = metal_ffi.zrMetalTileDrawableCreate;
+const zrMetalPresentVideoOnly = metal_ffi.zrMetalPresentVideoOnly;
+const zrMetalStageIosurfaceToRgba = metal_ffi.zrMetalStageIosurfaceToRgba;
 
 pub const metal = struct {
-    pub const CopyRegion = ZrMetalCopyRegion;
-    pub const VideoQuad = ZrMetalVideoQuad;
-    pub const poolPush = zrMetalPoolPush;
-    pub const poolPop = zrMetalPoolPop;
-    pub const offscreenCreate = zrMetalOffscreenCreate;
-    pub const offscreenRelease = zrMetalOffscreenRelease;
-    pub const offscreenReadRgba = zrMetalOffscreenReadRgba;
-    pub const backingCreate = zrMetalBackingCreate;
-    pub const backingDestroy = zrMetalBackingDestroy;
-    pub const backingInvalidate = zrMetalBackingInvalidate;
-    pub const backingIsValid = zrMetalBackingIsValid;
-    pub const seedDrawableCreate = zrMetalSeedDrawableCreate;
-    pub const tileDrawableCreate = zrMetalTileDrawableCreate;
-    pub const presentVideoOnly = zrMetalPresentVideoOnly;
-    pub const stageIosurfaceToRgba = zrMetalStageIosurfaceToRgba;
-    pub const iosurfaceCreateNv12 = zrIosurfaceCreateNv12;
-    pub const iosurfaceCreateBgra = zrIosurfaceCreateBgra;
-    pub const iosurfaceRelease = zrIosurfaceRelease;
-    pub const formatCode = formatToMetalCode;
-    pub const convertNv12Cpu = convertNv12ToRgbaCpu;
-    pub const collectQuads = Engine.collectMetalQuads;
+    pub const CopyRegion = metal_ffi.ZrMetalCopyRegion;
+    pub const VideoQuad = metal_ffi.ZrMetalVideoQuad;
+    pub const poolPush = metal_ffi.zrMetalPoolPush;
+    pub const poolPop = metal_ffi.zrMetalPoolPop;
+    pub const offscreenCreate = metal_ffi.zrMetalOffscreenCreate;
+    pub const offscreenRelease = metal_ffi.zrMetalOffscreenRelease;
+    pub const offscreenReadRgba = metal_ffi.zrMetalOffscreenReadRgba;
+    pub const backingCreate = metal_ffi.zrMetalBackingCreate;
+    pub const backingDestroy = metal_ffi.zrMetalBackingDestroy;
+    pub const backingInvalidate = metal_ffi.zrMetalBackingInvalidate;
+    pub const backingIsValid = metal_ffi.zrMetalBackingIsValid;
+    pub const seedDrawableCreate = metal_ffi.zrMetalSeedDrawableCreate;
+    pub const tileDrawableCreate = metal_ffi.zrMetalTileDrawableCreate;
+    pub const presentVideoOnly = metal_ffi.zrMetalPresentVideoOnly;
+    pub const stageIosurfaceToRgba = metal_ffi.zrMetalStageIosurfaceToRgba;
+    pub const iosurfaceCreateNv12 = metal_ffi.zrIosurfaceCreateNv12;
+    pub const iosurfaceCreateBgra = metal_ffi.zrIosurfaceCreateBgra;
+    pub const iosurfaceRelease = metal_ffi.zrIosurfaceRelease;
+    pub const formatCode = metal_ffi.formatToMetalCode;
+    pub const convertNv12Cpu = color_conv.convertNv12ToRgbaCpu;
+    pub const collectQuads = metal_ffi.collectMetalQuads;
     pub const stageExternalFrame = stageExternalFrameAsImpellerTexture;
 };
 
 fn freeMallocBlob(raw: ?*anyopaque) callconv(.c) void {
     free(raw);
-}
-
-pub fn formatToMetalCode(fmt: ext.BufferFormat) c_int {
-    return switch (fmt) {
-        .rgba8 => 0,
-        .bgra8 => 1,
-        .nv12 => 2,
-    };
 }
 
 fn toImpColor(c: geom.Color) imp.ImpellerColor {
@@ -193,6 +103,21 @@ fn inflateRadii(rr: geom.CornerRadii, delta: f32) geom.CornerRadii {
 }
 
 // ---- Context-Agnostic Canvas Bridge (`src/canvas.zig`) ----------------------
+
+fn hookTypoCreate(_: std.mem.Allocator) ?*anyopaque {
+    return typoCreate();
+}
+
+pub const canvas_hooks: canvas.CanvasHooks = .{
+    .typo_create = hookTypoCreate,
+    .typo_release = typoRelease,
+    .typo_register_font = typoRegisterFont,
+    .paragraph_build = paragraphBuild,
+    .path_create = pathCreate,
+    .path_release = pathRelease,
+    .dl_try_build_static = displayListTryBuildStatic,
+    .dl_release = displayListRelease,
+};
 
 pub fn typoCreate() ?*anyopaque {
     return @ptrCast(imp.ImpellerTypographyContextNew());
@@ -406,6 +331,8 @@ pub fn paragraphBuild(
         .lines = lines_buf,
         .avg_advance = max_font_size * 0.55,
         .native_para = @ptrCast(para),
+        .native_release = paragraphRelease,
+        .native_hit_test = paragraphHitTestByteOnLine,
         .metrics = .{
             .width = if (std.math.isFinite(max_width) and max_width > 0) max_width else max_intr,
             .max_intrinsic_width = max_intr,
@@ -521,7 +448,7 @@ pub fn displayListTryBuildStatic(
             .draw_external_texture => return null,
             .draw_texture => |dt| {
                 const ti = dt.tex.inner orelse return null;
-                if (ti.native_tex == null) return null;
+                if (ti.getNativeTex() == null) return null;
             },
             .draw_display_list => |dd| {
                 const ci = dd.child.inner orelse return null;
@@ -674,51 +601,7 @@ fn encodeBoxShadow(b: imp.ImpellerDisplayListBuilder, s: canvas.BoxShadow) void 
     }
 }
 
-pub fn convertNv12ToRgbaCpu(
-    cpu: ext.CpuPlanes,
-    cs: geom.ColorSpace,
-    w: u32,
-    h: u32,
-    dst_rgba: []u8,
-) bool {
-    if (cpu.planes[0].len == 0 or cpu.planes[1].len == 0 or w == 0 or h == 0) return false;
-    const s0: usize = if (cpu.strides[0] >= w) cpu.strides[0] else w;
-    const uv_w: usize = (w + 1) / 2;
-    const s1: usize = if (cpu.strides[1] >= uv_w * 2) cpu.strides[1] else uv_w * 2;
-    if (cpu.planes[0].len < s0 * (h - 1) + w) return false;
-    const uv_h: usize = (h + 1) / 2;
-    if (cpu.planes[1].len < s1 * (uv_h - 1) + uv_w * 2) return false;
-
-    const full_range = cs.range == .full;
-    const bt601 = cs.matrix == .bt601;
-
-    var y_idx: usize = 0;
-    while (y_idx < h) : (y_idx += 1) {
-        const y_row = cpu.planes[0][y_idx * s0 ..];
-        const uv_row = cpu.planes[1][(y_idx / 2) * s1 ..];
-        var x_idx: usize = 0;
-        while (x_idx < w) : (x_idx += 1) {
-            const y_raw: f32 = @as(f32, @floatFromInt(y_row[x_idx])) / 255.0;
-            const u_raw: f32 = @as(f32, @floatFromInt(uv_row[(x_idx / 2) * 2])) / 255.0;
-            const v_raw: f32 = @as(f32, @floatFromInt(uv_row[(x_idx / 2) * 2 + 1])) / 255.0;
-
-            const y_val: f32 = if (!full_range) (y_raw - (16.0 / 255.0)) * (255.0 / 219.0) else y_raw;
-            const cb: f32 = if (!full_range) (u_raw - (128.0 / 255.0)) * (255.0 / 224.0) else (u_raw - (128.0 / 255.0));
-            const cr: f32 = if (!full_range) (v_raw - (128.0 / 255.0)) * (255.0 / 224.0) else (v_raw - (128.0 / 255.0));
-
-            const rf = if (bt601) y_val + 1.402 * cr else y_val + 1.5748 * cr;
-            const gf = if (bt601) y_val - 0.344136 * cb - 0.714136 * cr else y_val - 0.187324 * cb - 0.468124 * cr;
-            const bf = if (bt601) y_val + 1.772 * cb else y_val + 1.8556 * cb;
-
-            const out_off = (y_idx * w + x_idx) * 4;
-            dst_rgba[out_off + 0] = @intFromFloat(@round(std.math.clamp(rf, 0.0, 1.0) * 255.0));
-            dst_rgba[out_off + 1] = @intFromFloat(@round(std.math.clamp(gf, 0.0, 1.0) * 255.0));
-            dst_rgba[out_off + 2] = @intFromFloat(@round(std.math.clamp(bf, 0.0, 1.0) * 255.0));
-            dst_rgba[out_off + 3] = 255;
-        }
-    }
-    return true;
-}
+pub const convertNv12ToRgbaCpu = color_conv.convertNv12ToRgbaCpu;
 
 fn stageExternalFrameAsImpellerTexture(
     ctx: imp.ImpellerContext,
@@ -860,7 +743,7 @@ fn drawInlineExternalTexture(
 
 fn ensureTextureUploaded(ctx: imp.ImpellerContext, tex: canvas.Texture) imp.ImpellerTexture {
     const ti = tex.inner orelse return null;
-    if (ti.native_tex) |nt| return @ptrCast(nt);
+    if (ti.getNativeTex()) |nt| return @ptrCast(nt);
     const rgba = ti.cpu_rgba orelse return null;
 
     const blob_raw = malloc(rgba.len) orelse return null;
@@ -880,7 +763,10 @@ fn ensureTextureUploaded(ctx: imp.ImpellerContext, tex: canvas.Texture) imp.Impe
         free(blob_raw);
         return null;
     };
-    ti.native_tex = @ptrCast(imp_tex);
+    if (!ti.publishLazyNativeTex(@ptrCast(imp_tex), textureRelease)) {
+        imp.ImpellerTextureRelease(imp_tex);
+        return @ptrCast(ti.getNativeTex().?);
+    }
     return imp_tex;
 }
 
@@ -1087,7 +973,7 @@ fn buildImpellerDisplayList(
             },
             .draw_texture => |dt| {
                 const ti = dt.tex.inner orelse continue;
-                const imp_tex: imp.ImpellerTexture = if (ti.native_tex) |nt|
+                const imp_tex: imp.ImpellerTexture = if (ti.getNativeTex()) |nt|
                     @ptrCast(nt)
                 else if (ctx) |c|
                     (ensureTextureUploaded(c, dt.tex) orelse continue)
@@ -1629,7 +1515,8 @@ pub const Engine = struct {
         inner.* = .{
             .gpa = self.gpa,
             .byte_len = expected,
-            .native_tex = @ptrCast(imp_tex),
+            .native_tex_atomic = .init(@ptrCast(imp_tex)),
+            .native_release_atomic = .init(textureRelease),
         };
         return .{ .inner = inner, .w = w, .h = h };
     }
@@ -1685,7 +1572,8 @@ pub const Engine = struct {
         inner.* = .{
             .gpa = self.gpa,
             .byte_len = expected,
-            .native_tex = @ptrCast(imp_tex),
+            .native_tex_atomic = .init(@ptrCast(imp_tex)),
+            .native_release_atomic = .init(textureRelease),
         };
         return .{ .inner = inner, .w = w, .h = h };
     }
@@ -1708,7 +1596,8 @@ pub const Engine = struct {
         inner.* = .{
             .gpa = self.gpa,
             .byte_len = expected,
-            .native_tex = @ptrCast(imp_tex),
+            .native_tex_atomic = .init(@ptrCast(imp_tex)),
+            .native_release_atomic = .init(textureRelease),
         };
         return .{ .inner = inner, .w = w, .h = h };
     }
@@ -1743,6 +1632,30 @@ pub const Engine = struct {
 
     pub fn vkQueueFamilyIndex(_: *const Engine) u32 {
         return 0;
+    }
+
+    pub fn presentPlanDetailed(
+        self: *Engine,
+        window_id: u32,
+        target: scheduler.PresentTarget,
+        phys_w: i32,
+        phys_h: i32,
+        frame_seq: u64,
+        plan: *const compositor.CompositePlan,
+        ext_reg: ?*ext.ExternalTextureRegistry,
+        _: i32,
+    ) scheduler.PresentError!scheduler.PresentOutcome {
+        if (phys_w <= 0 or phys_h <= 0) return error.InvalidDimensions;
+        const prev_seed = self.seed_frames;
+        const prev_tile = self.partial_tile_frames;
+        const prev_vid = self.video_only_frames;
+        if (!self.presentPlan(window_id, target, phys_w, phys_h, frame_seq, plan, ext_reg)) {
+            return error.PresentFailed;
+        }
+        if (self.video_only_frames > prev_vid) return .video_only;
+        if (self.partial_tile_frames > prev_tile) return .partial_tile;
+        if (self.seed_frames > prev_seed) return .seed;
+        return .noop;
     }
 
     pub fn presentPacket(
@@ -1899,68 +1812,7 @@ pub const Engine = struct {
         return imp.ImpellerDisplayListBuilderCreateDisplayListNew(b);
     }
 
-    pub fn collectMetalQuads(
-        slots: []const compositor.PlannedExternalSlot,
-        paint_scale: f32,
-        window_id: u32,
-        frame_seq: u64,
-        ext_reg: ?*ext.ExternalTextureRegistry,
-        out_quads: *[compositor.MAX_PRESENT_UNDERLAY_SLOTS]ZrMetalVideoQuad,
-    ) usize {
-        const reg = ext_reg orelse return 0;
-        const scale = if (std.math.isFinite(paint_scale) and paint_scale > 0) paint_scale else 1.0;
-        var count: usize = 0;
-
-        for (slots) |es| {
-            if (es.mode != .present_underlay) continue;
-            if (count >= out_quads.len) break;
-            const acq = reg.acquireForPresent(es.cmd.stream, window_id, frame_seq) orelse continue;
-            const frame = acq.frame;
-
-            var q = ZrMetalVideoQuad{
-                .tex_w = frame.width,
-                .tex_h = frame.height,
-                .color_matrix = if (frame.color_space.matrix == .bt601) 1 else 0,
-                .full_range = if (frame.color_space.range == .full) 1 else 0,
-                .rotation = @intCast(@backingInt(es.cmd.rotation)),
-                .mirror_x = if (es.cmd.mirror_x) 1 else 0,
-                .sampling_nearest = if (es.cmd.sampling == .nearest) 1 else 0,
-                .dst_x = es.world_rect.x * scale,
-                .dst_y = es.world_rect.y * scale,
-                .dst_w = es.world_rect.w * scale,
-                .dst_h = es.world_rect.h * scale,
-                .clip_x = es.clip_rrect.rect.x * scale,
-                .clip_y = es.clip_rrect.rect.y * scale,
-                .clip_w = es.clip_rrect.rect.w * scale,
-                .clip_h = es.clip_rrect.rect.h * scale,
-                .radii = .{
-                    es.clip_rrect.radii.top_left * scale,
-                    es.clip_rrect.radii.top_right * scale,
-                    es.clip_rrect.radii.bottom_right * scale,
-                    es.clip_rrect.radii.bottom_left * scale,
-                },
-            };
-
-            switch (frame.buffer) {
-                .iosurface => |ios| {
-                    q.iosurface = ios.surface;
-                    q.format = formatToMetalCode(ios.format);
-                },
-                .cpu => |cpu| {
-                    if (cpu.planes[0].len == 0) continue;
-                    q.cpu_plane0 = cpu.planes[0].ptr;
-                    q.cpu_plane1 = if (cpu.planes[1].len > 0) cpu.planes[1].ptr else null;
-                    q.stride0 = cpu.strides[0];
-                    q.stride1 = cpu.strides[1];
-                    q.format = formatToMetalCode(cpu.format);
-                },
-                else => continue,
-            }
-            out_quads[count] = q;
-            count += 1;
-        }
-        return count;
-    }
+    pub const collectMetalQuads = metal_ffi.collectMetalQuads;
 
     fn presentMetalLocked(
         self: *Engine,
@@ -2270,727 +2122,7 @@ pub const Engine = struct {
     }
 };
 
-// ---- Offscreen Metal GPU Readback & IOSurface Helpers -----------------------
+// ---- Offscreen Metal GPU Readback & IOSurface Helpers (shared) --------------
 
-pub const OffscreenTarget = struct {
-    handle: ?*anyopaque = null,
-    width: u32 = 0,
-    height: u32 = 0,
-
-    pub fn initMetal(width: u32, height: u32) !OffscreenTarget {
-        if (comptime !is_apple_metal) return error.UnsupportedBackend;
-        if (width == 0 or height == 0) return error.InvalidDimensions;
-        const h = zrMetalOffscreenCreate(@intCast(width), @intCast(height)) orelse return error.MetalOffscreenInitFailed;
-        return .{ .handle = h, .width = width, .height = height };
-    }
-
-    pub fn deinit(self: *OffscreenTarget) void {
-        if (comptime is_apple_metal) {
-            if (self.handle) |h| zrMetalOffscreenRelease(h);
-        }
-        self.* = .{};
-    }
-
-    pub fn presentTarget(self: *const OffscreenTarget) scheduler.PresentTarget {
-        return .{ .metal_offscreen = self.handle.? };
-    }
-
-    pub fn readRgba(self: *const OffscreenTarget, out_rgba: []u8) bool {
-        if (comptime !is_apple_metal) return false;
-        const h = self.handle orelse return false;
-        const need = @as(usize, self.width) * @as(usize, self.height) * 4;
-        if (out_rgba.len < need) return false;
-        return zrMetalOffscreenReadRgba(h, out_rgba.ptr, @intCast(self.width), @intCast(self.height)) != 0;
-    }
-};
-
-pub const TestIosurface = struct {
-    handle: ?*anyopaque = null,
-
-    pub fn initNv12(width: u32, height: u32, y_plane: []const u8, y_stride: u32, uv_plane: []const u8, uv_stride: u32) !TestIosurface {
-        if (comptime !is_apple_metal) return error.UnsupportedBackend;
-        const h = zrIosurfaceCreateNv12(width, height, y_plane.ptr, y_stride, uv_plane.ptr, uv_stride) orelse
-            return error.IosurfaceCreateFailed;
-        return .{ .handle = h };
-    }
-
-    pub fn initBgra(width: u32, height: u32, bgra: []const u8, stride: u32) !TestIosurface {
-        if (comptime !is_apple_metal) return error.UnsupportedBackend;
-        const h = zrIosurfaceCreateBgra(width, height, bgra.ptr, stride) orelse
-            return error.IosurfaceCreateFailed;
-        return .{ .handle = h };
-    }
-
-    pub fn deinit(self: *TestIosurface) void {
-        if (comptime is_apple_metal) {
-            if (self.handle) |h| zrIosurfaceRelease(h);
-        }
-        self.handle = null;
-    }
-};
-
-// ---- Hardware GPU Verification Tests (Apple Metal + ANGLE GLES 3.0) ---------
-
-fn pixelAt(rgba: []const u8, stride_px: u32, x: u32, y: u32) [4]u8 {
-    const off = (@as(usize, y) * @as(usize, stride_px) + @as(usize, x)) * 4;
-    return .{ rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3] };
-}
-
-fn expectColorNear(actual: [4]u8, expected: [4]u8, tol: u8) !void {
-    inline for (0..4) |c| {
-        const diff = if (actual[c] > expected[c]) actual[c] - expected[c] else expected[c] - actual[c];
-        if (diff > tol) {
-            std.debug.print("pixel mismatch ch={d}: actual={any} expected={any} tol={d}\n", .{ c, actual, expected, tol });
-            return error.TestExpectedApproxEq;
-        }
-    }
-}
-
-test "Impeller Metal GPU: zero-copy NV12 IOSurface + rounded clip + HUD blend + 0-Impeller Frame 2 swap + dirty-tile Frame 3" {
-    if (comptime !is_apple_metal) return;
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-
-    var engine = try Engine.init(gpa, io, .metal);
-    defer engine.deinit();
-    try std.testing.expect(engine.importCaps().iosurface);
-    try std.testing.expect(engine.importCaps().nv12);
-
-    var offscreen = try OffscreenTarget.initMetal(320, 200);
-    defer offscreen.deinit();
-
-    var ext_reg = ext.ExternalTextureRegistry.init(gpa, io);
-    defer ext_reg.deinit();
-    const stream = try ext_reg.register();
-    defer ext_reg.unregister(stream);
-
-    const SurfReleaseCtx = struct {
-        surf: ?*anyopaque,
-        released: *std.atomic.Value(u32),
-
-        fn onRelease(raw: ?*anyopaque) callconv(.c) void {
-            const self: *@This() = @ptrCast(@alignCast(raw.?));
-            if (self.surf) |s| {
-                zrIosurfaceRelease(s);
-                self.surf = null;
-            }
-            _ = self.released.fetchAdd(1, .acq_rel);
-        }
-    };
-
-    var released_count = std.atomic.Value(u32).init(0);
-
-    // BT.709 limited-range pure green: Y=173, Cb=42, Cr=26 -> RGB ~(0, 255, 0)
-    const y_green: [64 * 64]u8 = @splat(173);
-    var uv_green: [64 * 32]u8 = undefined;
-    {
-        var i: usize = 0;
-        while (i < uv_green.len) : (i += 2) {
-            uv_green[i] = 42;
-            uv_green[i + 1] = 26;
-        }
-    }
-    const surf1 = try TestIosurface.initNv12(64, 64, &y_green, 64, &uv_green, 64);
-    var rel1 = SurfReleaseCtx{ .surf = surf1.handle, .released = &released_count };
-    var rel1_published = false;
-    errdefer if (!rel1_published) if (rel1.surf) |s| zrIosurfaceRelease(s);
-
-    // BT.709 limited-range pure red: Y=63, Cb=102, Cr=240 -> RGB ~(255, 0, 0)
-    const y_red: [64 * 64]u8 = @splat(63);
-    var uv_red: [64 * 32]u8 = undefined;
-    {
-        var i: usize = 0;
-        while (i < uv_red.len) : (i += 2) {
-            uv_red[i] = 102;
-            uv_red[i + 1] = 240;
-        }
-    }
-
-    const viewport = geom.Rect{ .x = 0, .y = 0, .w = 320, .h = 200 };
-    const video_box = geom.Rect{ .x = 40, .y = 30, .w = 160, .h = 120 };
-    const hud_rect = geom.Rect{ .x = 60, .y = 110, .w = 120, .h = 30 };
-    const badge_rect = geom.Rect{ .x = 250, .y = 20, .w = 32, .h = 32 };
-
-    var bg_rec = canvas.Recorder.init(gpa, viewport);
-    defer bg_rec.deinit();
-    try bg_rec.fillRect(viewport, geom.Color.hex(0x102030));
-    var bg_dl = try bg_rec.finish();
-    defer bg_dl.release();
-
-    var hud_rec = canvas.Recorder.init(gpa, hud_rect);
-    defer hud_rec.deinit();
-    try hud_rec.fillRect(hud_rect, geom.Color.rgba(1.0, 1.0, 1.0, 0.5));
-    var hud_dl = try hud_rec.finish();
-    defer hud_dl.release();
-
-    var badge_rec1 = canvas.Recorder.init(gpa, badge_rect);
-    defer badge_rec1.deinit();
-    try badge_rec1.fillRect(badge_rect, geom.Color.hex(0x102030));
-    var badge_dl1 = try badge_rec1.finish();
-    defer badge_dl1.release();
-
-    var tree: compositor.LayerTree = .{};
-    defer tree.deinit(gpa);
-    var tracker: compositor.DamageTracker = .{};
-    defer tracker.deinit(gpa);
-
-    const readback = try gpa.alloc(u8, 320 * 200 * 4);
-    defer gpa.free(readback);
-
-    // Frame 1: Seed 1x UI backing + zero-copy NV12 green IOSurface + 24px rounded corners + 50% white HUD.
-    rel1_published = true;
-    try std.testing.expect(ext_reg.publish(stream, .{
-        .width = 64,
-        .height = 64,
-        .color_space = .{ .matrix = .bt709, .range = .limited },
-        .buffer = .{ .iosurface = .{ .surface = rel1.surf.?, .format = .nv12 } },
-        .release = SurfReleaseCtx.onRelease,
-        .release_ctx = &rel1,
-    }));
-
-    {
-        tree.clear();
-        const root = try tree.addRoot(gpa);
-        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = bg_dl, .local_bounds = viewport, .dl_gen = 1 });
-        const clip = try tree.addClipRRect(gpa, root, 2, .{ .rect = video_box, .radii = geom.CornerRadii.all(24) });
-        _ = try tree.addExternalTexture(gpa, clip, 3, .{
-            .cmd = .{ .stream = stream, .dst = video_box },
-            .frame_gen = ext_reg.frameGen(stream),
-        });
-        _ = try tree.addDisplayList(gpa, root, 4, .{ .dl = hud_dl, .local_bounds = hud_rect, .dl_gen = 1 });
-        _ = try tree.addDisplayList(gpa, root, 5, .{ .dl = badge_dl1, .local_bounds = badge_rect, .dl_gen = 1 });
-
-        const dmg = try tracker.compute(gpa, &tree, viewport);
-        var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, viewport, 1.0);
-        defer plan.deinit(gpa);
-        try std.testing.expectEqual(compositor.ExternalCompositeMode.present_underlay, plan.external_slots[0].mode);
-        try std.testing.expect(!plan.canSkipUiRaster());
-
-        try std.testing.expect(engine.presentPlan(1, offscreen.presentTarget(), 320, 200, 1, &plan, &ext_reg));
-        ext_reg.onFramePresented(1, 1);
-    }
-
-    try std.testing.expectEqual(@as(u64, 1), engine.seed_frames);
-    try std.testing.expectEqual(@as(u64, 0), engine.video_only_frames);
-    try std.testing.expectEqual(@as(u32, 0), released_count.load(.acquire));
-    try std.testing.expect(offscreen.readRgba(readback));
-
-    // Background pixel outside video.
-    try expectColorNear(pixelAt(readback, 320, 10, 10), .{ 0x10, 0x20, 0x30, 0xFF }, 3);
-    // Top-left corner of video_box (41, 31) lies outside the r=24 rounded arc -> clipped to background!
-    try expectColorNear(pixelAt(readback, 320, 41, 31), .{ 0x10, 0x20, 0x30, 0xFF }, 4);
-    // Interior of video_box (100, 70) -> pure BT.709 green from NV12 IOSurface!
-    try expectColorNear(pixelAt(readback, 320, 100, 70), .{ 0, 255, 0, 255 }, 8);
-    // Semi-transparent HUD over video (100, 125) -> 50% green + 50% white = ~(128, 255, 128, 255)!
-    try expectColorNear(pixelAt(readback, 320, 100, 125), .{ 128, 255, 128, 255 }, 10);
-
-    // Frame 2: Publish pure-red NV12 IOSurface while UI is static -> 0 Impeller draws + Frame 1 retired!
-    const surf2 = try TestIosurface.initNv12(64, 64, &y_red, 64, &uv_red, 64);
-    var rel2 = SurfReleaseCtx{ .surf = surf2.handle, .released = &released_count };
-
-    try std.testing.expect(ext_reg.publish(stream, .{
-        .width = 64,
-        .height = 64,
-        .color_space = .{ .matrix = .bt709, .range = .limited },
-        .buffer = .{ .iosurface = .{ .surface = rel2.surf.?, .format = .nv12 } },
-        .release = SurfReleaseCtx.onRelease,
-        .release_ctx = &rel2,
-    }));
-
-    {
-        tree.clear();
-        const root = try tree.addRoot(gpa);
-        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = bg_dl, .local_bounds = viewport, .dl_gen = 1 });
-        const clip = try tree.addClipRRect(gpa, root, 2, .{ .rect = video_box, .radii = geom.CornerRadii.all(24) });
-        _ = try tree.addExternalTexture(gpa, clip, 3, .{
-            .cmd = .{ .stream = stream, .dst = video_box },
-            .frame_gen = ext_reg.frameGen(stream),
-        });
-        _ = try tree.addDisplayList(gpa, root, 4, .{ .dl = hud_dl, .local_bounds = hud_rect, .dl_gen = 1 });
-        _ = try tree.addDisplayList(gpa, root, 5, .{ .dl = badge_dl1, .local_bounds = badge_rect, .dl_gen = 1 });
-
-        const dmg = try tracker.compute(gpa, &tree, viewport);
-        var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, viewport, 1.0);
-        defer plan.deinit(gpa);
-        try std.testing.expect(plan.canSkipUiRaster());
-
-        try std.testing.expect(engine.presentPlan(1, offscreen.presentTarget(), 320, 200, 2, &plan, &ext_reg));
-        ext_reg.onFramePresented(1, 2);
-    }
-
-    try std.testing.expectEqual(@as(u64, 1), engine.seed_frames);
-    try std.testing.expectEqual(@as(u64, 1), engine.video_only_frames);
-    try std.testing.expectEqual(@as(u64, 0), engine.partial_tile_frames);
-    try std.testing.expectEqual(@as(u32, 1), released_count.load(.acquire));
-    try std.testing.expect(offscreen.readRgba(readback));
-
-    try expectColorNear(pixelAt(readback, 320, 100, 70), .{ 255, 0, 0, 255 }, 8);
-    try expectColorNear(pixelAt(readback, 320, 100, 125), .{ 255, 128, 128, 255 }, 10);
-    try expectColorNear(pixelAt(readback, 320, 41, 31), .{ 0x10, 0x20, 0x30, 0xFF }, 4);
-
-    // Frame 3: Localized 32x32 UI badge turns bright blue -> PartialPresenter `.atlas` dirty-tile update!
-    var badge_rec2 = canvas.Recorder.init(gpa, badge_rect);
-    defer badge_rec2.deinit();
-    try badge_rec2.fillRect(badge_rect, geom.Color.rgba(0.0, 0.5, 1.0, 1.0));
-    var badge_dl2 = try badge_rec2.finish();
-    defer badge_dl2.release();
-
-    {
-        tree.clear();
-        const root = try tree.addRoot(gpa);
-        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = bg_dl, .local_bounds = viewport, .dl_gen = 1 });
-        const clip = try tree.addClipRRect(gpa, root, 2, .{ .rect = video_box, .radii = geom.CornerRadii.all(24) });
-        _ = try tree.addExternalTexture(gpa, clip, 3, .{
-            .cmd = .{ .stream = stream, .dst = video_box },
-            .frame_gen = ext_reg.frameGen(stream),
-        });
-        _ = try tree.addDisplayList(gpa, root, 4, .{ .dl = hud_dl, .local_bounds = hud_rect, .dl_gen = 1 });
-        _ = try tree.addDisplayList(gpa, root, 5, .{ .dl = badge_dl2, .local_bounds = badge_rect, .dl_gen = 2 });
-
-        const dmg = try tracker.compute(gpa, &tree, viewport);
-        var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, viewport, 1.0);
-        defer plan.deinit(gpa);
-        try std.testing.expect(!plan.canSkipUiRaster());
-
-        try std.testing.expect(engine.presentPlan(1, offscreen.presentTarget(), 320, 200, 3, &plan, &ext_reg));
-        ext_reg.onFramePresented(1, 3);
-    }
-
-    try std.testing.expectEqual(@as(u64, 1), engine.partial_tile_frames);
-    try std.testing.expect(offscreen.readRgba(readback));
-    try expectColorNear(pixelAt(readback, 320, 266, 36), .{ 0, 128, 255, 255 }, 6);
-    try expectColorNear(pixelAt(readback, 320, 100, 70), .{ 255, 0, 0, 255 }, 8);
-}
-
-test "Impeller Metal GPU: BackdropFilter over NV12 IOSurface triggers .inline_dl optical blur fallback" {
-    if (comptime !is_apple_metal) return;
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-
-    var engine = try Engine.init(gpa, io, .metal);
-    defer engine.deinit();
-
-    var offscreen = try OffscreenTarget.initMetal(240, 160);
-    defer offscreen.deinit();
-
-    var ext_reg = ext.ExternalTextureRegistry.init(gpa, io);
-    defer ext_reg.deinit();
-    const stream = try ext_reg.register();
-    defer ext_reg.unregister(stream);
-
-    // Left half pure red (Y=63, Cb=102, Cr=240), right half pure blue (Y=32, Cb=240, Cr=118).
-    var y_split: [64 * 64]u8 = undefined;
-    var uv_split: [64 * 32]u8 = undefined;
-    for (0..64) |row| {
-        for (0..64) |col| {
-            y_split[row * 64 + col] = if (col < 32) 63 else 32;
-        }
-    }
-    for (0..32) |row| {
-        for (0..32) |col| {
-            const off = row * 64 + col * 2;
-            if (col < 16) {
-                uv_split[off] = 102;
-                uv_split[off + 1] = 240;
-            } else {
-                uv_split[off] = 240;
-                uv_split[off + 1] = 118;
-            }
-        }
-    }
-
-    var split_surf = try TestIosurface.initNv12(64, 64, &y_split, 64, &uv_split, 64);
-    defer split_surf.deinit();
-
-    try std.testing.expect(ext_reg.publish(stream, .{
-        .width = 64,
-        .height = 64,
-        .color_space = .{ .matrix = .bt709, .range = .limited },
-        .buffer = .{ .iosurface = .{ .surface = split_surf.handle.?, .format = .nv12 } },
-    }));
-
-    const viewport = geom.Rect{ .x = 0, .y = 0, .w = 240, .h = 160 };
-    const video_box = geom.Rect{ .x = 20, .y = 20, .w = 200, .h = 120 };
-    const glass_box = geom.Rect{ .x = 80, .y = 40, .w = 80, .h = 80 };
-
-    var tree: compositor.LayerTree = .{};
-    defer tree.deinit(gpa);
-    var tracker: compositor.DamageTracker = .{};
-    defer tracker.deinit(gpa);
-
-    const root = try tree.addRoot(gpa);
-    _ = try tree.addExternalTexture(gpa, root, 1, .{
-        .cmd = .{ .stream = stream, .dst = video_box },
-        .frame_gen = ext_reg.frameGen(stream),
-    });
-    _ = try tree.addBackdropFilter(gpa, root, 2, .{
-        .filter = .{ .rect = glass_box, .radii = geom.CornerRadii.all(12), .blur_sigma = 12.0 },
-        .dl_gen = 1,
-    });
-
-    const dmg = try tracker.compute(gpa, &tree, viewport);
-    var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, viewport, 1.0);
-    defer plan.deinit(gpa);
-    try std.testing.expectEqual(compositor.ExternalCompositeMode.inline_dl, plan.external_slots[0].mode);
-
-    try std.testing.expect(engine.presentPlan(1, offscreen.presentTarget(), 240, 160, 1, &plan, &ext_reg));
-    ext_reg.onFramePresented(1, 1);
-
-    const readback = try gpa.alloc(u8, 240 * 160 * 4);
-    defer gpa.free(readback);
-    try std.testing.expect(offscreen.readRgba(readback));
-
-    // At the seam x=120 inside the frosted glass (y=80), Gaussian blur mixes left red and right blue!
-    const blurred_seam = pixelAt(readback, 240, 120, 80);
-    try std.testing.expect(blurred_seam[0] > 70);
-    try std.testing.expect(blurred_seam[2] > 70);
-
-    // Far left outside the frosted glass (x=40, y=80) remains unblurred pure red.
-    try expectColorNear(pixelAt(readback, 240, 40, 80), .{ 255, 0, 0, 255 }, 10);
-}
-
-test "Impeller Metal GPU: rich typography, cubic path, linear gradient, and box shadow rasterization" {
-    if (comptime !is_apple_metal) return;
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-
-    var engine = try Engine.init(gpa, io, .metal);
-    defer engine.deinit();
-
-    var offscreen = try OffscreenTarget.initMetal(240, 140);
-    defer offscreen.deinit();
-
-    var fonts = canvas.FontContext.init(gpa);
-    defer fonts.deinit();
-
-    var pb = canvas.ParagraphBuilder.init(&fonts);
-    defer pb.deinit();
-    try pb.pushStyle(.{ .size = 24, .weight = .w700, .color = geom.Color.rgba(1, 1, 1, 1) });
-    try pb.addText("Zig Render 渲染");
-    pb.popStyle();
-    var para = try pb.build(220);
-    defer para.release();
-    try std.testing.expect(para.metrics().height > 10);
-
-    var path_b = canvas.PathBuilder.init(gpa);
-    defer path_b.deinit();
-    try path_b.moveTo(.{ .x = 20, .y = 90 });
-    try path_b.cubicTo(.{ .x = 60, .y = 70 }, .{ .x = 120, .y = 130 }, .{ .x = 180, .y = 95 });
-    try path_b.lineTo(.{ .x = 180, .y = 125 });
-    try path_b.lineTo(.{ .x = 20, .y = 125 });
-    try path_b.close();
-    var shape = try path_b.build();
-    defer shape.release();
-
-    const viewport = geom.Rect{ .x = 0, .y = 0, .w = 240, .h = 140 };
-    var rec = canvas.Recorder.init(gpa, viewport);
-    defer rec.deinit();
-    try rec.fillRect(viewport, geom.Color.hex(0x0B1020));
-    const stops = [_]geom.GradientStop{
-        .{ .offset = 0.0, .color = geom.Color.rgba(1, 0, 0, 1) },
-        .{ .offset = 1.0, .color = geom.Color.rgba(0, 0, 1, 1) },
-    };
-    try rec.fillBoxShadow(.{
-        .rect = .{ .x = 16, .y = 12, .w = 208, .h = 56 },
-        .radii = geom.CornerRadii.all(10),
-        .blur_radius = 8,
-        .color = geom.Color.rgba(0, 0, 0, 0.6),
-    });
-    try rec.fillLinearGradient(.{ .x = 16, .y = 12, .w = 208, .h = 56 }, geom.CornerRadii.all(10), .{
-        .start = .{ .x = 16, .y = 12 },
-        .end = .{ .x = 224, .y = 12 },
-        .stops = &stops,
-    });
-    try rec.drawParagraph(para, .{ .x = 24, .y = 22 });
-    try rec.fillPath(shape, geom.Color.rgba(0, 1, 0.5, 1));
-    var dl = try rec.finish();
-    defer dl.release();
-
-    var tree: compositor.LayerTree = .{};
-    defer tree.deinit(gpa);
-    var tracker: compositor.DamageTracker = .{};
-    defer tracker.deinit(gpa);
-    const root = try tree.addRoot(gpa);
-    _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = dl, .local_bounds = viewport, .dl_gen = 1 });
-
-    const dmg = try tracker.compute(gpa, &tree, viewport);
-    var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, viewport, 1.0);
-    defer plan.deinit(gpa);
-    try std.testing.expect(engine.presentPlan(1, offscreen.presentTarget(), 240, 140, 1, &plan, null));
-
-    const readback = try gpa.alloc(u8, 240 * 140 * 4);
-    defer gpa.free(readback);
-    try std.testing.expect(offscreen.readRgba(readback));
-
-    // Path fill interior at (100, 115) -> bright mint green.
-    try expectColorNear(pixelAt(readback, 240, 100, 115), .{ 0, 255, 128, 255 }, 10);
-
-    // Verify rendered white text glyphs inside the gradient banner (y=24..54).
-    var bright_glyph_pixels: usize = 0;
-    for (24..54) |yy| {
-        for (24..200) |xx| {
-            const px = pixelAt(readback, 240, @intCast(xx), @intCast(yy));
-            if (px[1] > 180) bright_glyph_pixels += 1;
-        }
-    }
-    try std.testing.expect(bright_glyph_pixels > 25);
-}
-
-test "Impeller OpenGL ES 3.0 + EGL (ANGLE): GlBacking + GlesVideoCompositor NV12 + 0-Impeller Frame 2 + dirty-tile Frame 3" {
-    if (comptime builtin.target.os.tag != .macos) return;
-
-    const dl = struct {
-        extern "c" fn dlopen(path: [*:0]const u8, mode: c_int) ?*anyopaque;
-        extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
-        extern "c" fn dlclose(handle: *anyopaque) c_int;
-    };
-    const rtld_now_global: c_int = 0x2 | 0x8;
-    const gles_lib = dl.dlopen("zig-out/lib/libGLESv2.dylib", rtld_now_global) orelse
-        dl.dlopen("./libGLESv2.dylib", rtld_now_global) orelse return;
-    defer _ = dl.dlclose(gles_lib);
-    const egl_lib = dl.dlopen("zig-out/lib/libEGL.dylib", rtld_now_global) orelse
-        dl.dlopen("./libEGL.dylib", rtld_now_global) orelse return;
-    defer _ = dl.dlclose(egl_lib);
-
-    const EglGetDisplayFn = *const fn (?*anyopaque) callconv(.c) ?*anyopaque;
-    const EglInitializeFn = *const fn (?*anyopaque, ?*i32, ?*i32) callconv(.c) u32;
-    const EglBindApiFn = *const fn (u32) callconv(.c) u32;
-    const EglChooseConfigFn = *const fn (?*anyopaque, [*]const i32, *?*anyopaque, i32, *i32) callconv(.c) u32;
-    const EglCreatePbufferSurfaceFn = *const fn (?*anyopaque, ?*anyopaque, [*]const i32) callconv(.c) ?*anyopaque;
-    const EglCreateContextFn = *const fn (?*anyopaque, ?*anyopaque, ?*anyopaque, [*]const i32) callconv(.c) ?*anyopaque;
-    const EglMakeCurrentFn = *const fn (?*anyopaque, ?*anyopaque, ?*anyopaque, ?*anyopaque) callconv(.c) u32;
-    const EglDestroySurfaceFn = *const fn (?*anyopaque, ?*anyopaque) callconv(.c) u32;
-    const EglDestroyContextFn = *const fn (?*anyopaque, ?*anyopaque) callconv(.c) u32;
-    const EglTerminateFn = *const fn (?*anyopaque) callconv(.c) u32;
-    const EglGetProcAddressFn = *const fn ([*:0]const u8) callconv(.c) ?*anyopaque;
-    const GlReadPixelsFn = *const fn (i32, i32, i32, i32, u32, u32, *anyopaque) callconv(.c) void;
-
-    const eglGetDisplay: EglGetDisplayFn = @ptrCast(@alignCast(dl.dlsym(egl_lib, "eglGetDisplay") orelse return));
-    const eglInitialize: EglInitializeFn = @ptrCast(@alignCast(dl.dlsym(egl_lib, "eglInitialize") orelse return));
-    const eglBindAPI: EglBindApiFn = @ptrCast(@alignCast(dl.dlsym(egl_lib, "eglBindAPI") orelse return));
-    const eglChooseConfig: EglChooseConfigFn = @ptrCast(@alignCast(dl.dlsym(egl_lib, "eglChooseConfig") orelse return));
-    const eglCreatePbufferSurface: EglCreatePbufferSurfaceFn = @ptrCast(@alignCast(dl.dlsym(egl_lib, "eglCreatePbufferSurface") orelse return));
-    const eglCreateContext: EglCreateContextFn = @ptrCast(@alignCast(dl.dlsym(egl_lib, "eglCreateContext") orelse return));
-    const eglMakeCurrent: EglMakeCurrentFn = @ptrCast(@alignCast(dl.dlsym(egl_lib, "eglMakeCurrent") orelse return));
-    const eglDestroySurface: EglDestroySurfaceFn = @ptrCast(@alignCast(dl.dlsym(egl_lib, "eglDestroySurface") orelse return));
-    const eglDestroyContext: EglDestroyContextFn = @ptrCast(@alignCast(dl.dlsym(egl_lib, "eglDestroyContext") orelse return));
-    const eglTerminate: EglTerminateFn = @ptrCast(@alignCast(dl.dlsym(egl_lib, "eglTerminate") orelse return));
-    const eglGetProcAddress: EglGetProcAddressFn = @ptrCast(@alignCast(dl.dlsym(egl_lib, "eglGetProcAddress") orelse return));
-
-    const dpy = eglGetDisplay(null) orelse return;
-    if (eglInitialize(dpy, null, null) == 0) return;
-    defer _ = eglTerminate(dpy);
-    _ = eglBindAPI(0x30A0); // EGL_OPENGL_ES_API
-
-    const cfg_attrs = [_]i32{
-        0x3033, 0x0001, // EGL_SURFACE_TYPE, EGL_PBUFFER_BIT
-        0x3040, 0x0040, // EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT
-        0x3024, 8, // EGL_RED_SIZE
-        0x3023, 8, // EGL_GREEN_SIZE
-        0x3022, 8, // EGL_BLUE_SIZE
-        0x3021, 8, // EGL_ALPHA_SIZE
-        0x3026, 8, // EGL_STENCIL_SIZE
-        0x3038, // EGL_NONE
-    };
-    var cfg: ?*anyopaque = null;
-    var num_cfg: i32 = 0;
-    if (eglChooseConfig(dpy, &cfg_attrs, &cfg, 1, &num_cfg) == 0 or num_cfg == 0 or cfg == null) return;
-
-    const pbuf_attrs = [_]i32{
-        0x3057, 320, // EGL_WIDTH
-        0x3056, 200, // EGL_HEIGHT
-        0x3038,
-    };
-    const surf = eglCreatePbufferSurface(dpy, cfg, &pbuf_attrs) orelse return;
-    defer _ = eglDestroySurface(dpy, surf);
-
-    const ctx_attrs = [_]i32{
-        0x3098, 3, // EGL_CONTEXT_CLIENT_VERSION, 3
-        0x3038,
-    };
-    const gl_ctx = eglCreateContext(dpy, cfg, null, &ctx_attrs) orelse return;
-    defer _ = eglDestroyContext(dpy, gl_ctx);
-    if (eglMakeCurrent(dpy, surf, surf, gl_ctx) == 0) return;
-    defer _ = eglMakeCurrent(dpy, null, null, null);
-
-    const LoaderCtx = struct {
-        egl_get_proc: EglGetProcAddressFn,
-        gles_handle: *anyopaque,
-        egl_handle: *anyopaque,
-
-        fn resolve(name: [*:0]const u8, raw: ?*anyopaque) callconv(.c) ?*anyopaque {
-            const self: *const @This() = @ptrCast(@alignCast(raw.?));
-            if (dl.dlsym(self.gles_handle, name)) |p| return p;
-            if (dl.dlsym(self.egl_handle, name)) |p| return p;
-            return self.egl_get_proc(name);
-        }
-    };
-    var loader_ctx = LoaderCtx{
-        .egl_get_proc = eglGetProcAddress,
-        .gles_handle = gles_lib,
-        .egl_handle = egl_lib,
-    };
-    const glReadPixels: GlReadPixelsFn = @ptrCast(@alignCast(LoaderCtx.resolve("glReadPixels", &loader_ctx) orelse return));
-
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-
-    var engine = try Engine.init(gpa, io, .{
-        .gles = .{
-            .get_proc_address = LoaderCtx.resolve,
-            .proc_ctx = &loader_ctx,
-            .egl_display = dpy,
-        },
-    });
-    defer engine.deinit();
-
-    var ext_reg = ext.ExternalTextureRegistry.init(gpa, io);
-    defer ext_reg.deinit();
-    const stream = try ext_reg.register();
-    defer ext_reg.unregister(stream);
-
-    const y_green: [32 * 32]u8 = @splat(173);
-    var uv_green: [32 * 16]u8 = undefined;
-    {
-        var i: usize = 0;
-        while (i < uv_green.len) : (i += 2) {
-            uv_green[i] = 42;
-            uv_green[i + 1] = 26;
-        }
-    }
-    const y_red: [32 * 32]u8 = @splat(63);
-    var uv_red: [32 * 16]u8 = undefined;
-    {
-        var i: usize = 0;
-        while (i < uv_red.len) : (i += 2) {
-            uv_red[i] = 102;
-            uv_red[i + 1] = 240;
-        }
-    }
-
-    const viewport = geom.Rect{ .x = 0, .y = 0, .w = 320, .h = 200 };
-    const video_box = geom.Rect{ .x = 40, .y = 30, .w = 160, .h = 120 };
-    const badge_rect = geom.Rect{ .x = 250, .y = 20, .w = 32, .h = 32 };
-
-    var bg_rec = canvas.Recorder.init(gpa, viewport);
-    defer bg_rec.deinit();
-    try bg_rec.fillRect(viewport, geom.Color.hex(0x102030));
-    var bg_dl = try bg_rec.finish();
-    defer bg_dl.release();
-
-    var badge_rec1 = canvas.Recorder.init(gpa, badge_rect);
-    defer badge_rec1.deinit();
-    try badge_rec1.fillRect(badge_rect, geom.Color.hex(0x102030));
-    var badge_dl1 = try badge_rec1.finish();
-    defer badge_dl1.release();
-
-    var tree: compositor.LayerTree = .{};
-    defer tree.deinit(gpa);
-    var tracker: compositor.DamageTracker = .{};
-    defer tracker.deinit(gpa);
-
-    // Frame 1: Seed GLES FBO + ESSL 3.00 NV12 green video quad.
-    try std.testing.expect(ext_reg.publish(stream, .{
-        .width = 32,
-        .height = 32,
-        .color_space = .{ .matrix = .bt709, .range = .limited },
-        .buffer = .{ .cpu = .{
-            .planes = .{ &y_green, &uv_green },
-            .strides = .{ 32, 32 },
-            .format = .nv12,
-        } },
-    }));
-
-    {
-        tree.clear();
-        const root = try tree.addRoot(gpa);
-        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = bg_dl, .local_bounds = viewport, .dl_gen = 1 });
-        const clip = try tree.addClipRRect(gpa, root, 2, .{ .rect = video_box, .radii = geom.CornerRadii.all(20) });
-        _ = try tree.addExternalTexture(gpa, clip, 3, .{
-            .cmd = .{ .stream = stream, .dst = video_box },
-            .frame_gen = ext_reg.frameGen(stream),
-        });
-        _ = try tree.addDisplayList(gpa, root, 4, .{ .dl = badge_dl1, .local_bounds = badge_rect, .dl_gen = 1 });
-
-        const dmg = try tracker.compute(gpa, &tree, viewport);
-        var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, viewport, 1.0);
-        defer plan.deinit(gpa);
-
-        try std.testing.expect(engine.presentPlan(1, .{ .gl_fbo = 0 }, 320, 200, 1, &plan, &ext_reg));
-        ext_reg.onFramePresented(1, 1);
-    }
-
-    const gl_rgba = try gpa.alloc(u8, 320 * 200 * 4);
-    defer gpa.free(gl_rgba);
-    // OpenGL glReadPixels y=0 is bottom of pbuffer -> top-down y maps to `200 - 1 - y`.
-    glReadPixels(0, 0, 320, 200, GlProcs.GL_RGBA, GlProcs.GL_UNSIGNED_BYTE, gl_rgba.ptr);
-    try expectColorNear(pixelAt(gl_rgba, 320, 10, 200 - 1 - 10), .{ 0x10, 0x20, 0x30, 0xFF }, 4);
-    try expectColorNear(pixelAt(gl_rgba, 320, 100, 200 - 1 - 80), .{ 0, 255, 0, 255 }, 8);
-
-    // Frame 2: Video swaps to pure red, static UI -> 0-Impeller `video_only_frames` path!
-    try std.testing.expect(ext_reg.publish(stream, .{
-        .width = 32,
-        .height = 32,
-        .color_space = .{ .matrix = .bt709, .range = .limited },
-        .buffer = .{ .cpu = .{
-            .planes = .{ &y_red, &uv_red },
-            .strides = .{ 32, 32 },
-            .format = .nv12,
-        } },
-    }));
-
-    {
-        tree.clear();
-        const root = try tree.addRoot(gpa);
-        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = bg_dl, .local_bounds = viewport, .dl_gen = 1 });
-        const clip = try tree.addClipRRect(gpa, root, 2, .{ .rect = video_box, .radii = geom.CornerRadii.all(20) });
-        _ = try tree.addExternalTexture(gpa, clip, 3, .{
-            .cmd = .{ .stream = stream, .dst = video_box },
-            .frame_gen = ext_reg.frameGen(stream),
-        });
-        _ = try tree.addDisplayList(gpa, root, 4, .{ .dl = badge_dl1, .local_bounds = badge_rect, .dl_gen = 1 });
-
-        const dmg = try tracker.compute(gpa, &tree, viewport);
-        var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, viewport, 1.0);
-        defer plan.deinit(gpa);
-        try std.testing.expect(plan.canSkipUiRaster());
-
-        try std.testing.expect(engine.presentPlan(1, .{ .gl_fbo = 0 }, 320, 200, 2, &plan, &ext_reg));
-        ext_reg.onFramePresented(1, 2);
-    }
-
-    try std.testing.expectEqual(@as(u64, 1), engine.video_only_frames);
-    glReadPixels(0, 0, 320, 200, GlProcs.GL_RGBA, GlProcs.GL_UNSIGNED_BYTE, gl_rgba.ptr);
-    try expectColorNear(pixelAt(gl_rgba, 320, 100, 200 - 1 - 80), .{ 255, 0, 0, 255 }, 8);
-
-    // Frame 3: 32x32 UI badge turns bright blue -> GLES dirty-tile `glBlitFramebuffer`!
-    var badge_rec2 = canvas.Recorder.init(gpa, badge_rect);
-    defer badge_rec2.deinit();
-    try badge_rec2.fillRect(badge_rect, geom.Color.rgba(0.0, 0.5, 1.0, 1.0));
-    var badge_dl2 = try badge_rec2.finish();
-    defer badge_dl2.release();
-
-    {
-        tree.clear();
-        const root = try tree.addRoot(gpa);
-        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = bg_dl, .local_bounds = viewport, .dl_gen = 1 });
-        const clip = try tree.addClipRRect(gpa, root, 2, .{ .rect = video_box, .radii = geom.CornerRadii.all(20) });
-        _ = try tree.addExternalTexture(gpa, clip, 3, .{
-            .cmd = .{ .stream = stream, .dst = video_box },
-            .frame_gen = ext_reg.frameGen(stream),
-        });
-        _ = try tree.addDisplayList(gpa, root, 4, .{ .dl = badge_dl2, .local_bounds = badge_rect, .dl_gen = 2 });
-
-        const dmg = try tracker.compute(gpa, &tree, viewport);
-        var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, viewport, 1.0);
-        defer plan.deinit(gpa);
-
-        try std.testing.expect(engine.presentPlan(1, .{ .gl_fbo = 0 }, 320, 200, 3, &plan, &ext_reg));
-        ext_reg.onFramePresented(1, 3);
-    }
-
-    try std.testing.expectEqual(@as(u64, 1), engine.partial_tile_frames);
-    glReadPixels(0, 0, 320, 200, GlProcs.GL_RGBA, GlProcs.GL_UNSIGNED_BYTE, gl_rgba.ptr);
-    try expectColorNear(pixelAt(gl_rgba, 320, 266, 200 - 1 - 36), .{ 0, 128, 255, 255 }, 6);
-    try expectColorNear(pixelAt(gl_rgba, 320, 100, 200 - 1 - 80), .{ 255, 0, 0, 255 }, 8);
-}
+pub const OffscreenTarget = metal_ffi.OffscreenTarget;
+pub const TestIosurface = metal_ffi.TestIosurface;

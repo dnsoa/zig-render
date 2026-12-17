@@ -1,41 +1,38 @@
 //! zig-render — windowing-agnostic retained 2D vector, rich-typography, and
 //! zero-copy external-texture GPU compositing engine for Zig 0.17+.
 //!
-//! Layers:
-//! - `geom`: 2D primitives (`Point`, `Size`, `Rect`, `RRect`, `Mat2D`, `Color`, `ColorSpace`).
-//! - `canvas`: Backend-agnostic `Recorder`, `DisplayList`, `PathBuilder`, `Texture`,
-//!   and `FontContext` / `ParagraphBuilder` / `Paragraph` typography handles.
-//! - `external_texture`: OS-level `PlatformBuffer` (`NV12`, `BGRA8`, `RGBA8` across
-//!   `IOSurface`, `DXGI`, `DMABUF`, `AHardwareBuffer`, and `cpu`), `ImportCaps`, and
-//!   generational latest-wins `ExternalTextureRegistry`.
-//! - `compositor`: Flat pointer-free `LayerTree`, multi-rect `DamageTracker`
-//!   (`MAX_DAMAGE_RECTS = 4`), `CompositePlan` (`.present_underlay` zero-copy fast path
-//!   vs. `.inline_dl` optical fallback), and 64px-aligned dirty-tile `PartialPlan`.
-//! - `gles_compositor`: Header-free GLES 3.0 + EGL zero-copy `VideoPresentCompositor`
-//!   (`DMABUF`, `AHardwareBuffer`, Windows ANGLE `IDXGIKeyedMutex`, CPU `NV12`/`RGBA`).
-//! - `scheduler`: `VsyncPacer` and lazy double-buffered `RasterThread`.
-//! - `Engine`: Unified rendering & partial-present engine (`-Dbackend=headless` or `-Dbackend=impeller`).
+//! Layered Acyclic Architecture:
+//! - `core/`: `geom`, `color`, `ir`, `external_texture`, `compositor`, `scheduler`.
+//! - `text/`: Cross-platform typography engine (CoreText / DirectWrite / TrueType + glyph atlas).
+//! - `util/`: Shared `deferred_queue` and Apple `metal_ffi` helpers.
+//! - `backends/`: `gles_compositor`, `native/` (tagged-union Engine + Metal/GLES/D3D11/Vulkan/SW),
+//!   and `impeller/` (Flutter Impeller C API).
+//! - `canvas`: Top-level builder facade wiring active backend hooks into `core/ir.zig`.
 
 const std = @import("std");
 const build_options = @import("build_options");
 
-pub const geom = @import("geom.zig");
+pub const geom = @import("core/geom.zig");
+pub const color = @import("core/color.zig");
+pub const ir = @import("core/ir.zig");
 pub const canvas = @import("canvas.zig");
-pub const external_texture = @import("external_texture.zig");
-pub const compositor = @import("compositor.zig");
-pub const gles_compositor = @import("gles_compositor.zig");
-pub const scheduler = @import("scheduler.zig");
-pub const native_font = @import("native_font.zig");
-pub const native_2d = @import("native_2d.zig");
-pub const native_gles = @import("native_gles.zig");
-pub const native_d3d11 = @import("native_d3d11.zig");
-pub const native_vulkan = @import("native_vulkan.zig");
-pub const native_sw = @import("native_sw.zig");
+pub const external_texture = @import("core/external_texture.zig");
+pub const compositor = @import("core/compositor.zig");
+pub const scheduler = @import("core/scheduler.zig");
+pub const deferred_queue = @import("util/deferred_queue.zig");
+pub const gles_compositor = @import("backends/gles_compositor.zig");
+pub const native_font = @import("text/font.zig");
+pub const native_2d = @import("backends/native/native_2d.zig");
+pub const native_gles = @import("backends/native/gles.zig");
+pub const native_d3d11 = @import("backends/native/d3d11.zig");
+pub const native_vulkan = @import("backends/native/vulkan.zig");
+pub const native_sw = @import("backends/native/sw.zig");
+
 pub const D3d11OffscreenTarget = native_d3d11.D3d11OffscreenTarget;
 pub const VkOffscreenTarget = native_vulkan.VkOffscreenTarget;
 pub const SwOffscreenTarget = native_sw.SwOffscreenTarget;
-pub const impeller_backend = if (build_options.backend == .impeller) @import("impeller_backend.zig") else struct {};
-pub const native_backend = if (build_options.backend == .native) @import("native_backend.zig") else struct {};
+pub const impeller_backend = if (build_options.backend == .impeller) @import("backends/impeller/engine.zig") else struct {};
+pub const native_backend = if (build_options.backend == .native) @import("backends/native/engine.zig") else struct {};
 
 pub const active_backend = build_options.backend;
 
@@ -109,6 +106,8 @@ pub const VulkanSwapchainTarget = scheduler.VulkanSwapchainTarget;
 pub const CpuRgbaFormat = scheduler.CpuRgbaFormat;
 pub const CpuRgbaTarget = scheduler.CpuRgbaTarget;
 pub const PresentTarget = scheduler.PresentTarget;
+pub const PresentError = scheduler.PresentError;
+pub const PresentOutcome = scheduler.PresentOutcome;
 pub const PresentTelemetry = scheduler.PresentTelemetry;
 pub const FramePacket = scheduler.FramePacket;
 pub const RasterHooks = scheduler.RasterHooks;
@@ -214,13 +213,33 @@ pub const HeadlessEngine = struct {
         plan: *const CompositePlan,
         ext_reg: ?*ExternalTextureRegistry,
     ) bool {
-        if (phys_w <= 0 or phys_h <= 0) return false;
+        _ = self.presentPlanDetailed(window_id, target, phys_w, phys_h, frame_seq, plan, ext_reg, 1) catch return false;
+        return true;
+    }
+
+    pub fn presentPlanDetailed(
+        self: *HeadlessEngine,
+        window_id: u32,
+        target: PresentTarget,
+        phys_w: i32,
+        phys_h: i32,
+        frame_seq: u64,
+        plan: *const CompositePlan,
+        ext_reg: ?*ExternalTextureRegistry,
+        _: i32,
+    ) PresentError!PresentOutcome {
+        if (phys_w <= 0 or phys_h <= 0) return error.InvalidDimensions;
         if (self.sw) |*sw| {
+            const prev_video = sw.video_only_frames;
+            const prev_partial = sw.partial_tile_frames;
             const ok = sw.presentPlan(window_id, target, phys_w, phys_h, frame_seq, plan, ext_reg);
             self.seed_frames = sw.seed_frames;
             self.partial_tile_frames = sw.partial_tile_frames;
             self.video_only_frames = sw.video_only_frames;
-            return ok;
+            if (!ok) return error.PresentFailed;
+            if (sw.video_only_frames > prev_video) return .video_only;
+            if (sw.partial_tile_frames > prev_partial) return .partial_tile;
+            return .seed;
         }
         if (ext_reg) |reg| {
             for (plan.external_slots) |slot| {
@@ -229,14 +248,16 @@ pub const HeadlessEngine = struct {
         }
         if (plan.canSkipUiRaster()) {
             self.video_only_frames +|= 1;
+            return .video_only;
         } else if (!plan.full_repaint and plan.damage.hasAny() and
             computePartialPlan(phys_w, phys_h, plan.paint_scale, plan.damage.slice(), plan.backdrop_halo_px) == .atlas)
         {
             self.partial_tile_frames +|= 1;
+            return .partial_tile;
         } else {
             self.seed_frames +|= 1;
+            return .seed;
         }
-        return true;
     }
 };
 
@@ -376,11 +397,14 @@ test "end-to-end pipeline: ExternalTextureRegistry -> LayerTree -> CompositePlan
 
 test {
     _ = geom;
+    _ = color;
+    _ = ir;
     _ = canvas;
     _ = external_texture;
     _ = compositor;
-    _ = gles_compositor;
     _ = scheduler;
+    _ = deferred_queue;
+    _ = gles_compositor;
     _ = native_font;
     _ = native_2d;
     _ = native_gles;
@@ -389,7 +413,9 @@ test {
     _ = native_sw;
     if (build_options.backend == .impeller) {
         _ = impeller_backend;
+        _ = @import("tests/impeller_gpu_test.zig");
     } else if (build_options.backend == .native) {
         _ = native_backend;
+        _ = @import("tests/native_gpu_test.zig");
     }
 }

@@ -6,11 +6,11 @@
 
 const std = @import("std");
 const build_options = @import("build_options");
-const geom = @import("geom.zig");
-const canvas = @import("canvas.zig");
-const ext = @import("external_texture.zig");
-const compositor = @import("compositor.zig");
-const nfont = @import("native_font.zig");
+const geom = @import("../../core/geom.zig");
+const canvas = @import("../../core/ir.zig");
+const ext = @import("../../core/external_texture.zig");
+const compositor = @import("../../core/compositor.zig");
+const nfont = @import("../../text/font.zig");
 
 // ---- ABI-Locked GPU Buffer & Command Structs --------------------------------
 
@@ -641,6 +641,15 @@ pub const FrameCompiler = struct {
     ) std.mem.Allocator.Error!void {
         if (depth >= MAX_DL_RECURSION) return;
         const inner = dl.inner orelse return;
+        const cur_st = self.curState().*;
+        if (cur_st.scissor[2] <= 0 or cur_st.scissor[3] <= 0) return;
+        // Subtree scissor early-out: skip entire off-tile DisplayList subtrees in O(1).
+        // Expands by a 64px logical safety margin so soft shadows/strokes straddling the edge stay intact.
+        if (inner.cull_bounds.isValid()) {
+            const screen_bb = cur_st.ctm.mapRect(inner.cull_bounds.expand(64.0));
+            const hit = intersectScissor(cur_st.scissor, rectToScissor(screen_bb, cur_st.scissor));
+            if (hit[2] <= 0 or hit[3] <= 0) return;
+        }
         const save_floor = self.states.items.len;
 
         for (inner.ops) |op| {
@@ -2004,6 +2013,21 @@ test "FrameCompiler batches primitives, merges same-state draws, and tessellates
     // All three untextured SrcOver draws merge into a single GPU draw batch!
     try std.testing.expectEqual(@as(usize, 1), fc.cmds.items.len);
     try std.testing.expect(fc.verts.items.len > 18);
+
+    // Subtree early-out culling: a tile completely outside DisplayList cull_bounds emits 0 draws.
+    fc.reset();
+    try fc.compileTile(&plan, .{
+        .render_x = 800,
+        .render_y = 800,
+        .render_w = 64,
+        .render_h = 64,
+        .copy_x = 800,
+        .copy_y = 800,
+        .copy_w = 64,
+        .copy_h = 64,
+    }, 1, 2, null, &glyph_atlas, &grad_atlas, hooks);
+    try std.testing.expectEqual(@as(usize, 0), fc.cmds.items.len);
+    try std.testing.expectEqual(@as(usize, 0), fc.verts.items.len);
 }
 
 test "R1-M1: emitFillPath handles >256 active crossing edges in a single scanband without dropping spans" {

@@ -7,10 +7,10 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const geom = @import("geom.zig");
-const ext = @import("external_texture.zig");
-const compositor = @import("compositor.zig");
-const ProcAddressFn = @import("scheduler.zig").ProcAddressFn;
+const geom = @import("../core/geom.zig");
+const ext = @import("../core/external_texture.zig");
+const compositor = @import("../core/compositor.zig");
+const ProcAddressFn = @import("../core/scheduler.zig").ProcAddressFn;
 
 pub const GlProcs = struct {
     pub const GL_FALSE: u8 = 0;
@@ -32,6 +32,7 @@ pub const GlProcs = struct {
     pub const GL_BLEND_SRC_ALPHA: u32 = 0x80CB;
     pub const GL_BLEND_DST_ALPHA: u32 = 0x80CC;
     pub const GL_UNPACK_ALIGNMENT: u32 = 0x0CF5;
+    pub const GL_PACK_ALIGNMENT: u32 = 0x0D05;
     pub const GL_UNPACK_ROW_LENGTH: u32 = 0x0CF2;
     pub const GL_TEXTURE_2D: u32 = 0x0DE1;
     pub const GL_TEXTURE_EXTERNAL_OES: u32 = 0x8D65;
@@ -157,6 +158,7 @@ pub const GlProcs = struct {
     vertexAttribPointer: ?*const fn (u32, i32, u32, u8, i32, ?*const anyopaque) callconv(.c) void,
     vertexAttribIPointer: ?*const fn (u32, i32, u32, i32, ?*const anyopaque) callconv(.c) void,
     drawArrays: *const fn (u32, i32, i32) callconv(.c) void,
+    readPixels: ?*const fn (i32, i32, i32, i32, u32, u32, [*]u8) callconv(.c) void = null,
     eglImageTargetTexture2DOES: ?*const fn (u32, *anyopaque) callconv(.c) void,
 
     fn loadFn(comptime T: type, loader: ProcAddressFn, ctx: ?*anyopaque, name: [*:0]const u8) ?T {
@@ -232,6 +234,7 @@ pub const GlProcs = struct {
             .vertexAttribPointer = loadFn(*const fn (u32, i32, u32, u8, i32, ?*const anyopaque) callconv(.c) void, loader, ctx, "glVertexAttribPointer"),
             .vertexAttribIPointer = loadFn(*const fn (u32, i32, u32, i32, ?*const anyopaque) callconv(.c) void, loader, ctx, "glVertexAttribIPointer"),
             .drawArrays = loadFn(*const fn (u32, i32, i32) callconv(.c) void, loader, ctx, "glDrawArrays") orelse return null,
+            .readPixels = loadFn(*const fn (i32, i32, i32, i32, u32, u32, [*]u8) callconv(.c) void, loader, ctx, "glReadPixels"),
             .eglImageTargetTexture2DOES = loadFn(*const fn (u32, *anyopaque) callconv(.c) void, loader, ctx, "glEGLImageTargetTexture2DOES"),
         };
     }
@@ -1034,6 +1037,106 @@ pub const GlesVideoCompositor = struct {
         gl.bindTexture(GlProcs.GL_TEXTURE_2D, backing_gl_tex);
         gl.drawArrays(GlProcs.GL_TRIANGLES, 0, 6);
 
+        return true;
+    }
+
+    /// Stage a hardware-backed `ExternalFrame` (`dmabuf`, `ahardware_buffer`, or ANGLE `dxgi_shared`)
+    /// into caller-owned top-down RGBA8 bytes for `.inline_dl` optical fallback (e.g. BackdropFilter
+    /// blur or fractional opacity over hardware video) instead of silently dropping the frame.
+    pub fn stageExternalToRgba(
+        self: *GlesVideoCompositor,
+        gl: GlProcs,
+        egl: EglProcs,
+        egl_display: ?*anyopaque,
+        frame: ext.ExternalFrame,
+        dst_rgba: []u8,
+    ) bool {
+        const read_px = gl.readPixels orelse return false;
+        if (frame.width == 0 or frame.height == 0) return false;
+        const row_bytes = std.math.mul(usize, frame.width, 4) catch return false;
+        const need = std.math.mul(usize, row_bytes, frame.height) catch return false;
+        if (dst_rgba.len < need) return false;
+        if (!self.ensureReady(gl)) return false;
+
+        const guard = GlStateGuard.capture(gl);
+        defer guard.restore(gl);
+
+        var tex: u32 = 0;
+        var fbo: u32 = 0;
+        gl.genTextures(1, &tex);
+        if (tex == 0) return false;
+        defer gl.deleteTextures(1, &tex);
+
+        gl.activeTexture(GlProcs.GL_TEXTURE0);
+        gl.bindTexture(GlProcs.GL_TEXTURE_2D, tex);
+        gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_MIN_FILTER, GlProcs.GL_NEAREST);
+        gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_MAG_FILTER, GlProcs.GL_NEAREST);
+        gl.texImage2D(
+            GlProcs.GL_TEXTURE_2D,
+            0,
+            @intCast(GlProcs.GL_RGBA8),
+            @intCast(frame.width),
+            @intCast(frame.height),
+            0,
+            GlProcs.GL_RGBA,
+            GlProcs.GL_UNSIGNED_BYTE,
+            null,
+        );
+
+        gl.genFramebuffers(1, &fbo);
+        if (fbo == 0) return false;
+        defer gl.deleteFramebuffers(1, &fbo);
+
+        gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, fbo);
+        gl.framebufferTexture2D(GlProcs.GL_FRAMEBUFFER, GlProcs.GL_COLOR_ATTACHMENT0, GlProcs.GL_TEXTURE_2D, tex, 0);
+        if (gl.checkFramebufferStatus(GlProcs.GL_FRAMEBUFFER) != GlProcs.GL_FRAMEBUFFER_COMPLETE) return false;
+
+        gl.viewport(0, 0, @intCast(frame.width), @intCast(frame.height));
+        gl.disable(GlProcs.GL_SCISSOR_TEST);
+        gl.disable(GlProcs.GL_DEPTH_TEST);
+        gl.disable(GlProcs.GL_STENCIL_TEST);
+        gl.disable(GlProcs.GL_CULL_FACE);
+        gl.disable(GlProcs.GL_BLEND);
+        gl.colorMask(1, 1, 1, 1);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(GlProcs.GL_COLOR_BUFFER_BIT);
+        if (gl.bindVertexArray) |bva| bva(self.empty_vao);
+        if (gl.bindSampler) |bs| {
+            bs(0, 0);
+            bs(1, 0);
+        }
+
+        const fw: f32 = @floatFromInt(frame.width);
+        const fh: f32 = @floatFromInt(frame.height);
+        const full_rect = geom.Rect{ .x = 0, .y = 0, .w = fw, .h = fh };
+        const fake_slot = compositor.PlannedExternalSlot{
+            .layer_id = 0,
+            .cmd = .{ .stream = .invalid, .dst = full_rect, .sampling = .nearest },
+            .world_rect = full_rect,
+            .clip_rrect = .{ .rect = full_rect },
+            .opacity = 1.0,
+            .mode = .present_underlay,
+        };
+        self.drawExternalQuad(gl, egl, egl_display, frame, fake_slot, 1.0, fw, fh);
+
+        gl.pixelStorei(GlProcs.GL_PACK_ALIGNMENT, 1);
+        read_px(0, 0, @intCast(frame.width), @intCast(frame.height), GlProcs.GL_RGBA, GlProcs.GL_UNSIGNED_BYTE, dst_rgba.ptr);
+
+        // OpenGL FBO origin is bottom-left while `drawExternalQuad` renders top-down into NDC +Y -> flip rows.
+        var y_top: usize = 0;
+        var y_bot: usize = @as(usize, frame.height) - 1;
+        while (y_top < y_bot) : ({
+            y_top += 1;
+            y_bot -= 1;
+        }) {
+            const top_row = dst_rgba[y_top * row_bytes ..][0..row_bytes];
+            const bot_row = dst_rgba[y_bot * row_bytes ..][0..row_bytes];
+            for (top_row, bot_row) |*a, *b| {
+                const tmp = a.*;
+                a.* = b.*;
+                b.* = tmp;
+            }
+        }
         return true;
     }
 

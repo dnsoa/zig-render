@@ -1,0 +1,194 @@
+#version 450
+// Canonical GLSL 450 source for NativeVulkan2D::kSpv_2d_frag.
+// Matches ABI-locked GpuPrim (128B) and GpuClip (64B) in src/backends/native/native_2d.zig.
+
+layout(location = 0) in vec2 v_uv;
+layout(location = 1) in vec4 v_color;
+layout(location = 2) flat in uint v_prim_idx;
+layout(location = 0) out vec4 out_color;
+
+layout(push_constant) uniform DrawPush {
+    vec2 target_origin;
+    vec2 target_size;
+    vec2 tex_uv_scale;
+    vec2 _pad0;
+} pc;
+
+struct GpuPrim {
+    int kind;
+    int clip_idx;
+    float px_scale;
+    int flags;
+    vec4 rect;
+    vec4 radii;
+    vec4 color0;
+    vec4 p0;
+    vec4 p1;
+    vec4 aux_rect;
+    vec4 aux_radii;
+};
+
+struct GpuClip {
+    vec4 rect;
+    vec4 radii;
+    vec4 inv_mat;
+    vec2 inv_trans;
+    float px_scale;
+    int parent_idx;
+};
+
+layout(set = 0, binding = 0) uniform sampler2D u_tex0;
+layout(std430, set = 0, binding = 1) readonly buffer PrimBuf { GpuPrim prims[]; };
+layout(std430, set = 0, binding = 2) readonly buffer ClipBuf { GpuClip clips[]; };
+
+float zrRRectSdf(vec2 p, vec4 rect, vec4 radii) {
+    vec2 half_sz = max(rect.zw * 0.5, vec2(0.0));
+    vec2 center = rect.xy + half_sz;
+    vec2 q = p - center;
+    float r = (q.y < 0.0)
+        ? ((q.x < 0.0) ? radii.x : radii.y)
+        : ((q.x >= 0.0) ? radii.z : radii.w);
+    r = clamp(r, 0.0, min(half_sz.x, half_sz.y));
+    vec2 d = abs(q) - half_sz + r;
+    return min(max(d.x, d.y), 0.0) + length(max(d, 0.0)) - r;
+}
+
+float zrErf(float x) {
+    float s = sign(x);
+    float a = abs(x);
+    float t = 1.0 + (0.278393 + (0.230389 + (0.000972 + 0.078108 * a) * a) * a) * a;
+    float t2 = t * t;
+    return s * (1.0 - 1.0 / (t2 * t2));
+}
+
+float zrBoxShadowCov(
+    vec2 lp, float px_scale, int flags, vec4 rect, vec4 radii,
+    float sigma, vec4 aux_rect, vec4 aux_radii
+) {
+    float sc = max(px_scale, 1e-4);
+    float raw = 0.0;
+    if (sigma <= 0.1) {
+        raw = clamp(0.5 - zrRRectSdf(lp, rect, radii) / sc, 0.0, 1.0);
+    } else {
+        vec2 half_sz = max(rect.zw * 0.5, vec2(0.0));
+        vec2 q = lp - (rect.xy + half_sz);
+        float y_lo = max(-half_sz.y, q.y - 3.0 * sigma);
+        float y_hi = min(half_sz.y, q.y + 3.0 * sigma);
+        if (y_hi > y_lo) {
+            float inv_s2 = 1.0 / (1.41421356 * sigma);
+            float min_h = min(half_sz.x, half_sz.y);
+            float step_y = (y_hi - y_lo) / 7.0;
+            float acc = 0.0;
+            for (int k = 0; k < 7; ++k) {
+                float yy = y_lo + (float(k) + 0.5) * step_y;
+                float ay = abs(yy);
+                float rL = clamp((yy < 0.0) ? radii.x : radii.w, 0.0, min_h);
+                float xL = -half_sz.x;
+                if (ay > half_sz.y - rL) {
+                    float dy = ay - (half_sz.y - rL);
+                    xL = -(half_sz.x - rL + sqrt(max(0.0, rL * rL - dy * dy)));
+                }
+                float rR = clamp((yy < 0.0) ? radii.y : radii.z, 0.0, min_h);
+                float xR = half_sz.x;
+                if (ay > half_sz.y - rR) {
+                    float dy = ay - (half_sz.y - rR);
+                    xR = half_sz.x - rR + sqrt(max(0.0, rR * rR - dy * dy));
+                }
+                float ix = 0.5 * (zrErf((xR - q.x) * inv_s2) - zrErf((xL - q.x) * inv_s2));
+                float zn = (yy - q.y) / sigma;
+                acc += ix * exp(-0.5 * zn * zn);
+            }
+            raw = clamp(acc * step_y / (2.50662827 * sigma), 0.0, 1.0);
+        }
+    }
+    if (flags == 0) {
+        return raw * clamp(0.5 + zrRRectSdf(lp, aux_rect, aux_radii) / sc, 0.0, 1.0);
+    }
+    return (1.0 - raw) * clamp(0.5 - zrRRectSdf(lp, aux_rect, aux_radii) / sc, 0.0, 1.0);
+}
+
+float zrEvalClips(vec2 root_px, int clip_idx) {
+    float cov = 1.0;
+    int ci = clip_idx;
+    for (int i = 0; i < 32 && ci >= 0; ++i) {
+        GpuClip c = clips[ci];
+        vec2 lp = vec2(
+            c.inv_mat.x * root_px.x + c.inv_mat.z * root_px.y + c.inv_trans.x,
+            c.inv_mat.y * root_px.x + c.inv_mat.w * root_px.y + c.inv_trans.y
+        );
+        float d = zrRRectSdf(lp, c.rect, c.radii);
+        cov *= clamp(0.5 - d / max(c.px_scale, 1e-4), 0.0, 1.0);
+        if (cov <= 0.0) return 0.0;
+        ci = c.parent_idx;
+    }
+    return cov;
+}
+
+void main() {
+    GpuPrim pr = prims[v_prim_idx];
+    vec2 root_px = gl_FragCoord.xy + pc.target_origin;
+    float clip_cov = zrEvalClips(root_px, pr.clip_idx);
+    if (clip_cov <= 0.0) {
+        out_color = vec4(0.0);
+        return;
+    }
+
+    float sc = max(pr.px_scale, 1e-4);
+    vec4 out_col = vec4(0.0);
+
+    if (pr.kind == 0) {
+        out_col = v_color;
+    } else if (pr.kind == 1) {
+        float cov = clamp(0.5 - zrRRectSdf(v_uv, pr.rect, pr.radii) / sc, 0.0, 1.0);
+        out_col = pr.color0 * cov;
+    } else if (pr.kind == 2) {
+        float hw = max(pr.p0.x * 0.5, 0.0);
+        float d = zrRRectSdf(v_uv, pr.rect, pr.radii);
+        float cov = clamp(0.5 - (abs(d) - hw) / sc, 0.0, 1.0);
+        out_col = pr.color0 * cov;
+    } else if (pr.kind == 3) {
+        float cov = clamp(0.5 - zrRRectSdf(v_uv, pr.rect, pr.radii) / sc, 0.0, 1.0);
+        if (cov > 0.0) {
+            vec2 ab = pr.p0.zw - pr.p0.xy;
+            float t = clamp(dot(v_uv - pr.p0.xy, ab) / max(dot(ab, ab), 1e-6), 0.0, 1.0);
+            out_col = texture(u_tex0, vec2((t * 255.0 + 0.5) / 256.0, pr.p1.y)) * (pr.p1.x * cov);
+        }
+    } else if (pr.kind == 4) {
+        float cov = clamp(0.5 - zrRRectSdf(v_uv, pr.rect, pr.radii) / sc, 0.0, 1.0);
+        if (cov > 0.0) {
+            float t = clamp(length(v_uv - pr.p0.xy) / max(pr.p0.z, 1e-6), 0.0, 1.0);
+            out_col = texture(u_tex0, vec2((t * 255.0 + 0.5) / 256.0, pr.p1.y)) * (pr.p1.x * cov);
+        }
+    } else if (pr.kind == 5) {
+        float cov = zrBoxShadowCov(v_uv, pr.px_scale, pr.flags, pr.rect, pr.radii, pr.p0.x, pr.aux_rect, pr.aux_radii);
+        out_col = pr.color0 * cov;
+    } else if (pr.kind == 6) {
+        vec2 pa = v_uv - pr.p0.xy;
+        vec2 ba = pr.p0.zw - pr.p0.xy;
+        float denom = dot(ba, ba);
+        float h = (denom > 1e-6) ? clamp(dot(pa, ba) / denom, 0.0, 1.0) : 0.0;
+        float dist = length(pa - ba * h) - pr.p1.x;
+        float cov = clamp(0.5 - dist / sc, 0.0, 1.0);
+        out_col = pr.color0 * cov;
+    } else if (pr.kind == 7) {
+        if (pr.flags == 2) {
+            float cov = clamp(0.5 - zrRRectSdf(v_uv, pr.rect, pr.radii) / sc, 0.0, 1.0);
+            if (cov > 0.0) {
+                vec2 half_texel = pr.p0.zw * 0.5;
+                vec2 norm_uv = clamp((root_px - pr.p0.xy) * pr.p0.zw, half_texel, 1.0 - half_texel);
+                out_col = texture(u_tex0, norm_uv * pc.tex_uv_scale) * (pr.color0.a * cov);
+            }
+        } else if (pr.flags == 1) {
+            out_col = texture(u_tex0, v_uv * pc.tex_uv_scale) * pr.color0.a;
+        } else {
+            vec4 c = texture(u_tex0, v_uv * pc.tex_uv_scale);
+            float a = c.a * pr.color0.a;
+            out_col = vec4(c.rgb * a, a);
+        }
+    } else if (pr.kind == 8) {
+        vec4 s = texture(u_tex0, v_uv);
+        out_col = (pr.flags != 0) ? (s * v_color.a) : (v_color * s.a);
+    }
+
+    out_color = out_col * clip_cov;
+}

@@ -62,6 +62,7 @@
         "README.md",
         "docs",
         "native",
+        "shaders",
         "src",
     },
 }

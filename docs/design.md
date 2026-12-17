@@ -12,39 +12,37 @@
 3. **五端统一的真零拷贝视频合成（`NV12` / `BGRA8` / `RGBA8`）**：一字不改上游预编译 Impeller SDK，依托持久化 1x UI 离屏缓冲（`PartialPresenter`）与双后端（Metal + GLES 3.0）`VideoPresentCompositor` 在呈现阶段直接零拷贝采样原生硬件缓冲。
 4. **稳态零分配与局部脏区光栅化**：扁平索引式 `LayerTree`、`MAX_DAMAGE_RECTS = 4` 多脏区追踪、64px 对齐脏区图集（`PartialPlan`），以及“UI 静止仅视频刷新时 0 次 2D UI 光栅化”快路径。
 
-## 1. 模块分层
+## 1. 模块分层（严格无环 DAG）
 
 ```mermaid
 flowchart TD
     Caller["宿主引擎 / UI 框架 / 媒体引擎（零 GPU SDK 耦合）"]
     subgraph ZR["dnsoa/zig-render"]
-        Geom["src/geom.zig：Point / Rect / RRect / Mat2D / Color / ColorSpace"]
-        Canvas["src/canvas.zig：Recorder / DisplayList / Path / Texture / FontContext / Paragraph"]
-        Ext["src/external_texture.zig：PlatformBuffer(NV12/BGRA/RGBA) / ImportCaps / ExternalTextureRegistry"]
-        Comp["src/compositor.zig：LayerTree / DamageTracker / CompositePlan(PlanPaintOp) / PartialPlan"]
-        Sched["src/scheduler.zig：BackendDesc / PresentTarget / RasterThread / VsyncPacer"]
-        Gles["src/gles_compositor.zig：GlProcs / EglProcs / ESSL 3.00 & EXTERNAL_OES / ANGLE D3D11 IDXGIKeyedMutex"]
-        Nat["src/native_font.zig + src/native_2d.zig + src/native_gles.zig + src/native_d3d11.zig + src/native_vulkan.zig + src/native_sw.zig + src/native_backend.zig + native/metal_native.m：零外部依赖 Native 2D / TTF(.ttc) & CoreText & DirectWrite & Linux-Android 系统字体 / Metal & GLES 3.0 & D3D11 & Vulkan 1.1+ & SIMD Software"]
-        Imp["src/impeller_backend.zig + native/metal_present.m：Engine / GlBacking / ZrMetalPartialBacking"]
+        Facade["src/lib.zig + src/canvas.zig：顶层门面与编译期 CanvasHooks 装配"]
+        Core["src/core/：geom / color / ir(无后端依赖句柄+原子Texture) / external_texture(4槽位多帧在途队列) / compositor(O(N) HashMap DamageTracker) / scheduler(PresentError & PresentOutcome + 单调时钟)"]
+        Util["src/util/：deferred_queue(阻塞Mutex泛型延迟销毁队列) / metal_ffi(共享Apple Metal FFI)"]
+        Text["src/text/：types / ttf(.ttf/.ttc) / dwrite / atlas / font(CoreText/DWrite/TTF + CanvasHooks)"]
+        Gles["src/backends/gles_compositor.zig：GlProcs / EglProcs / ESSL 3.00 & EXTERNAL_OES / GPU .inline_dl 回读 / ANGLE D3D11 IDXGIKeyedMutex"]
+        Nat["src/backends/native/：native_2d(含子树包围盒裁剪) + engine(Tagged-Union DriverState/WindowBacking 统一呈现管线) + gles / d3d11 / vulkan(2帧流水线 + shaders/ GLSL 450源码) / sw + native/metal_native.m"]
+        Imp["src/backends/impeller/engine.zig + native/metal_present.m：Impeller Engine / GlBacking / ZrMetalPartialBacking"]
+        Tests["src/tests/：native_gpu_test.zig + impeller_gpu_test.zig"]
     end
 
-    Caller --> Canvas
-    Caller --> Ext
-    Caller --> Comp
-    Caller --> Sched
-    Caller --> Nat
-    Caller --> Imp
-    Canvas --> Geom
-    Ext --> Geom
-    Comp --> Canvas
-    Comp --> Ext
-    Sched --> Comp
-    Gles --> Comp
-    Gles --> Ext
+    Caller --> Facade
+    Facade --> Core
+    Facade --> Text
+    Facade --> Nat
+    Facade --> Imp
+    Text --> Core
+    Gles --> Core
+    Nat --> Core
+    Nat --> Util
+    Nat --> Text
     Nat --> Gles
-    Nat --> Sched
+    Imp --> Core
+    Imp --> Util
     Imp --> Gles
-    Imp --> Sched
+    Tests --> Facade
 ```
 
 ## 2. 为什么必须在 `PartialPresenter` 呈现层做跨平台视频零拷贝？
@@ -87,7 +85,8 @@ flowchart TD
 
 1. **UI 线程不触碰 GL/Metal 外部导入**：UI 线程仅构造纯数据 `LayerTree` → `DamageResult` → `CompositePlan`，所有 `ExternalTextureRegistry.acquireForPresent` 与原生句柄绑定均在光栅化/呈现侧执行。
 2. **有界双缓冲合并（`<= 2` in-flight / window）**：当 `RasterThread` 正在光栅化帧 `N`，而 UI 线程连续提交帧 `N+1` 与 `N+2` 时，`N+2` 原地覆盖尚未开始的 `N+1`，并通过 `coalescePlans` 合并 `N+1` 的 `DamageList`、`ui_dirty` 与 `backdrop_halo_px`，绝不丢失中间帧脏区，也绝不产生队列积压延迟。
-3. **无背压最新帧胜出与在途保护**：生产者任意线程调用 `publish` 覆盖未消费帧时立即在锁外 `release` 旧帧；已被 `acquireForPresent(id, seq)` 取走上屏的帧，在被下一帧替换后保留于 `retiring` 槽位，直到 `onFramePresented(completed_seq >= seq)` 确认 GPU 扫描完成后才调用 `release`。
+3. **无背压最新帧胜出与多帧在途保护**：生产者任意线程调用 `publish` 覆盖未消费帧时立即在锁外 `release` 旧帧；已被 `acquireForPresent(id, window_id, seq)` 取走上屏的帧，在被下一帧替换后进入每流独立的有界环形队列（`MAX_RETIRING_PER_SLOT = 4`，按 `(window_id, retire_after_seq)` 键控），支持双/三缓冲及多窗口并发呈现，直到对应窗口 `onFramePresented(window_id, completed_seq >= seq)` 确认 GPU 扫描完成后才在锁外安全 `release`。
+4. **结构化错误与双帧流水线**：`Engine.presentPlanDetailed` 返回 `PresentError!PresentOutcome`（明确区分 `SwapchainOutOfDate` / `DeviceLost` / `OutOfMemory` 等可恢复错误与 `.seed` / `.partial_tile` / `.video_only` 路径）；`NativeVulkan2D` 通过 `FRAMES_IN_FLIGHT = 2` 帧槽（独立 CommandBuffer、Fence、Semaphore 与 Present DescriptorPool）消除稳态呈现后的同步 `vkWaitForFences` 气泡。
 4. **窗口销毁安全排空**：宿主销毁操作系统窗口前调用 `RasterThread.drainWindow(window_id)` 与 `Engine.destroyWindow(window_id)`，安全回收离屏 `backing` 与瓦片纹理。
 
 ## 6. 路线图（R0 → R1 → Native N1..N5）

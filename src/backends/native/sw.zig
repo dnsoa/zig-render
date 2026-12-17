@@ -14,13 +14,14 @@
 //!   or straight (unpremultiplied, PNG-ready) `PresentTarget.cpu_rgba` buffers.
 
 const std = @import("std");
-const geom = @import("geom.zig");
-const canvas = @import("canvas.zig");
-const ext = @import("external_texture.zig");
-const compositor = @import("compositor.zig");
-const scheduler = @import("scheduler.zig");
-const nfont = @import("native_font.zig");
+const geom = @import("../../core/geom.zig");
+const canvas = @import("../../core/ir.zig");
+const ext = @import("../../core/external_texture.zig");
+const compositor = @import("../../core/compositor.zig");
+const scheduler = @import("../../core/scheduler.zig");
+const nfont = @import("../../text/font.zig");
 const n2d = @import("native_2d.zig");
+const color_conv = @import("../../core/color.zig");
 
 pub const MAX_LAYER_STACK: usize = 8;
 
@@ -590,51 +591,7 @@ pub fn unpremulRowSimd(dst: []u8, src: []const u8, pixel_count: usize) void {
     }
 }
 
-pub fn convertNv12ToRgbaCpu(
-    cpu: ext.CpuPlanes,
-    cs: geom.ColorSpace,
-    w: u32,
-    h: u32,
-    dst_rgba: []u8,
-) bool {
-    if (w == 0 or h == 0 or dst_rgba.len < @as(usize, w) * @as(usize, h) * 4) return false;
-    const y_plane = cpu.planes[0];
-    const uv_plane = cpu.planes[1];
-    const y_stride: usize = if (cpu.strides[0] >= w) cpu.strides[0] else w;
-    const uv_w: usize = (w + 1) / 2;
-    const uv_h: usize = (h + 1) / 2;
-    const uv_stride: usize = if (cpu.strides[1] >= uv_w * 2) cpu.strides[1] else uv_w * 2;
-
-    if (y_plane.len < y_stride * (h - 1) + w) return false;
-    if (uv_plane.len < uv_stride * (uv_h - 1) + uv_w * 2) return false;
-
-    const full_range = cs.range == .full;
-    const bt601 = cs.matrix == .bt601;
-
-    var y_idx: usize = 0;
-    while (y_idx < h) : (y_idx += 1) {
-        const y_row = y_plane[y_idx * y_stride ..];
-        const uv_row = uv_plane[(y_idx / 2) * uv_stride ..];
-        var x_idx: usize = 0;
-        while (x_idx < w) : (x_idx += 1) {
-            const y_raw: f32 = @as(f32, @floatFromInt(y_row[x_idx])) * (1.0 / 255.0);
-            const u_raw: f32 = @as(f32, @floatFromInt(uv_row[(x_idx / 2) * 2])) * (1.0 / 255.0);
-            const v_raw: f32 = @as(f32, @floatFromInt(uv_row[(x_idx / 2) * 2 + 1])) * (1.0 / 255.0);
-
-            const y_val: f32 = if (!full_range) (y_raw - (16.0 / 255.0)) * (255.0 / 219.0) else y_raw;
-            const cb: f32 = if (!full_range) (u_raw - (128.0 / 255.0)) * (255.0 / 224.0) else (u_raw - (128.0 / 255.0));
-            const cr: f32 = if (!full_range) (v_raw - (128.0 / 255.0)) * (255.0 / 224.0) else (v_raw - (128.0 / 255.0));
-
-            const rf = if (bt601) y_val + 1.402 * cr else y_val + 1.5748 * cr;
-            const gf = if (bt601) y_val - 0.344136 * cb - 0.714136 * cr else y_val - 0.187324 * cb - 0.468124 * cr;
-            const bf = if (bt601) y_val + 1.772 * cb else y_val + 1.8556 * cb;
-
-            const out_off = (y_idx * w + x_idx) * 4;
-            storeRgbaNorm(dst_rgba.ptr, out_off, .{ rf, gf, bf, 1.0 });
-        }
-    }
-    return true;
-}
+pub const convertNv12ToRgbaCpu = color_conv.convertNv12ToRgbaCpu;
 
 // ---- Core `@Vector` SIMD Software 2D Rasterizer -----------------------------
 
@@ -1649,38 +1606,7 @@ pub const SwPresenter = struct {
         const byte_len = std.math.mul(usize, px, 4) catch return null;
         const dst = self.gpa.alloc(u8, byte_len) catch return null;
 
-        var ok = false;
-        switch (cpu.format) {
-            .rgba8 => {
-                const st: usize = if (cpu.strides[0] >= frame.width * 4) cpu.strides[0] else frame.width * 4;
-                if (cpu.planes[0].len >= st * (frame.height - 1) + frame.width * 4) {
-                    var r: usize = 0;
-                    while (r < frame.height) : (r += 1) {
-                        @memcpy(dst[r * frame.width * 4 ..][0 .. frame.width * 4], cpu.planes[0][r * st ..][0 .. frame.width * 4]);
-                    }
-                    ok = true;
-                }
-            },
-            .bgra8 => {
-                const st: usize = if (cpu.strides[0] >= frame.width * 4) cpu.strides[0] else frame.width * 4;
-                if (cpu.planes[0].len >= st * (frame.height - 1) + frame.width * 4) {
-                    var r: usize = 0;
-                    while (r < frame.height) : (r += 1) {
-                        const sr = cpu.planes[0][r * st ..];
-                        const dr = dst[r * frame.width * 4 ..];
-                        var x: usize = 0;
-                        while (x < frame.width) : (x += 1) {
-                            dr[x * 4 + 0] = sr[x * 4 + 2];
-                            dr[x * 4 + 1] = sr[x * 4 + 1];
-                            dr[x * 4 + 2] = sr[x * 4 + 0];
-                            dr[x * 4 + 3] = sr[x * 4 + 3];
-                        }
-                    }
-                    ok = true;
-                }
-            },
-            .nv12 => ok = convertNv12ToRgbaCpu(cpu, frame.color_space, frame.width, frame.height, dst),
-        }
+        const ok = color_conv.stageCpuPlanesToRgba(cpu, frame.color_space, frame.width, frame.height, dst);
         if (!ok) {
             self.gpa.free(dst);
             return null;
@@ -1989,7 +1915,7 @@ test "Golden Pixel Suite (Pure CPU SIMD): full 2D vector, gradients, outer/inset
     var ext_reg = ext.ExternalTextureRegistry.init(gpa, io);
     defer ext_reg.deinit();
 
-    var fonts = canvas.FontContext.init(gpa);
+    var fonts = canvas.FontContext.initWithHooks(gpa, &nfont.canvas_hooks, false);
     defer fonts.deinit();
     const ttf_bytes = try nfont.buildMinimalTestTtf(gpa);
     defer gpa.free(ttf_bytes);

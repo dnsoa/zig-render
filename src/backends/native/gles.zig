@@ -7,8 +7,8 @@
 //! and Windows/macOS (ANGLE).
 
 const std = @import("std");
-const compositor = @import("compositor.zig");
-const gles_comp = @import("gles_compositor.zig");
+const compositor = @import("../../core/compositor.zig");
+const gles_comp = @import("../gles_compositor.zig");
 const n2d = @import("native_2d.zig");
 
 const GlProcs = gles_comp.GlProcs;
