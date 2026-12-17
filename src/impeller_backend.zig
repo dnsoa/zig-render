@@ -1557,7 +1557,7 @@ pub const Engine = struct {
                     .caps = gles_comp.detectImportCaps(gl, egl, g.egl_display),
                 };
             },
-            .d3d11, .vulkan => return error.UnsupportedBackend,
+            .d3d11, .vulkan, .software => return error.UnsupportedBackend,
         }
     }
 

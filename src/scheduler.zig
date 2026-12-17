@@ -42,6 +42,8 @@ pub const BackendDesc = union(enum) {
         /// Graphics queue family index for `physical_device` / `queue` (used when `physical_device != null`).
         queue_family_index: u32 = 0,
     },
+    /// Deterministic pure-Zig `@Vector` SIMD CPU offscreen software rasterizer (`0` GPU / OS graphics dependencies).
+    software,
     headless,
 };
 
@@ -73,6 +75,21 @@ pub const VulkanSwapchainTarget = struct {
     format: u32 = 44,
 };
 
+pub const CpuRgbaFormat = enum(u8) {
+    /// Premultiplied-alpha RGBA8 (`R*a, G*a, B*a, A`) — 1:1 with GPU `RGBA8_UNORM` render targets.
+    rgba8_premul,
+    /// Straight (unpremultiplied) RGBA8 (`R, G, B, A`) — ready for direct PNG / `Canvas2D.toPng` encoding.
+    rgba8_straight,
+};
+
+pub const CpuRgbaTarget = struct {
+    /// Caller-owned output buffer (`len >= @as(usize, stride) * (phys_h - 1) + phys_w * 4`).
+    pixels: []u8,
+    /// Row stride in bytes (`0` defaults to tightly-packed `phys_w * 4`).
+    stride_bytes: u32 = 0,
+    format: CpuRgbaFormat = .rgba8_premul,
+};
+
 pub const PresentTarget = union(enum) {
     /// Apple `CAMetalLayer*` (`__bridge void*`).
     metal_layer: *anyopaque,
@@ -92,6 +109,8 @@ pub const PresentTarget = union(enum) {
     vk_swapchain: VulkanSwapchainTarget,
     /// Offscreen Vulkan render-target + CPU staging readback surface (`VkOffscreenTarget*`).
     vk_offscreen: *anyopaque,
+    /// Pure-CPU RGBA8 pixel buffer target (`BackendDesc.software`).
+    cpu_rgba: CpuRgbaTarget,
     headless,
 };
 

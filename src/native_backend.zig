@@ -13,6 +13,9 @@
 //! - Step 4 (N4): Header-free Vulkan 1.1+ GPU driver (`src/native_vulkan.zig`) with
 //!   offline-validated SPIR-V 1.1+ SSBO pipeline, 64px dirty-tile `vkCmdCopyImage`, and
 //!   cross-platform `DMABUF` / `AHardwareBuffer` / Windows NT Handle YCbCr zero-copy.
+//! - Step 5 (N5): Deterministic pure-Zig `@Vector` SIMD CPU software rasterizer & video
+//!   compositor (`src/native_sw.zig`) with zero GPU/window dependency and cross-backend
+//!   hardware Golden Pixel Parity verification.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -27,6 +30,7 @@ const n2d = @import("native_2d.zig");
 const ngles = @import("native_gles.zig");
 const nd3d = @import("native_d3d11.zig");
 const nvk = @import("native_vulkan.zig");
+const nsw = @import("native_sw.zig");
 
 const is_apple_metal = builtin.target.os.tag == .macos or builtin.target.os.tag == .ios;
 const is_windows_d3d11 = builtin.target.os.tag == .windows;
@@ -659,9 +663,11 @@ const WindowSlot = struct {
     gl_backing: ngles.NativeGlBacking = .{},
     d3d11_backing: nd3d.NativeD3d11Backing = .{},
     vk_backing: nvk.NativeVkBacking = .{},
+    sw_backing: nsw.SwWindowBacking = .{},
 
     fn destroy(
         self: *WindowSlot,
+        gpa: std.mem.Allocator,
         gl_opt: ?gles_comp.GlProcs,
         vk_dev_opt: ?nvk.VkDevice,
         vk_fns_opt: ?*const nvk.DeviceFns,
@@ -675,13 +681,14 @@ const WindowSlot = struct {
         self.gl_backing.destroyAll(gl_opt);
         self.d3d11_backing.destroyAll();
         self.vk_backing.destroyAll(vk_dev_opt, vk_fns_opt);
+        self.sw_backing.destroyAll(gpa);
     }
 };
 
 pub const Engine = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
-    mode: enum { headless, metal, gles, d3d11, vulkan },
+    mode: enum { headless, metal, gles, d3d11, vulkan, software },
     caps: ext.ImportCaps = .headless,
 
     metal_renderer: ?*anyopaque = null,
@@ -694,6 +701,7 @@ pub const Engine = struct {
     d3d11_renderer: nd3d.NativeD3d112D = .{},
     vk_renderer: nvk.NativeVulkan2D = .{},
     vk_graveyard: ?*VkTexGraveyard = null,
+    sw_renderer: nsw.NativeSoftware2D = .{},
 
     glyph_atlas: nfont.GlyphAtlas,
     grad_atlas: n2d.GradientAtlas,
@@ -714,6 +722,15 @@ pub const Engine = struct {
                 .io = io,
                 .mode = .headless,
                 .caps = .headless,
+                .glyph_atlas = nfont.GlyphAtlas.init(gpa),
+                .grad_atlas = n2d.GradientAtlas.init(gpa),
+                .compiler = n2d.FrameCompiler.init(gpa),
+            },
+            .software => return .{
+                .gpa = gpa,
+                .io = io,
+                .mode = .software,
+                .caps = .{ .nv12 = true },
                 .glyph_atlas = nfont.GlyphAtlas.init(gpa),
                 .grad_atlas = n2d.GradientAtlas.init(gpa),
                 .compiler = n2d.FrameCompiler.init(gpa),
@@ -802,7 +819,7 @@ pub const Engine = struct {
             _ = self.vk_renderer.dfns.deviceWaitIdle(vdev);
         }
         const vk_fns_opt: ?*const nvk.DeviceFns = if (self.vk_renderer.dev != null) &self.vk_renderer.dfns else null;
-        for (self.slots.items) |*s| s.destroy(self.gl_procs, self.vk_renderer.dev, vk_fns_opt);
+        for (self.slots.items) |*s| s.destroy(self.gpa, self.gl_procs, self.vk_renderer.dev, vk_fns_opt);
         self.slots.deinit(self.gpa);
         self.slots = .empty;
         self.gles_renderer.destroy(self.gl_procs);
@@ -817,6 +834,7 @@ pub const Engine = struct {
         }
         self.d3d11_renderer.destroy();
         self.vk_renderer.destroy(self.gpa);
+        self.sw_renderer.destroy(self.gpa);
         self.clearStagedBlobsLocked();
         self.staged_blobs.deinit(self.gpa);
         self.compiler.deinit();
@@ -851,7 +869,7 @@ pub const Engine = struct {
                     _ = self.vk_renderer.dfns.deviceWaitIdle(vdev);
                 }
                 const vk_fns_opt: ?*const nvk.DeviceFns = if (self.vk_renderer.dev != null) &self.vk_renderer.dfns else null;
-                s.destroy(self.gl_procs, self.vk_renderer.dev, vk_fns_opt);
+                s.destroy(self.gpa, self.gl_procs, self.vk_renderer.dev, vk_fns_opt);
                 _ = self.slots.swapRemove(i);
                 return;
             }
@@ -986,7 +1004,7 @@ pub const Engine = struct {
             return .{ .inner = inner, .w = w, .h = h };
         }
 
-        if (self.mode == .gles or self.mode == .vulkan) {
+        if (self.mode == .gles or self.mode == .vulkan or self.mode == .software) {
             var tex = canvas.Texture.createFromRgbaOwned(self.gpa, len, w, h, on_release, release_ctx) orelse return null;
             tex.inner.?.owned_rgba = rgba_ptr;
             return tex;
@@ -1148,6 +1166,7 @@ pub const Engine = struct {
             .gles => self.presentGlesLocked(slot, target, phys_w, phys_h, frame_seq, plan, ext_reg),
             .d3d11 => self.presentD3d11Locked(slot, target, phys_w, phys_h, frame_seq, swap_interval, plan, ext_reg),
             .vulkan => self.presentVulkanLocked(slot, target, phys_w, phys_h, frame_seq, plan, ext_reg),
+            .software => self.presentSoftwareLocked(slot, target, phys_w, phys_h, frame_seq, plan, ext_reg),
             .headless => unreachable,
         };
     }
@@ -1198,7 +1217,7 @@ pub const Engine = struct {
                     .vk_borrowed, .vk_owned => if (handle.vk_view_cache != 0) @ptrCast(&handle.vk_view_cache) else null,
                     else => null,
                 },
-                .headless => return null,
+                .headless, .software => return null,
             }
         }
 
@@ -1278,7 +1297,7 @@ pub const Engine = struct {
                     return @ptrCast(&h.vk_view_cache);
                 }
             },
-            .headless => {},
+            .headless, .software => {},
         }
         return null;
     }
@@ -2333,6 +2352,196 @@ pub const Engine = struct {
             }
         }
         slot.vk_backing.valid = false;
+        return false;
+    }
+
+    fn submitSoftwareCompiledLocked(
+        self: *Engine,
+        backing: *nsw.SwWindowBacking,
+        is_tile: bool,
+        phys_w: i32,
+        phys_h: i32,
+        tile_w: i32,
+        tile_h: i32,
+        tiles: []const compositor.TileRects,
+    ) bool {
+        const ok = self.sw_renderer.render(
+            self.gpa,
+            backing,
+            is_tile,
+            phys_w,
+            phys_h,
+            tile_w,
+            tile_h,
+            tiles,
+            self.compiler.verts.items,
+            self.compiler.prims.items,
+            self.compiler.clips.items,
+            self.compiler.cmds.items,
+            self.glyph_atlas.pixels,
+            self.glyph_atlas.width,
+            self.glyph_atlas.height,
+            if (self.grad_atlas.row_count > 0) self.grad_atlas.pixels else &.{},
+            n2d.GRAD_RAMP_WIDTH,
+            self.grad_atlas.height,
+            self.compiler.transients.items,
+        );
+        if (ok) {
+            self.glyph_atlas.clearDirty();
+            return true;
+        }
+        return false;
+    }
+
+    fn presentSoftwareBackingToTargetLocked(
+        self: *Engine,
+        backing: *const nsw.SwWindowBacking,
+        target: scheduler.PresentTarget,
+        phys_w: i32,
+        phys_h: i32,
+        window_id: u32,
+        frame_seq: u64,
+        plan: *const compositor.CompositePlan,
+        ext_reg: ?*ext.ExternalTextureRegistry,
+    ) bool {
+        if (ext_reg != null and hasUnderlaySlots(plan)) {
+            return self.sw_renderer.compositePresent(
+                ext_reg.?,
+                window_id,
+                frame_seq,
+                plan.external_slots,
+                plan.paint_scale,
+                backing,
+                target,
+                phys_w,
+                phys_h,
+            );
+        }
+        return self.sw_renderer.presentBackingOnly(backing, target, phys_w, phys_h);
+    }
+
+    fn presentSoftwareLocked(
+        self: *Engine,
+        slot: *WindowSlot,
+        target: scheduler.PresentTarget,
+        phys_w: i32,
+        phys_h: i32,
+        frame_seq: u64,
+        plan: *const compositor.CompositePlan,
+        ext_reg: ?*ext.ExternalTextureRegistry,
+    ) bool {
+        if (target != .cpu_rgba) return false;
+        defer self.clearStagedBlobsLocked();
+
+        const backing_valid = slot.sw_backing.isValidFor(phys_w, phys_h);
+
+        if (plan.canSkipUiRaster() and backing_valid and ext_reg != null and hasUnderlaySlots(plan)) {
+            if (self.sw_renderer.compositePresent(
+                ext_reg.?,
+                slot.window_id,
+                frame_seq,
+                plan.external_slots,
+                plan.paint_scale,
+                &slot.sw_backing,
+                target,
+                phys_w,
+                phys_h,
+            )) {
+                self.video_only_frames +|= 1;
+                return true;
+            }
+        }
+
+        const hooks = n2d.BackendHooks{
+            .ctx = self,
+            .ensureTexture = Engine.ensureTextureHook,
+            .stageExternalRgba = Engine.stageExternalHook,
+        };
+        if (self.glyph_atlas.full_hit) {
+            self.glyph_atlas.reset();
+        }
+
+        const partial: compositor.PartialPlan = if (!backing_valid or plan.full_repaint or !plan.damage.hasAny())
+            .full
+        else
+            compositor.computePartialPlan(phys_w, phys_h, plan.paint_scale, plan.damage.slice(), plan.backdrop_halo_px);
+
+        switch (partial) {
+            .atlas => |*atlas| {
+                if (self.compileTilesWithEvictionRetryLocked(
+                    plan,
+                    atlas.slice(),
+                    slot.window_id,
+                    frame_seq,
+                    ext_reg,
+                    hooks,
+                ) and
+                    self.submitSoftwareCompiledLocked(
+                        &slot.sw_backing,
+                        true,
+                        phys_w,
+                        phys_h,
+                        atlas.atlas_w,
+                        atlas.atlas_h,
+                        atlas.slice(),
+                    ) and
+                    self.presentSoftwareBackingToTargetLocked(
+                        &slot.sw_backing,
+                        target,
+                        phys_w,
+                        phys_h,
+                        slot.window_id,
+                        frame_seq,
+                        plan,
+                        ext_reg,
+                    ))
+                {
+                    self.partial_tile_frames +|= 1;
+                    return true;
+                }
+                slot.sw_backing.valid = false;
+                self.clearStagedBlobsLocked();
+            },
+            .full => {},
+        }
+
+        const full_tile = [_]compositor.TileRects{.{
+            .render_x = 0,
+            .render_y = 0,
+            .render_w = phys_w,
+            .render_h = phys_h,
+            .copy_x = 0,
+            .copy_y = 0,
+            .copy_w = phys_w,
+            .copy_h = phys_h,
+        }};
+        if (!self.compileTilesWithEvictionRetryLocked(
+            plan,
+            &full_tile,
+            slot.window_id,
+            frame_seq,
+            ext_reg,
+            hooks,
+        )) {
+            slot.sw_backing.valid = false;
+            return false;
+        }
+        if (self.submitSoftwareCompiledLocked(&slot.sw_backing, false, phys_w, phys_h, 0, 0, &.{}) and
+            self.presentSoftwareBackingToTargetLocked(
+                &slot.sw_backing,
+                target,
+                phys_w,
+                phys_h,
+                slot.window_id,
+                frame_seq,
+                plan,
+                ext_reg,
+            ))
+        {
+            self.seed_frames +|= 1;
+            return true;
+        }
+        slot.sw_backing.valid = false;
         return false;
     }
 
@@ -4704,4 +4913,578 @@ test "Native Vulkan 1.1+ GPU: BackdropFilter over split NV12 + typography + cubi
         }
     }
     try std.testing.expect(bright_glyph_px > 20);
+}
+
+// ---- Cross-Backend Golden Pixel Parity Suite (Software vs Metal/GLES/D3D11/Vulkan) ----
+
+fn expectGoldenBackendParity(
+    backend_name: []const u8,
+    frame_label: []const u8,
+    probe_label: []const u8,
+    x: u32,
+    y: u32,
+    sw_rgba: [4]u8,
+    gpu_rgba: [4]u8,
+    tol: u8,
+) !void {
+    inline for (0..4) |c| {
+        const diff: u8 = if (sw_rgba[c] >= gpu_rgba[c]) sw_rgba[c] - gpu_rgba[c] else gpu_rgba[c] - sw_rgba[c];
+        if (diff > tol) {
+            std.debug.print(
+                "Golden parity mismatch [{s}][{s}] probe '{s}' at ({d},{d}) ch={d}: sw={any} gpu={any} diff={d} > tol={d}\n",
+                .{ backend_name, frame_label, probe_label, x, y, c, sw_rgba, gpu_rgba, diff, tol },
+            );
+            return error.TestExpectedApproxEq;
+        }
+    }
+}
+
+test "Cross-Backend Hardware Golden Pixel Parity (<= +-4/255): Software SIMD vs Apple Metal vs GLES 3.0 vs D3D11 vs Vulkan 1.1+ across Full Seed, 64px PartialPlan.atlas & 0-UI-raster video_only" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const W: u32 = 320;
+    const H: u32 = 240;
+
+    var sw_engine = try Engine.init(gpa, io, .software);
+    defer sw_engine.deinit();
+    try std.testing.expect(sw_engine.importCaps().nv12);
+    var sw_out = try nsw.SwOffscreenTarget.init(gpa, W, H);
+    defer sw_out.deinit();
+
+    var metal_engine: ?Engine = null;
+    var metal_out: OffscreenTarget = .{};
+    defer {
+        metal_out.deinit();
+        if (metal_engine) |*e| e.deinit();
+    }
+    if (comptime is_apple_metal) {
+        metal_engine = try Engine.init(gpa, io, .metal);
+        metal_out = try OffscreenTarget.initMetal(W, H);
+    }
+
+    const angle_ctx: ?*AngleTestContext = try AngleTestContext.initPbuffer(gpa, W, H);
+    var gles_engine: ?Engine = null;
+    defer {
+        if (gles_engine) |*e| e.deinit();
+        if (angle_ctx) |a| a.deinit();
+    }
+    if (angle_ctx) |a| {
+        gles_engine = try Engine.init(gpa, io, a.backendDesc());
+    }
+
+    var d3d_engine: ?Engine = null;
+    var d3d_out: ?nd3d.D3d11OffscreenTarget = null;
+    defer {
+        if (d3d_out) |*o| o.deinit();
+        if (d3d_engine) |*e| e.deinit();
+    }
+    if (comptime is_windows_d3d11) {
+        d3d_engine = try Engine.init(gpa, io, .{ .d3d11 = .{ .prefer_warp = true } });
+        d3d_out = try nd3d.D3d11OffscreenTarget.init(d3d_engine.?.rawD3d11Device().?, W, H);
+    }
+
+    var vk_engine: ?Engine = Engine.init(gpa, io, .{ .vulkan = .{} }) catch |err| switch (err) {
+        error.VulkanLoaderUnavailable, error.VulkanNoPhysicalDevice, error.VulkanInstanceCreateFailed => null,
+        else => return err,
+    };
+    var vk_out: ?nvk.VkOffscreenTarget = null;
+    defer {
+        if (vk_out) |*o| o.deinit();
+        if (vk_engine) |*e| e.deinit();
+    }
+    if (vk_engine) |*ve| {
+        vk_out = try nvk.VkOffscreenTarget.init(&ve.vk_renderer, W, H);
+    }
+
+    var hw_backends_count: usize = 0;
+    if (metal_engine != null) hw_backends_count += 1;
+    if (gles_engine != null) hw_backends_count += 1;
+    if (d3d_engine != null) hw_backends_count += 1;
+    if (vk_engine != null) hw_backends_count += 1;
+    if (comptime (is_apple_metal or is_windows_d3d11)) {
+        try std.testing.expect(hw_backends_count >= 1);
+    }
+
+    // Shared scene resources: custom in-memory TrueType font, concave cubic Bézier path,
+    // translucent multi-segment stroke path, zero-copy owned RGBA texture, and two NV12 streams.
+    var fonts = canvas.FontContext.init(gpa);
+    defer fonts.deinit();
+    const ttf_bytes = try nfont.buildMinimalTestTtf(gpa);
+    defer gpa.free(ttf_bytes);
+    try fonts.registerMemoryFont(ttf_bytes, "ParityTtf");
+
+    var pb = canvas.ParagraphBuilder.init(&fonts);
+    defer pb.deinit();
+    try pb.pushStyle(.{ .family = "ParityTtf", .size = 24, .color = geom.Color.rgba(1, 1, 1, 1) });
+    try pb.addText("AAA");
+    pb.popStyle();
+    var para = try pb.build(160);
+    defer para.release();
+
+    var path_b = canvas.PathBuilder.init(gpa);
+    defer path_b.deinit();
+    try path_b.moveTo(.{ .x = 16, .y = 85 });
+    try path_b.cubicTo(.{ .x = 50, .y = 65 }, .{ .x = 100, .y = 120 }, .{ .x = 140, .y = 85 });
+    try path_b.lineTo(.{ .x = 140, .y = 120 });
+    try path_b.lineTo(.{ .x = 16, .y = 120 });
+    try path_b.close();
+    var concave_path = try path_b.build();
+    defer concave_path.release();
+
+    var stroke_pb = canvas.PathBuilder.init(gpa);
+    defer stroke_pb.deinit();
+    try stroke_pb.moveTo(.{ .x = 20, .y = 172 });
+    try stroke_pb.lineTo(.{ .x = 80, .y = 172 });
+    try stroke_pb.lineTo(.{ .x = 80, .y = 188 });
+    var stroke_path = try stroke_pb.build();
+    defer stroke_path.release();
+
+    var cyan_px: [4 * 4 * 4]u8 = undefined;
+    {
+        var i: usize = 0;
+        while (i < cyan_px.len) : (i += 4) {
+            cyan_px[i + 0] = 0;
+            cyan_px[i + 1] = 220;
+            cyan_px[i + 2] = 255;
+            cyan_px[i + 3] = 255;
+        }
+    }
+    var tex = canvas.Texture.createFromRgba(gpa, &cyan_px, 4, 4).?;
+    defer tex.release();
+
+    // Verify `Engine(.software).createTextureRgbaOwned` zero-copy borrow & deterministic release on drop.
+    var sw_owned_released = std.atomic.Value(u32).init(0);
+    const OwnedRel = struct {
+        fn cb(raw: ?*anyopaque) callconv(.c) void {
+            const c: *std.atomic.Value(u32) = @ptrCast(@alignCast(raw.?));
+            _ = c.fetchAdd(1, .acq_rel);
+        }
+    };
+    {
+        var sw_owned_tex = sw_engine.createTextureRgbaOwned(&cyan_px, cyan_px.len, 4, 4, OwnedRel.cb, &sw_owned_released).?;
+        try std.testing.expectEqual(@as(u32, 0), sw_owned_released.load(.acquire));
+        sw_owned_tex.release();
+        try std.testing.expectEqual(@as(u32, 1), sw_owned_released.load(.acquire));
+    }
+
+    var ext_reg = ext.ExternalTextureRegistry.init(gpa, io);
+    defer ext_reg.deinit();
+    const stream_709 = try ext_reg.register();
+    defer ext_reg.unregister(stream_709);
+    const stream_601 = try ext_reg.register();
+    defer ext_reg.unregister(stream_601);
+
+    const vw: u32 = 64;
+    const vh: u32 = 48;
+    const y_709 = try gpa.alloc(u8, vw * vh);
+    defer gpa.free(y_709);
+    const uv_709 = try gpa.alloc(u8, vw * (vh / 2));
+    defer gpa.free(uv_709);
+    for (0..vh) |yy| {
+        for (0..vw) |xx| {
+            y_709[yy * vw + xx] = if (xx < vw / 2) 63 else 32;
+        }
+    }
+    for (0..(vh / 2)) |yy| {
+        for (0..(vw / 2)) |xx| {
+            const is_left = xx < (vw / 4);
+            uv_709[yy * vw + xx * 2 + 0] = if (is_left) 102 else 240;
+            uv_709[yy * vw + xx * 2 + 1] = if (is_left) 240 else 118;
+        }
+    }
+    try std.testing.expect(ext_reg.publish(stream_709, .{
+        .width = vw,
+        .height = vh,
+        .color_space = .{ .matrix = .bt709, .range = .limited },
+        .buffer = .{ .cpu = .{ .planes = .{ y_709, uv_709 }, .strides = .{ vw, vw }, .format = .nv12 } },
+    }));
+
+    var y_601: [16 * 16]u8 = @splat(150);
+    var uv_601: [16 * 8]u8 = undefined;
+    {
+        var i: usize = 0;
+        while (i < uv_601.len) : (i += 2) {
+            uv_601[i + 0] = 44;
+            uv_601[i + 1] = 21;
+        }
+    }
+    try std.testing.expect(ext_reg.publish(stream_601, .{
+        .width = 16,
+        .height = 16,
+        .color_space = .{ .matrix = .bt601, .range = .full },
+        .buffer = .{ .cpu = .{ .planes = .{ &y_601, &uv_601 }, .strides = .{ 16, 16 }, .format = .nv12 } },
+    }));
+
+    const vp = geom.Rect{ .x = 0, .y = 0, .w = W, .h = H };
+    var bg_rec = canvas.Recorder.init(gpa, vp);
+    defer bg_rec.deinit();
+    try bg_rec.fillRect(vp, geom.Color.rgba(0.05, 0.06, 0.09, 1.0));
+    try bg_rec.fillBoxShadow(.{
+        .rect = .{ .x = 14, .y = 12, .w = 146, .h = 44 },
+        .radii = geom.CornerRadii.all(8),
+        .offset = .{ .x = 0, .y = 4 },
+        .blur_radius = 8,
+        .color = geom.Color.rgba(0.0, 0.8, 1.0, 0.75),
+    });
+    try bg_rec.fillLinearGradient(.{ .x = 14, .y = 12, .w = 146, .h = 44 }, geom.CornerRadii.all(8), .{
+        .start = .{ .x = 14, .y = 12 },
+        .end = .{ .x = 160, .y = 12 },
+        .stops = &.{
+            .{ .offset = 0.0, .color = geom.Color.rgba(1, 0, 0, 1) },
+            .{ .offset = 0.5, .color = geom.Color.rgba(0, 0.8, 0.2, 1) },
+            .{ .offset = 1.0, .color = geom.Color.rgba(0, 0, 1, 1) },
+        },
+    });
+    try bg_rec.drawParagraph(para, .{ .x = 20, .y = 18 });
+    try bg_rec.fillPath(concave_path, geom.Color.rgba(0.0, 1.0, 0.5, 1.0));
+    try bg_rec.fillRadialGradient(.{ .x = 172, .y = 12, .w = 40, .h = 40 }, geom.CornerRadii.all(20), .{
+        .center = .{ .x = 192, .y = 32 },
+        .radius = 20,
+        .stops = &.{
+            .{ .offset = 0.0, .color = geom.Color.rgba(1, 1, 0, 1) },
+            .{ .offset = 1.0, .color = geom.Color.rgba(1, 0, 0, 1) },
+        },
+    });
+    try bg_rec.fillRoundedRect(.{ .x = 224, .y = 12, .w = 80, .h = 44 }, geom.CornerRadii.all(8), geom.Color.rgba(0.95, 0.95, 0.98, 1.0));
+    try bg_rec.fillBoxShadow(.{
+        .rect = .{ .x = 224, .y = 12, .w = 80, .h = 44 },
+        .radii = geom.CornerRadii.all(8),
+        .offset = .{ .x = 0, .y = 0 },
+        .blur_radius = 10,
+        .spread = 2,
+        .color = geom.Color.rgba(0.1, 0.2, 0.9, 0.85),
+        .inset = true,
+    });
+    try bg_rec.drawTextureRect(.{ .x = 0, .y = 0, .w = 4, .h = 4 }, .{ .x = 100, .y = 162, .w = 24, .h = 24 }, tex, .nearest);
+    try bg_rec.save();
+    try bg_rec.translate(270, 92);
+    try bg_rec.rotateDeg(45);
+    try bg_rec.clipRoundedRect(.{ .x = -20, .y = -20, .w = 40, .h = 40 }, geom.CornerRadii.all(8));
+    try bg_rec.fillRect(.{ .x = -28, .y = -28, .w = 56, .h = 56 }, geom.Color.rgba(0.9, 0.2, 0.2, 1.0));
+    try bg_rec.restore();
+    try bg_rec.strokePath(stroke_path, geom.Color.rgba(1, 1, 1, 0.5), 8.0);
+    try bg_rec.drawLine(.{ .x = 136, .y = 174 }, .{ .x = 198, .y = 174 }, geom.Color.rgba(0, 1, 0, 1), 6.0);
+    try bg_rec.fillRect(.{ .x = 16, .y = 198, .w = 40, .h = 34 }, geom.Color.rgba(1, 0, 0, 1));
+    try bg_rec.fillRect(.{ .x = 56, .y = 198, .w = 40, .h = 34 }, geom.Color.rgba(0, 0, 1, 1));
+    try bg_rec.clearRoundedRect(.{ .x = 220, .y = 132, .w = 88, .h = 52 }, geom.CornerRadii.all(10));
+    try bg_rec.clearRoundedRect(.{ .x = 220, .y = 192, .w = 88, .h = 36 }, geom.CornerRadii.all(8));
+    var bg_dl = try bg_rec.finish();
+    defer bg_dl.release();
+
+    var op_rec = canvas.Recorder.init(gpa, .{ .x = 154, .y = 72, .w = 62, .h = 52 });
+    defer op_rec.deinit();
+    try op_rec.fillRect(.{ .x = 154, .y = 72, .w = 38, .h = 38 }, geom.Color.rgba(1, 1, 1, 1));
+    try op_rec.fillRect(.{ .x = 174, .y = 86, .w = 38, .h = 38 }, geom.Color.rgba(1, 1, 1, 1));
+    var op_dl = try op_rec.finish();
+    defer op_dl.release();
+
+    var b1_v1_rec = canvas.Recorder.init(gpa, .{ .x = 112, .y = 200, .w = 32, .h = 28 });
+    defer b1_v1_rec.deinit();
+    try b1_v1_rec.fillRoundedRect(.{ .x = 112, .y = 200, .w = 32, .h = 28 }, geom.CornerRadii.all(6), geom.Color.rgba(0.2, 0.4, 1.0, 1.0));
+    var b1_v1 = try b1_v1_rec.finish();
+    defer b1_v1.release();
+
+    var b2_v1_rec = canvas.Recorder.init(gpa, .{ .x = 172, .y = 200, .w = 32, .h = 28 });
+    defer b2_v1_rec.deinit();
+    try b2_v1_rec.fillRoundedRect(.{ .x = 172, .y = 200, .w = 32, .h = 28 }, geom.CornerRadii.all(6), geom.Color.rgba(0.1, 0.8, 0.4, 1.0));
+    var b2_v1 = try b2_v1_rec.finish();
+    defer b2_v1.release();
+
+    var b1_v2_rec = canvas.Recorder.init(gpa, .{ .x = 112, .y = 200, .w = 32, .h = 28 });
+    defer b1_v2_rec.deinit();
+    try b1_v2_rec.fillRoundedRect(.{ .x = 112, .y = 200, .w = 32, .h = 28 }, geom.CornerRadii.all(6), geom.Color.rgba(1.0, 0.55, 0.0, 1.0));
+    var b1_v2 = try b1_v2_rec.finish();
+    defer b1_v2.release();
+
+    var b2_v2_rec = canvas.Recorder.init(gpa, .{ .x = 172, .y = 200, .w = 32, .h = 28 });
+    defer b2_v2_rec.deinit();
+    try b2_v2_rec.fillRoundedRect(.{ .x = 172, .y = 200, .w = 32, .h = 28 }, geom.CornerRadii.all(6), geom.Color.rgba(0.95, 0.2, 0.8, 1.0));
+    var b2_v2 = try b2_v2_rec.finish();
+    defer b2_v2.release();
+
+    const Probe = struct { x: u32, y: u32, name: []const u8 };
+    const probes = [_]Probe{
+        .{ .x = 6, .y = 6, .name = "solid_bg" },
+        .{ .x = 87, .y = 46, .name = "linear_gradient_mid" },
+        .{ .x = 87, .y = 59, .name = "outer_box_shadow_halo" },
+        .{ .x = 226, .y = 34, .name = "inset_box_shadow_edge" },
+        .{ .x = 264, .y = 34, .name = "inset_box_shadow_center" },
+        .{ .x = 80, .y = 112, .name = "concave_bezier_nonzero_fill" },
+        .{ .x = 192, .y = 32, .name = "radial_gradient_center" },
+        .{ .x = 180, .y = 96, .name = "save_opacity_layer_overlap" },
+        .{ .x = 112, .y = 174, .name = "nearest_rgba_texture" },
+        .{ .x = 80, .y = 172, .name = "translucent_stroke_path_join" },
+        .{ .x = 166, .y = 174, .name = "capsule_line_interior" },
+        .{ .x = 270, .y = 92, .name = "rotated_45_rrect_clip_inside" },
+        .{ .x = 246, .y = 68, .name = "rotated_45_rrect_clip_outside" },
+        .{ .x = 56, .y = 215, .name = "backdrop_filter_gaussian_seam" },
+        .{ .x = 128, .y = 214, .name = "dirty_tile_badge_1" },
+        .{ .x = 188, .y = 214, .name = "dirty_tile_badge_2" },
+        .{ .x = 240, .y = 158, .name = "nv12_bt709_limited_left" },
+        .{ .x = 288, .y = 158, .name = "nv12_bt709_limited_right" },
+        .{ .x = 220, .y = 132, .name = "nv12_rrect_masked_corner" },
+        .{ .x = 264, .y = 210, .name = "nv12_bt601_full_green" },
+    };
+
+    const gpu_readback = try gpa.alloc(u8, W * H * 4);
+    defer gpa.free(gpu_readback);
+
+    const Runner = struct {
+        fn compareAllActiveGpus(
+            frame_label: []const u8,
+            frame_seq: u64,
+            plan: *const compositor.CompositePlan,
+            reg: *ext.ExternalTextureRegistry,
+            sw_buf: []const u8,
+            rb_buf: []u8,
+            p_list: []const Probe,
+            m_eng: ?*Engine,
+            m_out: *const OffscreenTarget,
+            a_ctx: ?*AngleTestContext,
+            g_eng: ?*Engine,
+            d_eng: ?*Engine,
+            d_target: ?*nd3d.D3d11OffscreenTarget,
+            v_eng: ?*Engine,
+            v_target: ?*nvk.VkOffscreenTarget,
+        ) !void {
+            if (m_eng) |me| {
+                try std.testing.expect(me.presentPlan(11, m_out.presentTarget(), W, H, frame_seq, plan, reg));
+                reg.onFramePresented(11, frame_seq);
+                try std.testing.expect(m_out.readRgba(rb_buf));
+                for (p_list) |p| {
+                    try expectGoldenBackendParity("Apple Metal", frame_label, p.name, p.x, p.y, pixelAt(sw_buf, W, p.x, p.y), pixelAt(rb_buf, W, p.x, p.y), 4);
+                }
+            }
+            if (g_eng) |ge| {
+                try std.testing.expect(ge.presentPlan(12, .{ .gl_fbo = 0 }, W, H, frame_seq, plan, reg));
+                reg.onFramePresented(12, frame_seq);
+                try a_ctx.?.readTopDownRgba(rb_buf);
+                for (p_list) |p| {
+                    try expectGoldenBackendParity("GLES 3.0 (ANGLE)", frame_label, p.name, p.x, p.y, pixelAt(sw_buf, W, p.x, p.y), pixelAt(rb_buf, W, p.x, p.y), 4);
+                }
+            }
+            if (d_eng) |de| {
+                const dt = d_target.?;
+                try std.testing.expect(de.presentPlan(13, dt.presentTarget(), W, H, frame_seq, plan, reg));
+                reg.onFramePresented(13, frame_seq);
+                try std.testing.expect(dt.readRgba(rb_buf));
+                for (p_list) |p| {
+                    try expectGoldenBackendParity("Direct3D 11 (WARP)", frame_label, p.name, p.x, p.y, pixelAt(sw_buf, W, p.x, p.y), pixelAt(rb_buf, W, p.x, p.y), 4);
+                }
+            }
+            if (v_eng) |ve| {
+                const vt = v_target.?;
+                try std.testing.expect(ve.presentPlan(14, vt.presentTarget(), W, H, frame_seq, plan, reg));
+                reg.onFramePresented(14, frame_seq);
+                try std.testing.expect(vt.readRgba(rb_buf));
+                for (p_list) |p| {
+                    try expectGoldenBackendParity("Vulkan 1.1+", frame_label, p.name, p.x, p.y, pixelAt(sw_buf, W, p.x, p.y), pixelAt(rb_buf, W, p.x, p.y), 4);
+                }
+            }
+        }
+    };
+
+    var tree: compositor.LayerTree = .{};
+    defer tree.deinit(gpa);
+    var tracker: compositor.DamageTracker = .{};
+    defer tracker.deinit(gpa);
+
+    // Frame 1: Full seed across Software + all live hardware GPU backends.
+    {
+        tree.clear();
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 20, .{ .dl = bg_dl, .local_bounds = vp, .dl_gen = 1 });
+        const clip709 = try tree.addClipRRect(gpa, root, 9, .{ .rect = .{ .x = 220, .y = 132, .w = 88, .h = 52 }, .radii = geom.CornerRadii.all(10) });
+        _ = try tree.addExternalTexture(gpa, clip709, 10, .{
+            .cmd = .{ .stream = stream_709, .dst = .{ .x = 220, .y = 132, .w = 88, .h = 52 } },
+            .frame_gen = ext_reg.frameGen(stream_709),
+        });
+        const clip601 = try tree.addClipRRect(gpa, root, 11, .{ .rect = .{ .x = 220, .y = 192, .w = 88, .h = 36 }, .radii = geom.CornerRadii.all(8) });
+        _ = try tree.addExternalTexture(gpa, clip601, 12, .{
+            .cmd = .{ .stream = stream_601, .dst = .{ .x = 220, .y = 192, .w = 88, .h = 36 } },
+            .frame_gen = ext_reg.frameGen(stream_601),
+        });
+        const op_node = try tree.addOpacity(gpa, root, 30, 0.5);
+        _ = try tree.addDisplayList(gpa, op_node, 31, .{ .dl = op_dl, .local_bounds = .{ .x = 154, .y = 72, .w = 62, .h = 52 }, .dl_gen = 1 });
+        _ = try tree.addBackdropFilter(gpa, root, 40, .{
+            .filter = .{ .rect = .{ .x = 32, .y = 200, .w = 48, .h = 30 }, .radii = geom.CornerRadii.all(8), .blur_sigma = 8.0 },
+            .dl_gen = 1,
+        });
+        _ = try tree.addDisplayList(gpa, root, 50, .{ .dl = b1_v1, .local_bounds = .{ .x = 112, .y = 200, .w = 32, .h = 28 }, .dl_gen = 1 });
+        _ = try tree.addDisplayList(gpa, root, 51, .{ .dl = b2_v1, .local_bounds = .{ .x = 172, .y = 200, .w = 32, .h = 28 }, .dl_gen = 1 });
+
+        const dmg = try tracker.compute(gpa, &tree, vp);
+        var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
+        defer plan.deinit(gpa);
+
+        try std.testing.expect(sw_engine.presentPlan(10, sw_out.presentTarget(), W, H, 1, &plan, &ext_reg));
+        ext_reg.onFramePresented(10, 1);
+        try std.testing.expectEqual(@as(u64, 1), sw_engine.seed_frames);
+
+        // Locate one deterministic interior glyph ink texel from Software's rasterized `ParityTtf` run
+        // and verify every hardware GPU backend matches it within `<= +-4/255` too!
+        var glyph_probe: ?Probe = null;
+        outer: for (20..44) |yy| {
+            for (22..105) |xx| {
+                const p = sw_out.pixelAt(@intCast(xx), @intCast(yy));
+                if (p[0] >= 245 and p[1] >= 245 and p[2] >= 245) {
+                    glyph_probe = .{ .x = @intCast(xx), .y = @intCast(yy), .name = "ttf_glyph_interior_ink" };
+                    break :outer;
+                }
+            }
+        }
+        try std.testing.expect(glyph_probe != null);
+
+        var all_probes: [probes.len + 1]Probe = undefined;
+        @memcpy(all_probes[0..probes.len], &probes);
+        all_probes[probes.len] = glyph_probe.?;
+
+        try Runner.compareAllActiveGpus(
+            "Frame 1 (Full Seed)",
+            1,
+            &plan,
+            &ext_reg,
+            sw_out.pixels(),
+            gpu_readback,
+            &all_probes,
+            if (metal_engine) |*e| e else null,
+            &metal_out,
+            angle_ctx,
+            if (gles_engine) |*e| e else null,
+            if (d3d_engine) |*e| e else null,
+            if (d3d_out) |*o| o else null,
+            if (vk_engine) |*e| e else null,
+            if (vk_out) |*o| o else null,
+        );
+    }
+
+    // Frame 2: Multi-rect 64px dirty-tile `PartialPlan.atlas` across Software + all live GPU backends.
+    {
+        tree.clear();
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 20, .{ .dl = bg_dl, .local_bounds = vp, .dl_gen = 1 });
+        const clip709 = try tree.addClipRRect(gpa, root, 9, .{ .rect = .{ .x = 220, .y = 132, .w = 88, .h = 52 }, .radii = geom.CornerRadii.all(10) });
+        _ = try tree.addExternalTexture(gpa, clip709, 10, .{
+            .cmd = .{ .stream = stream_709, .dst = .{ .x = 220, .y = 132, .w = 88, .h = 52 } },
+            .frame_gen = ext_reg.frameGen(stream_709),
+        });
+        const clip601 = try tree.addClipRRect(gpa, root, 11, .{ .rect = .{ .x = 220, .y = 192, .w = 88, .h = 36 }, .radii = geom.CornerRadii.all(8) });
+        _ = try tree.addExternalTexture(gpa, clip601, 12, .{
+            .cmd = .{ .stream = stream_601, .dst = .{ .x = 220, .y = 192, .w = 88, .h = 36 } },
+            .frame_gen = ext_reg.frameGen(stream_601),
+        });
+        const op_node = try tree.addOpacity(gpa, root, 30, 0.5);
+        _ = try tree.addDisplayList(gpa, op_node, 31, .{ .dl = op_dl, .local_bounds = .{ .x = 154, .y = 72, .w = 62, .h = 52 }, .dl_gen = 1 });
+        _ = try tree.addBackdropFilter(gpa, root, 40, .{
+            .filter = .{ .rect = .{ .x = 32, .y = 200, .w = 48, .h = 30 }, .radii = geom.CornerRadii.all(8), .blur_sigma = 8.0 },
+            .dl_gen = 1,
+        });
+        _ = try tree.addDisplayList(gpa, root, 50, .{ .dl = b1_v2, .local_bounds = .{ .x = 112, .y = 200, .w = 32, .h = 28 }, .dl_gen = 2 });
+        _ = try tree.addDisplayList(gpa, root, 51, .{ .dl = b2_v2, .local_bounds = .{ .x = 172, .y = 200, .w = 32, .h = 28 }, .dl_gen = 2 });
+
+        const dmg = try tracker.compute(gpa, &tree, vp);
+        var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
+        defer plan.deinit(gpa);
+        try std.testing.expect(!plan.full_repaint);
+
+        try std.testing.expect(sw_engine.presentPlan(10, sw_out.presentTarget(), W, H, 2, &plan, &ext_reg));
+        ext_reg.onFramePresented(10, 2);
+        try std.testing.expectEqual(@as(u64, 1), sw_engine.partial_tile_frames);
+
+        try Runner.compareAllActiveGpus(
+            "Frame 2 (64px PartialPlan.atlas)",
+            2,
+            &plan,
+            &ext_reg,
+            sw_out.pixels(),
+            gpu_readback,
+            &probes,
+            if (metal_engine) |*e| e else null,
+            &metal_out,
+            angle_ctx,
+            if (gles_engine) |*e| e else null,
+            if (d3d_engine) |*e| e else null,
+            if (d3d_out) |*o| o else null,
+            if (vk_engine) |*e| e else null,
+            if (vk_out) |*o| o else null,
+        );
+        if (metal_engine) |*e| try std.testing.expectEqual(@as(u64, 1), e.partial_tile_frames);
+        if (gles_engine) |*e| try std.testing.expectEqual(@as(u64, 1), e.partial_tile_frames);
+        if (d3d_engine) |*e| try std.testing.expectEqual(@as(u64, 1), e.partial_tile_frames);
+        if (vk_engine) |*e| try std.testing.expectEqual(@as(u64, 1), e.partial_tile_frames);
+    }
+
+    // Frame 3: `0`-UI-raster `video_only` fast path across Software + all live GPU backends.
+    for (0..vh) |yy| {
+        for (0..vw) |xx| {
+            y_709[yy * vw + xx] = if (xx < vw / 2) 32 else 63;
+        }
+    }
+    for (0..(vh / 2)) |yy| {
+        for (0..(vw / 2)) |xx| {
+            const is_left = xx < (vw / 4);
+            uv_709[yy * vw + xx * 2 + 0] = if (is_left) 240 else 102;
+            uv_709[yy * vw + xx * 2 + 1] = if (is_left) 118 else 240;
+        }
+    }
+    try std.testing.expect(ext_reg.publish(stream_709, .{
+        .width = vw,
+        .height = vh,
+        .color_space = .{ .matrix = .bt709, .range = .limited },
+        .buffer = .{ .cpu = .{ .planes = .{ y_709, uv_709 }, .strides = .{ vw, vw }, .format = .nv12 } },
+    }));
+    {
+        tree.clear();
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 20, .{ .dl = bg_dl, .local_bounds = vp, .dl_gen = 1 });
+        const clip709 = try tree.addClipRRect(gpa, root, 9, .{ .rect = .{ .x = 220, .y = 132, .w = 88, .h = 52 }, .radii = geom.CornerRadii.all(10) });
+        _ = try tree.addExternalTexture(gpa, clip709, 10, .{
+            .cmd = .{ .stream = stream_709, .dst = .{ .x = 220, .y = 132, .w = 88, .h = 52 } },
+            .frame_gen = ext_reg.frameGen(stream_709),
+        });
+        const clip601 = try tree.addClipRRect(gpa, root, 11, .{ .rect = .{ .x = 220, .y = 192, .w = 88, .h = 36 }, .radii = geom.CornerRadii.all(8) });
+        _ = try tree.addExternalTexture(gpa, clip601, 12, .{
+            .cmd = .{ .stream = stream_601, .dst = .{ .x = 220, .y = 192, .w = 88, .h = 36 } },
+            .frame_gen = ext_reg.frameGen(stream_601),
+        });
+        const op_node = try tree.addOpacity(gpa, root, 30, 0.5);
+        _ = try tree.addDisplayList(gpa, op_node, 31, .{ .dl = op_dl, .local_bounds = .{ .x = 154, .y = 72, .w = 62, .h = 52 }, .dl_gen = 1 });
+        _ = try tree.addBackdropFilter(gpa, root, 40, .{
+            .filter = .{ .rect = .{ .x = 32, .y = 200, .w = 48, .h = 30 }, .radii = geom.CornerRadii.all(8), .blur_sigma = 8.0 },
+            .dl_gen = 1,
+        });
+        _ = try tree.addDisplayList(gpa, root, 50, .{ .dl = b1_v2, .local_bounds = .{ .x = 112, .y = 200, .w = 32, .h = 28 }, .dl_gen = 2 });
+        _ = try tree.addDisplayList(gpa, root, 51, .{ .dl = b2_v2, .local_bounds = .{ .x = 172, .y = 200, .w = 32, .h = 28 }, .dl_gen = 2 });
+
+        const dmg = try tracker.compute(gpa, &tree, vp);
+        var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
+        defer plan.deinit(gpa);
+        try std.testing.expect(plan.canSkipUiRaster());
+
+        try std.testing.expect(sw_engine.presentPlan(10, sw_out.presentTarget(), W, H, 3, &plan, &ext_reg));
+        ext_reg.onFramePresented(10, 3);
+        try std.testing.expectEqual(@as(u64, 1), sw_engine.video_only_frames);
+
+        try Runner.compareAllActiveGpus(
+            "Frame 3 (0-UI-raster video_only)",
+            3,
+            &plan,
+            &ext_reg,
+            sw_out.pixels(),
+            gpu_readback,
+            &probes,
+            if (metal_engine) |*e| e else null,
+            &metal_out,
+            angle_ctx,
+            if (gles_engine) |*e| e else null,
+            if (d3d_engine) |*e| e else null,
+            if (d3d_out) |*o| o else null,
+            if (vk_engine) |*e| e else null,
+            if (vk_out) |*o| o else null,
+        );
+        if (metal_engine) |*e| try std.testing.expectEqual(@as(u64, 1), e.video_only_frames);
+        if (gles_engine) |*e| try std.testing.expectEqual(@as(u64, 1), e.video_only_frames);
+        if (d3d_engine) |*e| try std.testing.expectEqual(@as(u64, 1), e.video_only_frames);
+        if (vk_engine) |*e| try std.testing.expectEqual(@as(u64, 1), e.video_only_frames);
+    }
 }

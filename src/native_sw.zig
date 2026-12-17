@@ -1,0 +1,2361 @@
+//! Pure-Zig `@Vector` SIMD Deterministic CPU Software 2D Rasterizer & Video Compositor (`N5`).
+//!
+//! Executes the shared `FrameCompiler` output (`GpuVertex`, `GpuPrim`, `GpuClip`, `GpuCmdC`),
+//! `GlyphAtlas`, and `GradientAtlas` directly on CPU with zero GPU device, zero Xvfb/EGL/Metal/
+//! D3D11/Vulkan context, and zero libc or external SDK dependencies:
+//! - 24.8 fixed-point Top-Left Fill Rule triangle rasterizer with 4-pixel-wide `@Vector` SIMD
+//!   horizontal span stepping (`@Vector(4, i64)` edge functions + `@Vector(4, f32)` SDF/clip/blend);
+//! - Mathematical parity with the GPU ubershaders across all 9 `PrimKind`s, 32-level chained
+//!   `GpuClip` stack, `DestinationOut` cutouts, `PUSH_LAYER`/`POP_LAYER` group isolation, and
+//!   clamped two-pass separable Gaussian `BackdropFilter`;
+//! - Persistent 1x `SwWindowBacking` + 64px-aligned dirty-tile `PartialPlan.atlas` merge +
+//!   `0`-UI-raster `video_only` sub-rectangle compositing (`NV12` BT.601/BT.709 × Narrow/Full,
+//!   `BGRA8`, `RGBA8`, 0°/90°/180°/270° rotation, mirror, rounded-rect clip) into premultiplied
+//!   or straight (unpremultiplied, PNG-ready) `PresentTarget.cpu_rgba` buffers.
+
+const std = @import("std");
+const geom = @import("geom.zig");
+const canvas = @import("canvas.zig");
+const ext = @import("external_texture.zig");
+const compositor = @import("compositor.zig");
+const scheduler = @import("scheduler.zig");
+const nfont = @import("native_font.zig");
+const n2d = @import("native_2d.zig");
+
+pub const MAX_LAYER_STACK: usize = 8;
+
+const Vec4f = @Vector(4, f32);
+const Vec4i64 = @Vector(4, i64);
+const Vec4b = @Vector(4, bool);
+
+const kLaneOffsetsF = Vec4f{ 0.0, 1.0, 2.0, 3.0 };
+const kLaneOffsetsI64 = Vec4i64{ 0, 1, 2, 3 };
+
+pub const SwCopyRegion = struct {
+    src_x: i32,
+    src_y: i32,
+    dst_x: i32,
+    dst_y: i32,
+    copy_w: u32,
+    copy_h: u32,
+};
+
+pub fn computeSwCopyRegion(
+    tile: compositor.TileRects,
+    tile_w: i32,
+    tile_h: i32,
+    back_w: i32,
+    back_h: i32,
+) ?SwCopyRegion {
+    var sx = tile.srcX();
+    var sy = tile.srcY();
+    var dx = tile.copy_x;
+    var dy = tile.copy_y;
+    var cw = tile.copy_w;
+    var ch = tile.copy_h;
+
+    if (sx < 0) {
+        cw += sx;
+        dx -= sx;
+        sx = 0;
+    }
+    if (sy < 0) {
+        ch += sy;
+        dy -= sy;
+        sy = 0;
+    }
+    if (dx < 0) {
+        cw += dx;
+        sx -= dx;
+        dx = 0;
+    }
+    if (dy < 0) {
+        ch += dy;
+        sy -= dy;
+        dy = 0;
+    }
+    if (sx + cw > tile_w) cw = tile_w - sx;
+    if (sy + ch > tile_h) ch = tile_h - sy;
+    if (dx + cw > back_w) cw = back_w - dx;
+    if (dy + ch > back_h) ch = back_h - dy;
+    if (cw <= 0 or ch <= 0) return null;
+
+    return .{
+        .src_x = sx,
+        .src_y = sy,
+        .dst_x = dx,
+        .dst_y = dy,
+        .copy_w = @intCast(cw),
+        .copy_h = @intCast(ch),
+    };
+}
+
+// ---- Grow-Only Tightly-Packed Premultiplied RGBA8 Render Buffer -------------
+
+pub const SwRenderBuf = struct {
+    buf: []u8 = &.{},
+    w: i32 = 0,
+    h: i32 = 0,
+
+    pub fn destroy(self: *SwRenderBuf, gpa: std.mem.Allocator) void {
+        if (self.buf.len > 0) gpa.free(self.buf);
+        self.* = .{};
+    }
+
+    pub fn activeBytes(self: *const SwRenderBuf) []u8 {
+        if (self.w <= 0 or self.h <= 0) return &.{};
+        const n = @as(usize, @intCast(self.w)) * @as(usize, @intCast(self.h)) * 4;
+        return self.buf[0..n];
+    }
+
+    pub fn ensureExact(self: *SwRenderBuf, gpa: std.mem.Allocator, w: i32, h: i32) bool {
+        if (w <= 0 or h <= 0) return false;
+        const px = std.math.mul(usize, @intCast(w), @intCast(h)) catch return false;
+        const need = std.math.mul(usize, px, 4) catch return false;
+        if (self.buf.len != need) {
+            const next = gpa.alloc(u8, need) catch return false;
+            if (self.buf.len > 0) gpa.free(self.buf);
+            self.buf = next;
+        }
+        self.w = w;
+        self.h = h;
+        return true;
+    }
+
+    pub fn ensureGrowOnly(self: *SwRenderBuf, gpa: std.mem.Allocator, w: i32, h: i32) bool {
+        if (w <= 0 or h <= 0) return false;
+        const px = std.math.mul(usize, @intCast(w), @intCast(h)) catch return false;
+        const need = std.math.mul(usize, px, 4) catch return false;
+        if (self.buf.len < need) {
+            const next = gpa.alloc(u8, need) catch return false;
+            if (self.buf.len > 0) gpa.free(self.buf);
+            self.buf = next;
+        }
+        self.w = w;
+        self.h = h;
+        return true;
+    }
+
+    pub fn clearZero(self: *SwRenderBuf) void {
+        @memset(self.activeBytes(), 0);
+    }
+};
+
+pub const SwWindowBacking = struct {
+    backing: SwRenderBuf = .{},
+    tile: SwRenderBuf = .{},
+    valid: bool = false,
+    tile_shrink_streak: u8 = 0,
+
+    pub fn destroyAll(self: *SwWindowBacking, gpa: std.mem.Allocator) void {
+        self.tile.destroy(gpa);
+        self.backing.destroy(gpa);
+        self.valid = false;
+        self.tile_shrink_streak = 0;
+    }
+
+    pub fn isValidFor(self: *const SwWindowBacking, w: i32, h: i32) bool {
+        return self.valid and self.backing.buf.len > 0 and self.backing.w == w and self.backing.h == h;
+    }
+
+    pub fn ensureBacking(self: *SwWindowBacking, gpa: std.mem.Allocator, w: i32, h: i32) bool {
+        if (self.backing.buf.len > 0 and self.backing.w == w and self.backing.h == h) return true;
+        if (!self.backing.ensureExact(gpa, w, h)) return false;
+        self.backing.clearZero();
+        self.valid = false;
+        return true;
+    }
+
+    pub fn ensureTile(self: *SwWindowBacking, gpa: std.mem.Allocator, w: i32, h: i32) bool {
+        if (w <= 0 or h <= 0) return false;
+        const want_w: i32 = (w + 63) & ~@as(i32, 63);
+        const want_h: i32 = (h + 63) & ~@as(i32, 63);
+        if (self.tile.buf.len > 0 and self.tile.w >= want_w and self.tile.h >= want_h) {
+            const cur_area: i64 = @as(i64, self.tile.w) * @as(i64, self.tile.h);
+            const want_area: i64 = @as(i64, want_w) * @as(i64, want_h);
+            if (cur_area > want_area * 4 and cur_area > 512 * 512) {
+                self.tile_shrink_streak +|= 1;
+                if (self.tile_shrink_streak < 64) return true;
+            } else {
+                self.tile_shrink_streak = 0;
+                return true;
+            }
+        }
+        var alloc_w = want_w;
+        var alloc_h = want_h;
+        if (self.tile.buf.len > 0 and self.tile_shrink_streak < 64) {
+            if (self.tile.w > alloc_w) alloc_w = self.tile.w;
+            if (self.tile.h > alloc_h) alloc_h = self.tile.h;
+        }
+        if (!self.tile.ensureExact(gpa, alloc_w, alloc_h)) return false;
+        self.tile_shrink_streak = 0;
+        return true;
+    }
+};
+
+// ---- Offscreen CPU RGBA8 Convenience Target ---------------------------------
+
+pub const SwOffscreenTarget = struct {
+    gpa: std.mem.Allocator,
+    buf: []u8 = &.{},
+    width: u32 = 0,
+    height: u32 = 0,
+
+    pub fn init(gpa: std.mem.Allocator, width: u32, height: u32) !SwOffscreenTarget {
+        if (width == 0 or height == 0) return error.InvalidDimensions;
+        const px = try std.math.mul(usize, width, height);
+        const byte_len = try std.math.mul(usize, px, 4);
+        const buf = try gpa.alloc(u8, byte_len);
+        @memset(buf, 0);
+        return .{ .gpa = gpa, .buf = buf, .width = width, .height = height };
+    }
+
+    pub fn deinit(self: *SwOffscreenTarget) void {
+        if (self.buf.len > 0) self.gpa.free(self.buf);
+        self.* = .{ .gpa = self.gpa };
+    }
+
+    pub fn presentTarget(self: *SwOffscreenTarget) scheduler.PresentTarget {
+        return self.presentTargetFormat(.rgba8_premul);
+    }
+
+    pub fn presentTargetFormat(self: *SwOffscreenTarget, format: scheduler.CpuRgbaFormat) scheduler.PresentTarget {
+        return .{
+            .cpu_rgba = .{
+                .pixels = self.buf,
+                .stride_bytes = self.width * 4,
+                .format = format,
+            },
+        };
+    }
+
+    pub fn pixels(self: *const SwOffscreenTarget) []const u8 {
+        return self.buf;
+    }
+
+    pub fn readRgba(self: *const SwOffscreenTarget, out_rgba: []u8) bool {
+        if (out_rgba.len < self.buf.len) return false;
+        @memcpy(out_rgba[0..self.buf.len], self.buf);
+        return true;
+    }
+
+    pub fn pixelAt(self: *const SwOffscreenTarget, x: u32, y: u32) [4]u8 {
+        std.debug.assert(x < self.width and y < self.height);
+        const off = (@as(usize, y) * @as(usize, self.width) + @as(usize, x)) * 4;
+        return self.buf[off..][0..4].*;
+    }
+};
+
+// ---- Scalar & `@Vector` SIMD Math / Texture Helpers -------------------------
+
+const TexView = struct {
+    ptr: ?[*]const u8 = null,
+    w: u32 = 0,
+    h: u32 = 0,
+    stride: u32 = 0,
+
+    inline fn valid(self: TexView) bool {
+        return self.ptr != null and self.w > 0 and self.h > 0 and self.stride >= self.w * 4;
+    }
+};
+
+inline fn loadRgbaNorm(ptr: [*]const u8, off: usize) Vec4f {
+    const inv255: Vec4f = @splat(1.0 / 255.0);
+    return Vec4f{
+        @floatFromInt(ptr[off + 0]),
+        @floatFromInt(ptr[off + 1]),
+        @floatFromInt(ptr[off + 2]),
+        @floatFromInt(ptr[off + 3]),
+    } * inv255;
+}
+
+inline fn storeRgbaNorm(dst: [*]u8, off: usize, col: Vec4f) void {
+    const zero: Vec4f = @splat(0.0);
+    const one: Vec4f = @splat(1.0);
+    const scale: Vec4f = @splat(255.0);
+    const half: Vec4f = @splat(0.5);
+    const c = @min(one, @max(zero, col)) * scale + half;
+    dst[off + 0] = @intFromFloat(c[0]);
+    dst[off + 1] = @intFromFloat(c[1]);
+    dst[off + 2] = @intFromFloat(c[2]);
+    dst[off + 3] = @intFromFloat(c[3]);
+}
+
+inline fn sampleTexRgba(tex: TexView, u: f32, v: f32, nearest: bool) Vec4f {
+    if (!tex.valid()) return @splat(1.0);
+    const p = tex.ptr.?;
+    const wf: f32 = @floatFromInt(tex.w);
+    const hf: f32 = @floatFromInt(tex.h);
+    const max_x: i32 = @as(i32, @intCast(tex.w)) - 1;
+    const max_y: i32 = @as(i32, @intCast(tex.h)) - 1;
+    const st: usize = tex.stride;
+
+    if (nearest) {
+        const ix = std.math.clamp(@as(i32, @intFromFloat(@floor(u * wf))), 0, max_x);
+        const iy = std.math.clamp(@as(i32, @intFromFloat(@floor(v * hf))), 0, max_y);
+        const off = @as(usize, @intCast(iy)) * st + @as(usize, @intCast(ix)) * 4;
+        return loadRgbaNorm(p, off);
+    }
+
+    const fx = u * wf - 0.5;
+    const fy = v * hf - 0.5;
+    const x0f = @floor(fx);
+    const y0f = @floor(fy);
+    const tx: Vec4f = @splat(fx - x0f);
+    const ty: Vec4f = @splat(fy - y0f);
+    const one: Vec4f = @splat(1.0);
+
+    const x0: i32 = @intFromFloat(x0f);
+    const y0: i32 = @intFromFloat(y0f);
+    const cx0 = @as(usize, @intCast(std.math.clamp(x0, 0, max_x))) * 4;
+    const cx1 = @as(usize, @intCast(std.math.clamp(x0 + 1, 0, max_x))) * 4;
+    const ry0 = @as(usize, @intCast(std.math.clamp(y0, 0, max_y))) * st;
+    const ry1 = @as(usize, @intCast(std.math.clamp(y0 + 1, 0, max_y))) * st;
+
+    const c00 = loadRgbaNorm(p, ry0 + cx0);
+    const c10 = loadRgbaNorm(p, ry0 + cx1);
+    const c01 = loadRgbaNorm(p, ry1 + cx0);
+    const c11 = loadRgbaNorm(p, ry1 + cx1);
+
+    const top = c00 * (one - tx) + c10 * tx;
+    const bot = c01 * (one - tx) + c11 * tx;
+    return top * (one - ty) + bot * ty;
+}
+
+inline fn samplePlaneR8(ptr: [*]const u8, w: u32, h: u32, stride: u32, u: f32, v: f32, nearest: bool) f32 {
+    const wf: f32 = @floatFromInt(w);
+    const hf: f32 = @floatFromInt(h);
+    const max_x: i32 = @as(i32, @intCast(w)) - 1;
+    const max_y: i32 = @as(i32, @intCast(h)) - 1;
+    const st: usize = stride;
+
+    if (nearest) {
+        const ix = std.math.clamp(@as(i32, @intFromFloat(@floor(u * wf))), 0, max_x);
+        const iy = std.math.clamp(@as(i32, @intFromFloat(@floor(v * hf))), 0, max_y);
+        return @as(f32, @floatFromInt(ptr[@as(usize, @intCast(iy)) * st + @as(usize, @intCast(ix))])) * (1.0 / 255.0);
+    }
+
+    const fx = u * wf - 0.5;
+    const fy = v * hf - 0.5;
+    const x0f = @floor(fx);
+    const y0f = @floor(fy);
+    const tx = fx - x0f;
+    const ty = fy - y0f;
+
+    const x0: i32 = @intFromFloat(x0f);
+    const y0: i32 = @intFromFloat(y0f);
+    const cx0: usize = @intCast(std.math.clamp(x0, 0, max_x));
+    const cx1: usize = @intCast(std.math.clamp(x0 + 1, 0, max_x));
+    const ry0: usize = @as(usize, @intCast(std.math.clamp(y0, 0, max_y))) * st;
+    const ry1: usize = @as(usize, @intCast(std.math.clamp(y0 + 1, 0, max_y))) * st;
+
+    const v00: f32 = @floatFromInt(ptr[ry0 + cx0]);
+    const v10: f32 = @floatFromInt(ptr[ry0 + cx1]);
+    const v01: f32 = @floatFromInt(ptr[ry1 + cx0]);
+    const v11: f32 = @floatFromInt(ptr[ry1 + cx1]);
+    const top = v00 * (1.0 - tx) + v10 * tx;
+    const bot = v01 * (1.0 - tx) + v11 * tx;
+    return (top * (1.0 - ty) + bot * ty) * (1.0 / 255.0);
+}
+
+inline fn samplePlaneRg8(ptr: [*]const u8, w: u32, h: u32, stride: u32, u: f32, v: f32, nearest: bool) [2]f32 {
+    const wf: f32 = @floatFromInt(w);
+    const hf: f32 = @floatFromInt(h);
+    const max_x: i32 = @as(i32, @intCast(w)) - 1;
+    const max_y: i32 = @as(i32, @intCast(h)) - 1;
+    const st: usize = stride;
+
+    if (nearest) {
+        const ix = std.math.clamp(@as(i32, @intFromFloat(@floor(u * wf))), 0, max_x);
+        const iy = std.math.clamp(@as(i32, @intFromFloat(@floor(v * hf))), 0, max_y);
+        const off = @as(usize, @intCast(iy)) * st + @as(usize, @intCast(ix)) * 2;
+        return .{
+            @as(f32, @floatFromInt(ptr[off + 0])) * (1.0 / 255.0),
+            @as(f32, @floatFromInt(ptr[off + 1])) * (1.0 / 255.0),
+        };
+    }
+
+    const fx = u * wf - 0.5;
+    const fy = v * hf - 0.5;
+    const x0f = @floor(fx);
+    const y0f = @floor(fy);
+    const tx = fx - x0f;
+    const ty = fy - y0f;
+
+    const x0: i32 = @intFromFloat(x0f);
+    const y0: i32 = @intFromFloat(y0f);
+    const cx0: usize = @as(usize, @intCast(std.math.clamp(x0, 0, max_x))) * 2;
+    const cx1: usize = @as(usize, @intCast(std.math.clamp(x0 + 1, 0, max_x))) * 2;
+    const ry0: usize = @as(usize, @intCast(std.math.clamp(y0, 0, max_y))) * st;
+    const ry1: usize = @as(usize, @intCast(std.math.clamp(y0 + 1, 0, max_y))) * st;
+
+    const cb00: f32 = @floatFromInt(ptr[ry0 + cx0 + 0]);
+    const cr00: f32 = @floatFromInt(ptr[ry0 + cx0 + 1]);
+    const cb10: f32 = @floatFromInt(ptr[ry0 + cx1 + 0]);
+    const cr10: f32 = @floatFromInt(ptr[ry0 + cx1 + 1]);
+    const cb01: f32 = @floatFromInt(ptr[ry1 + cx0 + 0]);
+    const cr01: f32 = @floatFromInt(ptr[ry1 + cx0 + 1]);
+    const cb11: f32 = @floatFromInt(ptr[ry1 + cx1 + 0]);
+    const cr11: f32 = @floatFromInt(ptr[ry1 + cx1 + 1]);
+
+    const ut = cb00 * (1.0 - tx) + cb10 * tx;
+    const ub = cb01 * (1.0 - tx) + cb11 * tx;
+    const vt = cr00 * (1.0 - tx) + cr10 * tx;
+    const vb = cr01 * (1.0 - tx) + cr11 * tx;
+    return .{
+        (ut * (1.0 - ty) + ub * ty) * (1.0 / 255.0),
+        (vt * (1.0 - ty) + vb * ty) * (1.0 / 255.0),
+    };
+}
+
+inline fn rrectSdfScalar(px: f32, py: f32, rect: [4]f32, radii: [4]f32) f32 {
+    const hx = @max(rect[2] * 0.5, 0.0);
+    const hy = @max(rect[3] * 0.5, 0.0);
+    const qx = px - (rect[0] + hx);
+    const qy = py - (rect[1] + hy);
+    const r_raw = if (qy < 0.0)
+        (if (qx < 0.0) radii[0] else radii[1])
+    else
+        (if (qx >= 0.0) radii[2] else radii[3]);
+    const r = std.math.clamp(r_raw, 0.0, @min(hx, hy));
+    const dx = @abs(qx) - hx + r;
+    const dy = @abs(qy) - hy + r;
+    const inside = @min(@max(dx, dy), 0.0);
+    const ox = @max(dx, 0.0);
+    const oy = @max(dy, 0.0);
+    return inside + @sqrt(ox * ox + oy * oy) - r;
+}
+
+/// 4-pixel-wide `@Vector(4, f32)` SIMD rounded-rect Signed Distance Field.
+inline fn rrectSdf4(px: Vec4f, py: Vec4f, rect: [4]f32, radii: [4]f32) Vec4f {
+    const zero: Vec4f = @splat(0.0);
+    const hx = @max(rect[2] * 0.5, 0.0);
+    const hy = @max(rect[3] * 0.5, 0.0);
+    const hxv: Vec4f = @splat(hx);
+    const hyv: Vec4f = @splat(hy);
+    const qx = px - @as(Vec4f, @splat(rect[0] + hx));
+    const qy = py - @as(Vec4f, @splat(rect[1] + hy));
+
+    const r_tl: Vec4f = @splat(radii[0]);
+    const r_tr: Vec4f = @splat(radii[1]);
+    const r_br: Vec4f = @splat(radii[2]);
+    const r_bl: Vec4f = @splat(radii[3]);
+
+    const top_r = @select(f32, qx < zero, r_tl, r_tr);
+    const bot_r = @select(f32, qx >= zero, r_br, r_bl);
+    const r_pick = @select(f32, qy < zero, top_r, bot_r);
+    const max_r: Vec4f = @splat(@min(hx, hy));
+    const r = @min(max_r, @max(zero, r_pick));
+
+    const dx = @abs(qx) - hxv + r;
+    const dy = @abs(qy) - hyv + r;
+    const inside = @min(@max(dx, dy), zero);
+    const ox = @max(dx, zero);
+    const oy = @max(dy, zero);
+    return inside + @sqrt(ox * ox + oy * oy) - r;
+}
+
+/// 4-pixel-wide `@Vector(4, f32)` SIMD chained analytic rounded-rect clip stack.
+inline fn evalClips4(root_x: Vec4f, root_y: Vec4f, clip_idx: i32, clips: []const n2d.GpuClip) Vec4f {
+    const zero: Vec4f = @splat(0.0);
+    const one: Vec4f = @splat(1.0);
+    const half: Vec4f = @splat(0.5);
+    var cov: Vec4f = one;
+    var ci = clip_idx;
+    var depth: usize = 0;
+    while (depth < 32 and ci >= 0 and @as(usize, @intCast(ci)) < clips.len) : (depth += 1) {
+        const c = clips[@intCast(ci)];
+        const lx = @as(Vec4f, @splat(c.inv_mat[0])) * root_x +
+            @as(Vec4f, @splat(c.inv_mat[2])) * root_y +
+            @as(Vec4f, @splat(c.inv_trans[0]));
+        const ly = @as(Vec4f, @splat(c.inv_mat[1])) * root_x +
+            @as(Vec4f, @splat(c.inv_mat[3])) * root_y +
+            @as(Vec4f, @splat(c.inv_trans[1]));
+        const d = rrectSdf4(lx, ly, c.rect, c.radii);
+        const inv_sc: Vec4f = @splat(1.0 / @max(c.px_scale, 1e-4));
+        const c_cov = @min(one, @max(zero, half - d * inv_sc));
+        cov *= c_cov;
+        if (!@reduce(.Or, cov > zero)) return zero;
+        ci = c.parent_idx;
+    }
+    return cov;
+}
+
+inline fn zrErf(x: f32) f32 {
+    const s: f32 = if (x < 0.0) -1.0 else if (x > 0.0) 1.0 else 0.0;
+    const a = @abs(x);
+    const t = 1.0 + (0.278393 + (0.230389 + (0.000972 + 0.078108 * a) * a) * a) * a;
+    const t2 = t * t;
+    return s * (1.0 - 1.0 / (t2 * t2));
+}
+
+fn boxShadowCovScalar(lp_x: f32, lp_y: f32, prim: *const n2d.GpuPrim) f32 {
+    const sigma = prim.p0[0];
+    const sc = @max(prim.px_scale, 1e-4);
+    var raw: f32 = 0.0;
+    if (sigma <= 0.1) {
+        raw = std.math.clamp(0.5 - rrectSdfScalar(lp_x, lp_y, prim.rect, prim.radii) / sc, 0.0, 1.0);
+    } else {
+        const hx = @max(prim.rect[2] * 0.5, 0.0);
+        const hy = @max(prim.rect[3] * 0.5, 0.0);
+        const qx = lp_x - (prim.rect[0] + hx);
+        const qy = lp_y - (prim.rect[1] + hy);
+        const y_lo = @max(-hy, qy - 3.0 * sigma);
+        const y_hi = @min(hy, qy + 3.0 * sigma);
+        if (y_hi > y_lo) {
+            const inv_s2 = 1.0 / (1.41421356 * sigma);
+            const min_h = @min(hx, hy);
+            const step_y = (y_hi - y_lo) / 7.0;
+            var acc: f32 = 0.0;
+            var k: usize = 0;
+            while (k < 7) : (k += 1) {
+                const yy = y_lo + (@as(f32, @floatFromInt(k)) + 0.5) * step_y;
+                const ay = @abs(yy);
+                const rL = std.math.clamp(if (yy < 0.0) prim.radii[0] else prim.radii[3], 0.0, min_h);
+                var xL = -hx;
+                if (ay > hy - rL) {
+                    const dy = ay - (hy - rL);
+                    xL = -(hx - rL + @sqrt(@max(0.0, rL * rL - dy * dy)));
+                }
+                const rR = std.math.clamp(if (yy < 0.0) prim.radii[1] else prim.radii[2], 0.0, min_h);
+                var xR = hx;
+                if (ay > hy - rR) {
+                    const dy = ay - (hy - rR);
+                    xR = hx - rR + @sqrt(@max(0.0, rR * rR - dy * dy));
+                }
+                const ix = 0.5 * (zrErf((xR - qx) * inv_s2) - zrErf((xL - qx) * inv_s2));
+                const zn = (yy - qy) / sigma;
+                acc += ix * @exp(-0.5 * zn * zn);
+            }
+            raw = std.math.clamp(acc * step_y / (2.50662827 * sigma), 0.0, 1.0);
+        }
+    }
+    if (prim.flags == 0) {
+        const cut = std.math.clamp(0.5 + rrectSdfScalar(lp_x, lp_y, prim.aux_rect, prim.aux_radii) / sc, 0.0, 1.0);
+        return raw * cut;
+    }
+    const mask = std.math.clamp(0.5 - rrectSdfScalar(lp_x, lp_y, prim.aux_rect, prim.aux_radii) / sc, 0.0, 1.0);
+    return (1.0 - raw) * mask;
+}
+
+inline fn blendPixel(dst: [*]u8, off: usize, src: Vec4f, dst_out: bool) void {
+    const zero: Vec4f = @splat(0.0);
+    const one: Vec4f = @splat(1.0);
+    const s = @min(one, @max(zero, src));
+    const sa = s[3];
+
+    if (dst_out) {
+        if (sa <= (0.5 / 255.0)) return;
+        if (sa >= (254.5 / 255.0)) {
+            @memset(dst[off..][0..4], 0);
+            return;
+        }
+        const d = loadRgbaNorm(dst, off);
+        storeRgbaNorm(dst, off, d * @as(Vec4f, @splat(1.0 - sa)));
+        return;
+    }
+
+    if (sa <= 0.0 and !@reduce(.Or, s > zero)) return;
+    if (sa >= (254.5 / 255.0)) {
+        storeRgbaNorm(dst, off, s);
+        return;
+    }
+    const d = loadRgbaNorm(dst, off);
+    storeRgbaNorm(dst, off, s + d * @as(Vec4f, @splat(1.0 - sa)));
+}
+
+pub fn unpremulRowSimd(dst: []u8, src: []const u8, pixel_count: usize) void {
+    var i: usize = 0;
+    while (i < pixel_count) : (i += 1) {
+        const off = i * 4;
+        const a = src[off + 3];
+        if (a == 255) {
+            @memcpy(dst[off..][0..4], src[off..][0..4]);
+        } else if (a == 0) {
+            @memset(dst[off..][0..4], 0);
+        } else {
+            const inv_a = 255.0 / @as(f32, @floatFromInt(a));
+            const rgb = Vec4f{
+                @floatFromInt(src[off + 0]),
+                @floatFromInt(src[off + 1]),
+                @floatFromInt(src[off + 2]),
+                0.0,
+            } * @as(Vec4f, @splat(inv_a)) + @as(Vec4f, @splat(0.5));
+            const clamped = @min(@as(Vec4f, @splat(255.0)), @max(@as(Vec4f, @splat(0.0)), rgb));
+            dst[off + 0] = @intFromFloat(clamped[0]);
+            dst[off + 1] = @intFromFloat(clamped[1]);
+            dst[off + 2] = @intFromFloat(clamped[2]);
+            dst[off + 3] = a;
+        }
+    }
+}
+
+pub fn convertNv12ToRgbaCpu(
+    cpu: ext.CpuPlanes,
+    cs: geom.ColorSpace,
+    w: u32,
+    h: u32,
+    dst_rgba: []u8,
+) bool {
+    if (w == 0 or h == 0 or dst_rgba.len < @as(usize, w) * @as(usize, h) * 4) return false;
+    const y_plane = cpu.planes[0];
+    const uv_plane = cpu.planes[1];
+    const y_stride: usize = if (cpu.strides[0] >= w) cpu.strides[0] else w;
+    const uv_w: usize = (w + 1) / 2;
+    const uv_h: usize = (h + 1) / 2;
+    const uv_stride: usize = if (cpu.strides[1] >= uv_w * 2) cpu.strides[1] else uv_w * 2;
+
+    if (y_plane.len < y_stride * (h - 1) + w) return false;
+    if (uv_plane.len < uv_stride * (uv_h - 1) + uv_w * 2) return false;
+
+    const full_range = cs.range == .full;
+    const bt601 = cs.matrix == .bt601;
+
+    var y_idx: usize = 0;
+    while (y_idx < h) : (y_idx += 1) {
+        const y_row = y_plane[y_idx * y_stride ..];
+        const uv_row = uv_plane[(y_idx / 2) * uv_stride ..];
+        var x_idx: usize = 0;
+        while (x_idx < w) : (x_idx += 1) {
+            const y_raw: f32 = @as(f32, @floatFromInt(y_row[x_idx])) * (1.0 / 255.0);
+            const u_raw: f32 = @as(f32, @floatFromInt(uv_row[(x_idx / 2) * 2])) * (1.0 / 255.0);
+            const v_raw: f32 = @as(f32, @floatFromInt(uv_row[(x_idx / 2) * 2 + 1])) * (1.0 / 255.0);
+
+            const y_val: f32 = if (!full_range) (y_raw - (16.0 / 255.0)) * (255.0 / 219.0) else y_raw;
+            const cb: f32 = if (!full_range) (u_raw - (128.0 / 255.0)) * (255.0 / 224.0) else (u_raw - (128.0 / 255.0));
+            const cr: f32 = if (!full_range) (v_raw - (128.0 / 255.0)) * (255.0 / 224.0) else (v_raw - (128.0 / 255.0));
+
+            const rf = if (bt601) y_val + 1.402 * cr else y_val + 1.5748 * cr;
+            const gf = if (bt601) y_val - 0.344136 * cb - 0.714136 * cr else y_val - 0.187324 * cb - 0.468124 * cr;
+            const bf = if (bt601) y_val + 1.772 * cb else y_val + 1.8556 * cb;
+
+            const out_off = (y_idx * w + x_idx) * 4;
+            storeRgbaNorm(dst_rgba.ptr, out_off, .{ rf, gf, bf, 1.0 });
+        }
+    }
+    return true;
+}
+
+// ---- Core `@Vector` SIMD Software 2D Rasterizer -----------------------------
+
+pub const NativeSoftware2D = struct {
+    layer_pool: [MAX_LAYER_STACK]SwRenderBuf = @splat(.{}),
+    blur_ping: SwRenderBuf = .{},
+    blur_pong: SwRenderBuf = .{},
+
+    pub fn destroy(self: *NativeSoftware2D, gpa: std.mem.Allocator) void {
+        for (&self.layer_pool) |*l| l.destroy(gpa);
+        self.blur_ping.destroy(gpa);
+        self.blur_pong.destroy(gpa);
+    }
+
+    pub fn render(
+        self: *NativeSoftware2D,
+        gpa: std.mem.Allocator,
+        backing: *SwWindowBacking,
+        is_tile: bool,
+        phys_w: i32,
+        phys_h: i32,
+        tile_w: i32,
+        tile_h: i32,
+        tiles: []const compositor.TileRects,
+        verts: []const n2d.GpuVertex,
+        prims: []const n2d.GpuPrim,
+        clips: []const n2d.GpuClip,
+        cmds: []const n2d.GpuCmdC,
+        glyph_rgba: []const u8,
+        glyph_w: u32,
+        glyph_h: u32,
+        grad_rgba: []const u8,
+        grad_w: u32,
+        grad_h: u32,
+        transients: []const n2d.TransientTexDesc,
+    ) bool {
+        if (phys_w <= 0 or phys_h <= 0) return false;
+        if (!backing.ensureBacking(gpa, phys_w, phys_h)) return false;
+        if (is_tile) {
+            if (tile_w <= 0 or tile_h <= 0) return false;
+            if (!backing.ensureTile(gpa, tile_w, tile_h)) return false;
+        }
+
+        const glyph_view: TexView = if (glyph_w > 0 and glyph_h > 0 and glyph_rgba.len >= @as(usize, glyph_w) * @as(usize, glyph_h) * 4)
+            .{ .ptr = glyph_rgba.ptr, .w = glyph_w, .h = glyph_h, .stride = glyph_w * 4 }
+        else
+            .{};
+        const grad_view: TexView = if (grad_w > 0 and grad_h > 0 and grad_rgba.len >= @as(usize, grad_w) * @as(usize, grad_h) * 4)
+            .{ .ptr = grad_rgba.ptr, .w = grad_w, .h = grad_h, .stride = grad_w * 4 }
+        else
+            .{};
+
+        const TargetEntry = struct {
+            rt: *SwRenderBuf,
+            logic_w: i32,
+            logic_h: i32,
+            origin_x: i32,
+            origin_y: i32,
+        };
+        var stack: [MAX_LAYER_STACK + 1]TargetEntry = undefined;
+        var depth: usize = 0;
+        const root_rt: *SwRenderBuf = if (is_tile) &backing.tile else &backing.backing;
+        root_rt.clearZero();
+        stack[0] = .{
+            .rt = root_rt,
+            .logic_w = if (is_tile) tile_w else phys_w,
+            .logic_h = if (is_tile) tile_h else phys_h,
+            .origin_x = 0,
+            .origin_y = 0,
+        };
+
+        for (cmds) |cmd| {
+            const kind: n2d.CmdKind = @fromBackingInt(cmd.kind);
+            switch (kind) {
+                .draw_batch => {
+                    if (cmd.vertex_count < 3) continue;
+                    const cur = stack[depth];
+                    const sc = clipScissor(cmd.scissor, cur.origin_x, cur.origin_y, cur.rt.w, cur.rt.h) orelse continue;
+                    const tk: n2d.TexKind = @fromBackingInt(cmd.tex_kind);
+                    const tex: TexView = switch (tk) {
+                        .none => .{},
+                        .glyph_atlas => glyph_view,
+                        .grad_atlas => grad_view,
+                        .external_gpu => if (cmd.gpu_tex) |p| @as(*const TexView, @ptrCast(@alignCast(p))).* else .{},
+                        .transient => blk: {
+                            if (cmd.transient_idx >= 0 and @as(usize, @intCast(cmd.transient_idx)) < transients.len) {
+                                const td = transients[@intCast(cmd.transient_idx)];
+                                const st = if (td.stride >= td.width * 4) td.stride else td.width * 4;
+                                break :blk .{ .ptr = td.rgba_ptr, .w = td.width, .h = td.height, .stride = st };
+                            }
+                            break :blk .{};
+                        },
+                    };
+                    if (tk != .none and !tex.valid()) continue;
+
+                    rasterBatchTriangles(
+                        cur.rt,
+                        cur.origin_x,
+                        cur.origin_y,
+                        sc,
+                        verts,
+                        cmd.first_vertex,
+                        cmd.vertex_count,
+                        prims,
+                        clips,
+                        tex,
+                        .{ 1.0, 1.0 },
+                        cmd.sampling_nearest != 0,
+                        cmd.blend == @backingInt(n2d.BlendKind.dst_out),
+                    );
+                },
+                .push_layer => {
+                    if (depth >= MAX_LAYER_STACK) continue;
+                    const lw = @max(1, cmd.rect_px[2]);
+                    const lh = @max(1, cmd.rect_px[3]);
+                    const pool_rt = &self.layer_pool[depth];
+                    if (!pool_rt.ensureGrowOnly(gpa, lw, lh)) continue;
+                    pool_rt.clearZero();
+                    depth += 1;
+                    stack[depth] = .{
+                        .rt = pool_rt,
+                        .logic_w = lw,
+                        .logic_h = lh,
+                        .origin_x = cmd.rect_px[0],
+                        .origin_y = cmd.rect_px[1],
+                    };
+                },
+                .pop_layer => {
+                    if (depth == 0) continue;
+                    const child = stack[depth];
+                    depth -= 1;
+                    const parent = stack[depth];
+                    if (cmd.aux_prim_vert_count >= 6 and child.rt.w > 0 and child.rt.h > 0) {
+                        if (clipScissor(cmd.scissor, parent.origin_x, parent.origin_y, parent.rt.w, parent.rt.h)) |sc| {
+                            const child_tex = TexView{
+                                .ptr = child.rt.buf.ptr,
+                                .w = @intCast(child.rt.w),
+                                .h = @intCast(child.rt.h),
+                                .stride = @intCast(child.rt.w * 4),
+                            };
+                            rasterBatchTriangles(
+                                parent.rt,
+                                parent.origin_x,
+                                parent.origin_y,
+                                sc,
+                                verts,
+                                cmd.aux_prim_first_vert,
+                                cmd.aux_prim_vert_count,
+                                prims,
+                                clips,
+                                child_tex,
+                                .{
+                                    @as(f32, @floatFromInt(child.logic_w)) / @as(f32, @floatFromInt(child.rt.w)),
+                                    @as(f32, @floatFromInt(child.logic_h)) / @as(f32, @floatFromInt(child.rt.h)),
+                                },
+                                false,
+                                false,
+                            );
+                        }
+                    }
+                },
+                .backdrop_blur => {
+                    const cur = stack[depth];
+                    const sx = cmd.rect_px[0] - cur.origin_x;
+                    const sy = cmd.rect_px[1] - cur.origin_y;
+                    const sw = cmd.rect_px[2];
+                    const sh = cmd.rect_px[3];
+                    if (sw <= 0 or sh <= 0 or cur.rt.w <= 0 or cur.rt.h <= 0) continue;
+                    if (!self.blur_ping.ensureGrowOnly(gpa, sw, sh) or
+                        !self.blur_pong.ensureGrowOnly(gpa, sw, sh))
+                    {
+                        continue;
+                    }
+
+                    const sigma = if (std.math.isNan(cmd.params[1])) @as(f32, 0.0) else std.math.clamp(cmd.params[1], 0.0, 16.0);
+                    const radius: i32 = if (sigma > 0.1) @intFromFloat(@ceil(sigma * 3.0)) else 0;
+
+                    runGaussianBlurTwoPass(cur.rt, cur.logic_w, cur.logic_h, sx, sy, sw, sh, sigma, radius, &self.blur_ping, &self.blur_pong);
+
+                    if (cmd.aux_prim_vert_count >= 6) {
+                        if (clipScissor(cmd.scissor, cur.origin_x, cur.origin_y, cur.rt.w, cur.rt.h)) |sc| {
+                            const blur_tex = TexView{
+                                .ptr = self.blur_pong.buf.ptr,
+                                .w = @intCast(self.blur_pong.w),
+                                .h = @intCast(self.blur_pong.h),
+                                .stride = @intCast(self.blur_pong.w * 4),
+                            };
+                            rasterBatchTriangles(
+                                cur.rt,
+                                cur.origin_x,
+                                cur.origin_y,
+                                sc,
+                                verts,
+                                cmd.aux_prim_first_vert,
+                                cmd.aux_prim_vert_count,
+                                prims,
+                                clips,
+                                blur_tex,
+                                .{ 1.0, 1.0 },
+                                false,
+                                false,
+                            );
+                        }
+                    }
+                },
+            }
+        }
+
+        if (is_tile) {
+            const tile_stride: usize = @intCast(backing.tile.w * 4);
+            const back_stride: usize = @intCast(backing.backing.w * 4);
+            for (tiles) |t| {
+                const reg = computeSwCopyRegion(t, backing.tile.w, backing.tile.h, backing.backing.w, backing.backing.h) orelse continue;
+                const copy_bytes = @as(usize, reg.copy_w) * 4;
+                var row: usize = 0;
+                while (row < reg.copy_h) : (row += 1) {
+                    const s_off = (@as(usize, @intCast(reg.src_y)) + row) * tile_stride + @as(usize, @intCast(reg.src_x)) * 4;
+                    const d_off = (@as(usize, @intCast(reg.dst_y)) + row) * back_stride + @as(usize, @intCast(reg.dst_x)) * 4;
+                    @memcpy(backing.backing.buf[d_off .. d_off + copy_bytes], backing.tile.buf[s_off .. s_off + copy_bytes]);
+                }
+            }
+        }
+
+        backing.valid = true;
+        return true;
+    }
+
+    pub fn presentBackingOnly(
+        self: *NativeSoftware2D,
+        backing: *const SwWindowBacking,
+        target: scheduler.PresentTarget,
+        full_w: i32,
+        full_h: i32,
+    ) bool {
+        _ = self;
+        return compositeSoftwarePresent(null, 0, 0, &.{}, 1.0, backing, target, full_w, full_h, true);
+    }
+
+    pub fn compositePresent(
+        self: *NativeSoftware2D,
+        reg: *ext.ExternalTextureRegistry,
+        window_id: u32,
+        present_seq: u64,
+        slots: []const compositor.PlannedExternalSlot,
+        paint_scale: f32,
+        backing: *const SwWindowBacking,
+        target: scheduler.PresentTarget,
+        full_w: i32,
+        full_h: i32,
+    ) bool {
+        _ = self;
+        return compositeSoftwarePresent(reg, window_id, present_seq, slots, paint_scale, backing, target, full_w, full_h, false);
+    }
+};
+
+fn clipScissor(sc: [4]i32, origin_x: i32, origin_y: i32, rt_w: i32, rt_h: i32) ?[4]i32 {
+    const sx = sc[0] - origin_x;
+    const sy = sc[1] - origin_y;
+    const x0 = @max(0, sx);
+    const y0 = @max(0, sy);
+    const x1 = @min(rt_w, sx + sc[2]);
+    const y1 = @min(rt_h, sy + sc[3]);
+    if (x1 <= x0 or y1 <= y0) return null;
+    return .{ x0, y0, x1, y1 };
+}
+
+fn runGaussianBlurTwoPass(
+    src_rt: *const SwRenderBuf,
+    src_logic_w: i32,
+    src_logic_h: i32,
+    sx: i32,
+    sy: i32,
+    sw: i32,
+    sh: i32,
+    sigma: f32,
+    radius: i32,
+    ping: *SwRenderBuf,
+    pong: *SwRenderBuf,
+) void {
+    const min_x = std.math.clamp(sx, 0, src_rt.w - 1);
+    const max_x = @max(min_x, @min(@min(src_logic_w, src_rt.w) - 1, sx + sw - 1));
+    const min_y = std.math.clamp(sy, 0, src_rt.h - 1);
+    const max_y = @max(min_y, @min(@min(src_logic_h, src_rt.h) - 1, sy + sh - 1));
+
+    const src_stride: usize = @intCast(src_rt.w * 4);
+    const dst_stride: usize = @intCast(sw * 4);
+    const r: i32 = if (radius <= 0 or sigma <= 0.1) 0 else @min(radius, 48);
+
+    if (r == 0) {
+        var dy: i32 = 0;
+        while (dy < sh) : (dy += 1) {
+            const cy: usize = @intCast(std.math.clamp(sy + dy, min_y, max_y));
+            const s_row = src_rt.buf.ptr + cy * src_stride;
+            const d_row = pong.buf.ptr + @as(usize, @intCast(dy)) * dst_stride;
+            var dx: i32 = 0;
+            while (dx < sw) : (dx += 1) {
+                const cx: usize = @intCast(std.math.clamp(sx + dx, min_x, max_x));
+                @memcpy(d_row[@as(usize, @intCast(dx)) * 4 ..][0..4], s_row[cx * 4 ..][0..4]);
+            }
+        }
+        return;
+    }
+
+    var weights: [49]Vec4f = undefined;
+    const inv_2s2 = 0.5 / (sigma * sigma);
+    var w_sum: f32 = 1.0;
+    weights[0] = @splat(1.0);
+    var k: i32 = 1;
+    while (k <= r) : (k += 1) {
+        const fk: f32 = @floatFromInt(k);
+        const w = @exp(-fk * fk * inv_2s2);
+        weights[@intCast(k)] = @splat(w);
+        w_sum += 2.0 * w;
+    }
+    const inv_sum: Vec4f = @splat(1.0 / w_sum);
+
+    // Pass 1 (Horizontal): src_rt -> ping
+    var dy: i32 = 0;
+    while (dy < sh) : (dy += 1) {
+        const cy: usize = @intCast(std.math.clamp(sy + dy, min_y, max_y));
+        const s_row = src_rt.buf.ptr + cy * src_stride;
+        const p_row = ping.buf.ptr + @as(usize, @intCast(dy)) * dst_stride;
+        var dx: i32 = 0;
+        while (dx < sw) : (dx += 1) {
+            const bx = sx + dx;
+            const c0: usize = @intCast(std.math.clamp(bx, min_x, max_x));
+            var acc = loadRgbaNorm(s_row, c0 * 4);
+            var tap: i32 = 1;
+            while (tap <= r) : (tap += 1) {
+                const cp: usize = @intCast(std.math.clamp(bx + tap, min_x, max_x));
+                const cn: usize = @intCast(std.math.clamp(bx - tap, min_x, max_x));
+                acc += (loadRgbaNorm(s_row, cp * 4) + loadRgbaNorm(s_row, cn * 4)) * weights[@intCast(tap)];
+            }
+            storeRgbaNorm(p_row, @as(usize, @intCast(dx)) * 4, acc * inv_sum);
+        }
+    }
+
+    // Pass 2 (Vertical): ping -> pong
+    const max_py = sh - 1;
+    dy = 0;
+    while (dy < sh) : (dy += 1) {
+        const out_row = pong.buf.ptr + @as(usize, @intCast(dy)) * dst_stride;
+        const row0 = ping.buf.ptr + @as(usize, @intCast(dy)) * dst_stride;
+        var dx: i32 = 0;
+        while (dx < sw) : (dx += 1) {
+            const x_off = @as(usize, @intCast(dx)) * 4;
+            var acc = loadRgbaNorm(row0, x_off);
+            var tap: i32 = 1;
+            while (tap <= r) : (tap += 1) {
+                const yp: usize = @intCast(@min(max_py, dy + tap));
+                const yn: usize = @intCast(@max(0, dy - tap));
+                const rp = ping.buf.ptr + yp * dst_stride;
+                const rn = ping.buf.ptr + yn * dst_stride;
+                acc += (loadRgbaNorm(rp, x_off) + loadRgbaNorm(rn, x_off)) * weights[@intCast(tap)];
+            }
+            storeRgbaNorm(out_row, x_off, acc * inv_sum);
+        }
+    }
+}
+
+fn rasterBatchTriangles(
+    rt: *SwRenderBuf,
+    origin_x: i32,
+    origin_y: i32,
+    sc: [4]i32,
+    verts: []const n2d.GpuVertex,
+    first_vertex: u32,
+    vertex_count: u32,
+    prims: []const n2d.GpuPrim,
+    clips: []const n2d.GpuClip,
+    tex: TexView,
+    tex_uv_scale: [2]f32,
+    nearest: bool,
+    dst_out: bool,
+) void {
+    const end_v = @min(verts.len, @as(usize, first_vertex) + @as(usize, vertex_count));
+    const f_ox: f32 = @floatFromInt(origin_x);
+    const f_oy: f32 = @floatFromInt(origin_y);
+    const rt_stride: usize = @intCast(rt.w * 4);
+
+    var vi: usize = first_vertex;
+    while (vi + 2 < end_v) : (vi += 3) {
+        const v0 = verts[vi + 0];
+        var v1 = verts[vi + 1];
+        var v2 = verts[vi + 2];
+        if (v0.prim_idx >= prims.len) continue;
+        const prim = &prims[v0.prim_idx];
+
+        const p0x = v0.pos[0] - f_ox;
+        const p0y = v0.pos[1] - f_oy;
+        var p1x = v1.pos[0] - f_ox;
+        var p1y = v1.pos[1] - f_oy;
+        var p2x = v2.pos[0] - f_ox;
+        var p2y = v2.pos[1] - f_oy;
+
+        var area2 = (p1x - p0x) * (p2y - p0y) - (p1y - p0y) * (p2x - p0x);
+        if (@abs(area2) < 1e-5) continue;
+        if (area2 < 0.0) {
+            std.mem.swap(n2d.GpuVertex, &v1, &v2);
+            std.mem.swap(f32, &p1x, &p2x);
+            std.mem.swap(f32, &p1y, &p2y);
+            area2 = -area2;
+        }
+
+        const min_fx = @min(p0x, @min(p1x, p2x));
+        const max_fx = @max(p0x, @max(p1x, p2x));
+        const min_fy = @min(p0y, @min(p1y, p2y));
+        const max_fy = @max(p0y, @max(p1y, p2y));
+        if (!std.math.isFinite(min_fx) or !std.math.isFinite(max_fx) or
+            !std.math.isFinite(min_fy) or !std.math.isFinite(max_fy))
+        {
+            continue;
+        }
+
+        const bx0 = @max(sc[0], @as(i32, @intFromFloat(@floor(min_fx - 0.5))));
+        const by0 = @max(sc[1], @as(i32, @intFromFloat(@floor(min_fy - 0.5))));
+        const bx1 = @min(sc[2], @as(i32, @intFromFloat(@ceil(max_fx + 0.5))) + 1);
+        const by1 = @min(sc[3], @as(i32, @intFromFloat(@ceil(max_fy + 0.5))) + 1);
+        if (bx1 <= bx0 or by1 <= by0) continue;
+
+        // 24.8 subpixel fixed-point edge setup with Top-Left Fill Rule tie-breaking.
+        const X0: i64 = @intFromFloat(@round(p0x * 256.0));
+        const Y0: i64 = @intFromFloat(@round(p0y * 256.0));
+        const X1: i64 = @intFromFloat(@round(p1x * 256.0));
+        const Y1: i64 = @intFromFloat(@round(p1y * 256.0));
+        const X2: i64 = @intFromFloat(@round(p2x * 256.0));
+        const Y2: i64 = @intFromFloat(@round(p2y * 256.0));
+
+        const fp_area2 = (X1 - X0) * (Y2 - Y0) - (Y1 - Y0) * (X2 - X0);
+        if (fp_area2 <= 0) continue;
+
+        // Edge i opposite vertex i:
+        //   e0: v1 -> v2, e1: v2 -> v0, e2: v0 -> v1
+        const dx0 = X2 - X1;
+        const dy0 = Y2 - Y1;
+        const dx1 = X0 - X2;
+        const dy1 = Y0 - Y2;
+        const dx2 = X1 - X0;
+        const dy2 = Y1 - Y0;
+
+        const bias0: i64 = if (dy0 < 0 or (dy0 == 0 and dx0 > 0)) 0 else -1;
+        const bias1: i64 = if (dy1 < 0 or (dy1 == 0 and dx1 > 0)) 0 else -1;
+        const bias2: i64 = if (dy2 < 0 or (dy2 == 0 and dx2 > 0)) 0 else -1;
+
+        const step_x0: Vec4i64 = @splat(-dy0 * 256);
+        const step_x1: Vec4i64 = @splat(-dy1 * 256);
+        const step_x2: Vec4i64 = @splat(-dy2 * 256);
+
+        const inv_area2 = 1.0 / area2;
+        const bw0_dx = -(p2y - p1y) * inv_area2;
+        const bw1_dx = -(p0y - p2y) * inv_area2;
+
+        const c0_vec: Vec4f = v0.color;
+        const c1_vec: Vec4f = v1.color;
+        const c2_vec: Vec4f = v2.color;
+        const flat_color = @reduce(.And, c0_vec == c1_vec) and @reduce(.And, c0_vec == c2_vec);
+
+        const start_px: i64 = @as(i64, bx0) * 256 + 128;
+        var py_fp: i64 = @as(i64, by0) * 256 + 128;
+        var e0_row = dx0 * (py_fp - Y1) - dy0 * (start_px - X1) + bias0;
+        var e1_row = dx1 * (py_fp - Y2) - dy1 * (start_px - X2) + bias1;
+        var e2_row = dx2 * (py_fp - Y0) - dy2 * (start_px - X0) + bias2;
+
+        const start_fx = @as(f32, @floatFromInt(bx0)) + 0.5;
+        const prim_kind: n2d.PrimKind = @fromBackingInt(prim.kind);
+        const sc_val = @max(prim.px_scale, 1e-4);
+        const inv_sc_vec: Vec4f = @splat(1.0 / sc_val);
+        const zero_f: Vec4f = @splat(0.0);
+        const one_f: Vec4f = @splat(1.0);
+        const half_f: Vec4f = @splat(0.5);
+        const zero_i64: Vec4i64 = @splat(0);
+
+        var iy = by0;
+        while (iy < by1) : ({
+            iy += 1;
+            py_fp += 256;
+            e0_row += dx0 * 256;
+            e1_row += dx1 * 256;
+            e2_row += dx2 * 256;
+        }) {
+            const fy = @as(f32, @floatFromInt(iy)) + 0.5;
+            const root_y_vec: Vec4f = @splat(fy + f_oy);
+            const row_off = @as(usize, @intCast(iy)) * rt_stride;
+
+            var w0_base = ((p2x - p1x) * (fy - p1y) - (p2y - p1y) * (start_fx - p1x)) * inv_area2;
+            var w1_base = ((p0x - p2x) * (fy - p2y) - (p0y - p2y) * (start_fx - p2x)) * inv_area2;
+
+            var e0_cur = e0_row;
+            var e1_cur = e1_row;
+            var e2_cur = e2_row;
+
+            var ix = bx0;
+            while (ix < bx1) : ({
+                ix += 4;
+                e0_cur += -dy0 * 1024;
+                e1_cur += -dy1 * 1024;
+                e2_cur += -dy2 * 1024;
+                w0_base += bw0_dx * 4.0;
+                w1_base += bw1_dx * 4.0;
+            }) {
+                const e0_v = @as(Vec4i64, @splat(e0_cur)) + step_x0 * kLaneOffsetsI64;
+                const e1_v = @as(Vec4i64, @splat(e1_cur)) + step_x1 * kLaneOffsetsI64;
+                const e2_v = @as(Vec4i64, @splat(e2_cur)) + step_x2 * kLaneOffsetsI64;
+                const x_lanes = @as(Vec4i64, @splat(@as(i64, ix))) + kLaneOffsetsI64;
+                const in_bounds = x_lanes < @as(Vec4i64, @splat(@as(i64, bx1)));
+                const inside: Vec4b = in_bounds & (e0_v >= zero_i64) & (e1_v >= zero_i64) & (e2_v >= zero_i64);
+                if (!@reduce(.Or, inside)) continue;
+
+                const fx_vec = @as(Vec4f, @splat(@as(f32, @floatFromInt(ix)) + 0.5)) + kLaneOffsetsF;
+                const root_x_vec = fx_vec + @as(Vec4f, @splat(f_ox));
+
+                const clip_cov = if (prim.clip_idx >= 0)
+                    evalClips4(root_x_vec, root_y_vec, prim.clip_idx, clips)
+                else
+                    one_f;
+                if (!@reduce(.Or, clip_cov > zero_f)) continue;
+
+                const w0_v = @as(Vec4f, @splat(w0_base)) + @as(Vec4f, @splat(bw0_dx)) * kLaneOffsetsF;
+                const w1_v = @as(Vec4f, @splat(w1_base)) + @as(Vec4f, @splat(bw1_dx)) * kLaneOffsetsF;
+                const w2_v = one_f - w0_v - w1_v;
+
+                const uv_x = w0_v * @as(Vec4f, @splat(v0.uv[0])) +
+                    w1_v * @as(Vec4f, @splat(v1.uv[0])) +
+                    w2_v * @as(Vec4f, @splat(v2.uv[0]));
+                const uv_y = w0_v * @as(Vec4f, @splat(v0.uv[1])) +
+                    w1_v * @as(Vec4f, @splat(v1.uv[1])) +
+                    w2_v * @as(Vec4f, @splat(v2.uv[1]));
+
+                switch (prim_kind) {
+                    .solid_tri => {
+                        if (flat_color) {
+                            inline for (0..4) |lane| {
+                                if (inside[lane] and clip_cov[lane] > 0.0) {
+                                    const out_c = c0_vec * @as(Vec4f, @splat(clip_cov[lane]));
+                                    blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, out_c, dst_out);
+                                }
+                            }
+                        } else {
+                            inline for (0..4) |lane| {
+                                if (inside[lane] and clip_cov[lane] > 0.0) {
+                                    const vc = c0_vec * @as(Vec4f, @splat(w0_v[lane])) +
+                                        c1_vec * @as(Vec4f, @splat(w1_v[lane])) +
+                                        c2_vec * @as(Vec4f, @splat(w2_v[lane]));
+                                    blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, vc * @as(Vec4f, @splat(clip_cov[lane])), dst_out);
+                                }
+                            }
+                        }
+                    },
+                    .rrect_fill => {
+                        const d = rrectSdf4(uv_x, uv_y, prim.rect, prim.radii);
+                        const cov = @min(one_f, @max(zero_f, half_f - d * inv_sc_vec)) * clip_cov;
+                        const pcol: Vec4f = prim.color0;
+                        inline for (0..4) |lane| {
+                            if (inside[lane] and cov[lane] > 0.0) {
+                                blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, pcol * @as(Vec4f, @splat(cov[lane])), dst_out);
+                            }
+                        }
+                    },
+                    .rrect_stroke => {
+                        const hw: Vec4f = @splat(@max(prim.p0[0] * 0.5, 0.0));
+                        const d = rrectSdf4(uv_x, uv_y, prim.rect, prim.radii);
+                        const cov = @min(one_f, @max(zero_f, half_f - (@abs(d) - hw) * inv_sc_vec)) * clip_cov;
+                        const pcol: Vec4f = prim.color0;
+                        inline for (0..4) |lane| {
+                            if (inside[lane] and cov[lane] > 0.0) {
+                                blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, pcol * @as(Vec4f, @splat(cov[lane])), dst_out);
+                            }
+                        }
+                    },
+                    .linear_grad => {
+                        const d = rrectSdf4(uv_x, uv_y, prim.rect, prim.radii);
+                        const cov = @min(one_f, @max(zero_f, half_f - d * inv_sc_vec)) * clip_cov;
+                        if (!@reduce(.Or, cov > zero_f)) continue;
+                        const abx = prim.p0[2] - prim.p0[0];
+                        const aby = prim.p0[3] - prim.p0[1];
+                        const inv_denom: Vec4f = @splat(1.0 / @max(abx * abx + aby * aby, 1e-6));
+                        const t_v = @min(one_f, @max(zero_f, ((uv_x - @as(Vec4f, @splat(prim.p0[0]))) * @as(Vec4f, @splat(abx)) +
+                            (uv_y - @as(Vec4f, @splat(prim.p0[1]))) * @as(Vec4f, @splat(aby))) * inv_denom));
+                        const u_v = (t_v * @as(Vec4f, @splat(255.0)) + half_f) * @as(Vec4f, @splat(1.0 / 256.0));
+                        inline for (0..4) |lane| {
+                            if (inside[lane] and cov[lane] > 0.0) {
+                                const gcol = sampleTexRgba(tex, u_v[lane], prim.p1[1], false);
+                                blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, gcol * @as(Vec4f, @splat(prim.p1[0] * cov[lane])), dst_out);
+                            }
+                        }
+                    },
+                    .radial_grad => {
+                        const d = rrectSdf4(uv_x, uv_y, prim.rect, prim.radii);
+                        const cov = @min(one_f, @max(zero_f, half_f - d * inv_sc_vec)) * clip_cov;
+                        if (!@reduce(.Or, cov > zero_f)) continue;
+                        const dx = uv_x - @as(Vec4f, @splat(prim.p0[0]));
+                        const dy = uv_y - @as(Vec4f, @splat(prim.p0[1]));
+                        const inv_r: Vec4f = @splat(1.0 / @max(prim.p0[2], 1e-6));
+                        const t_v = @min(one_f, @max(zero_f, @sqrt(dx * dx + dy * dy) * inv_r));
+                        const u_v = (t_v * @as(Vec4f, @splat(255.0)) + half_f) * @as(Vec4f, @splat(1.0 / 256.0));
+                        inline for (0..4) |lane| {
+                            if (inside[lane] and cov[lane] > 0.0) {
+                                const gcol = sampleTexRgba(tex, u_v[lane], prim.p1[1], false);
+                                blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, gcol * @as(Vec4f, @splat(prim.p1[0] * cov[lane])), dst_out);
+                            }
+                        }
+                    },
+                    .box_shadow => {
+                        const pcol: Vec4f = prim.color0;
+                        inline for (0..4) |lane| {
+                            if (inside[lane] and clip_cov[lane] > 0.0) {
+                                const cov = boxShadowCovScalar(uv_x[lane], uv_y[lane], prim) * clip_cov[lane];
+                                if (cov > 0.0) {
+                                    blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, pcol * @as(Vec4f, @splat(cov)), dst_out);
+                                }
+                            }
+                        }
+                    },
+                    .line_capsule => {
+                        const bax = prim.p0[2] - prim.p0[0];
+                        const bay = prim.p0[3] - prim.p0[1];
+                        const denom = bax * bax + bay * bay;
+                        const pax = uv_x - @as(Vec4f, @splat(prim.p0[0]));
+                        const pay = uv_y - @as(Vec4f, @splat(prim.p0[1]));
+                        const h_v = if (denom > 1e-6)
+                            @min(one_f, @max(zero_f, (pax * @as(Vec4f, @splat(bax)) + pay * @as(Vec4f, @splat(bay))) * @as(Vec4f, @splat(1.0 / denom))))
+                        else
+                            zero_f;
+                        const rx = pax - @as(Vec4f, @splat(bax)) * h_v;
+                        const ry = pay - @as(Vec4f, @splat(bay)) * h_v;
+                        const dist = @sqrt(rx * rx + ry * ry) - @as(Vec4f, @splat(prim.p1[0]));
+                        const cov = @min(one_f, @max(zero_f, half_f - dist * inv_sc_vec)) * clip_cov;
+                        const pcol: Vec4f = prim.color0;
+                        inline for (0..4) |lane| {
+                            if (inside[lane] and cov[lane] > 0.0) {
+                                blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, pcol * @as(Vec4f, @splat(cov[lane])), dst_out);
+                            }
+                        }
+                    },
+                    .tex_rgba => {
+                        if (prim.flags == 2) {
+                            const d = rrectSdf4(uv_x, uv_y, prim.rect, prim.radii);
+                            const cov = @min(one_f, @max(zero_f, half_f - d * inv_sc_vec)) * clip_cov;
+                            if (!@reduce(.Or, cov > zero_f)) continue;
+                            const htx = prim.p0[2] * 0.5;
+                            const hty = prim.p0[3] * 0.5;
+                            inline for (0..4) |lane| {
+                                if (inside[lane] and cov[lane] > 0.0) {
+                                    const nu = std.math.clamp((root_x_vec[lane] - prim.p0[0]) * prim.p0[2], htx, 1.0 - htx) * tex_uv_scale[0];
+                                    const nv = std.math.clamp((root_y_vec[lane] - prim.p0[1]) * prim.p0[3], hty, 1.0 - hty) * tex_uv_scale[1];
+                                    const c = sampleTexRgba(tex, nu, nv, nearest);
+                                    blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, c * @as(Vec4f, @splat(prim.color0[3] * cov[lane])), dst_out);
+                                }
+                            }
+                        } else if (prim.flags == 1) {
+                            inline for (0..4) |lane| {
+                                if (inside[lane] and clip_cov[lane] > 0.0) {
+                                    const c = sampleTexRgba(tex, uv_x[lane] * tex_uv_scale[0], uv_y[lane] * tex_uv_scale[1], nearest);
+                                    blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, c * @as(Vec4f, @splat(prim.color0[3] * clip_cov[lane])), dst_out);
+                                }
+                            }
+                        } else {
+                            inline for (0..4) |lane| {
+                                if (inside[lane] and clip_cov[lane] > 0.0) {
+                                    const c = sampleTexRgba(tex, uv_x[lane] * tex_uv_scale[0], uv_y[lane] * tex_uv_scale[1], nearest);
+                                    const a = c[3] * prim.color0[3];
+                                    const pm = Vec4f{ c[0] * a, c[1] * a, c[2] * a, a } * @as(Vec4f, @splat(clip_cov[lane]));
+                                    blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, pm, dst_out);
+                                }
+                            }
+                        }
+                    },
+                    .glyph_mask => {
+                        inline for (0..4) |lane| {
+                            if (inside[lane] and clip_cov[lane] > 0.0) {
+                                const s = sampleTexRgba(tex, uv_x[lane], uv_y[lane], nearest);
+                                const vc = if (flat_color)
+                                    c0_vec
+                                else
+                                    c0_vec * @as(Vec4f, @splat(w0_v[lane])) +
+                                        c1_vec * @as(Vec4f, @splat(w1_v[lane])) +
+                                        c2_vec * @as(Vec4f, @splat(w2_v[lane]));
+                                const out_c = if (prim.flags != 0)
+                                    s * @as(Vec4f, @splat(vc[3] * clip_cov[lane]))
+                                else
+                                    vc * @as(Vec4f, @splat(s[3] * clip_cov[lane]));
+                                blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, out_c, dst_out);
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    }
+}
+
+// ---- External Video Underlay + Persistent 1x UI Backing Compositor ----------
+
+const PreparedSwQuad = struct {
+    frame: ext.ExternalFrame,
+    cpu: ext.CpuPlanes,
+    dst_rect: [4]f32,
+    clip_rect: [4]f32,
+    radii: [4]f32,
+    box: [4]i32, // [x0, y0, x1, y1]
+    rotation: geom.Rotation,
+    mirror_x: bool,
+    nearest: bool,
+};
+
+fn compositeSoftwarePresent(
+    reg_opt: ?*ext.ExternalTextureRegistry,
+    window_id: u32,
+    present_seq: u64,
+    slots: []const compositor.PlannedExternalSlot,
+    paint_scale: f32,
+    backing: *const SwWindowBacking,
+    target: scheduler.PresentTarget,
+    full_w: i32,
+    full_h: i32,
+    backing_only: bool,
+) bool {
+    if (full_w <= 0 or full_h <= 0) return false;
+    if (!backing.isValidFor(full_w, full_h)) return false;
+
+    const out = switch (target) {
+        .cpu_rgba => |c| c,
+        else => return false,
+    };
+
+    const uw: usize = @intCast(full_w);
+    const uh: usize = @intCast(full_h);
+    const row_bytes = std.math.mul(usize, uw, 4) catch return false;
+    const dst_stride: usize = if (out.stride_bytes == 0) row_bytes else @intCast(out.stride_bytes);
+    if (dst_stride < row_bytes) return false;
+    const last_row_off = std.math.mul(usize, dst_stride, uh - 1) catch return false;
+    const min_buf_len = std.math.add(usize, last_row_off, row_bytes) catch return false;
+    if (out.pixels.len < min_buf_len) return false;
+
+    const scale = if (std.math.isFinite(paint_scale) and paint_scale > 0) paint_scale else 1.0;
+    var quads: [compositor.MAX_PRESENT_UNDERLAY_SLOTS]PreparedSwQuad = undefined;
+    var quad_n: usize = 0;
+    var vx0: i32 = full_w;
+    var vy0: i32 = full_h;
+    var vx1: i32 = 0;
+    var vy1: i32 = 0;
+
+    if (!backing_only and reg_opt != null) {
+        for (slots) |slot| {
+            if (slot.mode != .present_underlay) continue;
+            if (quad_n >= quads.len) break;
+            const acq = reg_opt.?.acquireForPresent(slot.cmd.stream, window_id, present_seq) orelse continue;
+            const frame = acq.frame;
+            if (frame.width == 0 or frame.height == 0) continue;
+            const cpu = switch (frame.buffer) {
+                .cpu => |c| c,
+                else => continue,
+            };
+            if (cpu.planes[0].len == 0) continue;
+
+            // Validate plane stride & byte lengths up front.
+            switch (cpu.format) {
+                .nv12 => {
+                    if (cpu.planes[1].len == 0) continue;
+                    const s0: usize = if (cpu.strides[0] >= frame.width) cpu.strides[0] else frame.width;
+                    const uv_w: usize = (frame.width + 1) / 2;
+                    const uv_h: usize = (frame.height + 1) / 2;
+                    const s1: usize = if (cpu.strides[1] >= uv_w * 2) cpu.strides[1] else uv_w * 2;
+                    if (cpu.planes[0].len < s0 * (frame.height - 1) + frame.width) continue;
+                    if (cpu.planes[1].len < s1 * (uv_h - 1) + uv_w * 2) continue;
+                },
+                .rgba8, .bgra8 => {
+                    const s0: usize = if (cpu.strides[0] >= frame.width * 4) cpu.strides[0] else frame.width * 4;
+                    if (cpu.planes[0].len < s0 * (frame.height - 1) + frame.width * 4) continue;
+                },
+            }
+
+            const dr = [4]f32{
+                slot.world_rect.x * scale,
+                slot.world_rect.y * scale,
+                slot.world_rect.w * scale,
+                slot.world_rect.h * scale,
+            };
+            if (dr[2] <= 1e-4 or dr[3] <= 1e-4) continue;
+            const cr = [4]f32{
+                slot.clip_rrect.rect.x * scale,
+                slot.clip_rrect.rect.y * scale,
+                slot.clip_rrect.rect.w * scale,
+                slot.clip_rrect.rect.h * scale,
+            };
+            if (cr[2] <= 1e-4 or cr[3] <= 1e-4) continue;
+
+            const bx0 = @max(0, @max(@as(i32, @intFromFloat(@floor(dr[0]))), @as(i32, @intFromFloat(@floor(cr[0] - 1.0)))));
+            const by0 = @max(0, @max(@as(i32, @intFromFloat(@floor(dr[1]))), @as(i32, @intFromFloat(@floor(cr[1] - 1.0)))));
+            const bx1 = @min(full_w, @min(@as(i32, @intFromFloat(@ceil(dr[0] + dr[2]))), @as(i32, @intFromFloat(@ceil(cr[0] + cr[2] + 1.0)))));
+            const by1 = @min(full_h, @min(@as(i32, @intFromFloat(@ceil(dr[1] + dr[3]))), @as(i32, @intFromFloat(@ceil(cr[1] + cr[3] + 1.0)))));
+            if (bx1 <= bx0 or by1 <= by0) continue;
+
+            vx0 = @min(vx0, bx0);
+            vy0 = @min(vy0, by0);
+            vx1 = @max(vx1, bx1);
+            vy1 = @max(vy1, by1);
+
+            quads[quad_n] = .{
+                .frame = frame,
+                .cpu = cpu,
+                .dst_rect = dr,
+                .clip_rect = cr,
+                .radii = .{
+                    slot.clip_rrect.radii.top_left * scale,
+                    slot.clip_rrect.radii.top_right * scale,
+                    slot.clip_rrect.radii.bottom_right * scale,
+                    slot.clip_rrect.radii.bottom_left * scale,
+                },
+                .box = .{ bx0, by0, bx1, by1 },
+                .rotation = slot.cmd.rotation,
+                .mirror_x = slot.cmd.mirror_x,
+                .nearest = slot.cmd.sampling == .nearest,
+            };
+            quad_n += 1;
+        }
+    }
+
+    const back_stride = uw * 4;
+    const want_straight = out.format == .rgba8_straight;
+
+    // Fast bulk copy of persistent 1x UI backing; if video underlays exist, only re-composite
+    // the union video rectangle `[vx0..vx1] x [vy0..vy1]`.
+    var y: usize = 0;
+    while (y < uh) : (y += 1) {
+        const s_row = backing.backing.buf[y * back_stride ..][0..row_bytes];
+        const d_row = out.pixels[y * dst_stride ..][0..row_bytes];
+        if (want_straight) {
+            unpremulRowSimd(d_row, s_row, uw);
+        } else {
+            @memcpy(d_row, s_row);
+        }
+    }
+
+    if (quad_n == 0 or vx1 <= vx0 or vy1 <= vy0) return true;
+
+    const span_w: usize = @intCast(vx1 - vx0);
+    var iy = vy0;
+    while (iy < vy1) : (iy += 1) {
+        const fy = @as(f32, @floatFromInt(iy)) + 0.5;
+        const d_row_ptr = out.pixels.ptr + @as(usize, @intCast(iy)) * dst_stride;
+        const b_row_ptr = backing.backing.buf.ptr + @as(usize, @intCast(iy)) * back_stride;
+
+        // Clear `[vx0..vx1]` before blending video underlays + persistent 1x UI overlay.
+        @memset(out.pixels[@as(usize, @intCast(iy)) * dst_stride + @as(usize, @intCast(vx0)) * 4 ..][0 .. span_w * 4], 0);
+
+        for (quads[0..quad_n]) |*q| {
+            if (iy < q.box[1] or iy >= q.box[3]) continue;
+            const x_lo = @max(vx0, q.box[0]);
+            const x_hi = @min(vx1, q.box[2]);
+            var ix = x_lo;
+            while (ix < x_hi) : (ix += 1) {
+                const fx = @as(f32, @floatFromInt(ix)) + 0.5;
+                const cov = std.math.clamp(0.5 - rrectSdfScalar(fx, fy, q.clip_rect, q.radii), 0.0, 1.0);
+                if (cov <= 0.0) continue;
+
+                var tu = (fx - q.dst_rect[0]) / q.dst_rect[2];
+                const tv = (fy - q.dst_rect[1]) / q.dst_rect[3];
+                if (tu < 0.0 or tu > 1.0 or tv < 0.0 or tv > 1.0) continue;
+                if (q.mirror_x) tu = 1.0 - tu;
+
+                const uv: [2]f32 = switch (q.rotation) {
+                    .r0 => .{ tu, tv },
+                    .r90 => .{ tv, 1.0 - tu },
+                    .r180 => .{ 1.0 - tu, 1.0 - tv },
+                    .r270 => .{ 1.0 - tv, tu },
+                };
+
+                const pm_vid = sampleExternalQuadPremul(q, uv[0], uv[1], cov);
+                blendPixel(d_row_ptr, @as(usize, @intCast(ix)) * 4, pm_vid, false);
+            }
+        }
+
+        // Overlay persistent 1x UI backing over `[vx0..vx1]`, then convert to straight RGBA if requested.
+        var ix = vx0;
+        while (ix < vx1) : (ix += 1) {
+            const off = @as(usize, @intCast(ix)) * 4;
+            const ui = loadRgbaNorm(b_row_ptr, off);
+            blendPixel(d_row_ptr, off, ui, false);
+        }
+        if (want_straight) {
+            const span_slice = out.pixels[@as(usize, @intCast(iy)) * dst_stride + @as(usize, @intCast(vx0)) * 4 ..][0 .. span_w * 4];
+            unpremulRowSimd(span_slice, span_slice, span_w);
+        }
+    }
+    return true;
+}
+
+inline fn sampleExternalQuadPremul(q: *const PreparedSwQuad, u: f32, v: f32, cov: f32) Vec4f {
+    const w = q.frame.width;
+    const h = q.frame.height;
+    switch (q.cpu.format) {
+        .rgba8 => {
+            const s0: u32 = if (q.cpu.strides[0] >= w * 4) q.cpu.strides[0] else w * 4;
+            const tv = TexView{ .ptr = q.cpu.planes[0].ptr, .w = w, .h = h, .stride = s0 };
+            const c = sampleTexRgba(tv, u, v, q.nearest);
+            const a = c[3] * cov;
+            return .{ c[0] * a, c[1] * a, c[2] * a, a };
+        },
+        .bgra8 => {
+            const s0: u32 = if (q.cpu.strides[0] >= w * 4) q.cpu.strides[0] else w * 4;
+            const tv = TexView{ .ptr = q.cpu.planes[0].ptr, .w = w, .h = h, .stride = s0 };
+            const c = sampleTexRgba(tv, u, v, q.nearest);
+            const a = c[3] * cov;
+            return .{ c[2] * a, c[1] * a, c[0] * a, a };
+        },
+        .nv12 => {
+            const s0: u32 = if (q.cpu.strides[0] >= w) q.cpu.strides[0] else w;
+            const uv_w: u32 = (w + 1) / 2;
+            const uv_h: u32 = (h + 1) / 2;
+            const s1: u32 = if (q.cpu.strides[1] >= uv_w * 2) q.cpu.strides[1] else uv_w * 2;
+            const y_raw = samplePlaneR8(q.cpu.planes[0].ptr, w, h, s0, u, v, q.nearest);
+            const uv_raw = samplePlaneRg8(q.cpu.planes[1].ptr, uv_w, uv_h, s1, u, v, q.nearest);
+            const full_range = q.frame.color_space.range == .full;
+            const bt601 = q.frame.color_space.matrix == .bt601;
+
+            const y_val: f32 = if (!full_range) (y_raw - (16.0 / 255.0)) * (255.0 / 219.0) else y_raw;
+            const cb: f32 = if (!full_range) (uv_raw[0] - (128.0 / 255.0)) * (255.0 / 224.0) else (uv_raw[0] - (128.0 / 255.0));
+            const cr: f32 = if (!full_range) (uv_raw[1] - (128.0 / 255.0)) * (255.0 / 224.0) else (uv_raw[1] - (128.0 / 255.0));
+
+            const rf = std.math.clamp(if (bt601) y_val + 1.402 * cr else y_val + 1.5748 * cr, 0.0, 1.0);
+            const gf = std.math.clamp(if (bt601) y_val - 0.344136 * cb - 0.714136 * cr else y_val - 0.187324 * cb - 0.468124 * cr, 0.0, 1.0);
+            const bf = std.math.clamp(if (bt601) y_val + 1.772 * cb else y_val + 1.8556 * cb, 0.0, 1.0);
+            return .{ rf * cov, gf * cov, bf * cov, cov };
+        },
+    }
+}
+
+// ---- Standalone Multi-Window Pure-Zig Software Presenter --------------------
+
+pub const SwPresenter = struct {
+    const Slot = struct {
+        window_id: u32,
+        backing: SwWindowBacking = .{},
+    };
+
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    mu: std.Io.Mutex = .init,
+    glyph_atlas: nfont.GlyphAtlas,
+    grad_atlas: n2d.GradientAtlas,
+    compiler: n2d.FrameCompiler,
+    renderer: NativeSoftware2D = .{},
+    slots: std.ArrayListUnmanaged(Slot) = .empty,
+    staged_blobs: std.ArrayListUnmanaged([]u8) = .empty,
+
+    seed_frames: u64 = 0,
+    partial_tile_frames: u64 = 0,
+    video_only_frames: u64 = 0,
+
+    pub fn init(gpa: std.mem.Allocator, io: std.Io) SwPresenter {
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .glyph_atlas = nfont.GlyphAtlas.init(gpa),
+            .grad_atlas = n2d.GradientAtlas.init(gpa),
+            .compiler = n2d.FrameCompiler.init(gpa),
+        };
+    }
+
+    pub fn deinit(self: *SwPresenter) void {
+        self.mu.lockUncancelable(self.io);
+        for (self.slots.items) |*s| s.backing.destroyAll(self.gpa);
+        self.slots.deinit(self.gpa);
+        self.slots = .empty;
+        self.renderer.destroy(self.gpa);
+        self.clearStagedLocked();
+        self.staged_blobs.deinit(self.gpa);
+        self.compiler.deinit();
+        self.grad_atlas.deinit();
+        self.glyph_atlas.deinit();
+        self.mu.unlock(self.io);
+    }
+
+    pub fn destroyWindow(self: *SwPresenter, window_id: u32) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        for (self.slots.items, 0..) |*s, i| {
+            if (s.window_id == window_id) {
+                s.backing.destroyAll(self.gpa);
+                _ = self.slots.swapRemove(i);
+                return;
+            }
+        }
+    }
+
+    fn clearStagedLocked(self: *SwPresenter) void {
+        for (self.staged_blobs.items) |b| self.gpa.free(b);
+        self.staged_blobs.clearRetainingCapacity();
+    }
+
+    fn getOrCreateSlotLocked(self: *SwPresenter, window_id: u32) ?*Slot {
+        for (self.slots.items) |*s| {
+            if (s.window_id == window_id) return s;
+        }
+        self.slots.append(self.gpa, .{ .window_id = window_id }) catch return null;
+        return &self.slots.items[self.slots.items.len - 1];
+    }
+
+    fn ensureTexHook(_: *anyopaque, _: canvas.Texture) ?*anyopaque {
+        return null;
+    }
+
+    fn stageExtHook(raw: *anyopaque, frame: ext.ExternalFrame) ?[]const u8 {
+        const self: *SwPresenter = @ptrCast(@alignCast(raw));
+        if (frame.width == 0 or frame.height == 0) return null;
+        const cpu = switch (frame.buffer) {
+            .cpu => |c| c,
+            else => return null,
+        };
+        const px = std.math.mul(usize, frame.width, frame.height) catch return null;
+        const byte_len = std.math.mul(usize, px, 4) catch return null;
+        const dst = self.gpa.alloc(u8, byte_len) catch return null;
+
+        var ok = false;
+        switch (cpu.format) {
+            .rgba8 => {
+                const st: usize = if (cpu.strides[0] >= frame.width * 4) cpu.strides[0] else frame.width * 4;
+                if (cpu.planes[0].len >= st * (frame.height - 1) + frame.width * 4) {
+                    var r: usize = 0;
+                    while (r < frame.height) : (r += 1) {
+                        @memcpy(dst[r * frame.width * 4 ..][0 .. frame.width * 4], cpu.planes[0][r * st ..][0 .. frame.width * 4]);
+                    }
+                    ok = true;
+                }
+            },
+            .bgra8 => {
+                const st: usize = if (cpu.strides[0] >= frame.width * 4) cpu.strides[0] else frame.width * 4;
+                if (cpu.planes[0].len >= st * (frame.height - 1) + frame.width * 4) {
+                    var r: usize = 0;
+                    while (r < frame.height) : (r += 1) {
+                        const sr = cpu.planes[0][r * st ..];
+                        const dr = dst[r * frame.width * 4 ..];
+                        var x: usize = 0;
+                        while (x < frame.width) : (x += 1) {
+                            dr[x * 4 + 0] = sr[x * 4 + 2];
+                            dr[x * 4 + 1] = sr[x * 4 + 1];
+                            dr[x * 4 + 2] = sr[x * 4 + 0];
+                            dr[x * 4 + 3] = sr[x * 4 + 3];
+                        }
+                    }
+                    ok = true;
+                }
+            },
+            .nv12 => ok = convertNv12ToRgbaCpu(cpu, frame.color_space, frame.width, frame.height, dst),
+        }
+        if (!ok) {
+            self.gpa.free(dst);
+            return null;
+        }
+        self.staged_blobs.append(self.gpa, dst) catch {
+            self.gpa.free(dst);
+            return null;
+        };
+        return dst;
+    }
+
+    fn hasUnderlaySlots(plan: *const compositor.CompositePlan) bool {
+        for (plan.external_slots) |s| {
+            if (s.mode == .present_underlay) return true;
+        }
+        return false;
+    }
+
+    fn compileTilesLocked(
+        self: *SwPresenter,
+        plan: *const compositor.CompositePlan,
+        tiles: []const compositor.TileRects,
+        window_id: u32,
+        frame_seq: u64,
+        ext_reg: ?*ext.ExternalTextureRegistry,
+        hooks: n2d.BackendHooks,
+    ) bool {
+        var attempt: u8 = 0;
+        while (attempt < 2) : (attempt += 1) {
+            self.compiler.reset();
+            self.grad_atlas.resetForFrame();
+            for (tiles) |tile| {
+                self.compiler.compileTile(
+                    plan,
+                    tile,
+                    window_id,
+                    frame_seq,
+                    ext_reg,
+                    &self.glyph_atlas,
+                    &self.grad_atlas,
+                    hooks,
+                ) catch return false;
+            }
+            if (!self.glyph_atlas.full_hit or attempt == 1) return true;
+            self.glyph_atlas.reset();
+            self.clearStagedLocked();
+        }
+        return true;
+    }
+
+    fn submitCompiledLocked(
+        self: *SwPresenter,
+        backing: *SwWindowBacking,
+        is_tile: bool,
+        phys_w: i32,
+        phys_h: i32,
+        tile_w: i32,
+        tile_h: i32,
+        tiles: []const compositor.TileRects,
+    ) bool {
+        const ok = self.renderer.render(
+            self.gpa,
+            backing,
+            is_tile,
+            phys_w,
+            phys_h,
+            tile_w,
+            tile_h,
+            tiles,
+            self.compiler.verts.items,
+            self.compiler.prims.items,
+            self.compiler.clips.items,
+            self.compiler.cmds.items,
+            self.glyph_atlas.pixels,
+            self.glyph_atlas.width,
+            self.glyph_atlas.height,
+            if (self.grad_atlas.row_count > 0) self.grad_atlas.pixels else &.{},
+            n2d.GRAD_RAMP_WIDTH,
+            self.grad_atlas.height,
+            self.compiler.transients.items,
+        );
+        if (ok) {
+            self.glyph_atlas.clearDirty();
+            return true;
+        }
+        return false;
+    }
+
+    fn presentBackingLocked(
+        self: *SwPresenter,
+        backing: *const SwWindowBacking,
+        target: scheduler.PresentTarget,
+        phys_w: i32,
+        phys_h: i32,
+        window_id: u32,
+        frame_seq: u64,
+        plan: *const compositor.CompositePlan,
+        ext_reg: ?*ext.ExternalTextureRegistry,
+    ) bool {
+        if (ext_reg != null and hasUnderlaySlots(plan)) {
+            return self.renderer.compositePresent(
+                ext_reg.?,
+                window_id,
+                frame_seq,
+                plan.external_slots,
+                plan.paint_scale,
+                backing,
+                target,
+                phys_w,
+                phys_h,
+            );
+        }
+        return self.renderer.presentBackingOnly(backing, target, phys_w, phys_h);
+    }
+
+    pub fn presentPlan(
+        self: *SwPresenter,
+        window_id: u32,
+        target: scheduler.PresentTarget,
+        phys_w: i32,
+        phys_h: i32,
+        frame_seq: u64,
+        plan: *const compositor.CompositePlan,
+        ext_reg: ?*ext.ExternalTextureRegistry,
+    ) bool {
+        if (phys_w <= 0 or phys_h <= 0) return false;
+        if (target == .headless) {
+            if (ext_reg) |reg| {
+                for (plan.external_slots) |slot| {
+                    _ = reg.acquireForPresent(slot.cmd.stream, window_id, frame_seq);
+                }
+            }
+            if (plan.canSkipUiRaster()) {
+                self.video_only_frames +|= 1;
+            } else if (!plan.full_repaint and plan.damage.hasAny() and
+                compositor.computePartialPlan(phys_w, phys_h, plan.paint_scale, plan.damage.slice(), plan.backdrop_halo_px) == .atlas)
+            {
+                self.partial_tile_frames +|= 1;
+            } else {
+                self.seed_frames +|= 1;
+            }
+            return true;
+        }
+        if (target != .cpu_rgba) return false;
+
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        defer self.clearStagedLocked();
+
+        const slot = self.getOrCreateSlotLocked(window_id) orelse return false;
+        const backing_valid = slot.backing.isValidFor(phys_w, phys_h);
+
+        if (plan.canSkipUiRaster() and backing_valid and ext_reg != null and hasUnderlaySlots(plan)) {
+            if (self.renderer.compositePresent(
+                ext_reg.?,
+                window_id,
+                frame_seq,
+                plan.external_slots,
+                plan.paint_scale,
+                &slot.backing,
+                target,
+                phys_w,
+                phys_h,
+            )) {
+                self.video_only_frames +|= 1;
+                return true;
+            }
+        }
+
+        const hooks = n2d.BackendHooks{
+            .ctx = self,
+            .ensureTexture = SwPresenter.ensureTexHook,
+            .stageExternalRgba = SwPresenter.stageExtHook,
+        };
+        if (self.glyph_atlas.full_hit) self.glyph_atlas.reset();
+
+        const partial: compositor.PartialPlan = if (!backing_valid or plan.full_repaint or !plan.damage.hasAny())
+            .full
+        else
+            compositor.computePartialPlan(phys_w, phys_h, plan.paint_scale, plan.damage.slice(), plan.backdrop_halo_px);
+
+        switch (partial) {
+            .atlas => |*atlas| {
+                if (self.compileTilesLocked(plan, atlas.slice(), window_id, frame_seq, ext_reg, hooks) and
+                    self.submitCompiledLocked(&slot.backing, true, phys_w, phys_h, atlas.atlas_w, atlas.atlas_h, atlas.slice()) and
+                    self.presentBackingLocked(&slot.backing, target, phys_w, phys_h, window_id, frame_seq, plan, ext_reg))
+                {
+                    self.partial_tile_frames +|= 1;
+                    return true;
+                }
+                slot.backing.valid = false;
+                self.clearStagedLocked();
+            },
+            .full => {},
+        }
+
+        const full_tile = [_]compositor.TileRects{.{
+            .render_x = 0,
+            .render_y = 0,
+            .render_w = phys_w,
+            .render_h = phys_h,
+            .copy_x = 0,
+            .copy_y = 0,
+            .copy_w = phys_w,
+            .copy_h = phys_h,
+        }};
+        if (!self.compileTilesLocked(plan, &full_tile, window_id, frame_seq, ext_reg, hooks)) {
+            slot.backing.valid = false;
+            return false;
+        }
+        if (self.submitCompiledLocked(&slot.backing, false, phys_w, phys_h, 0, 0, &.{}) and
+            self.presentBackingLocked(&slot.backing, target, phys_w, phys_h, window_id, frame_seq, plan, ext_reg))
+        {
+            self.seed_frames +|= 1;
+            return true;
+        }
+        slot.backing.valid = false;
+        return false;
+    }
+};
+
+// ---- Pure-CPU Golden Pixel Parity & SIMD Software Rasterizer Tests ----------
+
+fn expectRgbaNear(actual: [4]u8, expected: [4]u8, tol: u8) !void {
+    inline for (0..4) |c| {
+        const diff: u8 = if (actual[c] >= expected[c]) actual[c] - expected[c] else expected[c] - actual[c];
+        if (diff > tol) {
+            std.debug.print(
+                "Golden RGBA mismatch: actual=({d},{d},{d},{d}) expected=({d},{d},{d},{d}) tol={d}\n",
+                .{ actual[0], actual[1], actual[2], actual[3], expected[0], expected[1], expected[2], expected[3], tol },
+            );
+            return error.TestExpectedApproxEqAbs;
+        }
+    }
+}
+
+test "Software SIMD rasterizer: dirty-tile computeSwCopyRegion clipping & Premul/Straight RGBA8 export" {
+    const tile = compositor.TileRects{
+        .atlas_x = 64,
+        .atlas_y = 0,
+        .render_x = 200,
+        .render_y = 100,
+        .render_w = 128,
+        .render_h = 64,
+        .copy_x = 212,
+        .copy_y = 108,
+        .copy_w = 120,
+        .copy_h = 48,
+    };
+    const reg = computeSwCopyRegion(tile, 256, 128, 320, 200).?;
+    try std.testing.expectEqual(@as(i32, 76), reg.src_x);
+    try std.testing.expectEqual(@as(i32, 8), reg.src_y);
+    try std.testing.expectEqual(@as(i32, 212), reg.dst_x);
+    try std.testing.expectEqual(@as(i32, 108), reg.dst_y);
+    try std.testing.expectEqual(@as(u32, 108), reg.copy_w);
+    try std.testing.expectEqual(@as(u32, 48), reg.copy_h);
+
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var sw = SwPresenter.init(gpa, io);
+    defer sw.deinit();
+
+    // Translucent badge over transparent background: verify premul vs PNG-ready straight RGBA8.
+    const vp = geom.Rect{ .x = 0, .y = 0, .w = 64, .h = 64 };
+    var rec = canvas.Recorder.init(gpa, vp);
+    defer rec.deinit();
+    try rec.fillRoundedRect(.{ .x = 8, .y = 8, .w = 48, .h = 48 }, geom.CornerRadii.all(8), geom.Color.rgba(1.0, 0.2, 0.0, 0.5));
+    var dl = try rec.finish();
+    defer dl.release();
+
+    var tree: compositor.LayerTree = .{};
+    defer tree.deinit(gpa);
+    var tracker: compositor.DamageTracker = .{};
+    defer tracker.deinit(gpa);
+    const root = try tree.addRoot(gpa);
+    _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = dl, .local_bounds = vp, .dl_gen = 1 });
+    const dmg = try tracker.compute(gpa, &tree, vp);
+    var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
+    defer plan.deinit(gpa);
+
+    var out_premul = try SwOffscreenTarget.init(gpa, 64, 64);
+    defer out_premul.deinit();
+    var out_straight = try SwOffscreenTarget.init(gpa, 64, 64);
+    defer out_straight.deinit();
+
+    try std.testing.expect(sw.presentPlan(1, out_premul.presentTargetFormat(.rgba8_premul), 64, 64, 1, &plan, null));
+    try std.testing.expect(sw.presentPlan(2, out_straight.presentTargetFormat(.rgba8_straight), 64, 64, 1, &plan, null));
+
+    try expectRgbaNear(out_premul.pixelAt(2, 2), .{ 0, 0, 0, 0 }, 0);
+    try expectRgbaNear(out_straight.pixelAt(2, 2), .{ 0, 0, 0, 0 }, 0);
+    try expectRgbaNear(out_premul.pixelAt(32, 32), .{ 128, 26, 0, 128 }, 2);
+    try expectRgbaNear(out_straight.pixelAt(32, 32), .{ 255, 51, 0, 128 }, 2);
+
+    // Reject undersized buffer / stride cleanly without corrupting memory.
+    var tiny: [16]u8 = @splat(0);
+    try std.testing.expect(!sw.presentPlan(1, .{ .cpu_rgba = .{ .pixels = &tiny } }, 64, 64, 2, &plan, null));
+    try std.testing.expect(!sw.presentPlan(1, .{ .cpu_rgba = .{ .pixels = out_premul.buf, .stride_bytes = 32 } }, 64, 64, 2, &plan, null));
+}
+
+test "Golden Pixel Suite (Pure CPU SIMD): full 2D vector, gradients, outer/inset box_shadow, TTF typography, BackdropFilter, NV12 BT.601/709, PartialPlan.atlas === full-frame, and 0-UI-raster video_only" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var sw = SwPresenter.init(gpa, io);
+    defer sw.deinit();
+    var ext_reg = ext.ExternalTextureRegistry.init(gpa, io);
+    defer ext_reg.deinit();
+
+    var fonts = canvas.FontContext.init(gpa);
+    defer fonts.deinit();
+    const ttf_bytes = try nfont.buildMinimalTestTtf(gpa);
+    defer gpa.free(ttf_bytes);
+    try fonts.registerMemoryFont(ttf_bytes, "GoldenTtf");
+
+    var pb = canvas.ParagraphBuilder.init(&fonts);
+    defer pb.deinit();
+    try pb.pushStyle(.{ .family = "GoldenTtf", .size = 24, .color = geom.Color.rgba(1, 1, 1, 1) });
+    try pb.addText("AAA");
+    pb.popStyle();
+    var para = try pb.build(160);
+    defer para.release();
+
+    var path_b = canvas.PathBuilder.init(gpa);
+    defer path_b.deinit();
+    try path_b.moveTo(.{ .x = 16, .y = 85 });
+    try path_b.cubicTo(.{ .x = 50, .y = 65 }, .{ .x = 100, .y = 120 }, .{ .x = 140, .y = 85 });
+    try path_b.lineTo(.{ .x = 140, .y = 120 });
+    try path_b.lineTo(.{ .x = 16, .y = 120 });
+    try path_b.close();
+    var concave_path = try path_b.build();
+    defer concave_path.release();
+
+    var stroke_pb = canvas.PathBuilder.init(gpa);
+    defer stroke_pb.deinit();
+    try stroke_pb.moveTo(.{ .x = 20, .y = 172 });
+    try stroke_pb.lineTo(.{ .x = 80, .y = 172 });
+    try stroke_pb.lineTo(.{ .x = 80, .y = 188 });
+    var stroke_path = try stroke_pb.build();
+    defer stroke_path.release();
+
+    var cyan_px: [4 * 4 * 4]u8 = undefined;
+    {
+        var i: usize = 0;
+        while (i < cyan_px.len) : (i += 4) {
+            cyan_px[i + 0] = 0;
+            cyan_px[i + 1] = 220;
+            cyan_px[i + 2] = 255;
+            cyan_px[i + 3] = 255;
+        }
+    }
+    var tex = canvas.Texture.createFromRgba(gpa, &cyan_px, 4, 4).?;
+    defer tex.release();
+
+    const W: u32 = 320;
+    const H: u32 = 240;
+    const vp = geom.Rect{ .x = 0, .y = 0, .w = W, .h = H };
+
+    // NV12 BT.709 limited-range stream (left half red, right half blue) + BT.601 full-range stream (green).
+    const stream_709 = try ext_reg.register();
+    defer ext_reg.unregister(stream_709);
+    const stream_601 = try ext_reg.register();
+    defer ext_reg.unregister(stream_601);
+
+    const vw: u32 = 64;
+    const vh: u32 = 48;
+    const y_709 = try gpa.alloc(u8, vw * vh);
+    defer gpa.free(y_709);
+    const uv_709 = try gpa.alloc(u8, vw * (vh / 2));
+    defer gpa.free(uv_709);
+    for (0..vh) |yy| {
+        for (0..vw) |xx| {
+            y_709[yy * vw + xx] = if (xx < vw / 2) 63 else 32;
+        }
+    }
+    for (0..(vh / 2)) |yy| {
+        for (0..(vw / 2)) |xx| {
+            const is_left = xx < (vw / 4);
+            uv_709[yy * vw + xx * 2 + 0] = if (is_left) 102 else 240;
+            uv_709[yy * vw + xx * 2 + 1] = if (is_left) 240 else 118;
+        }
+    }
+    try std.testing.expect(ext_reg.publish(stream_709, .{
+        .width = vw,
+        .height = vh,
+        .color_space = .{ .matrix = .bt709, .range = .limited },
+        .buffer = .{ .cpu = .{ .planes = .{ y_709, uv_709 }, .strides = .{ vw, vw }, .format = .nv12 } },
+    }));
+
+    // BT.601 full-range pure green: Y=150, Cb=44, Cr=21 -> R≈0, G≈255, B≈0.
+    var y_601: [16 * 16]u8 = @splat(150);
+    var uv_601: [16 * 8]u8 = undefined;
+    {
+        var i: usize = 0;
+        while (i < uv_601.len) : (i += 2) {
+            uv_601[i + 0] = 44;
+            uv_601[i + 1] = 21;
+        }
+    }
+    try std.testing.expect(ext_reg.publish(stream_601, .{
+        .width = 16,
+        .height = 16,
+        .color_space = .{ .matrix = .bt601, .range = .full },
+        .buffer = .{ .cpu = .{ .planes = .{ &y_601, &uv_601 }, .strides = .{ 16, 16 }, .format = .nv12 } },
+    }));
+
+    // Background UI DisplayList (leaves `[220..308, 130..226]` punched out via `clearRoundedRect` for video underlays!).
+    var bg_rec = canvas.Recorder.init(gpa, vp);
+    defer bg_rec.deinit();
+    try bg_rec.fillRect(vp, geom.Color.rgba(0.05, 0.06, 0.09, 1.0));
+
+    // Outer + inset box_shadow.
+    try bg_rec.fillBoxShadow(.{
+        .rect = .{ .x = 14, .y = 12, .w = 146, .h = 44 },
+        .radii = geom.CornerRadii.all(8),
+        .offset = .{ .x = 0, .y = 4 },
+        .blur_radius = 8,
+        .color = geom.Color.rgba(0.0, 0.8, 1.0, 0.75),
+    });
+    try bg_rec.fillLinearGradient(.{ .x = 14, .y = 12, .w = 146, .h = 44 }, geom.CornerRadii.all(8), .{
+        .start = .{ .x = 14, .y = 12 },
+        .end = .{ .x = 160, .y = 12 },
+        .stops = &.{
+            .{ .offset = 0.0, .color = geom.Color.rgba(1, 0, 0, 1) },
+            .{ .offset = 0.5, .color = geom.Color.rgba(0, 0.8, 0.2, 1) },
+            .{ .offset = 1.0, .color = geom.Color.rgba(0, 0, 1, 1) },
+        },
+    });
+    try bg_rec.drawParagraph(para, .{ .x = 20, .y = 18 });
+    try bg_rec.fillPath(concave_path, geom.Color.rgba(0.0, 1.0, 0.5, 1.0));
+
+    try bg_rec.fillRadialGradient(.{ .x = 172, .y = 12, .w = 40, .h = 40 }, geom.CornerRadii.all(20), .{
+        .center = .{ .x = 192, .y = 32 },
+        .radius = 20,
+        .stops = &.{
+            .{ .offset = 0.0, .color = geom.Color.rgba(1, 1, 0, 1) },
+            .{ .offset = 1.0, .color = geom.Color.rgba(1, 0, 0, 1) },
+        },
+    });
+
+    // Inset box_shadow inside white card `[224, 12, 80, 44]`.
+    try bg_rec.fillRoundedRect(.{ .x = 224, .y = 12, .w = 80, .h = 44 }, geom.CornerRadii.all(8), geom.Color.rgba(0.95, 0.95, 0.98, 1.0));
+    try bg_rec.fillBoxShadow(.{
+        .rect = .{ .x = 224, .y = 12, .w = 80, .h = 44 },
+        .radii = geom.CornerRadii.all(8),
+        .offset = .{ .x = 0, .y = 0 },
+        .blur_radius = 10,
+        .spread = 2,
+        .color = geom.Color.rgba(0.1, 0.2, 0.9, 0.85),
+        .inset = true,
+    });
+
+    // Rotated rounded-rect clip + texture + translucent multi-segment strokePath + capsule line.
+    try bg_rec.drawTextureRect(.{ .x = 0, .y = 0, .w = 4, .h = 4 }, .{ .x = 100, .y = 162, .w = 24, .h = 24 }, tex, .nearest);
+    try bg_rec.save();
+    try bg_rec.translate(270, 92);
+    try bg_rec.rotateDeg(45);
+    try bg_rec.clipRoundedRect(.{ .x = -20, .y = -20, .w = 40, .h = 40 }, geom.CornerRadii.all(8));
+    try bg_rec.fillRect(.{ .x = -28, .y = -28, .w = 56, .h = 56 }, geom.Color.rgba(0.9, 0.2, 0.2, 1.0));
+    try bg_rec.restore();
+    try bg_rec.strokePath(stroke_path, geom.Color.rgba(1, 1, 1, 0.5), 8.0);
+    try bg_rec.drawLine(.{ .x = 136, .y = 174 }, .{ .x = 198, .y = 174 }, geom.Color.rgba(0, 1, 0, 1), 6.0);
+
+    // Split red/blue backdrop zone `[16..96, 198..232]` to be blurred by BackdropFilter,
+    // and DestinationOut punch-holes for the two NV12 video underlays!
+    try bg_rec.fillRect(.{ .x = 16, .y = 198, .w = 40, .h = 34 }, geom.Color.rgba(1, 0, 0, 1));
+    try bg_rec.fillRect(.{ .x = 56, .y = 198, .w = 40, .h = 34 }, geom.Color.rgba(0, 0, 1, 1));
+    try bg_rec.clearRoundedRect(.{ .x = 220, .y = 132, .w = 88, .h = 52 }, geom.CornerRadii.all(10));
+    try bg_rec.clearRoundedRect(.{ .x = 220, .y = 192, .w = 88, .h = 36 }, geom.CornerRadii.all(8));
+    var bg_dl = try bg_rec.finish();
+    defer bg_dl.release();
+
+    // `save_opacity = 0.5` overlapping white squares `[154..216, 72..124]`.
+    var op_rec = canvas.Recorder.init(gpa, .{ .x = 154, .y = 72, .w = 62, .h = 52 });
+    defer op_rec.deinit();
+    try op_rec.fillRect(.{ .x = 154, .y = 72, .w = 38, .h = 38 }, geom.Color.rgba(1, 1, 1, 1));
+    try op_rec.fillRect(.{ .x = 174, .y = 86, .w = 38, .h = 38 }, geom.Color.rgba(1, 1, 1, 1));
+    var op_dl = try op_rec.finish();
+    defer op_dl.release();
+
+    // Dynamic badge layer `[120..180, 200..230]` (mutated on frame 2 to exercise `PartialPlan.atlas`).
+    var badge_v1_rec = canvas.Recorder.init(gpa, .{ .x = 120, .y = 200, .w = 60, .h = 30 });
+    defer badge_v1_rec.deinit();
+    try badge_v1_rec.fillRoundedRect(.{ .x = 120, .y = 200, .w = 60, .h = 30 }, geom.CornerRadii.all(6), geom.Color.rgba(0.2, 0.4, 1.0, 1.0));
+    var badge_v1 = try badge_v1_rec.finish();
+    defer badge_v1.release();
+
+    var badge_v2_rec = canvas.Recorder.init(gpa, .{ .x = 120, .y = 200, .w = 60, .h = 30 });
+    defer badge_v2_rec.deinit();
+    try badge_v2_rec.fillRoundedRect(.{ .x = 120, .y = 200, .w = 60, .h = 30 }, geom.CornerRadii.all(6), geom.Color.rgba(1.0, 0.55, 0.0, 1.0));
+    var badge_v2 = try badge_v2_rec.finish();
+    defer badge_v2.release();
+
+    var out = try SwOffscreenTarget.init(gpa, W, H);
+    defer out.deinit();
+
+    var tree: compositor.LayerTree = .{};
+    defer tree.deinit(gpa);
+    var tracker: compositor.DamageTracker = .{};
+    defer tracker.deinit(gpa);
+
+    // Frame 1: Full seed frame.
+    {
+        tree.clear();
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 20, .{ .dl = bg_dl, .local_bounds = vp, .dl_gen = 1 });
+        const clip709 = try tree.addClipRRect(gpa, root, 9, .{ .rect = .{ .x = 220, .y = 132, .w = 88, .h = 52 }, .radii = geom.CornerRadii.all(10) });
+        _ = try tree.addExternalTexture(gpa, clip709, 10, .{
+            .cmd = .{ .stream = stream_709, .dst = .{ .x = 220, .y = 132, .w = 88, .h = 52 } },
+            .frame_gen = ext_reg.frameGen(stream_709),
+        });
+        const clip601 = try tree.addClipRRect(gpa, root, 11, .{ .rect = .{ .x = 220, .y = 192, .w = 88, .h = 36 }, .radii = geom.CornerRadii.all(8) });
+        _ = try tree.addExternalTexture(gpa, clip601, 12, .{
+            .cmd = .{ .stream = stream_601, .dst = .{ .x = 220, .y = 192, .w = 88, .h = 36 } },
+            .frame_gen = ext_reg.frameGen(stream_601),
+        });
+        const op_node = try tree.addOpacity(gpa, root, 30, 0.5);
+        _ = try tree.addDisplayList(gpa, op_node, 31, .{ .dl = op_dl, .local_bounds = .{ .x = 154, .y = 72, .w = 62, .h = 52 }, .dl_gen = 1 });
+        _ = try tree.addBackdropFilter(gpa, root, 40, .{
+            .filter = .{ .rect = .{ .x = 32, .y = 200, .w = 48, .h = 30 }, .radii = geom.CornerRadii.all(8), .blur_sigma = 8.0 },
+            .dl_gen = 1,
+        });
+        _ = try tree.addDisplayList(gpa, root, 50, .{ .dl = badge_v1, .local_bounds = .{ .x = 120, .y = 200, .w = 60, .h = 30 }, .dl_gen = 1 });
+
+        const dmg = try tracker.compute(gpa, &tree, vp);
+        var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
+        defer plan.deinit(gpa);
+
+        try std.testing.expect(sw.presentPlan(1, out.presentTarget(), W, H, 1, &plan, &ext_reg));
+        ext_reg.onFramePresented(1, 1);
+        try std.testing.expectEqual(@as(u64, 1), sw.seed_frames);
+    }
+
+    // Golden pixel assertions on Frame 1:
+    // - Multi-stop linear gradient midpoint (green)
+    try expectRgbaNear(out.pixelAt(87, 46), .{ 0, 204, 51, 255 }, 6);
+    // - Outer box_shadow halo below gradient card (`y = 59`)
+    try std.testing.expect(out.pixelAt(87, 59)[2] > 70);
+    // - Inset box_shadow border vs center on white card `[224, 12, 80, 44]`
+    try std.testing.expect(out.pixelAt(226, 34)[2] > out.pixelAt(226, 34)[0] + 40);
+    try expectRgbaNear(out.pixelAt(264, 34), .{ 242, 242, 250, 255 }, 12);
+    // - Concave cubic Bézier Non-Zero winding interior vs concave dip exterior
+    try expectRgbaNear(out.pixelAt(80, 112), .{ 0, 255, 128, 255 }, 4);
+    // - Radial gradient pixel center (192.5, 32.5) at dist = sqrt(0.5)/20 => G = round(255 * (1 - 0.035355)) = 246
+    try expectRgbaNear(out.pixelAt(192, 32), .{ 255, 246, 0, 255 }, 2);
+    // - Custom in-memory TrueType (`GoldenTtf`) glyph ink in `[20..120, 18..48]`
+    if (comptime @import("build_options").backend != .impeller) {
+        var glyph_ink: usize = 0;
+        for (18..46) |yy| {
+            for (20..110) |xx| {
+                const p = out.pixelAt(@intCast(xx), @intCast(yy));
+                if (p[0] > 210 and p[1] > 210 and p[2] > 210) glyph_ink += 1;
+            }
+        }
+        try std.testing.expect(glyph_ink >= 25);
+    }
+    // - `save_opacity = 0.5` overlap `[180, 96]` blends uniformly once against dark bg `(13,15,23)` -> `~134` (NOT double-blended `~194`!)
+    try expectRgbaNear(out.pixelAt(180, 96), .{ 134, 135, 139, 255 }, 4);
+    // - Translucent multi-segment `strokePath` corner `(80, 172)` blends uniformly once -> `~134`
+    try expectRgbaNear(out.pixelAt(80, 172), .{ 134, 135, 139, 255 }, 5);
+    // - Rotated 45° rounded-rect clip interior `(270, 92)` vs clipped corner `(246, 68)`
+    try expectRgbaNear(out.pixelAt(270, 92), .{ 230, 51, 51, 255 }, 4);
+    try expectRgbaNear(out.pixelAt(246, 68), .{ 13, 15, 23, 255 }, 3);
+    // - `BackdropFilter` seam `(56, 215)` mixes red & blue into purple (`R > 80` and `B > 80`)
+    const blur_seam = out.pixelAt(56, 215);
+    try std.testing.expect(blur_seam[0] > 80 and blur_seam[2] > 80);
+    // - NV12 BT.709 narrow-range underlay left red `(240, 158)` & right blue `(288, 158)`, rounded corner `(221, 133)` masked by UI bg
+    try expectRgbaNear(out.pixelAt(240, 158), .{ 255, 0, 0, 255 }, 4);
+    try expectRgbaNear(out.pixelAt(288, 158), .{ 0, 0, 255, 255 }, 4);
+    try expectRgbaNear(out.pixelAt(220, 132), .{ 13, 15, 23, 255 }, 4);
+    // - NV12 BT.601 full-range underlay green `(264, 210)`
+    try expectRgbaNear(out.pixelAt(264, 210), .{ 0, 255, 0, 255 }, 4);
+    // - Dynamic badge v1 (blue)
+    try expectRgbaNear(out.pixelAt(150, 215), .{ 51, 102, 255, 255 }, 3);
+
+    // Frame 2: Partial 64px dirty-tile update (`badge_v1` -> `badge_v2`) must match a fresh full-frame render pixel-for-pixel!
+    var out_full_ref = try SwOffscreenTarget.init(gpa, W, H);
+    defer out_full_ref.deinit();
+    {
+        tree.clear();
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 20, .{ .dl = bg_dl, .local_bounds = vp, .dl_gen = 1 });
+        const clip709 = try tree.addClipRRect(gpa, root, 9, .{ .rect = .{ .x = 220, .y = 132, .w = 88, .h = 52 }, .radii = geom.CornerRadii.all(10) });
+        _ = try tree.addExternalTexture(gpa, clip709, 10, .{
+            .cmd = .{ .stream = stream_709, .dst = .{ .x = 220, .y = 132, .w = 88, .h = 52 } },
+            .frame_gen = ext_reg.frameGen(stream_709),
+        });
+        const clip601 = try tree.addClipRRect(gpa, root, 11, .{ .rect = .{ .x = 220, .y = 192, .w = 88, .h = 36 }, .radii = geom.CornerRadii.all(8) });
+        _ = try tree.addExternalTexture(gpa, clip601, 12, .{
+            .cmd = .{ .stream = stream_601, .dst = .{ .x = 220, .y = 192, .w = 88, .h = 36 } },
+            .frame_gen = ext_reg.frameGen(stream_601),
+        });
+        const op_node = try tree.addOpacity(gpa, root, 30, 0.5);
+        _ = try tree.addDisplayList(gpa, op_node, 31, .{ .dl = op_dl, .local_bounds = .{ .x = 154, .y = 72, .w = 62, .h = 52 }, .dl_gen = 1 });
+        _ = try tree.addBackdropFilter(gpa, root, 40, .{
+            .filter = .{ .rect = .{ .x = 32, .y = 200, .w = 48, .h = 30 }, .radii = geom.CornerRadii.all(8), .blur_sigma = 8.0 },
+            .dl_gen = 1,
+        });
+        _ = try tree.addDisplayList(gpa, root, 50, .{ .dl = badge_v2, .local_bounds = .{ .x = 120, .y = 200, .w = 60, .h = 30 }, .dl_gen = 2 });
+
+        const dmg = try tracker.compute(gpa, &tree, vp);
+        var plan_partial = try compositor.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
+        defer plan_partial.deinit(gpa);
+        try std.testing.expect(!plan_partial.full_repaint);
+        try std.testing.expect(sw.presentPlan(1, out.presentTarget(), W, H, 2, &plan_partial, &ext_reg));
+        ext_reg.onFramePresented(1, 2);
+        try std.testing.expectEqual(@as(u64, 1), sw.partial_tile_frames);
+
+        var ref_tracker: compositor.DamageTracker = .{};
+        defer ref_tracker.deinit(gpa);
+        const full_dmg = try ref_tracker.compute(gpa, &tree, vp);
+        var plan_full = try compositor.CompositePlan.build(gpa, &tree, full_dmg, vp, 1.0);
+        defer plan_full.deinit(gpa);
+        try std.testing.expect(sw.presentPlan(99, out_full_ref.presentTarget(), W, H, 2, &plan_full, &ext_reg));
+        ext_reg.onFramePresented(99, 2);
+
+        try expectRgbaNear(out.pixelAt(150, 215), .{ 255, 140, 0, 255 }, 3);
+        try std.testing.expectEqualSlices(u8, out_full_ref.pixels(), out.pixels());
+    }
+
+    // Frame 3: `0`-UI-raster `video_only` fast path (new BT.709 frame with swapped blue/red halves, static UI).
+    for (0..vh) |yy| {
+        for (0..vw) |xx| {
+            y_709[yy * vw + xx] = if (xx < vw / 2) 32 else 63;
+        }
+    }
+    for (0..(vh / 2)) |yy| {
+        for (0..(vw / 2)) |xx| {
+            const is_left = xx < (vw / 4);
+            uv_709[yy * vw + xx * 2 + 0] = if (is_left) 240 else 102;
+            uv_709[yy * vw + xx * 2 + 1] = if (is_left) 118 else 240;
+        }
+    }
+    try std.testing.expect(ext_reg.publish(stream_709, .{
+        .width = vw,
+        .height = vh,
+        .color_space = .{ .matrix = .bt709, .range = .limited },
+        .buffer = .{ .cpu = .{ .planes = .{ y_709, uv_709 }, .strides = .{ vw, vw }, .format = .nv12 } },
+    }));
+    {
+        tree.clear();
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 20, .{ .dl = bg_dl, .local_bounds = vp, .dl_gen = 1 });
+        const clip709 = try tree.addClipRRect(gpa, root, 9, .{ .rect = .{ .x = 220, .y = 132, .w = 88, .h = 52 }, .radii = geom.CornerRadii.all(10) });
+        _ = try tree.addExternalTexture(gpa, clip709, 10, .{
+            .cmd = .{ .stream = stream_709, .dst = .{ .x = 220, .y = 132, .w = 88, .h = 52 } },
+            .frame_gen = ext_reg.frameGen(stream_709),
+        });
+        const clip601 = try tree.addClipRRect(gpa, root, 11, .{ .rect = .{ .x = 220, .y = 192, .w = 88, .h = 36 }, .radii = geom.CornerRadii.all(8) });
+        _ = try tree.addExternalTexture(gpa, clip601, 12, .{
+            .cmd = .{ .stream = stream_601, .dst = .{ .x = 220, .y = 192, .w = 88, .h = 36 } },
+            .frame_gen = ext_reg.frameGen(stream_601),
+        });
+        const op_node = try tree.addOpacity(gpa, root, 30, 0.5);
+        _ = try tree.addDisplayList(gpa, op_node, 31, .{ .dl = op_dl, .local_bounds = .{ .x = 154, .y = 72, .w = 62, .h = 52 }, .dl_gen = 1 });
+        _ = try tree.addBackdropFilter(gpa, root, 40, .{
+            .filter = .{ .rect = .{ .x = 32, .y = 200, .w = 48, .h = 30 }, .radii = geom.CornerRadii.all(8), .blur_sigma = 8.0 },
+            .dl_gen = 1,
+        });
+        _ = try tree.addDisplayList(gpa, root, 50, .{ .dl = badge_v2, .local_bounds = .{ .x = 120, .y = 200, .w = 60, .h = 30 }, .dl_gen = 2 });
+
+        // Present into a brand-new uninitialized `SwOffscreenTarget` to prove `video_only` writes full valid UI outside video rects too!
+        var fresh_out = try SwOffscreenTarget.init(gpa, W, H);
+        defer fresh_out.deinit();
+
+        const dmg = try tracker.compute(gpa, &tree, vp);
+        var plan_vid = try compositor.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
+        defer plan_vid.deinit(gpa);
+        try std.testing.expect(plan_vid.canSkipUiRaster());
+        try std.testing.expect(sw.presentPlan(1, fresh_out.presentTarget(), W, H, 3, &plan_vid, &ext_reg));
+        ext_reg.onFramePresented(1, 3);
+        try std.testing.expectEqual(@as(u64, 1), sw.video_only_frames);
+
+        try expectRgbaNear(fresh_out.pixelAt(240, 158), .{ 0, 0, 255, 255 }, 4);
+        try expectRgbaNear(fresh_out.pixelAt(288, 158), .{ 255, 0, 0, 255 }, 4);
+        try expectRgbaNear(fresh_out.pixelAt(150, 215), .{ 255, 140, 0, 255 }, 3);
+        try expectRgbaNear(fresh_out.pixelAt(80, 112), .{ 0, 255, 128, 255 }, 4);
+    }
+}
