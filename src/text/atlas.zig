@@ -620,9 +620,14 @@ pub const GlyphAtlas = struct {
         const slot = try self.allocRect(w, h);
         out_grew_old_h.* = slot.grew_from_h;
 
-        const is_new_key = !self.entries.contains(key);
-        try self.entries.ensureUnusedCapacity(self.gpa, 1);
-        if (is_new_key) {
+        const prev_entry = self.entries.get(key);
+        const prev_ink_reg: ?u8 = if (prev_entry) |pe| (if (pe.has_ink) pe.region_idx else null) else null;
+        const need_append_key = (prev_ink_reg == null) or (prev_ink_reg.? != slot.region_idx);
+
+        if (prev_entry == null) {
+            try self.entries.ensureUnusedCapacity(self.gpa, 1);
+        }
+        if (need_append_key) {
             try self.regions[slot.region_idx].keys.ensureUnusedCapacity(self.gpa, 1);
         }
 
@@ -635,8 +640,20 @@ pub const GlyphAtlas = struct {
         self.dirty_y0 = @min(self.dirty_y0, slot.y);
         self.dirty_y1 = @max(self.dirty_y1, slot.y + h);
 
+        if (prev_ink_reg) |old_ri| {
+            if (old_ri != slot.region_idx) {
+                const old_keys = &self.regions[old_ri].keys;
+                for (old_keys.items, 0..) |ok, idx| {
+                    if (std.meta.eql(ok, key)) {
+                        _ = old_keys.swapRemove(idx);
+                        break;
+                    }
+                }
+            }
+        }
+
         self.regions[slot.region_idx].last_used_frame = self.current_frame;
-        if (is_new_key) {
+        if (need_append_key) {
             self.regions[slot.region_idx].keys.appendAssumeCapacity(key);
         }
 
@@ -710,6 +727,10 @@ test "P1: GlyphAtlas 5000+ mixed CJK/Latin/Emoji streaming uses LRU region evict
         }
         atlas.clearDirty();
 
+        var frame_grew = false;
+        var min_r: u32 = MAX_REGIONS;
+        var max_r: u32 = 0;
+
         for (0..52) |_| {
             const sz = sizes[total_streamed % sizes.len];
             const k = GlyphKey{
@@ -719,14 +740,16 @@ test "P1: GlyphAtlas 5000+ mixed CJK/Latin/Emoji streaming uses LRU region evict
                 .scale_q6 = @intCast(64 + (frame_idx % 2) * 64),
             };
             const bytes_len = @as(usize, sz[0]) * @as(usize, sz[1]) * 4;
-            _ = try atlas.insertBitmap(k, scratch_rgba[0..bytes_len], sz[0], sz[1], 1, -@as(i32, @intCast(sz[1])), sz[0] == 64, &grew);
+            const e = try atlas.insertBitmap(k, scratch_rgba[0..bytes_len], sz[0], sz[1], 1, -@as(i32, @intCast(sz[1])), sz[0] == 64, &grew);
+            if (grew != null) frame_grew = true;
+            min_r = @min(min_r, e.region_idx);
+            max_r = @max(max_r, e.region_idx);
             total_streamed += 1;
+        }
 
-            // Once saturated at MAX_ATLAS_HEIGHT, each single eviction only dirties one REGION_HEIGHT band
-            // (unless multiple regions were touched within the same frame).
-            if (atlas.height == MAX_ATLAS_HEIGHT and atlas.eviction_count > 0 and grew == null) {
-                try std.testing.expect(atlas.dirty_y1 - atlas.dirty_y0 <= MAX_ATLAS_HEIGHT);
-            }
+        if (atlas.height == MAX_ATLAS_HEIGHT and !frame_grew) {
+            try std.testing.expect(atlas.dirty_y0 >= min_r * REGION_HEIGHT);
+            try std.testing.expect(atlas.dirty_y1 <= (max_r + 1) * REGION_HEIGHT);
         }
     }
 
@@ -925,4 +948,38 @@ test "P1: GlyphAtlas FailingAllocator OOM sweep across growth, eviction, and tra
         if (ok_all) break;
     }
     try std.testing.expect(fail_index > 0 and fail_index < 200);
+}
+
+test "R1-M1: insertBitmap re-insertion moves key between regions so eviction bookkeeping stays consistent" {
+    const gpa = std.testing.allocator;
+    var atlas = GlyphAtlas.init(gpa);
+    defer atlas.deinit();
+
+    const big_rgba = try gpa.alloc(u8, 980 * 240 * 4);
+    defer gpa.free(big_rgba);
+    @memset(big_rgba, 0xCC);
+
+    const k = GlyphKey{
+        .font_hash = 0xDEAD_BEEF,
+        .code_or_gid = 42,
+        .size_q4 = 1600,
+        .scale_q6 = 64,
+    };
+    var grew: ?u32 = null;
+
+    const e1 = try atlas.insertBitmap(k, big_rgba, 980, 240, 0, -220, false, &grew);
+    try std.testing.expectEqual(@as(u8, 0), e1.region_idx);
+
+    const e2 = try atlas.insertBitmap(k, big_rgba, 980, 240, 0, -220, false, &grew);
+    try std.testing.expectEqual(@as(u8, 1), e2.region_idx);
+
+    // Evicting the old region must NOT remove the moved key from entries.
+    atlas.evictRegion(e1.region_idx);
+    const after_old_evict = atlas.entries.get(k);
+    try std.testing.expect(after_old_evict != null);
+    try std.testing.expectEqual(e2.region_idx, after_old_evict.?.region_idx);
+
+    // Evicting the new region MUST remove the key from entries.
+    atlas.evictRegion(e2.region_idx);
+    try std.testing.expect(!atlas.entries.contains(k));
 }
