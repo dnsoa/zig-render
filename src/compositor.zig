@@ -276,6 +276,7 @@ pub const LayerSnapshot = struct {
     id: LayerId,
     kind_tag: LeafKindTag,
     world_rect: geom.Rect,
+    halo: f32 = 0,
     content_gen: u64,
     effective_opacity: f32,
     transform_hash: u64,
@@ -400,6 +401,7 @@ pub const DamageTracker = struct {
                 }
 
                 const geom_changed = !approxEqRect(prev.world_rect, curr.world_rect) or
+                    @abs(prev.halo - curr.halo) > 0.05 or
                     @abs(prev.effective_opacity - curr.effective_opacity) > 1e-4 or
                     prev.transform_hash != curr.transform_hash or
                     prev.clip_hash != curr.clip_hash or
@@ -417,16 +419,17 @@ pub const DamageTracker = struct {
                 }
 
                 if ((geom_changed or reordered) and (prev.kind_tag == .backdrop_filter or curr.kind_tag == .backdrop_filter)) {
-                    markOverlappingExternal(self.prev_layers.items, prev.world_rect, out);
-                    markOverlappingExternal(self.curr_layers.items, curr.world_rect, out);
+                    markOverlappingExternal(self.prev_layers.items, prev.world_rect.expand(prev.halo), out);
+                    markOverlappingExternal(self.curr_layers.items, curr.world_rect.expand(curr.halo), out);
                 }
             } else {
                 // Added layer.
                 out.damage.add(curr.world_rect);
                 out.ui_dirty = true;
                 if (curr.kind_tag == .backdrop_filter) {
-                    markOverlappingExternal(self.prev_layers.items, curr.world_rect, out);
-                    markOverlappingExternal(self.curr_layers.items, curr.world_rect, out);
+                    const halo_rect = curr.world_rect.expand(curr.halo);
+                    markOverlappingExternal(self.prev_layers.items, halo_rect, out);
+                    markOverlappingExternal(self.curr_layers.items, halo_rect, out);
                 }
             }
         }
@@ -444,8 +447,9 @@ pub const DamageTracker = struct {
                 out.damage.add(prev.world_rect);
                 out.ui_dirty = true;
                 if (prev.kind_tag == .backdrop_filter) {
-                    markOverlappingExternal(self.prev_layers.items, prev.world_rect, out);
-                    markOverlappingExternal(self.curr_layers.items, prev.world_rect, out);
+                    const halo_rect = prev.world_rect.expand(prev.halo);
+                    markOverlappingExternal(self.prev_layers.items, halo_rect, out);
+                    markOverlappingExternal(self.curr_layers.items, halo_rect, out);
                 }
             }
         }
@@ -513,21 +517,23 @@ pub const DamageTracker = struct {
             .backdrop_filter => |bf| {
                 const world = geom.Rect.intersect(mat.mapRect(bf.filter.rect), clip_world);
                 if (!world.isValid()) return;
+                // 3-sigma Gaussian support radius scaled into world space.
+                const halo: f32 = if (bf.filter.blur_sigma > 0.01)
+                    bf.filter.blur_sigma * 3.0 * mat.maxAxisScale()
+                else
+                    0;
                 try self.curr_layers.append(gpa, .{
                     .id = node.id,
                     .kind_tag = .backdrop_filter,
                     .world_rect = world,
+                    .halo = halo,
                     .content_gen = bf.dl_gen,
                     .effective_opacity = accum_opacity * bf.filter.opacity,
                     .transform_hash = mat.hash(),
                     .clip_hash = clip_hash,
                 });
-                // 3-sigma Gaussian support radius scaled into world space.
-                if (bf.filter.blur_sigma > 0.01) {
-                    const halo = bf.filter.blur_sigma * 3.0 * mat.maxAxisScale();
-                    if (halo > 0) {
-                        try self.backdrop_halos.append(gpa, .{ .world_rect = world, .halo = halo });
-                    }
+                if (halo > 0) {
+                    try self.backdrop_halos.append(gpa, .{ .world_rect = world, .halo = halo });
                 }
             },
             .punch_hole => |rr| {
@@ -1205,6 +1211,94 @@ test "backdrop filter toggle damages full overlapping external texture rect" {
     defer p2.deinit(gpa);
     try std.testing.expectEqual(ExternalCompositeMode.present_underlay, p2.external_slots[0].mode);
     try std.testing.expect(!p2.canSkipUiRaster());
+}
+
+test "adjacent backdrop filter halo toggle damages external texture rect" {
+    const gpa = std.testing.allocator;
+    const viewport = geom.Rect{ .x = 0, .y = 0, .w = 1280, .h = 800 };
+    const video_box = geom.Rect{ .x = 100, .y = 100, .w = 640, .h = 360 };
+    // Shares bottom edge y=460 with video_box: unexpanded rects do not overlap, but 3*sigma halo does.
+    const bar_box = geom.Rect{ .x = 100, .y = 460, .w = 640, .h = 48 };
+    const stream = ext.ExternalStreamId.pack(0, 1);
+
+    const coversRect = struct {
+        fn check(dmg: DamageResult, target: geom.Rect) bool {
+            for (dmg.damage.slice()) |dr| {
+                if (dr.x <= target.x and dr.y <= target.y and
+                    dr.x + dr.w >= target.x + target.w and
+                    dr.y + dr.h >= target.y + target.h)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }.check;
+
+    var tree: LayerTree = .{};
+    defer tree.deinit(gpa);
+    var tracker: DamageTracker = .{};
+    defer tracker.deinit(gpa);
+
+    // Frame 1: video + adjacent frosted control bar -> halo overlaps video -> inline_dl
+    tree.clear();
+    const r1 = try tree.addRoot(gpa);
+    _ = try tree.addExternalTexture(gpa, r1, 1, .{ .cmd = .{ .stream = stream, .dst = video_box }, .frame_gen = 1 });
+    _ = try tree.addBackdropFilter(gpa, r1, 2, .{ .filter = .{ .rect = bar_box, .blur_sigma = 8.0 }, .dl_gen = 1 });
+    const d1 = try tracker.compute(gpa, &tree, viewport);
+    var p1 = try CompositePlan.build(gpa, &tree, d1, viewport, 1.0);
+    defer p1.deinit(gpa);
+    try std.testing.expectEqual(ExternalCompositeMode.inline_dl, p1.external_slots[0].mode);
+
+    // Frame 2: remove bar (frame_gen unchanged) -> must damage full video_box and re-rasterize punch-hole
+    tree.clear();
+    const r2 = try tree.addRoot(gpa);
+    _ = try tree.addExternalTexture(gpa, r2, 1, .{ .cmd = .{ .stream = stream, .dst = video_box }, .frame_gen = 1 });
+    const d2 = try tracker.compute(gpa, &tree, viewport);
+    try std.testing.expect(d2.ui_dirty);
+    try std.testing.expect(coversRect(d2, video_box));
+    var p2 = try CompositePlan.build(gpa, &tree, d2, viewport, 1.0);
+    defer p2.deinit(gpa);
+    try std.testing.expectEqual(ExternalCompositeMode.present_underlay, p2.external_slots[0].mode);
+    try std.testing.expect(!p2.canSkipUiRaster());
+
+    // Frame 3: re-add touching bar -> must damage full video_box for inline_dl switch
+    tree.clear();
+    const r3 = try tree.addRoot(gpa);
+    _ = try tree.addExternalTexture(gpa, r3, 1, .{ .cmd = .{ .stream = stream, .dst = video_box }, .frame_gen = 1 });
+    _ = try tree.addBackdropFilter(gpa, r3, 2, .{ .filter = .{ .rect = bar_box, .blur_sigma = 8.0 }, .dl_gen = 1 });
+    const d3 = try tracker.compute(gpa, &tree, viewport);
+    try std.testing.expect(d3.ui_dirty);
+    try std.testing.expect(coversRect(d3, video_box));
+    var p3 = try CompositePlan.build(gpa, &tree, d3, viewport, 1.0);
+    defer p3.deinit(gpa);
+    try std.testing.expectEqual(ExternalCompositeMode.inline_dl, p3.external_slots[0].mode);
+    try std.testing.expect(!p3.canSkipUiRaster());
+
+    // Frame 4: keep bar in place but collapse blur_sigma to 0 -> halo shrinks off video -> damage video_box
+    tree.clear();
+    const r4 = try tree.addRoot(gpa);
+    _ = try tree.addExternalTexture(gpa, r4, 1, .{ .cmd = .{ .stream = stream, .dst = video_box }, .frame_gen = 1 });
+    _ = try tree.addBackdropFilter(gpa, r4, 2, .{ .filter = .{ .rect = bar_box, .blur_sigma = 0.0 }, .dl_gen = 1 });
+    const d4 = try tracker.compute(gpa, &tree, viewport);
+    try std.testing.expect(d4.ui_dirty);
+    try std.testing.expect(coversRect(d4, video_box));
+    var p4 = try CompositePlan.build(gpa, &tree, d4, viewport, 1.0);
+    defer p4.deinit(gpa);
+    try std.testing.expectEqual(ExternalCompositeMode.present_underlay, p4.external_slots[0].mode);
+    try std.testing.expect(!p4.canSkipUiRaster());
+
+    // Frame 5: only video frame_gen advances -> safe to resume zero-raster fast path
+    tree.clear();
+    const r5 = try tree.addRoot(gpa);
+    _ = try tree.addExternalTexture(gpa, r5, 1, .{ .cmd = .{ .stream = stream, .dst = video_box }, .frame_gen = 2 });
+    _ = try tree.addBackdropFilter(gpa, r5, 2, .{ .filter = .{ .rect = bar_box, .blur_sigma = 0.0 }, .dl_gen = 1 });
+    const d5 = try tracker.compute(gpa, &tree, viewport);
+    try std.testing.expect(!d5.ui_dirty);
+    var p5 = try CompositePlan.build(gpa, &tree, d5, viewport, 1.0);
+    defer p5.deinit(gpa);
+    try std.testing.expectEqual(ExternalCompositeMode.present_underlay, p5.external_slots[0].mode);
+    try std.testing.expect(p5.canSkipUiRaster());
 }
 
 test "CompositePlan degrades external slots beyond MAX_PRESENT_UNDERLAY_SLOTS to inline_dl" {

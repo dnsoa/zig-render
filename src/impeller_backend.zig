@@ -530,7 +530,7 @@ pub fn displayListTryBuildStatic(
             else => {},
         }
     }
-    const dl = buildImpellerDisplayList(null, null, 0, cull_bounds, ops, grad_stops) orelse return null;
+    const dl = buildImpellerDisplayList(null, null, 0, 0, cull_bounds, ops, grad_stops) orelse return null;
     return @ptrCast(dl);
 }
 

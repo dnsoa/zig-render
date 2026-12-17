@@ -302,11 +302,13 @@ static BOOL zrIsFlutterDrawableProtocol(Protocol* proto) {
   desc.storageMode = MTLStorageModePrivate;
   id<MTLTexture> tex = [dev newTextureWithDescriptor:desc];
   if (tex == nil) return NO;
-  if (_device != dev) {
-    _commandQueue = [dev newCommandQueue];
+  if (_device != dev || _pixelFormat != fmt) {
+    if (_device != dev) {
+      _commandQueue = [dev newCommandQueue];
+      _linearSampler = nil;
+      _nearestSampler = nil;
+    }
     _compositePipeline = nil;
-    _linearSampler = nil;
-    _nearestSampler = nil;
     _tileTexture = nil;
     _tileWidth = 0;
     _tileHeight = 0;
@@ -325,7 +327,7 @@ static BOOL zrIsFlutterDrawableProtocol(Protocol* proto) {
   if (dev == nil || w <= 0 || h <= 0) return NO;
   int wantW = (w + 63) & ~63;
   int wantH = (h + 63) & ~63;
-  if (_tileTexture != nil && _device == dev && _pixelFormat == fmt &&
+  if (_tileTexture != nil && _device == dev && _tileTexture.pixelFormat == fmt &&
       _tileWidth >= wantW && _tileHeight >= wantH) {
     int64_t curArea = (int64_t)_tileWidth * (int64_t)_tileHeight;
     int64_t wantArea = (int64_t)wantW * (int64_t)wantH;
@@ -339,7 +341,8 @@ static BOOL zrIsFlutterDrawableProtocol(Protocol* proto) {
   }
   int allocW = wantW;
   int allocH = wantH;
-  if (_tileTexture != nil && _device == dev && _pixelFormat == fmt && _tileShrinkStreak < 64) {
+  if (_tileTexture != nil && _device == dev && _tileTexture.pixelFormat == fmt &&
+      _tileShrinkStreak < 64) {
     if (_tileWidth > allocW) allocW = _tileWidth;
     if (_tileHeight > allocH) allocH = _tileHeight;
   }
