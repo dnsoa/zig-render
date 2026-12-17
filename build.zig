@@ -493,6 +493,7 @@ pub fn build(b: *std.Build) !void {
             "x86_64-macos",
             "x86_64-linux-gnu",
             "aarch64-linux-gnu",
+            "aarch64-linux-android",
             "x86_64-windows-gnu",
             "aarch64-windows-gnu",
         }) |triple| {

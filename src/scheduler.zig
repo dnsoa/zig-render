@@ -25,7 +25,51 @@ pub const BackendDesc = union(enum) {
         /// Force `D3D_DRIVER_TYPE_WARP` deterministic software adapter when `device == null`.
         prefer_warp: bool = false,
     },
+    /// Header-free Vulkan 1.1+ backend (`0` `<vulkan/vulkan.h>` dependency; supports host
+    /// `VkInstance`/`VkDevice`/`VkQueue` or standalone instance + device creation).
+    vulkan: struct {
+        /// Optional `PFN_vkGetInstanceProcAddr` (when `null`, dynamically loads `vulkan-1.dll`,
+        /// `libvulkan.so.1`, or `libvulkan.1.dylib` / `libMoltenVK.dylib`).
+        get_instance_proc_addr: ?*const anyopaque = null,
+        /// Optional host-owned `VkInstance` (borrowed when non-null).
+        instance: ?*anyopaque = null,
+        /// Optional host-owned `VkPhysicalDevice`.
+        physical_device: ?*anyopaque = null,
+        /// Optional host-owned `VkDevice` (borrowed when non-null).
+        device: ?*anyopaque = null,
+        /// Optional host-owned graphics `VkQueue` (required when `device != null`).
+        queue: ?*anyopaque = null,
+        queue_family_index: u32 = 0,
+    },
     headless,
+};
+
+pub const VulkanImageTarget = struct {
+    /// Non-dispatchable `VkImage` handle (`u64`).
+    image: u64,
+    /// Non-dispatchable `VkImageView` handle (`u64`).
+    view: u64,
+    /// `VkFormat` (`37` = `VK_FORMAT_R8G8B8A8_UNORM`, `44` = `VK_FORMAT_B8G8R8A8_UNORM`).
+    format: u32 = 37,
+    /// Layout to transition `image` into after compositing (`1000001002` = `VK_IMAGE_LAYOUT_PRESENT_SRC_KHR`).
+    final_layout: u32 = 1000001002,
+    /// Optional binary `VkSemaphore` awaited at `COLOR_ATTACHMENT_OUTPUT` before rendering.
+    wait_semaphore: u64 = 0,
+    /// Optional binary `VkSemaphore` signaled when compositing completes.
+    signal_semaphore: u64 = 0,
+    /// Optional `VkFence` signaled when compositing completes (when `0`, `Engine` synchronizes internally).
+    signal_fence: u64 = 0,
+};
+
+pub const VulkanSwapchainTarget = struct {
+    /// Non-dispatchable `VkSwapchainKHR` handle (`u64`).
+    swapchain: u64,
+    /// Per-index swapchain `VkImage` handles (`u64`).
+    images: []const u64,
+    /// Per-index swapchain `VkImageView` handles (`u64`).
+    views: []const u64,
+    /// `VkFormat` (`44` = `VK_FORMAT_B8G8R8A8_UNORM`, `37` = `VK_FORMAT_R8G8B8A8_UNORM`).
+    format: u32 = 44,
 };
 
 pub const PresentTarget = union(enum) {
@@ -41,6 +85,12 @@ pub const PresentTarget = union(enum) {
     d3d11_rtv: *anyopaque,
     /// Offscreen D3D11 render-target + CPU staging readback surface (`D3d11OffscreenTarget*`).
     d3d11_offscreen: *anyopaque,
+    /// Host-acquired Vulkan target `VkImage` + `VkImageView` with optional semaphores/fence.
+    vk_image: VulkanImageTarget,
+    /// Vulkan `VkSwapchainKHR` acquired, composited, and presented directly by `Engine`.
+    vk_swapchain: VulkanSwapchainTarget,
+    /// Offscreen Vulkan render-target + CPU staging readback surface (`VkOffscreenTarget*`).
+    vk_offscreen: *anyopaque,
     headless,
 };
 

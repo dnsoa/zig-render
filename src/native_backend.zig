@@ -10,6 +10,9 @@
 //! - Step 3 (N3): Header-free Windows Direct3D 11.1+ / DXGI / HLSL SM 5.0 GPU driver
 //!   (`src/native_d3d11.zig`) + DirectWrite system/custom-memory typography & color Emoji
 //!   (`src/native_font.zig`), zero ANGLE and zero external DLLs.
+//! - Step 4 (N4): Header-free Vulkan 1.1+ GPU driver (`src/native_vulkan.zig`) with
+//!   offline-validated SPIR-V 1.1+ SSBO pipeline, 64px dirty-tile `vkCmdCopyImage`, and
+//!   cross-platform `DMABUF` / `AHardwareBuffer` / Windows NT Handle YCbCr zero-copy.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -23,6 +26,7 @@ const nfont = @import("native_font.zig");
 const n2d = @import("native_2d.zig");
 const ngles = @import("native_gles.zig");
 const nd3d = @import("native_d3d11.zig");
+const nvk = @import("native_vulkan.zig");
 
 const is_apple_metal = builtin.target.os.tag == .macos or builtin.target.os.tag == .ios;
 const is_windows_d3d11 = builtin.target.os.tag == .windows;
@@ -392,8 +396,105 @@ const GlTexGraveyard = struct {
     }
 };
 
+const VkTexGraveyard = struct {
+    gpa: std.mem.Allocator,
+    refs: std.atomic.Value(u32) = .init(1),
+    lock: std.atomic.Value(bool) = .init(false),
+    alive: bool = true,
+    live: std.ArrayListUnmanaged(nvk.VkOwnedTex) = .empty,
+    dead: std.ArrayListUnmanaged(nvk.VkOwnedTex) = .empty,
+
+    fn create(gpa: std.mem.Allocator) !*VkTexGraveyard {
+        const g = try gpa.create(VkTexGraveyard);
+        g.* = .{ .gpa = gpa };
+        return g;
+    }
+
+    fn acquireLock(self: *VkTexGraveyard) void {
+        while (self.lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    fn releaseLock(self: *VkTexGraveyard) void {
+        self.lock.store(false, .release);
+    }
+
+    fn retain(self: *VkTexGraveyard) *VkTexGraveyard {
+        _ = self.refs.fetchAdd(1, .monotonic);
+        return self;
+    }
+
+    fn dropRef(self: *VkTexGraveyard) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            const gpa = self.gpa;
+            self.live.deinit(gpa);
+            self.dead.deinit(gpa);
+            gpa.destroy(self);
+        }
+    }
+
+    fn trackOwned(self: *VkTexGraveyard, tex: nvk.VkOwnedTex) bool {
+        self.acquireLock();
+        defer self.releaseLock();
+        if (!self.alive) return false;
+        self.dead.ensureTotalCapacity(self.gpa, self.live.items.len + self.dead.items.len + 1) catch return false;
+        self.live.append(self.gpa, tex) catch return false;
+        return true;
+    }
+
+    fn retireOwned(self: *VkTexGraveyard, view: u64) void {
+        self.acquireLock();
+        defer self.releaseLock();
+        if (!self.alive) return;
+        for (self.live.items, 0..) |item, idx| {
+            if (item.view == view) {
+                const removed = self.live.swapRemove(idx);
+                self.dead.appendAssumeCapacity(removed);
+                return;
+            }
+        }
+    }
+
+    fn drainDead(self: *VkTexGraveyard, dev: nvk.VkDevice, fns: *const nvk.DeviceFns) void {
+        var batch: [16]nvk.VkOwnedTex = undefined;
+        while (true) {
+            var n: usize = 0;
+            self.acquireLock();
+            while (n < batch.len and self.dead.items.len > 0) {
+                batch[n] = self.dead.pop().?;
+                n += 1;
+            }
+            self.releaseLock();
+            if (n == 0) break;
+            for (batch[0..n]) |*t| t.destroy(dev, fns);
+        }
+    }
+
+    fn shutdownAndDeleteAll(self: *VkTexGraveyard, dev_opt: ?nvk.VkDevice, fns_opt: ?*const nvk.DeviceFns) void {
+        self.acquireLock();
+        self.alive = false;
+        var live_local = self.live;
+        self.live = .empty;
+        var dead_local = self.dead;
+        self.dead = .empty;
+        self.releaseLock();
+
+        if (dev_opt != null and fns_opt != null) {
+            const dev = dev_opt.?;
+            const fns = fns_opt.?;
+            for (live_local.items) |*t| t.destroy(dev, fns);
+            for (dead_local.items) |*t| t.destroy(dev, fns);
+        }
+        live_local.deinit(self.gpa);
+        dead_local.deinit(self.gpa);
+        self.dropRef();
+    }
+};
+
 const NativeTexHandle = struct {
     gpa: std.mem.Allocator,
+    vk_view_cache: u64 = 0,
     kind: union(enum) {
         metal: *anyopaque,
         gl_borrowed: u32,
@@ -402,6 +503,11 @@ const NativeTexHandle = struct {
             graveyard: *GlTexGraveyard,
         },
         d3d11_srv: *nd3d.ComObj,
+        vk_borrowed: u64,
+        vk_owned: struct {
+            view: u64,
+            graveyard: *VkTexGraveyard,
+        },
     },
 
     fn createMetal(gpa: std.mem.Allocator, mtl_tex: *anyopaque) ?*NativeTexHandle {
@@ -436,6 +542,30 @@ const NativeTexHandle = struct {
         return h;
     }
 
+    fn createVkBorrowed(gpa: std.mem.Allocator, view: u64) ?*NativeTexHandle {
+        const h = gpa.create(NativeTexHandle) catch return null;
+        h.* = .{
+            .gpa = gpa,
+            .vk_view_cache = view,
+            .kind = .{ .vk_borrowed = view },
+        };
+        return h;
+    }
+
+    fn createVkOwned(gpa: std.mem.Allocator, tex: nvk.VkOwnedTex, graveyard: *VkTexGraveyard) ?*NativeTexHandle {
+        const h = gpa.create(NativeTexHandle) catch return null;
+        if (!graveyard.trackOwned(tex)) {
+            gpa.destroy(h);
+            return null;
+        }
+        h.* = .{
+            .gpa = gpa,
+            .vk_view_cache = tex.view,
+            .kind = .{ .vk_owned = .{ .view = tex.view, .graveyard = graveyard.retain() } },
+        };
+        return h;
+    }
+
     fn destroy(self: *NativeTexHandle) void {
         const gpa = self.gpa;
         switch (self.kind) {
@@ -448,6 +578,11 @@ const NativeTexHandle = struct {
                 g.graveyard.dropRef();
             },
             .d3d11_srv => |srv| nd3d.comRelease(srv),
+            .vk_borrowed => {},
+            .vk_owned => |v| {
+                v.graveyard.retireOwned(v.view);
+                v.graveyard.dropRef();
+            },
         }
         gpa.destroy(self);
     }
@@ -523,8 +658,14 @@ const WindowSlot = struct {
     metal_backing: ?*anyopaque = null,
     gl_backing: ngles.NativeGlBacking = .{},
     d3d11_backing: nd3d.NativeD3d11Backing = .{},
+    vk_backing: nvk.NativeVkBacking = .{},
 
-    fn destroy(self: *WindowSlot, gl_opt: ?gles_comp.GlProcs) void {
+    fn destroy(
+        self: *WindowSlot,
+        gl_opt: ?gles_comp.GlProcs,
+        vk_dev_opt: ?nvk.VkDevice,
+        vk_fns_opt: ?*const nvk.DeviceFns,
+    ) void {
         if (comptime is_apple_metal) {
             if (self.metal_backing) |mb| {
                 zrMetalBackingDestroy(mb);
@@ -533,13 +674,14 @@ const WindowSlot = struct {
         }
         self.gl_backing.destroyAll(gl_opt);
         self.d3d11_backing.destroyAll();
+        self.vk_backing.destroyAll(vk_dev_opt, vk_fns_opt);
     }
 };
 
 pub const Engine = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
-    mode: enum { headless, metal, gles, d3d11 },
+    mode: enum { headless, metal, gles, d3d11, vulkan },
     caps: ext.ImportCaps = .headless,
 
     metal_renderer: ?*anyopaque = null,
@@ -550,6 +692,8 @@ pub const Engine = struct {
     gles_video: gles_comp.GlesVideoCompositor = .{},
     gl_graveyard: ?*GlTexGraveyard = null,
     d3d11_renderer: nd3d.NativeD3d112D = .{},
+    vk_renderer: nvk.NativeVulkan2D = .{},
+    vk_graveyard: ?*VkTexGraveyard = null,
 
     glyph_atlas: nfont.GlyphAtlas,
     grad_atlas: n2d.GradientAtlas,
@@ -630,6 +774,23 @@ pub const Engine = struct {
                     .compiler = n2d.FrameCompiler.init(gpa),
                 };
             },
+            .vulkan => |v| {
+                var vr = try nvk.NativeVulkan2D.initDevice(gpa, v);
+                errdefer vr.destroy(gpa);
+                const graveyard = try VkTexGraveyard.create(gpa);
+                const caps = vr.caps;
+                return .{
+                    .gpa = gpa,
+                    .io = io,
+                    .mode = .vulkan,
+                    .caps = caps,
+                    .vk_renderer = vr,
+                    .vk_graveyard = graveyard,
+                    .glyph_atlas = nfont.GlyphAtlas.init(gpa),
+                    .grad_atlas = n2d.GradientAtlas.init(gpa),
+                    .compiler = n2d.FrameCompiler.init(gpa),
+                };
+            },
         }
     }
 
@@ -637,7 +798,11 @@ pub const Engine = struct {
     /// Under `.gles`, call on the thread where the EGL/GL context is current.
     pub fn deinit(self: *Engine) void {
         self.mu.lockUncancelable(self.io);
-        for (self.slots.items) |*s| s.destroy(self.gl_procs);
+        if (self.vk_renderer.dev) |vdev| {
+            _ = self.vk_renderer.dfns.deviceWaitIdle(vdev);
+        }
+        const vk_fns_opt: ?*const nvk.DeviceFns = if (self.vk_renderer.dev != null) &self.vk_renderer.dfns else null;
+        for (self.slots.items) |*s| s.destroy(self.gl_procs, self.vk_renderer.dev, vk_fns_opt);
         self.slots.deinit(self.gpa);
         self.slots = .empty;
         self.gles_renderer.destroy(self.gl_procs);
@@ -646,7 +811,12 @@ pub const Engine = struct {
             gy.shutdownAndDeleteAll(self.gl_procs);
             self.gl_graveyard = null;
         }
+        if (self.vk_graveyard) |vgy| {
+            vgy.shutdownAndDeleteAll(self.vk_renderer.dev, vk_fns_opt);
+            self.vk_graveyard = null;
+        }
         self.d3d11_renderer.destroy();
+        self.vk_renderer.destroy(self.gpa);
         self.clearStagedBlobsLocked();
         self.staged_blobs.deinit(self.gpa);
         self.compiler.deinit();
@@ -670,14 +840,18 @@ pub const Engine = struct {
         return self.caps;
     }
 
-    /// Destroy cached backing/tile FBOs or Metal textures for `window_id`.
+    /// Destroy cached backing/tile surfaces for `window_id`.
     /// Under `.gles`, call on the thread where the EGL/GL context is current.
     pub fn destroyWindow(self: *Engine, window_id: u32) void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         for (self.slots.items, 0..) |*s, i| {
             if (s.window_id == window_id) {
-                s.destroy(self.gl_procs);
+                if (self.vk_renderer.dev) |vdev| {
+                    _ = self.vk_renderer.dfns.deviceWaitIdle(vdev);
+                }
+                const vk_fns_opt: ?*const nvk.DeviceFns = if (self.vk_renderer.dev != null) &self.vk_renderer.dfns else null;
+                s.destroy(self.gl_procs, self.vk_renderer.dev, vk_fns_opt);
                 _ = self.slots.swapRemove(i);
                 return;
             }
@@ -812,7 +986,7 @@ pub const Engine = struct {
             return .{ .inner = inner, .w = w, .h = h };
         }
 
-        if (self.mode == .gles) {
+        if (self.mode == .gles or self.mode == .vulkan) {
             var tex = canvas.Texture.createFromRgbaOwned(self.gpa, len, w, h, on_release, release_ctx) orelse return null;
             tex.inner.?.owned_rgba = rgba_ptr;
             return tex;
@@ -863,6 +1037,46 @@ pub const Engine = struct {
     /// Return the underlying `ID3D11Device*` when running under `.d3d11` (`null` otherwise).
     pub fn rawD3d11Device(self: *const Engine) ?*anyopaque {
         return if (self.mode == .d3d11) self.d3d11_renderer.rawDevice() else null;
+    }
+
+    /// Wrap a borrowed host `VkImageView` (`u64`, in `VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL`);
+    /// releasing the returned `Texture` does NOT destroy the host `VkImageView`.
+    pub fn createTextureVkImageView(self: *Engine, raw_view: u64, w: u32, h: u32) ?canvas.Texture {
+        if (self.mode != .vulkan or raw_view == 0 or w == 0 or h == 0) return null;
+        const px = std.math.mul(usize, w, h) catch return null;
+        const expected = std.math.mul(usize, px, 4) catch return null;
+
+        const handle = NativeTexHandle.createVkBorrowed(self.gpa, raw_view) orelse return null;
+        const inner = self.gpa.create(canvas.Texture.Inner) catch {
+            handle.destroy();
+            return null;
+        };
+        inner.* = .{
+            .gpa = self.gpa,
+            .byte_len = expected,
+            .native_tex = @ptrCast(handle),
+        };
+        return .{ .inner = inner, .w = w, .h = h };
+    }
+
+    pub fn rawVkInstance(self: *const Engine) ?*anyopaque {
+        return if (self.mode == .vulkan) self.vk_renderer.rawInstance() else null;
+    }
+
+    pub fn rawVkPhysicalDevice(self: *const Engine) ?*anyopaque {
+        return if (self.mode == .vulkan) self.vk_renderer.rawPhysicalDevice() else null;
+    }
+
+    pub fn rawVkDevice(self: *const Engine) ?*anyopaque {
+        return if (self.mode == .vulkan) self.vk_renderer.rawDevice() else null;
+    }
+
+    pub fn rawVkQueue(self: *const Engine) ?*anyopaque {
+        return if (self.mode == .vulkan) self.vk_renderer.rawQueue() else null;
+    }
+
+    pub fn vkQueueFamilyIndex(self: *const Engine) u32 {
+        return if (self.mode == .vulkan) self.vk_renderer.queue_family else 0;
     }
 
     pub fn presentPacket(
@@ -933,6 +1147,7 @@ pub const Engine = struct {
             .metal => self.presentMetalLocked(slot, target, phys_w, phys_h, frame_seq, plan, ext_reg),
             .gles => self.presentGlesLocked(slot, target, phys_w, phys_h, frame_seq, plan, ext_reg),
             .d3d11 => self.presentD3d11Locked(slot, target, phys_w, phys_h, frame_seq, swap_interval, plan, ext_reg),
+            .vulkan => self.presentVulkanLocked(slot, target, phys_w, phys_h, frame_seq, plan, ext_reg),
             .headless => unreachable,
         };
     }
@@ -977,6 +1192,10 @@ pub const Engine = struct {
                 },
                 .d3d11 => return switch (handle.kind) {
                     .d3d11_srv => |srv| @ptrCast(srv),
+                    else => null,
+                },
+                .vulkan => return switch (handle.kind) {
+                    .vk_borrowed, .vk_owned => if (handle.vk_view_cache != 0) @ptrCast(&handle.vk_view_cache) else null,
                     else => null,
                 },
                 .headless => return null,
@@ -1035,6 +1254,28 @@ pub const Engine = struct {
                         }
                     }
                     return @ptrCast(srv);
+                }
+            },
+            .vulkan => {
+                const vdev = self.vk_renderer.dev orelse return null;
+                const vgy = self.vk_graveyard orelse return null;
+                if (self.vk_renderer.uploadRgbaTexture(src_ptr, tex.w, tex.h)) |vtex_val| {
+                    var vtex = vtex_val;
+                    const h = NativeTexHandle.createVkOwned(ti.gpa, vtex, vgy) orelse {
+                        vtex.destroy(vdev, &self.vk_renderer.dfns);
+                        return null;
+                    };
+                    ti.native_tex = @ptrCast(h);
+                    if (ti.owned_rgba != null) {
+                        ti.owned_rgba = null;
+                        if (ti.on_release) |cb| {
+                            const ctx = ti.release_ctx;
+                            ti.on_release = null;
+                            ti.release_ctx = null;
+                            cb(ctx);
+                        }
+                    }
+                    return @ptrCast(&h.vk_view_cache);
                 }
             },
             .headless => {},
@@ -1864,6 +2105,229 @@ pub const Engine = struct {
             }
         }
         slot.d3d11_backing.valid = false;
+        return false;
+    }
+
+    fn presentVulkanBackingToTargetLocked(
+        self: *Engine,
+        vkb: *const nvk.NativeVkBacking,
+        target: scheduler.PresentTarget,
+        phys_w: i32,
+        phys_h: i32,
+        window_id: u32,
+        frame_seq: u64,
+        plan: *const compositor.CompositePlan,
+        ext_reg: ?*ext.ExternalTextureRegistry,
+    ) bool {
+        const bview = vkb.backing.view;
+        if (bview == 0) return false;
+        if (ext_reg != null and hasUnderlaySlots(plan)) {
+            return self.vk_renderer.compositePresent(
+                self.gpa,
+                ext_reg.?,
+                window_id,
+                frame_seq,
+                plan.external_slots,
+                plan.paint_scale,
+                bview,
+                target,
+                phys_w,
+                phys_h,
+            );
+        }
+        return self.vk_renderer.presentBackingOnly(
+            self.gpa,
+            bview,
+            target,
+            phys_w,
+            phys_h,
+        );
+    }
+
+    fn submitVulkanCompiledLocked(
+        self: *Engine,
+        vkb: *nvk.NativeVkBacking,
+        is_tile: bool,
+        phys_w: i32,
+        phys_h: i32,
+        tile_w: i32,
+        tile_h: i32,
+        tiles: []const compositor.TileRects,
+    ) bool {
+        const g_dirty_y0 = if (self.glyph_atlas.hasDirty()) self.glyph_atlas.dirty_y0 else 0;
+        const g_dirty_y1 = if (self.glyph_atlas.hasDirty()) self.glyph_atlas.dirty_y1 else 0;
+
+        const ok = self.vk_renderer.render(
+            self.gpa,
+            vkb,
+            is_tile,
+            phys_w,
+            phys_h,
+            tile_w,
+            tile_h,
+            tiles,
+            self.compiler.verts.items,
+            self.compiler.prims.items,
+            self.compiler.clips.items,
+            self.compiler.cmds.items,
+            self.glyph_atlas.pixels,
+            self.glyph_atlas.width,
+            self.glyph_atlas.height,
+            g_dirty_y0,
+            g_dirty_y1,
+            if (self.grad_atlas.row_count > 0) self.grad_atlas.pixels else &.{},
+            n2d.GRAD_RAMP_WIDTH,
+            self.grad_atlas.height,
+            self.grad_atlas.row_count,
+            self.compiler.transients.items,
+        );
+        if (ok) {
+            self.glyph_atlas.clearDirty();
+            return true;
+        }
+        return false;
+    }
+
+    fn presentVulkanLocked(
+        self: *Engine,
+        slot: *WindowSlot,
+        target: scheduler.PresentTarget,
+        phys_w: i32,
+        phys_h: i32,
+        frame_seq: u64,
+        plan: *const compositor.CompositePlan,
+        ext_reg: ?*ext.ExternalTextureRegistry,
+    ) bool {
+        const vdev = self.vk_renderer.dev orelse return false;
+        switch (target) {
+            .vk_image, .vk_swapchain, .vk_offscreen => {},
+            else => return false,
+        }
+        defer self.clearStagedBlobsLocked();
+
+        if (self.vk_graveyard) |vgy| vgy.drainDead(vdev, &self.vk_renderer.dfns);
+
+        const backing_valid = slot.vk_backing.isValidFor(phys_w, phys_h);
+
+        if (plan.canSkipUiRaster() and backing_valid and ext_reg != null and hasUnderlaySlots(plan)) {
+            if (self.vk_renderer.compositePresent(
+                self.gpa,
+                ext_reg.?,
+                slot.window_id,
+                frame_seq,
+                plan.external_slots,
+                plan.paint_scale,
+                slot.vk_backing.backing.view,
+                target,
+                phys_w,
+                phys_h,
+            )) {
+                self.video_only_frames +|= 1;
+                return true;
+            }
+        }
+
+        const hooks = n2d.BackendHooks{
+            .ctx = self,
+            .ensureTexture = Engine.ensureTextureHook,
+            .stageExternalRgba = Engine.stageExternalHook,
+        };
+
+        if (self.glyph_atlas.full_hit) {
+            self.glyph_atlas.reset();
+        }
+
+        const partial: compositor.PartialPlan = if (!backing_valid or plan.full_repaint or !plan.damage.hasAny())
+            .full
+        else
+            compositor.computePartialPlan(phys_w, phys_h, plan.paint_scale, plan.damage.slice(), plan.backdrop_halo_px);
+
+        switch (partial) {
+            .atlas => |*atlas| {
+                if (self.compileTilesWithEvictionRetryLocked(
+                    plan,
+                    atlas.slice(),
+                    slot.window_id,
+                    frame_seq,
+                    ext_reg,
+                    hooks,
+                )) {
+                    if (self.submitVulkanCompiledLocked(
+                        &slot.vk_backing,
+                        true,
+                        phys_w,
+                        phys_h,
+                        atlas.atlas_w,
+                        atlas.atlas_h,
+                        atlas.slice(),
+                    )) {
+                        if (self.presentVulkanBackingToTargetLocked(
+                            &slot.vk_backing,
+                            target,
+                            phys_w,
+                            phys_h,
+                            slot.window_id,
+                            frame_seq,
+                            plan,
+                            ext_reg,
+                        )) {
+                            self.partial_tile_frames +|= 1;
+                            return true;
+                        }
+                    }
+                }
+                slot.vk_backing.valid = false;
+                self.clearStagedBlobsLocked();
+            },
+            .full => {},
+        }
+
+        const full_tile = [_]compositor.TileRects{.{
+            .render_x = 0,
+            .render_y = 0,
+            .render_w = phys_w,
+            .render_h = phys_h,
+            .copy_x = 0,
+            .copy_y = 0,
+            .copy_w = phys_w,
+            .copy_h = phys_h,
+        }};
+        if (!self.compileTilesWithEvictionRetryLocked(
+            plan,
+            &full_tile,
+            slot.window_id,
+            frame_seq,
+            ext_reg,
+            hooks,
+        )) {
+            slot.vk_backing.valid = false;
+            return false;
+        }
+
+        if (self.submitVulkanCompiledLocked(
+            &slot.vk_backing,
+            false,
+            phys_w,
+            phys_h,
+            0,
+            0,
+            &.{},
+        )) {
+            if (self.presentVulkanBackingToTargetLocked(
+                &slot.vk_backing,
+                target,
+                phys_w,
+                phys_h,
+                slot.window_id,
+                frame_seq,
+                plan,
+                ext_reg,
+            )) {
+                self.seed_frames +|= 1;
+                return true;
+            }
+        }
+        slot.vk_backing.valid = false;
         return false;
     }
 
@@ -3744,4 +4208,495 @@ test "Native Direct3D 11 + DirectWrite (WARP): NV12 rounded video + 0-UI-raster 
     try std.testing.expect(offscreen.readRgba(readback));
     try expectColorNear(pixelAt(readback, 320, 266, 36), .{ 0, 128, 255, 255 }, 6);
     try expectColorNear(pixelAt(readback, 320, 266, 166), .{ 255, 255, 0, 255 }, 6);
+}
+
+// ---- Hardware Native Vulkan 1.1+ GPU Verification Tests ---------------------
+
+test "NativeTexHandle.createVkOwned: OOM rollback and graveyard retirement balance" {
+    const gpa = std.testing.allocator;
+    const gy = try VkTexGraveyard.create(gpa);
+
+    const dummy = nvk.VkOwnedTex{ .image = 101, .memory = 202, .view = 303, .w = 4, .h = 4 };
+    var succeeded = false;
+    var fail_idx: usize = 0;
+    while (fail_idx < 8) : (fail_idx += 1) {
+        var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
+        if (NativeTexHandle.createVkOwned(fa.allocator(), dummy, gy)) |h| {
+            try std.testing.expectEqual(@as(u64, 303), h.vk_view_cache);
+            try std.testing.expectEqual(@as(usize, 1), gy.live.items.len);
+            try std.testing.expectEqual(@as(usize, 0), gy.dead.items.len);
+            h.destroy();
+            try std.testing.expectEqual(@as(usize, 0), gy.live.items.len);
+            try std.testing.expectEqual(@as(usize, 1), gy.dead.items.len);
+            try std.testing.expectEqual(@as(u64, 303), gy.dead.items[0].view);
+            succeeded = true;
+            break;
+        } else {
+            try std.testing.expect(fa.has_induced_failure);
+            try std.testing.expectEqual(@as(usize, 0), gy.live.items.len);
+            try std.testing.expectEqual(@as(usize, 0), gy.dead.items.len);
+        }
+    }
+    try std.testing.expect(succeeded);
+    gy.shutdownAndDeleteAll(null, null);
+}
+
+test "Native Vulkan 1.1+ GPU: NV12 rounded video underlay + HUD blend + 0-UI-raster Frame 2 + multi-rect dirty-tile vkCmdCopyImage Frame 3" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var engine = Engine.init(gpa, io, .{ .vulkan = .{} }) catch |err| switch (err) {
+        error.VulkanLoaderUnavailable, error.VulkanNoPhysicalDevice, error.VulkanInstanceCreateFailed => return,
+        else => return err,
+    };
+    defer engine.deinit();
+    try std.testing.expect(engine.importCaps().nv12);
+    try std.testing.expect(engine.rawVkDevice() != null);
+
+    var offscreen = try nvk.VkOffscreenTarget.init(&engine.vk_renderer, 320, 200);
+    defer offscreen.deinit();
+
+    var ext_reg = ext.ExternalTextureRegistry.init(gpa, io);
+    defer ext_reg.deinit();
+    const stream = try ext_reg.register();
+    defer ext_reg.unregister(stream);
+
+    var released_count = std.atomic.Value(u32).init(0);
+    const ReleaseCounter = struct {
+        fn cb(raw: ?*anyopaque) callconv(.c) void {
+            const c: *std.atomic.Value(u32) = @ptrCast(@alignCast(raw.?));
+            _ = c.fetchAdd(1, .acq_rel);
+        }
+    };
+
+    const y_green: [32 * 32]u8 = @splat(173);
+    var uv_green: [32 * 16]u8 = undefined;
+    {
+        var i: usize = 0;
+        while (i < uv_green.len) : (i += 2) {
+            uv_green[i] = 42;
+            uv_green[i + 1] = 26;
+        }
+    }
+    const y_red: [32 * 32]u8 = @splat(63);
+    var uv_red: [32 * 16]u8 = undefined;
+    {
+        var i: usize = 0;
+        while (i < uv_red.len) : (i += 2) {
+            uv_red[i] = 102;
+            uv_red[i + 1] = 240;
+        }
+    }
+
+    const viewport = geom.Rect{ .x = 0, .y = 0, .w = 320, .h = 200 };
+    const video_box = geom.Rect{ .x = 40, .y = 30, .w = 160, .h = 120 };
+    const hud_rect = geom.Rect{ .x = 60, .y = 110, .w = 120, .h = 30 };
+    const b1_rect = geom.Rect{ .x = 250, .y = 20, .w = 32, .h = 32 };
+    const b2_rect = geom.Rect{ .x = 250, .y = 150, .w = 32, .h = 32 };
+
+    var bg_rec = canvas.Recorder.init(gpa, viewport);
+    defer bg_rec.deinit();
+    try bg_rec.fillRect(viewport, geom.Color.hex(0x102030));
+    var bg_dl = try bg_rec.finish();
+    defer bg_dl.release();
+
+    var hud_rec = canvas.Recorder.init(gpa, hud_rect);
+    defer hud_rec.deinit();
+    try hud_rec.fillRect(hud_rect, geom.Color.rgba(1.0, 1.0, 1.0, 0.5));
+    var hud_dl = try hud_rec.finish();
+    defer hud_dl.release();
+
+    var b1_rec1 = canvas.Recorder.init(gpa, b1_rect);
+    defer b1_rec1.deinit();
+    try b1_rec1.fillRect(b1_rect, geom.Color.hex(0x102030));
+    var b1_dl1 = try b1_rec1.finish();
+    defer b1_dl1.release();
+
+    var b2_rec1 = canvas.Recorder.init(gpa, b2_rect);
+    defer b2_rec1.deinit();
+    try b2_rec1.fillRect(b2_rect, geom.Color.hex(0x102030));
+    var b2_dl1 = try b2_rec1.finish();
+    defer b2_dl1.release();
+
+    var tree: compositor.LayerTree = .{};
+    defer tree.deinit(gpa);
+    var tracker: compositor.DamageTracker = .{};
+    defer tracker.deinit(gpa);
+
+    const readback = try gpa.alloc(u8, 320 * 200 * 4);
+    defer gpa.free(readback);
+
+    // Frame 1: Full seed + DestinationOut punch-hole + green NV12 underlay + 50% white HUD.
+    try std.testing.expect(ext_reg.publish(stream, .{
+        .width = 32,
+        .height = 32,
+        .color_space = .{ .matrix = .bt709, .range = .limited },
+        .buffer = .{ .cpu = .{
+            .planes = .{ &y_green, &uv_green },
+            .strides = .{ 32, 32 },
+            .format = .nv12,
+        } },
+        .release = ReleaseCounter.cb,
+        .release_ctx = &released_count,
+    }));
+
+    {
+        tree.clear();
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = bg_dl, .local_bounds = viewport, .dl_gen = 1 });
+        const clip = try tree.addClipRRect(gpa, root, 2, .{ .rect = video_box, .radii = geom.CornerRadii.all(24) });
+        _ = try tree.addExternalTexture(gpa, clip, 3, .{
+            .cmd = .{ .stream = stream, .dst = video_box },
+            .frame_gen = ext_reg.frameGen(stream),
+        });
+        _ = try tree.addDisplayList(gpa, root, 4, .{ .dl = hud_dl, .local_bounds = hud_rect, .dl_gen = 1 });
+        _ = try tree.addDisplayList(gpa, root, 5, .{ .dl = b1_dl1, .local_bounds = b1_rect, .dl_gen = 1 });
+        _ = try tree.addDisplayList(gpa, root, 6, .{ .dl = b2_dl1, .local_bounds = b2_rect, .dl_gen = 1 });
+
+        const dmg = try tracker.compute(gpa, &tree, viewport);
+        var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, viewport, 1.0);
+        defer plan.deinit(gpa);
+        try std.testing.expect(engine.presentPlan(1, offscreen.presentTarget(), 320, 200, 1, &plan, &ext_reg));
+        ext_reg.onFramePresented(1, 1);
+    }
+
+    try std.testing.expectEqual(@as(u64, 1), engine.seed_frames);
+    try std.testing.expectEqual(@as(u32, 0), released_count.load(.acquire));
+    try std.testing.expect(offscreen.readRgba(readback));
+    try expectColorNear(pixelAt(readback, 320, 10, 10), .{ 0x10, 0x20, 0x30, 0xFF }, 4);
+    try expectColorNear(pixelAt(readback, 320, 41, 31), .{ 0x10, 0x20, 0x30, 0xFF }, 4);
+    try expectColorNear(pixelAt(readback, 320, 100, 70), .{ 0, 255, 0, 255 }, 8);
+    try expectColorNear(pixelAt(readback, 320, 100, 125), .{ 128, 255, 128, 255 }, 10);
+
+    // Frame 2: Video swaps to red while UI is static -> 0-UI-raster `video_only_frames` + Frame 1 retired!
+    try std.testing.expect(ext_reg.publish(stream, .{
+        .width = 32,
+        .height = 32,
+        .color_space = .{ .matrix = .bt709, .range = .limited },
+        .buffer = .{ .cpu = .{
+            .planes = .{ &y_red, &uv_red },
+            .strides = .{ 32, 32 },
+            .format = .nv12,
+        } },
+        .release = ReleaseCounter.cb,
+        .release_ctx = &released_count,
+    }));
+
+    {
+        tree.clear();
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = bg_dl, .local_bounds = viewport, .dl_gen = 1 });
+        const clip = try tree.addClipRRect(gpa, root, 2, .{ .rect = video_box, .radii = geom.CornerRadii.all(24) });
+        _ = try tree.addExternalTexture(gpa, clip, 3, .{
+            .cmd = .{ .stream = stream, .dst = video_box },
+            .frame_gen = ext_reg.frameGen(stream),
+        });
+        _ = try tree.addDisplayList(gpa, root, 4, .{ .dl = hud_dl, .local_bounds = hud_rect, .dl_gen = 1 });
+        _ = try tree.addDisplayList(gpa, root, 5, .{ .dl = b1_dl1, .local_bounds = b1_rect, .dl_gen = 1 });
+        _ = try tree.addDisplayList(gpa, root, 6, .{ .dl = b2_dl1, .local_bounds = b2_rect, .dl_gen = 1 });
+
+        const dmg = try tracker.compute(gpa, &tree, viewport);
+        var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, viewport, 1.0);
+        defer plan.deinit(gpa);
+        try std.testing.expect(plan.canSkipUiRaster());
+        try std.testing.expect(engine.presentPlan(1, offscreen.presentTarget(), 320, 200, 2, &plan, &ext_reg));
+        ext_reg.onFramePresented(1, 2);
+    }
+
+    try std.testing.expectEqual(@as(u64, 1), engine.video_only_frames);
+    try std.testing.expectEqual(@as(u32, 1), released_count.load(.acquire));
+    try std.testing.expect(offscreen.readRgba(readback));
+    try expectColorNear(pixelAt(readback, 320, 100, 70), .{ 255, 0, 0, 255 }, 8);
+    try expectColorNear(pixelAt(readback, 320, 100, 125), .{ 255, 128, 128, 255 }, 10);
+
+    // Frame 3: Two disjoint 32x32 badges mutate -> PartialPlan.atlas `vkCmdCopyImage`!
+    var b1_rec2 = canvas.Recorder.init(gpa, b1_rect);
+    defer b1_rec2.deinit();
+    try b1_rec2.fillRect(b1_rect, geom.Color.rgba(0.0, 0.5, 1.0, 1.0));
+    var b1_dl2 = try b1_rec2.finish();
+    defer b1_dl2.release();
+
+    var b2_rec2 = canvas.Recorder.init(gpa, b2_rect);
+    defer b2_rec2.deinit();
+    try b2_rec2.fillRect(b2_rect, geom.Color.rgba(1.0, 1.0, 0.0, 1.0));
+    var b2_dl2 = try b2_rec2.finish();
+    defer b2_dl2.release();
+
+    {
+        tree.clear();
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = bg_dl, .local_bounds = viewport, .dl_gen = 1 });
+        const clip = try tree.addClipRRect(gpa, root, 2, .{ .rect = video_box, .radii = geom.CornerRadii.all(24) });
+        _ = try tree.addExternalTexture(gpa, clip, 3, .{
+            .cmd = .{ .stream = stream, .dst = video_box },
+            .frame_gen = ext_reg.frameGen(stream),
+        });
+        _ = try tree.addDisplayList(gpa, root, 4, .{ .dl = hud_dl, .local_bounds = hud_rect, .dl_gen = 1 });
+        _ = try tree.addDisplayList(gpa, root, 5, .{ .dl = b1_dl2, .local_bounds = b1_rect, .dl_gen = 2 });
+        _ = try tree.addDisplayList(gpa, root, 6, .{ .dl = b2_dl2, .local_bounds = b2_rect, .dl_gen = 2 });
+
+        const dmg = try tracker.compute(gpa, &tree, viewport);
+        try std.testing.expectEqual(@as(usize, 2), dmg.damage.slice().len);
+        var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, viewport, 1.0);
+        defer plan.deinit(gpa);
+        try std.testing.expect(engine.presentPlan(1, offscreen.presentTarget(), 320, 200, 3, &plan, &ext_reg));
+        ext_reg.onFramePresented(1, 3);
+    }
+
+    try std.testing.expectEqual(@as(u64, 1), engine.partial_tile_frames);
+    try std.testing.expect(offscreen.readRgba(readback));
+    try expectColorNear(pixelAt(readback, 320, 266, 36), .{ 0, 128, 255, 255 }, 6);
+    try expectColorNear(pixelAt(readback, 320, 266, 166), .{ 255, 255, 0, 255 }, 6);
+    try expectColorNear(pixelAt(readback, 320, 100, 70), .{ 255, 0, 0, 255 }, 8);
+}
+
+test "Native Vulkan 1.1+ GPU: BackdropFilter over split NV12 + typography + cubic path + gradients + shadows + save_opacity + createTextureVkImageView + vk_image target" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var engine = Engine.init(gpa, io, .{ .vulkan = .{} }) catch |err| switch (err) {
+        error.VulkanLoaderUnavailable, error.VulkanNoPhysicalDevice, error.VulkanInstanceCreateFailed => return,
+        else => return err,
+    };
+    defer engine.deinit();
+
+    var offscreen = try nvk.VkOffscreenTarget.init(&engine.vk_renderer, 320, 200);
+    defer offscreen.deinit();
+
+    // 1. Verify BackdropFilter two-pass Gaussian blur over split red/blue NV12 video.
+    {
+        var ext_reg = ext.ExternalTextureRegistry.init(gpa, io);
+        defer ext_reg.deinit();
+        const stream = try ext_reg.register();
+        defer ext_reg.unregister(stream);
+
+        var y_split: [64 * 64]u8 = undefined;
+        var uv_split: [64 * 32]u8 = undefined;
+        for (0..64) |row| {
+            for (0..64) |col| {
+                y_split[row * 64 + col] = if (col < 32) 63 else 32;
+            }
+        }
+        for (0..32) |row| {
+            for (0..32) |col| {
+                const off = row * 64 + col * 2;
+                if (col < 16) {
+                    uv_split[off] = 102;
+                    uv_split[off + 1] = 240;
+                } else {
+                    uv_split[off] = 240;
+                    uv_split[off + 1] = 118;
+                }
+            }
+        }
+
+        try std.testing.expect(ext_reg.publish(stream, .{
+            .width = 64,
+            .height = 64,
+            .color_space = .{ .matrix = .bt709, .range = .limited },
+            .buffer = .{ .cpu = .{
+                .planes = .{ &y_split, &uv_split },
+                .strides = .{ 64, 64 },
+                .format = .nv12,
+            } },
+        }));
+
+        const vp_blur = geom.Rect{ .x = 0, .y = 0, .w = 320, .h = 200 };
+        var tree: compositor.LayerTree = .{};
+        defer tree.deinit(gpa);
+        var tracker: compositor.DamageTracker = .{};
+        defer tracker.deinit(gpa);
+
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addExternalTexture(gpa, root, 1, .{
+            .cmd = .{ .stream = stream, .dst = .{ .x = 20, .y = 20, .w = 280, .h = 160 } },
+            .frame_gen = ext_reg.frameGen(stream),
+        });
+        _ = try tree.addBackdropFilter(gpa, root, 2, .{
+            .filter = .{ .rect = .{ .x = 120, .y = 50, .w = 80, .h = 100 }, .radii = geom.CornerRadii.all(12), .blur_sigma = 12.0 },
+            .dl_gen = 1,
+        });
+
+        const dmg = try tracker.compute(gpa, &tree, vp_blur);
+        var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, vp_blur, 1.0);
+        defer plan.deinit(gpa);
+        try std.testing.expectEqual(compositor.ExternalCompositeMode.inline_dl, plan.external_slots[0].mode);
+        try std.testing.expect(engine.presentPlan(1, offscreen.presentTarget(), 320, 200, 1, &plan, &ext_reg));
+        ext_reg.onFramePresented(1, 1);
+
+        const rb = try gpa.alloc(u8, 320 * 200 * 4);
+        defer gpa.free(rb);
+        try std.testing.expect(offscreen.readRgba(rb));
+        const seam = pixelAt(rb, 320, 160, 100);
+        try std.testing.expect(seam[0] > 70 and seam[2] > 70);
+        try expectColorNear(pixelAt(rb, 320, 50, 100), .{ 255, 0, 0, 255 }, 10);
+        try expectColorNear(pixelAt(rb, 320, 270, 100), .{ 0, 0, 255, 255 }, 10);
+    }
+
+    // 2. Full 2D vector, typography, worker-thread textures, borrowed VkImageView, and `PresentTarget.vk_image`.
+    var fonts = canvas.FontContext.init(gpa);
+    defer fonts.deinit();
+    const ttf_bytes = try nfont.buildMinimalTestTtf(gpa);
+    defer gpa.free(ttf_bytes);
+    try fonts.registerMemoryFont(ttf_bytes, "VkTri");
+
+    var pb = canvas.ParagraphBuilder.init(&fonts);
+    defer pb.deinit();
+    try pb.pushStyle(.{ .family = "VkTri", .size = 24, .color = geom.Color.rgba(1, 1, 1, 1) });
+    try pb.addText("AAA");
+    pb.popStyle();
+    var para = try pb.build(180);
+    defer para.release();
+
+    var owned_released = std.atomic.Value(u32).init(0);
+    const RelCb = struct {
+        fn cb(raw: ?*anyopaque) callconv(.c) void {
+            const c: *std.atomic.Value(u32) = @ptrCast(@alignCast(raw.?));
+            _ = c.fetchAdd(1, .acq_rel);
+        }
+    };
+    var cyan_px: [4 * 4 * 4]u8 = undefined;
+    var mag_px: [4 * 4 * 4]u8 = undefined;
+    {
+        var i: usize = 0;
+        while (i < cyan_px.len) : (i += 4) {
+            cyan_px[i + 0] = 0;
+            cyan_px[i + 1] = 220;
+            cyan_px[i + 2] = 255;
+            cyan_px[i + 3] = 255;
+
+            mag_px[i + 0] = 255;
+            mag_px[i + 1] = 0;
+            mag_px[i + 2] = 200;
+            mag_px[i + 3] = 255;
+        }
+    }
+
+    var owned_tex = engine.createTextureRgbaOwned(&cyan_px, cyan_px.len, 4, 4, RelCb.cb, &owned_released).?;
+    defer owned_tex.release();
+    try std.testing.expectEqual(@as(u32, 0), owned_released.load(.acquire));
+
+    var host_vk_tex = engine.vk_renderer.uploadRgbaTexture(&mag_px, 4, 4).?;
+    defer host_vk_tex.destroy(engine.vk_renderer.dev.?, &engine.vk_renderer.dfns);
+    var borrowed_tex = engine.createTextureVkImageView(host_vk_tex.view, 4, 4).?;
+    defer borrowed_tex.release();
+
+    var path_b = canvas.PathBuilder.init(gpa);
+    defer path_b.deinit();
+    try path_b.moveTo(.{ .x = 16, .y = 85 });
+    try path_b.cubicTo(.{ .x = 50, .y = 65 }, .{ .x = 100, .y = 120 }, .{ .x = 140, .y = 85 });
+    try path_b.lineTo(.{ .x = 140, .y = 120 });
+    try path_b.lineTo(.{ .x = 16, .y = 120 });
+    try path_b.close();
+    var shape = try path_b.build();
+    defer shape.release();
+
+    var stroke_pb = canvas.PathBuilder.init(gpa);
+    defer stroke_pb.deinit();
+    try stroke_pb.moveTo(.{ .x = 20, .y = 170 });
+    try stroke_pb.lineTo(.{ .x = 80, .y = 170 });
+    try stroke_pb.lineTo(.{ .x = 80, .y = 185 });
+    var stroke_p = try stroke_pb.build();
+    defer stroke_p.release();
+
+    const vp = geom.Rect{ .x = 0, .y = 0, .w = 320, .h = 200 };
+    var rec = canvas.Recorder.init(gpa, vp);
+    defer rec.deinit();
+    try rec.fillRect(vp, geom.Color.rgba(0, 0, 0, 1));
+    try rec.fillBoxShadow(.{
+        .rect = .{ .x = 12, .y = 10, .w = 150, .h = 46 },
+        .radii = geom.CornerRadii.all(8),
+        .blur_radius = 8,
+        .color = geom.Color.rgba(0, 0, 0, 0.7),
+    });
+    try rec.fillLinearGradient(.{ .x = 12, .y = 10, .w = 150, .h = 46 }, geom.CornerRadii.all(8), .{
+        .start = .{ .x = 12, .y = 10 },
+        .end = .{ .x = 162, .y = 10 },
+        .stops = &.{
+            .{ .offset = 0.0, .color = geom.Color.rgba(1, 0, 0, 1) },
+            .{ .offset = 1.0, .color = geom.Color.rgba(0, 0, 1, 1) },
+        },
+    });
+    try rec.drawParagraph(para, .{ .x = 18, .y = 18 });
+    try rec.fillPath(shape, geom.Color.rgba(0, 1, 0.5, 1));
+    try rec.fillRadialGradient(.{ .x = 175, .y = 12, .w = 36, .h = 36 }, geom.CornerRadii.all(18), .{
+        .center = .{ .x = 193, .y = 30 },
+        .radius = 18,
+        .stops = &.{
+            .{ .offset = 0.0, .color = geom.Color.rgba(1, 1, 0, 1) },
+            .{ .offset = 1.0, .color = geom.Color.rgba(1, 0, 0, 1) },
+        },
+    });
+    try rec.drawTextureRect(.{ .x = 0, .y = 0, .w = 4, .h = 4 }, .{ .x = 225, .y = 14, .w = 28, .h = 28 }, owned_tex, .nearest);
+    try rec.drawTextureRect(.{ .x = 0, .y = 0, .w = 4, .h = 4 }, .{ .x = 265, .y = 14, .w = 28, .h = 28 }, borrowed_tex, .nearest);
+    try rec.save();
+    try rec.translate(270, 100);
+    try rec.rotateDeg(45);
+    try rec.clipRoundedRect(.{ .x = -24, .y = -24, .w = 48, .h = 48 }, geom.CornerRadii.all(8));
+    try rec.fillRect(.{ .x = -32, .y = -32, .w = 64, .h = 64 }, geom.Color.rgba(0.9, 0.2, 0.2, 1.0));
+    try rec.restore();
+    try rec.strokePath(stroke_p, geom.Color.rgba(1, 1, 1, 0.5), 8.0);
+    try rec.drawLine(.{ .x = 120, .y = 175 }, .{ .x = 190, .y = 175 }, geom.Color.rgba(0, 1, 0, 1), 6.0);
+    var bg_dl = try rec.finish();
+    defer bg_dl.release();
+
+    var ov_rec = canvas.Recorder.init(gpa, .{ .x = 155, .y = 70, .w = 70, .h = 70 });
+    defer ov_rec.deinit();
+    try ov_rec.fillRect(.{ .x = 155, .y = 70, .w = 45, .h = 45 }, geom.Color.rgba(1, 1, 1, 1));
+    try ov_rec.fillRect(.{ .x = 175, .y = 90, .w = 45, .h = 45 }, geom.Color.rgba(1, 1, 1, 1));
+    var ov_dl = try ov_rec.finish();
+    defer ov_dl.release();
+
+    var tree: compositor.LayerTree = .{};
+    defer tree.deinit(gpa);
+    var tracker: compositor.DamageTracker = .{};
+    defer tracker.deinit(gpa);
+    const root = try tree.addRoot(gpa);
+    _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = bg_dl, .local_bounds = vp, .dl_gen = 1 });
+    const op_node = try tree.addOpacity(gpa, root, 2, 0.5);
+    _ = try tree.addDisplayList(gpa, op_node, 3, .{
+        .dl = ov_dl,
+        .local_bounds = .{ .x = 155, .y = 70, .w = 70, .h = 70 },
+        .dl_gen = 1,
+    });
+
+    const dmg = try tracker.compute(gpa, &tree, vp);
+    var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
+    defer plan.deinit(gpa);
+
+    // Present via `PresentTarget.vk_image` directly into `offscreen.image`/`offscreen.view`!
+    const vk_img_target = scheduler.PresentTarget{
+        .vk_image = .{
+            .image = offscreen.image,
+            .view = offscreen.view,
+            .format = nvk.VK_FORMAT_R8G8B8A8_UNORM,
+            .final_layout = nvk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        },
+    };
+    offscreen.layout = nvk.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    try std.testing.expect(engine.presentPlan(2, vk_img_target, 320, 200, 1, &plan, null));
+    try std.testing.expectEqual(@as(u32, 1), owned_released.load(.acquire));
+
+    const readback = try gpa.alloc(u8, 320 * 200 * 4);
+    defer gpa.free(readback);
+    try std.testing.expect(offscreen.readRgba(readback));
+
+    try expectColorNear(pixelAt(readback, 320, 80, 110), .{ 0, 255, 128, 255 }, 10);
+    try expectColorNear(pixelAt(readback, 320, 193, 30), .{ 255, 255, 0, 255 }, 14);
+    try expectColorNear(pixelAt(readback, 320, 239, 28), .{ 0, 220, 255, 255 }, 6);
+    try expectColorNear(pixelAt(readback, 320, 279, 28), .{ 255, 0, 200, 255 }, 6);
+    try expectColorNear(pixelAt(readback, 320, 270, 100), .{ 230, 51, 51, 255 }, 10);
+    try expectColorNear(pixelAt(readback, 320, 240, 70), .{ 0, 0, 0, 255 }, 4);
+    try expectColorNear(pixelAt(readback, 320, 185, 100), .{ 128, 128, 128, 255 }, 8);
+    try expectColorNear(pixelAt(readback, 320, 80, 170), .{ 128, 128, 128, 255 }, 10);
+    try expectColorNear(pixelAt(readback, 320, 155, 175), .{ 0, 255, 0, 255 }, 8);
+
+    var bright_glyph_px: usize = 0;
+    for (18..48) |yy| {
+        for (18..120) |xx| {
+            const px = pixelAt(readback, 320, @intCast(xx), @intCast(yy));
+            if (px[1] > 180) bright_glyph_px += 1;
+        }
+    }
+    try std.testing.expect(bright_glyph_px > 20);
 }

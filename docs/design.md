@@ -1,6 +1,6 @@
 # zig-render 架构设计
 
-> 状态：**v0.5（R0、R1 与 Native N1/N2/N3 已落地，N4–N5 分步推进中）**　｜　最低工具链：**Zig `0.17.1`**
+> 状态：**v0.6（R0、R1 与 Native N1/N2/N3/N4 已落地，N5 推进中）**　｜　最低工具链：**Zig `0.17.1`**
 
 ## 0. 定位与设计目标
 
@@ -24,7 +24,7 @@ flowchart TD
         Comp["src/compositor.zig：LayerTree / DamageTracker / CompositePlan(PlanPaintOp) / PartialPlan"]
         Sched["src/scheduler.zig：BackendDesc / PresentTarget / RasterThread / VsyncPacer"]
         Gles["src/gles_compositor.zig：GlProcs / EglProcs / ESSL 3.00 & EXTERNAL_OES / ANGLE D3D11 IDXGIKeyedMutex"]
-        Nat["src/native_font.zig + src/native_2d.zig + src/native_gles.zig + src/native_d3d11.zig + src/native_backend.zig + native/metal_native.m：零外部依赖 Native 2D / TTF(.ttc) & CoreText & DirectWrite & Linux-Android 系统字体 / Metal & GLES 3.0 & D3D11 GPU"]
+        Nat["src/native_font.zig + src/native_2d.zig + src/native_gles.zig + src/native_d3d11.zig + src/native_vulkan.zig + src/native_backend.zig + native/metal_native.m：零外部依赖 Native 2D / TTF(.ttc) & CoreText & DirectWrite & Linux-Android 系统字体 / Metal & GLES 3.0 & D3D11 & Vulkan 1.1+ GPU"]
         Imp["src/impeller_backend.zig + native/metal_present.m：Engine / GlBacking / ZrMetalPartialBacking"]
     end
 
@@ -99,5 +99,5 @@ flowchart TD
 | **N1（已完成）** | `-Dbackend=native` 第一步：跨后端共享纯 Zig `native_2d`（解析 SDF 圆角/描边/`DestinationOut` 挖孔、多停点渐变图集、解析高斯积分 `box_shadow`、自适应贝塞尔细分 + Non-Zero 环绕梯形扫描带路径填充与抗锯齿羽化、嵌套解析 `GpuClip` 栈、`save_opacity` 离屏组层、双通道可分离高斯 `BackdropFilter`）+ `native_font`（纯 Zig TrueType `TTF` 轮廓解析光栅化 + Apple CoreText/CoreGraphics 混排与 Retina 动态 Shelf RGBA8 `GlyphAtlas`）+ 纯原生 Apple Metal 后端（`native/metal_native.m` + `src/native_backend.zig`，`0` 字节外部 C++ SDK 下载） | `zig build verify -Dbackend=native` 与 `-Doptimize=ReleaseFast` Metal GPU 硬件像素回读全绿，0 泄漏 |
 | **N2（已完成）** | `-Dbackend=native` OpenGL ES 3.0 / OpenGL 3.3 Core + EGL 原生后端（`src/native_gles.zig`，Linux X11/Wayland、Android、Windows/macOS ANGLE）：无头文件 `GlProcs` + `GL_RGBA32UI` `usampler2D` 2D 数据纹理复放全部 9 类 `PrimKind`、32 层 `GpuClip`、`save_opacity` 池化 FBO、双通道可分离高斯 `BackdropFilter`、64px 局部瓦片 `glBlitFramebuffer`、`0`-UI-raster `video_only` 快路径、跨线程安全 `GlTexGraveyard`，对接 `GlesVideoCompositor`（`DMABUF` `samplerExternalOES` / `AHardwareBuffer` / ANGLE `IDXGIKeyedMutex`），并支持 `.ttc` 字体集解析、引用计数 `SharedFontBlob` 与 Linux/Android 系统字体按需发现 | Apple Metal + ANGLE EGL Pbuffer 双 GPU 硬件像素回读全绿；`-Dwith-angle=false` 零下载 5 端交叉编译全绿，0 泄漏 |
 | **N3（已完成）** | `-Dbackend=native` Windows Direct3D 11.1+ + DirectWrite 原生后端（`src/native_d3d11.zig` + `src/native_font.zig`，x64 / arm64 免 ANGLE、零外部 DLL）：无头文件 COM `ID3D11Device1` / `IDXGISwapChain` + HLSL SM 5.0 `StructuredBuffer` 2D 管线、64px 局部脏区 `CopySubresourceRegion`、双通道高斯 `BackdropFilter`、`0`-UI-raster `video_only` 快路径、原生 `OpenSharedResource1` + `IDXGIKeyedMutex` `DXGI_FORMAT_NV12` 双平面 SRV 零拷贝、`D3d11StateGuard`，以及 DirectWrite `IDWriteFactory2` 彩色 Emoji / 内存自定义 `IDWriteFontFileLoader` / `C:\Windows\Fonts` TTF-TTC 回退 | Windows `x86_64` / `aarch64` 零外部 DLL 测试与示例 PE 可执行文件交叉编译链接全绿，COM 引用计数与 OOM 单测 0 泄漏 |
-| **N4（下一步）** | `-Dbackend=native` Vulkan 1.1+ 原生后端（无头文件动态加载、预编译 SPIR-V 1.3 SSBO 管线、`VkSamplerYcbcrConversion` / DRM modifier / `AHardwareBuffer` 零拷贝） | Vulkan 离屏 / 交叉检查与无验证层错误全绿 |
-| **N5（规划中）** | `-Dbackend=native` 确定性纯 Zig `@Vector` SIMD CPU 离屏软件光栅回退后端（`BackendDesc.software` / `PresentTarget.cpu_rgba`）与跨后端像素黄金一致性套件 | 无 GPU CI 黄金像素对比与多后端一致性验收全绿 |
+| **N4（已完成）** | `-Dbackend=native` Vulkan 1.1+ 原生后端（`src/native_vulkan.zig`）：无头文件动态 `vkGetInstanceProcAddr`、离线 `SPV_ENV_VULKAN_1_1` 校验 SPIR-V + Coherent `std430` SSBO & Push Constants 2D 管线、64px 局部脏区 `vkCmdCopyImage`、双通道高斯 `BackdropFilter`、`0`-UI-raster `video_only` 快路径、跨线程安全 `VkTexGraveyard`，以及 Linux `DMABUF`（`dup` 安全 + DRM modifier）/ Android `AHardwareBuffer` / Windows `D3D11_TEXTURE` `VkWin32KeyedMutexAcquireReleaseInfoKHR` + `VkSamplerYcbcrConversion` 零拷贝 | Metal + ANGLE GLES 3.0 + Vulkan 1.1+（MoltenVK）三套硬件 GPU 像素回读全绿；七端零头文件交叉编译全绿，0 泄漏 |
+| **N5（下一步）** | `-Dbackend=native` 确定性纯 Zig `@Vector` SIMD CPU 离屏软件光栅回退后端（`BackendDesc.software` / `PresentTarget.cpu_rgba`）与跨后端像素黄金一致性套件 | 无 GPU CI 黄金像素对比与多后端一致性验收全绿 |
