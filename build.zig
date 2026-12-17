@@ -81,6 +81,7 @@ fn configureImpellerModule(
     mod.link_libc = true;
     mod.addImport("c_imp", c_imp_mod);
     mod.addIncludePath(impeller_inc);
+    mod.addIncludePath(b.path("native"));
 
     if (t.os.tag == .macos) {
         if (!target.query.isNativeOs()) addAppleSdkPaths(b, mod, null);
@@ -160,6 +161,56 @@ fn configureImpellerModule(
             for ([_][]const u8{ "pthread", "dl", "m", "rt" }) |sys_lib| {
                 mod.linkSystemLibrary(sys_lib, .{});
             }
+        }
+    }
+}
+
+fn configureNativeModule(
+    b: *std.Build,
+    mod: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+) void {
+    const t = target.result;
+    if (t.os.tag == .macos) {
+        mod.link_libc = true;
+        if (!target.query.isNativeOs()) addAppleSdkPaths(b, mod, null);
+        mod.addIncludePath(b.path("native"));
+        mod.addCSourceFiles(.{
+            .files = &.{ "native/metal_present.m", "native/metal_native.m" },
+            .flags = &.{ "-fobjc-arc", "-fno-sanitize=undefined" },
+        });
+        for ([_][]const u8{
+            "Foundation",
+            "CoreFoundation",
+            "CoreGraphics",
+            "CoreText",
+            "QuartzCore",
+            "Metal",
+            "IOSurface",
+            "Accelerate",
+        }) |fw| {
+            mod.linkFramework(fw, .{});
+        }
+    } else if (t.os.tag == .ios) {
+        mod.link_libc = true;
+        addAppleSdkPaths(b, mod, if (t.abi == .simulator) "iphonesimulator" else "iphoneos");
+        mod.addIncludePath(b.path("native"));
+        mod.addCSourceFiles(.{
+            .files = &.{ "native/metal_present.m", "native/metal_native.m" },
+            .flags = &.{ "-fobjc-arc", "-fno-sanitize=undefined" },
+        });
+        for ([_][]const u8{
+            "UIKit",
+            "Foundation",
+            "CoreFoundation",
+            "CoreGraphics",
+            "CoreText",
+            "QuartzCore",
+            "Metal",
+            "IOSurface",
+            "Accelerate",
+        }) |fw| {
+            mod.linkFramework(fw, .{});
         }
     }
 }
@@ -333,6 +384,9 @@ pub fn build(b: *std.Build) !void {
 
         configureImpellerModule(b, mod, impeller_inc, impeller_lib, impeller_dyn_lib, c_imp_mod, target, static_impeller);
         configureImpellerModule(b, test_mod, impeller_inc, impeller_lib, impeller_dyn_lib, c_imp_mod, target, static_impeller);
+    } else if (backend == .native) {
+        configureNativeModule(b, mod, target);
+        configureNativeModule(b, test_mod, target);
     }
 
     const test_step = b.step("test", "Run unit and integration tests");
@@ -418,6 +472,33 @@ pub fn build(b: *std.Build) !void {
             cross_mod.addImport("c_imp", cross_tc.createModule());
             const obj = b.addObject(.{
                 .name = b.fmt("check-impeller-{s}", .{triple}),
+                .root_module = cross_mod,
+            });
+            check_step.dependOn(&obj.step);
+        }
+    }
+
+    if (backend == .native) {
+        for ([_][]const u8{
+            "aarch64-macos",
+            "x86_64-macos",
+            "x86_64-linux-gnu",
+            "aarch64-linux-gnu",
+            "x86_64-windows-gnu",
+            "aarch64-windows-gnu",
+        }) |triple| {
+            const query = std.Target.Query.parse(.{ .arch_os_abi = triple }) catch @panic("invalid target triple");
+            const resolved = b.resolveTargetQuery(query);
+            const cross_opts = b.addOptions();
+            cross_opts.addOption(Backend, "backend", .native);
+            const cross_mod = b.createModule(.{
+                .root_source_file = b.path("src/lib.zig"),
+                .target = resolved,
+                .optimize = .debug,
+            });
+            cross_mod.addImport("build_options", cross_opts.createModule());
+            const obj = b.addObject(.{
+                .name = b.fmt("check-native-{s}", .{triple}),
                 .root_module = cross_mod,
             });
             check_step.dependOn(&obj.step);

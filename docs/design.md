@@ -1,6 +1,6 @@
 # zig-render 架构设计
 
-> 状态：**v0.2（R0 与 R1 已落地，R2 推进中）**　｜　最低工具链：**Zig `0.17.1`**
+> 状态：**v0.3（R0、R1 与 Native N1 已落地，N2–N4 分步推进中）**　｜　最低工具链：**Zig `0.17.1`**
 
 ## 0. 定位与设计目标
 
@@ -24,6 +24,7 @@ flowchart TD
         Comp["src/compositor.zig：LayerTree / DamageTracker / CompositePlan(PlanPaintOp) / PartialPlan"]
         Sched["src/scheduler.zig：BackendDesc / PresentTarget / RasterThread / VsyncPacer"]
         Gles["src/gles_compositor.zig：GlProcs / EglProcs / ESSL 3.00 & EXTERNAL_OES / ANGLE D3D11 IDXGIKeyedMutex"]
+        Nat["src/native_font.zig + src/native_2d.zig + src/native_backend.zig + native/metal_native.m：零外部依赖 Native 2D / TTF & CoreText / Metal GPU"]
         Imp["src/impeller_backend.zig + native/metal_present.m：Engine / GlBacking / ZrMetalPartialBacking"]
     end
 
@@ -31,6 +32,7 @@ flowchart TD
     Caller --> Ext
     Caller --> Comp
     Caller --> Sched
+    Caller --> Nat
     Caller --> Imp
     Canvas --> Geom
     Ext --> Geom
@@ -86,10 +88,13 @@ flowchart TD
 3. **无背压最新帧胜出与在途保护**：生产者任意线程调用 `publish` 覆盖未消费帧时立即在锁外 `release` 旧帧；已被 `acquireForPresent(id, seq)` 取走上屏的帧，在被下一帧替换后保留于 `retiring` 槽位，直到 `onFramePresented(completed_seq >= seq)` 确认 GPU 扫描完成后才调用 `release`。
 4. **窗口销毁安全排空**：宿主销毁操作系统窗口前调用 `RasterThread.drainWindow(window_id)` 与 `Engine.destroyWindow(window_id)`，安全回收离屏 `backing` 与瓦片纹理。
 
-## 6. 路线图（R0 → R2）
+## 6. 路线图（R0 → R1 → Native N1..N4）
 
 | 阶段 | 交付范围 | 验收门禁 |
 | :--- | :--- | :--- |
-| **R0（已完成）** | 独立仓库基线、`geom`、`canvas`（含 `Paragraph` UTF-8 换行与光标命中无头模型）、`external_texture`（世代防 ABA + 在途回收）、`compositor`（`LayerTree` + 4 脏区 `DamageTracker` + `CompositePlan` + 64px 脏区图集 `PartialPlan`）、`scheduler`（`RasterThread` + `VsyncPacer`）、五目标交叉编译 `check` | `zig fmt --check`、`zig build verify`（10/10 单测 + 5 目标交叉检查 + 示例运行）全绿，`std.testing.allocator` 0 泄漏 |
-| **R1（已完成）** | `build.zig.zon` 按目标平台 `lazy = true` 接入预编译 Impeller `1.4.0` 与 Windows/macOS ANGLE（含 `installRuntimeLibs` DLL 部署）；落地统一 `Engine`、Metal `ZrMetalPartialBacking` 与 GLES 3.0 `GlBacking` 双后端 `PartialPresenter` + `VideoPresentCompositor`（`IOSurface` / `GL_TEXTURE_EXTERNAL_OES` / `IDXGIKeyedMutex`） | `-Dbackend=headless` 0 下载全绿；`-Dbackend=impeller` Debug & ReleaseFast 14/14 硬件 GPU 像素回读测试全绿（Metal `IOSurface` `NV12` 圆角裁剪 + 半透明 HUD + Frame 2 `0`-Impeller 换帧与旧帧回收 + Frame 3 局部瓦片 + `BackdropFilter` `.inline_dl` + 富文本/路径/渐变/阴影 + ANGLE GLES 3.0 Pbuffer 全链路回读），0 泄漏 |
-| **R2（下一步）** | 下游 UI 项目切换依赖 `dnsoa/zig-render`（移除内置 `third_party/impeller` 与 `c.imp`）；下游媒体项目接入零拷贝外部纹理；按需演进 `-Dbackend=native` 轻量 SDF 后端 | 下游 UI 项目既有测试集 100% 零回归；无头单测免下载图形 SDK |
+| **R0（已完成）** | 独立仓库基线、`geom`、`canvas`（含 `Paragraph` UTF-8 换行与光标命中无头模型）、`external_texture`（世代防 ABA + 在途回收）、`compositor`（`LayerTree` + 4 脏区 `DamageTracker` + `CompositePlan` + 64px 脏区图集 `PartialPlan`）、`scheduler`（`RasterThread` + `VsyncPacer`）、五目标交叉编译 `check` | `zig fmt --check`、`zig build verify`（单测 + 5 目标交叉检查 + 示例运行）全绿，`std.testing.allocator` 0 泄漏 |
+| **R1（已完成）** | `build.zig.zon` 按目标平台 `lazy = true` 接入预编译 Impeller `1.4.0` 与 Windows/macOS ANGLE（含 `installRuntimeLibs` DLL 部署）；落地统一 `Engine`、Metal `ZrMetalPartialBacking` 与 GLES 3.0 `GlBacking` 双后端 `PartialPresenter` + `VideoPresentCompositor`（`IOSurface` / `GL_TEXTURE_EXTERNAL_OES` / `IDXGIKeyedMutex`） | `-Dbackend=headless` 0 下载全绿；`-Dbackend=impeller` Debug & ReleaseFast 硬件 GPU 像素回读测试全绿，0 泄漏 |
+| **N1（已完成）** | `-Dbackend=native` 第一步：跨后端共享纯 Zig `native_2d`（解析 SDF 圆角/描边/`DestinationOut` 挖孔、多停点渐变图集、解析高斯积分 `box_shadow`、自适应贝塞尔细分 + Non-Zero 环绕梯形扫描带路径填充与抗锯齿羽化、嵌套解析 `GpuClip` 栈、`save_opacity` 离屏组层、双通道可分离高斯 `BackdropFilter`）+ `native_font`（纯 Zig TrueType `TTF` 轮廓解析光栅化 + Apple CoreText/CoreGraphics 混排与 Retina 动态 Shelf RGBA8 `GlyphAtlas`）+ 纯原生 Apple Metal 后端（`native/metal_native.m` + `src/native_backend.zig`，`0` 字节外部 C++ SDK 下载） | `zig build verify -Dbackend=native`（21/21 测试 + 11 目标交叉检查）与 `-Doptimize=ReleaseFast` Metal GPU 硬件像素回读全绿，0 泄漏 |
+| **N2（下一步）** | `-Dbackend=native` OpenGL ES 3.0 / OpenGL 3.3 + EGL 后端（Linux X11/Wayland、Android、Windows/macOS ANGLE）：在无头文件 `GlProcs` + `EglProcs` 上复放 `FrameCompiler` 批处理指令并对接 `GlesVideoCompositor`（`DMABUF` `samplerExternalOES` / `AHardwareBuffer` / ANGLE `IDXGIKeyedMutex`） | ANGLE EGL Pbuffer 硬件像素回读全绿；Linux / Android / Windows 交叉编译全绿 |
+| **N3（规划中）** | `-Dbackend=native` Windows Direct3D 11 + DirectWrite 原生后端（x64 / arm64 免 ANGLE DLL）：无头文件 COM `ID3D11Device1` / `IDXGISwapChain1` + HLSL SM 5.0 + DirectWrite 排版 + 原生 `DXGI_FORMAT_NV12` `IDXGIKeyedMutex` 零拷贝 | Windows 目标零外部 DLL 构建与交叉检查全绿 |
+| **N4（规划中）** | `-Dbackend=native` Vulkan 1.1+ 原生后端（`VkSamplerYcbcrConversion` / DRM modifier 零拷贝）与确定性 SIMD 纯 CPU 离屏软件光栅回退后端 | 无 GPU CI 像素黄金对比与多后端一致性验收全绿 |
