@@ -369,7 +369,7 @@ pub const VkFenceCreateInfo = extern struct { sType: u32 = VK_STRUCTURE_TYPE_FEN
 
 pub const VkSemaphoreCreateInfo = extern struct { sType: u32 = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, pNext: ?*const anyopaque = null, flags: u32 = 0 };
 
-pub const VkSubmitInfo = extern struct { sType: u32 = VK_STRUCTURE_TYPE_SUBMIT_INFO, pNext: ?*const anyopaque = null, waitSemaphoreCount: u32 = 0, pWaitSemaphores: ?[*]const u64 = null, pWaitDstStageMask: ?[*]const u32 = null, commandBufferCount: u32 = 1, pCommandBuffers: *const VkCommandBuffer, signalSemaphoreCount: u32 = 0, pSignalSemaphores: ?[*]const u64 = null };
+pub const VkSubmitInfo = extern struct { sType: u32 = VK_STRUCTURE_TYPE_SUBMIT_INFO, pNext: ?*const anyopaque = null, waitSemaphoreCount: u32 = 0, pWaitSemaphores: ?[*]const u64 = null, pWaitDstStageMask: ?[*]const u32 = null, commandBufferCount: u32 = 1, pCommandBuffers: ?*const VkCommandBuffer = null, signalSemaphoreCount: u32 = 0, pSignalSemaphores: ?[*]const u64 = null };
 
 pub const VkPresentInfoKHR = extern struct { sType: u32 = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, pNext: ?*const anyopaque = null, waitSemaphoreCount: u32 = 0, pWaitSemaphores: ?[*]const u64 = null, swapchainCount: u32 = 1, pSwapchains: *const u64, pImageIndices: *const u32, pResults: ?*i32 = null };
 
@@ -1093,6 +1093,7 @@ pub const NativeVulkan2D = struct {
 
     // Pipeline & descriptor infrastructure
     ready: bool = false,
+    pipeline_failed: bool = false,
     sm_2d_vert: u64 = 0,
     sm_2d_frag: u64 = 0,
     sm_blur_vert: u64 = 0,
@@ -1137,7 +1138,13 @@ pub const NativeVulkan2D = struct {
     blur_ping: VkRenderTex = .{},
     blur_pong: VkRenderTex = .{},
 
+    pub const SWAPCHAIN_ACQUIRE_TIMEOUT_NS: u64 = 1_000_000_000;
+
     pub fn initDevice(gpa: std.mem.Allocator, desc: @FieldType(scheduler.BackendDesc, "vulkan")) !NativeVulkan2D {
+        if (desc.device != null) {
+            if (desc.physical_device == null) return error.VulkanPhysicalDeviceRequiredWithHostDevice;
+            if (desc.queue == null) return error.VulkanQueueRequiredWithHostDevice;
+        }
         const gipa: PfnGetInstanceProcAddr = if (desc.get_instance_proc_addr) |p|
             @ptrCast(@alignCast(p))
         else
@@ -1751,7 +1758,11 @@ pub const NativeVulkan2D = struct {
 
     fn ensurePipelineReady(self: *NativeVulkan2D, gpa: std.mem.Allocator) bool {
         if (self.ready) return true;
+        if (self.pipeline_failed) return false;
         const dev = self.dev orelse return false;
+        defer if (!self.ready) {
+            self.pipeline_failed = true;
+        };
 
         self.sm_2d_vert = self.createShader(&kSpv_2d_vert) orelse return false;
         self.sm_2d_frag = self.createShader(&kSpv_2d_frag) orelse return false;
@@ -1835,15 +1846,29 @@ pub const NativeVulkan2D = struct {
     }
 
     fn getOrCreatePresentFormatSlot(self: *NativeVulkan2D, format: u32) ?*PresentFormatSlot {
+        if (format == 0) return null;
+        const dev = self.dev orelse return null;
         for (&self.present_slots) |*s| {
             if (s.format == format and s.pipe_src_over != 0) return s;
         }
         for (&self.present_slots) |*s| {
             if (s.format == 0) {
-                const rpc = self.createColorRenderPass(format, true) orelse return null;
-                const rpl = self.createColorRenderPass(format, false) orelse return null;
-                const po = self.createGraphicsPipe(self.sm_vid_vert, self.sm_vid_frag, self.pl_vid, rpc, false, .opaque_copy) orelse return null;
-                const ps = self.createGraphicsPipe(self.sm_vid_vert, self.sm_vid_frag, self.pl_vid, rpc, false, .src_over) orelse return null;
+                var rpc: u64 = 0;
+                var rpl: u64 = 0;
+                var po: u64 = 0;
+                var ps: u64 = 0;
+                var ok = false;
+                defer if (!ok) {
+                    if (ps != 0) self.dfns.destroyPipeline(dev, ps, null);
+                    if (po != 0) self.dfns.destroyPipeline(dev, po, null);
+                    if (rpl != 0) self.dfns.destroyRenderPass(dev, rpl, null);
+                    if (rpc != 0) self.dfns.destroyRenderPass(dev, rpc, null);
+                };
+                rpc = self.createColorRenderPass(format, true) orelse return null;
+                rpl = self.createColorRenderPass(format, false) orelse return null;
+                po = self.createGraphicsPipe(self.sm_vid_vert, self.sm_vid_frag, self.pl_vid, rpc, false, .opaque_copy) orelse return null;
+                ps = self.createGraphicsPipe(self.sm_vid_vert, self.sm_vid_frag, self.pl_vid, rpc, false, .src_over) orelse return null;
+                ok = true;
                 s.* = .{
                     .format = format,
                     .rp_clear = rpc,
@@ -2543,6 +2568,63 @@ pub const NativeVulkan2D = struct {
         offscreen_ptr: ?*VkOffscreenTarget = null,
     };
 
+    fn peekTargetFormat(self: *const NativeVulkan2D, target: scheduler.PresentTarget) ?u32 {
+        return switch (target) {
+            .vk_offscreen => |raw| blk: {
+                const off: *const VkOffscreenTarget = @ptrCast(@alignCast(raw));
+                if (off.image == 0 or off.view == 0) break :blk null;
+                break :blk VK_FORMAT_R8G8B8A8_UNORM;
+            },
+            .vk_image => |vi| if (vi.image != 0 and vi.view != 0) vi.format else null,
+            .vk_swapchain => |sc| if (self.dfns.acquireNextImageKHR != null and
+                self.dfns.queuePresentKHR != null and
+                sc.swapchain != 0 and
+                sc.images.len > 0 and
+                sc.views.len >= sc.images.len and
+                self.acq_sem != 0 and
+                self.done_sem != 0) sc.format else null,
+            else => null,
+        };
+    }
+
+    fn abortAcquiredSwapchain(self: *NativeVulkan2D, swapchain: u64, image: u64, sc_index: u32) void {
+        const dev = self.dev orelse return;
+        const queue = self.queue orelse return;
+        const presentFn = self.dfns.queuePresentKHR orelse return;
+        var has_cb = false;
+        const cb: VkCommandBuffer = self.aux_cb orelse self.main_cb orelse return;
+        if (image != 0 and self.dfns.resetCommandBuffer(cb, 0) == VK_SUCCESS) {
+            const bci = VkCommandBufferBeginInfo{};
+            if (self.dfns.beginCommandBuffer(cb, &bci) == VK_SUCCESS) {
+                cmdTransitionImage(&self.dfns, cb, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+                has_cb = (self.dfns.endCommandBuffer(cb) == VK_SUCCESS);
+            }
+        }
+        const fence = if (self.aux_cb != null and self.aux_fence != 0) self.aux_fence else self.main_fence;
+        if (fence == 0) return;
+        _ = self.dfns.resetFences(dev, 1, @ptrCast(&fence));
+        const wait_stage: u32 = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+        const submit = VkSubmitInfo{
+            .waitSemaphoreCount = 1,
+            .pWaitSemaphores = @ptrCast(&self.acq_sem),
+            .pWaitDstStageMask = @ptrCast(&wait_stage),
+            .commandBufferCount = if (has_cb) 1 else 0,
+            .pCommandBuffers = if (has_cb) &cb else null,
+            .signalSemaphoreCount = 1,
+            .pSignalSemaphores = @ptrCast(&self.done_sem),
+        };
+        if (self.dfns.queueSubmit(queue, 1, @ptrCast(&submit), fence) == VK_SUCCESS) {
+            const pi = VkPresentInfoKHR{
+                .waitSemaphoreCount = 1,
+                .pWaitSemaphores = @ptrCast(&self.done_sem),
+                .pSwapchains = &swapchain,
+                .pImageIndices = &sc_index,
+            };
+            _ = presentFn(queue, &pi);
+            _ = self.dfns.waitForFences(dev, 1, @ptrCast(&fence), VK_TRUE, SWAPCHAIN_ACQUIRE_TIMEOUT_NS);
+        }
+    }
+
     fn resolveTarget(self: *NativeVulkan2D, target: scheduler.PresentTarget) ?ResolvedTarget {
         const dev = self.dev orelse return null;
         return switch (target) {
@@ -2571,11 +2653,14 @@ pub const NativeVulkan2D = struct {
             },
             .vk_swapchain => |sc| blk: {
                 const acq = self.dfns.acquireNextImageKHR orelse break :blk null;
-                if (sc.swapchain == 0 or self.acq_sem == 0 or self.done_sem == 0) break :blk null;
+                if (self.dfns.queuePresentKHR == null or sc.swapchain == 0 or sc.images.len == 0 or sc.views.len < sc.images.len or self.acq_sem == 0 or self.done_sem == 0) break :blk null;
                 var idx: u32 = 0;
-                const rc = acq(dev, sc.swapchain, ~@as(u64, 0), self.acq_sem, 0, &idx);
+                const rc = acq(dev, sc.swapchain, SWAPCHAIN_ACQUIRE_TIMEOUT_NS, self.acq_sem, 0, &idx);
                 if (rc != VK_SUCCESS and rc != VK_SUBOPTIMAL_KHR) break :blk null;
-                if (idx >= sc.images.len or idx >= sc.views.len) break :blk null;
+                if (idx >= sc.images.len or idx >= sc.views.len or sc.images[idx] == 0 or sc.views[idx] == 0) {
+                    self.abortAcquiredSwapchain(sc.swapchain, 0, idx);
+                    break :blk null;
+                }
                 break :blk .{
                     .image = sc.images[idx],
                     .view = sc.views[idx],
@@ -2638,18 +2723,8 @@ pub const NativeVulkan2D = struct {
         const queue = self.queue.?;
         const cb = self.main_cb.?;
 
-        const rt = self.resolveTarget(target) orelse return false;
-        const pslot = self.getOrCreatePresentFormatSlot(rt.format) orelse return false;
-
-        const fb_ci = VkFramebufferCreateInfo{
-            .renderPass = pslot.rp_clear,
-            .pAttachments = &rt.view,
-            .width = @intCast(full_w),
-            .height = @intCast(full_h),
-        };
-        var target_fb: u64 = 0;
-        if (self.dfns.createFramebuffer(dev, &fb_ci, null, &target_fb) != VK_SUCCESS or target_fb == 0) return false;
-        defer self.dfns.destroyFramebuffer(dev, target_fb, null);
+        const tgt_fmt = self.peekTargetFormat(target) orelse return false;
+        const pslot = self.getOrCreatePresentFormatSlot(tgt_fmt) orelse return false;
 
         var imports = std.ArrayListUnmanaged(TransientImport).empty;
         defer {
@@ -2722,6 +2797,28 @@ pub const NativeVulkan2D = struct {
                 }
             }
         }
+
+        const rt = self.resolveTarget(target) orelse {
+            _ = self.dfns.endCommandBuffer(cb);
+            return false;
+        };
+        var sc_submitted = false;
+        defer if (rt.swapchain != 0 and !sc_submitted) {
+            self.abortAcquiredSwapchain(rt.swapchain, rt.image, rt.sc_index);
+        };
+
+        const fb_ci = VkFramebufferCreateInfo{
+            .renderPass = pslot.rp_clear,
+            .pAttachments = &rt.view,
+            .width = @intCast(full_w),
+            .height = @intCast(full_h),
+        };
+        var target_fb: u64 = 0;
+        if (self.dfns.createFramebuffer(dev, &fb_ci, null, &target_fb) != VK_SUCCESS or target_fb == 0) {
+            _ = self.dfns.endCommandBuffer(cb);
+            return false;
+        }
+        defer self.dfns.destroyFramebuffer(dev, target_fb, null);
 
         const clear_val = VkClearValue{};
         const rp_bi = VkRenderPassBeginInfo{
@@ -2849,6 +2946,7 @@ pub const NativeVulkan2D = struct {
             .pSignalSemaphores = if (rt.sig_sem != 0) @ptrCast(&rt.sig_sem) else null,
         };
         if (self.dfns.queueSubmit(queue, 1, @ptrCast(&submit), submit_fence) != VK_SUCCESS) return false;
+        sc_submitted = true;
 
         if (rt.swapchain != 0) {
             if (self.dfns.queuePresentKHR) |presentFn| {
@@ -3599,6 +3697,566 @@ test "Vulkan 1.1+ ABI layout, SPIR-V magic/headers, and dirty-tile vkCmdCopyImag
     try std.testing.expectEqual(@as(i32, 108), reg.dstOffset.y);
     try std.testing.expectEqual(@as(u32, 108), reg.extent.width);
     try std.testing.expectEqual(@as(u32, 48), reg.extent.height);
+}
+
+test "Vulkan R1-M1: borrowing host VkDevice requires VkPhysicalDevice and VkQueue" {
+    try std.testing.expectError(
+        error.VulkanPhysicalDeviceRequiredWithHostDevice,
+        NativeVulkan2D.initDevice(std.testing.allocator, .{
+            .device = @ptrFromInt(0x1000),
+            .queue = @ptrFromInt(0x2000),
+            .queue_family_index = 1,
+        }),
+    );
+    try std.testing.expectError(
+        error.VulkanQueueRequiredWithHostDevice,
+        NativeVulkan2D.initDevice(std.testing.allocator, .{
+            .physical_device = @ptrFromInt(0x1000),
+            .device = @ptrFromInt(0x2000),
+            .queue = null,
+        }),
+    );
+}
+
+test "Vulkan R1-M2 & R1-H1: pipeline_failed latch, PresentFormatSlot rollback, finite swapchain timeout & OOM recovery" {
+    const MockVk = struct {
+        const Self = @This();
+        next_handle: u64 = 100,
+        scratch_map: [1024]u8 = @splat(0),
+
+        live_shaders: i32 = 0,
+        live_samplers: i32 = 0,
+        live_images: i32 = 0,
+        live_mems: i32 = 0,
+        live_views: i32 = 0,
+        live_buffers: i32 = 0,
+        live_dsls: i32 = 0,
+        live_pls: i32 = 0,
+        live_rps: i32 = 0,
+        live_fbs: i32 = 0,
+        live_pipes: i32 = 0,
+        live_dpools: i32 = 0,
+
+        pipe_attempts: u32 = 0,
+        fail_pipe_after: ?u32 = null,
+        fail_fb: bool = false,
+        force_acquire_rc: i32 = VK_SUCCESS,
+
+        sc_in_flight: [2]bool = .{ false, false },
+        sc_cursor: u32 = 0,
+        acquire_calls: u32 = 0,
+        present_calls: u32 = 0,
+        last_acquire_timeout: u64 = 0,
+        acq_sem_pending: bool = false,
+        done_sem_signaled: bool = false,
+
+        fn fromDev(d: VkDevice) *Self {
+            return @ptrCast(@alignCast(d));
+        }
+        fn fromQueue(q: VkQueue) *Self {
+            return @ptrCast(@alignCast(q));
+        }
+        fn allocId(s: *Self) u64 {
+            s.next_handle += 1;
+            return s.next_handle;
+        }
+
+        fn fns() DeviceFns {
+            return .{
+                .destroyDevice = struct {
+                    fn f(_: VkDevice, _: ?*const anyopaque) callconv(vk_cc) void {}
+                }.f,
+                .getDeviceQueue = struct {
+                    fn f(d: VkDevice, _: u32, _: u32, out: *?VkQueue) callconv(vk_cc) void {
+                        out.* = @ptrCast(d);
+                    }
+                }.f,
+                .deviceWaitIdle = struct {
+                    fn f(_: VkDevice) callconv(vk_cc) i32 {
+                        return VK_SUCCESS;
+                    }
+                }.f,
+                .queueSubmit = struct {
+                    fn f(q: VkQueue, count: u32, submits: [*]const VkSubmitInfo, _: u64) callconv(vk_cc) i32 {
+                        const s = fromQueue(q);
+                        var i: u32 = 0;
+                        while (i < count) : (i += 1) {
+                            if (submits[i].waitSemaphoreCount > 0) s.acq_sem_pending = false;
+                            if (submits[i].signalSemaphoreCount > 0) s.done_sem_signaled = true;
+                        }
+                        return VK_SUCCESS;
+                    }
+                }.f,
+                .queueWaitIdle = struct {
+                    fn f(_: VkQueue) callconv(vk_cc) i32 {
+                        return VK_SUCCESS;
+                    }
+                }.f,
+                .allocateMemory = struct {
+                    fn f(d: VkDevice, _: *const VkMemoryAllocateInfo, _: ?*const anyopaque, out: *u64) callconv(vk_cc) i32 {
+                        const s = fromDev(d);
+                        s.live_mems += 1;
+                        out.* = s.allocId();
+                        return VK_SUCCESS;
+                    }
+                }.f,
+                .freeMemory = struct {
+                    fn f(d: VkDevice, h: u64, _: ?*const anyopaque) callconv(vk_cc) void {
+                        if (h != 0) fromDev(d).live_mems -= 1;
+                    }
+                }.f,
+                .mapMemory = struct {
+                    fn f(d: VkDevice, _: u64, _: u64, _: u64, _: u32, out: *?*anyopaque) callconv(vk_cc) i32 {
+                        out.* = &fromDev(d).scratch_map;
+                        return VK_SUCCESS;
+                    }
+                }.f,
+                .unmapMemory = struct {
+                    fn f(_: VkDevice, _: u64) callconv(vk_cc) void {}
+                }.f,
+                .flushMappedMemoryRanges = struct {
+                    fn f(_: VkDevice, _: u32, _: [*]const VkMappedMemoryRange) callconv(vk_cc) i32 {
+                        return VK_SUCCESS;
+                    }
+                }.f,
+                .invalidateMappedMemoryRanges = struct {
+                    fn f(_: VkDevice, _: u32, _: [*]const VkMappedMemoryRange) callconv(vk_cc) i32 {
+                        return VK_SUCCESS;
+                    }
+                }.f,
+                .createBuffer = struct {
+                    fn f(d: VkDevice, _: *const VkBufferCreateInfo, _: ?*const anyopaque, out: *u64) callconv(vk_cc) i32 {
+                        const s = fromDev(d);
+                        s.live_buffers += 1;
+                        out.* = s.allocId();
+                        return VK_SUCCESS;
+                    }
+                }.f,
+                .destroyBuffer = struct {
+                    fn f(d: VkDevice, h: u64, _: ?*const anyopaque) callconv(vk_cc) void {
+                        if (h != 0) fromDev(d).live_buffers -= 1;
+                    }
+                }.f,
+                .getBufferMemoryRequirements = struct {
+                    fn f(_: VkDevice, _: u64, req: *VkMemoryRequirements) callconv(vk_cc) void {
+                        req.* = .{ .size = 256, .alignment = 16, .memoryTypeBits = 1 };
+                    }
+                }.f,
+                .bindBufferMemory = struct {
+                    fn f(_: VkDevice, _: u64, _: u64, _: u64) callconv(vk_cc) i32 {
+                        return VK_SUCCESS;
+                    }
+                }.f,
+                .createImage = struct {
+                    fn f(d: VkDevice, _: *const VkImageCreateInfo, _: ?*const anyopaque, out: *u64) callconv(vk_cc) i32 {
+                        const s = fromDev(d);
+                        s.live_images += 1;
+                        out.* = s.allocId();
+                        return VK_SUCCESS;
+                    }
+                }.f,
+                .destroyImage = struct {
+                    fn f(d: VkDevice, h: u64, _: ?*const anyopaque) callconv(vk_cc) void {
+                        if (h != 0) fromDev(d).live_images -= 1;
+                    }
+                }.f,
+                .getImageMemoryRequirements = struct {
+                    fn f(_: VkDevice, _: u64, req: *VkMemoryRequirements) callconv(vk_cc) void {
+                        req.* = .{ .size = 256, .alignment = 16, .memoryTypeBits = 1 };
+                    }
+                }.f,
+                .bindImageMemory = struct {
+                    fn f(_: VkDevice, _: u64, _: u64, _: u64) callconv(vk_cc) i32 {
+                        return VK_SUCCESS;
+                    }
+                }.f,
+                .createImageView = struct {
+                    fn f(d: VkDevice, _: *const VkImageViewCreateInfo, _: ?*const anyopaque, out: *u64) callconv(vk_cc) i32 {
+                        const s = fromDev(d);
+                        s.live_views += 1;
+                        out.* = s.allocId();
+                        return VK_SUCCESS;
+                    }
+                }.f,
+                .destroyImageView = struct {
+                    fn f(d: VkDevice, h: u64, _: ?*const anyopaque) callconv(vk_cc) void {
+                        if (h != 0) fromDev(d).live_views -= 1;
+                    }
+                }.f,
+                .createSampler = struct {
+                    fn f(d: VkDevice, _: *const VkSamplerCreateInfo, _: ?*const anyopaque, out: *u64) callconv(vk_cc) i32 {
+                        const s = fromDev(d);
+                        s.live_samplers += 1;
+                        out.* = s.allocId();
+                        return VK_SUCCESS;
+                    }
+                }.f,
+                .destroySampler = struct {
+                    fn f(d: VkDevice, h: u64, _: ?*const anyopaque) callconv(vk_cc) void {
+                        if (h != 0) fromDev(d).live_samplers -= 1;
+                    }
+                }.f,
+                .createShaderModule = struct {
+                    fn f(d: VkDevice, _: *const VkShaderModuleCreateInfo, _: ?*const anyopaque, out: *u64) callconv(vk_cc) i32 {
+                        const s = fromDev(d);
+                        s.live_shaders += 1;
+                        out.* = s.allocId();
+                        return VK_SUCCESS;
+                    }
+                }.f,
+                .destroyShaderModule = struct {
+                    fn f(d: VkDevice, h: u64, _: ?*const anyopaque) callconv(vk_cc) void {
+                        if (h != 0) fromDev(d).live_shaders -= 1;
+                    }
+                }.f,
+                .createDescriptorSetLayout = struct {
+                    fn f(d: VkDevice, _: *const VkDescriptorSetLayoutCreateInfo, _: ?*const anyopaque, out: *u64) callconv(vk_cc) i32 {
+                        const s = fromDev(d);
+                        s.live_dsls += 1;
+                        out.* = s.allocId();
+                        return VK_SUCCESS;
+                    }
+                }.f,
+                .destroyDescriptorSetLayout = struct {
+                    fn f(d: VkDevice, h: u64, _: ?*const anyopaque) callconv(vk_cc) void {
+                        if (h != 0) fromDev(d).live_dsls -= 1;
+                    }
+                }.f,
+                .createDescriptorPool = struct {
+                    fn f(d: VkDevice, _: *const VkDescriptorPoolCreateInfo, _: ?*const anyopaque, out: *u64) callconv(vk_cc) i32 {
+                        const s = fromDev(d);
+                        s.live_dpools += 1;
+                        out.* = s.allocId();
+                        return VK_SUCCESS;
+                    }
+                }.f,
+                .destroyDescriptorPool = struct {
+                    fn f(d: VkDevice, h: u64, _: ?*const anyopaque) callconv(vk_cc) void {
+                        if (h != 0) fromDev(d).live_dpools -= 1;
+                    }
+                }.f,
+                .resetDescriptorPool = struct {
+                    fn f(_: VkDevice, _: u64, _: u32) callconv(vk_cc) i32 {
+                        return VK_SUCCESS;
+                    }
+                }.f,
+                .allocateDescriptorSets = struct {
+                    fn f(d: VkDevice, _: *const VkDescriptorSetAllocateInfo, out: [*]u64) callconv(vk_cc) i32 {
+                        out[0] = fromDev(d).allocId();
+                        return VK_SUCCESS;
+                    }
+                }.f,
+                .updateDescriptorSets = struct {
+                    fn f(_: VkDevice, _: u32, _: [*]const VkWriteDescriptorSet, _: u32, _: ?*const anyopaque) callconv(vk_cc) void {}
+                }.f,
+                .createPipelineLayout = struct {
+                    fn f(d: VkDevice, _: *const VkPipelineLayoutCreateInfo, _: ?*const anyopaque, out: *u64) callconv(vk_cc) i32 {
+                        const s = fromDev(d);
+                        s.live_pls += 1;
+                        out.* = s.allocId();
+                        return VK_SUCCESS;
+                    }
+                }.f,
+                .destroyPipelineLayout = struct {
+                    fn f(d: VkDevice, h: u64, _: ?*const anyopaque) callconv(vk_cc) void {
+                        if (h != 0) fromDev(d).live_pls -= 1;
+                    }
+                }.f,
+                .createRenderPass = struct {
+                    fn f(d: VkDevice, _: *const VkRenderPassCreateInfo, _: ?*const anyopaque, out: *u64) callconv(vk_cc) i32 {
+                        const s = fromDev(d);
+                        s.live_rps += 1;
+                        out.* = s.allocId();
+                        return VK_SUCCESS;
+                    }
+                }.f,
+                .destroyRenderPass = struct {
+                    fn f(d: VkDevice, h: u64, _: ?*const anyopaque) callconv(vk_cc) void {
+                        if (h != 0) fromDev(d).live_rps -= 1;
+                    }
+                }.f,
+                .createFramebuffer = struct {
+                    fn f(d: VkDevice, _: *const VkFramebufferCreateInfo, _: ?*const anyopaque, out: *u64) callconv(vk_cc) i32 {
+                        const s = fromDev(d);
+                        if (s.fail_fb) return -1;
+                        s.live_fbs += 1;
+                        out.* = s.allocId();
+                        return VK_SUCCESS;
+                    }
+                }.f,
+                .destroyFramebuffer = struct {
+                    fn f(d: VkDevice, h: u64, _: ?*const anyopaque) callconv(vk_cc) void {
+                        if (h != 0) fromDev(d).live_fbs -= 1;
+                    }
+                }.f,
+                .createGraphicsPipelines = struct {
+                    fn f(d: VkDevice, _: u64, _: u32, _: [*]const VkGraphicsPipelineCreateInfo, _: ?*const anyopaque, out: [*]u64) callconv(vk_cc) i32 {
+                        const s = fromDev(d);
+                        if (s.fail_pipe_after) |lim| {
+                            if (s.pipe_attempts >= lim) {
+                                s.pipe_attempts += 1;
+                                out[0] = 0;
+                                return -2;
+                            }
+                        }
+                        s.pipe_attempts += 1;
+                        s.live_pipes += 1;
+                        out[0] = s.allocId();
+                        return VK_SUCCESS;
+                    }
+                }.f,
+                .destroyPipeline = struct {
+                    fn f(d: VkDevice, h: u64, _: ?*const anyopaque) callconv(vk_cc) void {
+                        if (h != 0) fromDev(d).live_pipes -= 1;
+                    }
+                }.f,
+                .createCommandPool = struct {
+                    fn f(d: VkDevice, _: *const VkCommandPoolCreateInfo, _: ?*const anyopaque, out: *u64) callconv(vk_cc) i32 {
+                        out.* = fromDev(d).allocId();
+                        return VK_SUCCESS;
+                    }
+                }.f,
+                .destroyCommandPool = struct {
+                    fn f(_: VkDevice, _: u64, _: ?*const anyopaque) callconv(vk_cc) void {}
+                }.f,
+                .allocateCommandBuffers = struct {
+                    fn f(d: VkDevice, _: *const VkCommandBufferAllocateInfo, out: *?VkCommandBuffer) callconv(vk_cc) i32 {
+                        out.* = @ptrCast(d);
+                        return VK_SUCCESS;
+                    }
+                }.f,
+                .resetCommandBuffer = struct {
+                    fn f(_: VkCommandBuffer, _: u32) callconv(vk_cc) i32 {
+                        return VK_SUCCESS;
+                    }
+                }.f,
+                .beginCommandBuffer = struct {
+                    fn f(_: VkCommandBuffer, _: *const VkCommandBufferBeginInfo) callconv(vk_cc) i32 {
+                        return VK_SUCCESS;
+                    }
+                }.f,
+                .endCommandBuffer = struct {
+                    fn f(_: VkCommandBuffer) callconv(vk_cc) i32 {
+                        return VK_SUCCESS;
+                    }
+                }.f,
+                .createFence = struct {
+                    fn f(d: VkDevice, _: *const VkFenceCreateInfo, _: ?*const anyopaque, out: *u64) callconv(vk_cc) i32 {
+                        out.* = fromDev(d).allocId();
+                        return VK_SUCCESS;
+                    }
+                }.f,
+                .destroyFence = struct {
+                    fn f(_: VkDevice, _: u64, _: ?*const anyopaque) callconv(vk_cc) void {}
+                }.f,
+                .waitForFences = struct {
+                    fn f(_: VkDevice, _: u32, _: [*]const u64, _: u32, _: u64) callconv(vk_cc) i32 {
+                        return VK_SUCCESS;
+                    }
+                }.f,
+                .resetFences = struct {
+                    fn f(_: VkDevice, _: u32, _: [*]const u64) callconv(vk_cc) i32 {
+                        return VK_SUCCESS;
+                    }
+                }.f,
+                .createSemaphore = struct {
+                    fn f(d: VkDevice, _: *const VkSemaphoreCreateInfo, _: ?*const anyopaque, out: *u64) callconv(vk_cc) i32 {
+                        out.* = fromDev(d).allocId();
+                        return VK_SUCCESS;
+                    }
+                }.f,
+                .destroySemaphore = struct {
+                    fn f(_: VkDevice, _: u64, _: ?*const anyopaque) callconv(vk_cc) void {}
+                }.f,
+                .cmdBeginRenderPass = struct {
+                    fn f(_: VkCommandBuffer, _: *const VkRenderPassBeginInfo, _: u32) callconv(vk_cc) void {}
+                }.f,
+                .cmdEndRenderPass = struct {
+                    fn f(_: VkCommandBuffer) callconv(vk_cc) void {}
+                }.f,
+                .cmdBindPipeline = struct {
+                    fn f(_: VkCommandBuffer, _: u32, _: u64) callconv(vk_cc) void {}
+                }.f,
+                .cmdSetViewport = struct {
+                    fn f(_: VkCommandBuffer, _: u32, _: u32, _: *const VkViewport) callconv(vk_cc) void {}
+                }.f,
+                .cmdSetScissor = struct {
+                    fn f(_: VkCommandBuffer, _: u32, _: u32, _: *const VkRect2D) callconv(vk_cc) void {}
+                }.f,
+                .cmdBindVertexBuffers = struct {
+                    fn f(_: VkCommandBuffer, _: u32, _: u32, _: *const u64, _: *const u64) callconv(vk_cc) void {}
+                }.f,
+                .cmdBindDescriptorSets = struct {
+                    fn f(_: VkCommandBuffer, _: u32, _: u64, _: u32, _: u32, _: *const u64, _: u32, _: ?[*]const u32) callconv(vk_cc) void {}
+                }.f,
+                .cmdPushConstants = struct {
+                    fn f(_: VkCommandBuffer, _: u64, _: u32, _: u32, _: u32, _: *const anyopaque) callconv(vk_cc) void {}
+                }.f,
+                .cmdDraw = struct {
+                    fn f(_: VkCommandBuffer, _: u32, _: u32, _: u32, _: u32) callconv(vk_cc) void {}
+                }.f,
+                .cmdPipelineBarrier = struct {
+                    fn f(_: VkCommandBuffer, _: u32, _: u32, _: u32, _: u32, _: ?*const anyopaque, _: u32, _: ?*const anyopaque, _: u32, _: [*]const VkImageMemoryBarrier) callconv(vk_cc) void {}
+                }.f,
+                .cmdCopyBufferToImage = struct {
+                    fn f(_: VkCommandBuffer, _: u64, _: u64, _: u32, _: u32, _: [*]const VkBufferImageCopy) callconv(vk_cc) void {}
+                }.f,
+                .cmdCopyImageToBuffer = struct {
+                    fn f(_: VkCommandBuffer, _: u64, _: u32, _: u64, _: u32, _: [*]const VkBufferImageCopy) callconv(vk_cc) void {}
+                }.f,
+                .cmdCopyImage = struct {
+                    fn f(_: VkCommandBuffer, _: u64, _: u32, _: u64, _: u32, _: u32, _: [*]const VkImageCopy) callconv(vk_cc) void {}
+                }.f,
+                .acquireNextImageKHR = struct {
+                    fn f(d: VkDevice, _: u64, timeout: u64, _: u64, _: u64, out_idx: *u32) callconv(vk_cc) i32 {
+                        const s = fromDev(d);
+                        s.acquire_calls += 1;
+                        s.last_acquire_timeout = timeout;
+                        if (s.acq_sem_pending) return -99; // VUID-vkAcquireNextImageKHR-semaphore-01779 violation
+                        if (s.force_acquire_rc != VK_SUCCESS) return s.force_acquire_rc;
+                        // 2-image swapchain (`minImageCount = 2`): if both images are leaked, simulate timeout/exhaustion.
+                        var step: u32 = 0;
+                        while (step < 2) : (step += 1) {
+                            const cand = (s.sc_cursor + step) % 2;
+                            if (!s.sc_in_flight[cand]) {
+                                s.sc_in_flight[cand] = true;
+                                s.sc_cursor = (cand + 1) % 2;
+                                s.acq_sem_pending = true;
+                                out_idx.* = cand;
+                                return VK_SUCCESS;
+                            }
+                        }
+                        return 2; // VK_TIMEOUT (exhausted swapchain)
+                    }
+                }.f,
+                .queuePresentKHR = struct {
+                    fn f(q: VkQueue, pi: *const VkPresentInfoKHR) callconv(vk_cc) i32 {
+                        const s = fromQueue(q);
+                        if (pi.waitSemaphoreCount > 0) {
+                            if (!s.done_sem_signaled) return -98;
+                            s.done_sem_signaled = false;
+                        }
+                        const idx = pi.pImageIndices.*;
+                        s.sc_in_flight[idx] = false;
+                        s.present_calls += 1;
+                        return VK_SUCCESS;
+                    }
+                }.f,
+            };
+        }
+
+        fn makeRenderer(s: *Self) NativeVulkan2D {
+            var r: NativeVulkan2D = .{
+                .dfns = fns(),
+                .dev = @ptrCast(s),
+                .queue = @ptrCast(s),
+                .owns_device = false,
+                .owns_instance = false,
+                .main_cb = @ptrCast(s),
+                .aux_cb = @ptrCast(s),
+                .main_fence = 11,
+                .aux_fence = 12,
+                .acq_sem = 13,
+                .done_sem = 14,
+            };
+            r.mem_props = std.mem.zeroes(VkPhysicalDeviceMemoryProperties);
+            r.mem_props.memoryTypeCount = 1;
+            r.mem_props.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            return r;
+        }
+
+        fn expectZeroLeaks(s: *const Self) !void {
+            try std.testing.expectEqual(@as(i32, 0), s.live_shaders);
+            try std.testing.expectEqual(@as(i32, 0), s.live_samplers);
+            try std.testing.expectEqual(@as(i32, 0), s.live_images);
+            try std.testing.expectEqual(@as(i32, 0), s.live_mems);
+            try std.testing.expectEqual(@as(i32, 0), s.live_views);
+            try std.testing.expectEqual(@as(i32, 0), s.live_buffers);
+            try std.testing.expectEqual(@as(i32, 0), s.live_dsls);
+            try std.testing.expectEqual(@as(i32, 0), s.live_pls);
+            try std.testing.expectEqual(@as(i32, 0), s.live_rps);
+            try std.testing.expectEqual(@as(i32, 0), s.live_fbs);
+            try std.testing.expectEqual(@as(i32, 0), s.live_pipes);
+            try std.testing.expectEqual(@as(i32, 0), s.live_dpools);
+        }
+    };
+
+    const gpa = std.testing.allocator;
+
+    // 1. [R1-M2] `ensurePipelineReady` failure latches `pipeline_failed` and leaks 0 objects across retries.
+    {
+        var mock: MockVk = .{ .fail_pipe_after = 1 };
+        var vk = mock.makeRenderer();
+        for (0..5) |_| {
+            try std.testing.expect(!vk.ensurePipelineReady(gpa));
+        }
+        try std.testing.expect(vk.pipeline_failed);
+        try std.testing.expectEqual(@as(u32, 2), mock.pipe_attempts);
+        vk.destroy(gpa);
+        try mock.expectZeroLeaks();
+    }
+
+    // 2. [R1-M2] `getOrCreatePresentFormatSlot` partial failure destroys intermediate RPs/pipelines,
+    //    and [R1-H1] `.vk_swapchain` uses finite timeout and recovers acquired images on post-acquire OOM.
+    {
+        var mock: MockVk = .{};
+        var vk = mock.makeRenderer();
+        defer {
+            vk.destroy(gpa);
+            mock.expectZeroLeaks() catch unreachable;
+        }
+        try std.testing.expect(vk.ensurePipelineReady(gpa));
+
+        const rps_base = mock.live_rps;
+        const pipes_base = mock.live_pipes;
+        mock.pipe_attempts = 0;
+        mock.fail_pipe_after = 1; // `pipe_opaque` succeeds, `pipe_src_over` fails
+        for (0..4) |_| {
+            try std.testing.expect(vk.getOrCreatePresentFormatSlot(VK_FORMAT_B8G8R8A8_UNORM) == null);
+        }
+        try std.testing.expectEqual(rps_base, mock.live_rps);
+        try std.testing.expectEqual(pipes_base, mock.live_pipes);
+        mock.fail_pipe_after = null;
+
+        const sc_imgs = [_]u64{ 501, 502 };
+        const sc_views = [_]u64{ 601, 602 };
+        const sc_target = scheduler.PresentTarget{
+            .vk_swapchain = .{
+                .swapchain = 777,
+                .images = &sc_imgs,
+                .views = &sc_views,
+                .format = VK_FORMAT_B8G8R8A8_UNORM,
+            },
+        };
+
+        // `VK_TIMEOUT` (2) returns false cleanly with finite `SWAPCHAIN_ACQUIRE_TIMEOUT_NS`.
+        mock.force_acquire_rc = 2;
+        try std.testing.expect(!vk.presentBackingOnly(gpa, 999, sc_target, 128, 128));
+        try std.testing.expectEqual(NativeVulkan2D.SWAPCHAIN_ACQUIRE_TIMEOUT_NS, mock.last_acquire_timeout);
+        try std.testing.expectEqual(@as(u32, 1), mock.acquire_calls);
+        try std.testing.expect(!mock.sc_in_flight[0] and !mock.sc_in_flight[1]);
+
+        // 10 consecutive post-acquire `vkCreateFramebuffer` OOMs on a 2-image swapchain never leak an image or semaphore.
+        mock.force_acquire_rc = VK_SUCCESS;
+        mock.fail_fb = true;
+        for (0..10) |_| {
+            try std.testing.expect(!vk.presentBackingOnly(gpa, 999, sc_target, 128, 128));
+            try std.testing.expect(!mock.sc_in_flight[0] and !mock.sc_in_flight[1]);
+            try std.testing.expect(!mock.acq_sem_pending);
+            try std.testing.expect(!mock.done_sem_signaled);
+        }
+        try std.testing.expectEqual(@as(u32, 11), mock.acquire_calls);
+        try std.testing.expectEqual(@as(u32, 10), mock.present_calls);
+
+        // Next frame after OOM clears immediately succeeds.
+        mock.fail_fb = false;
+        try std.testing.expect(vk.presentBackingOnly(gpa, 999, sc_target, 128, 128));
+        try std.testing.expectEqual(@as(u32, 12), mock.acquire_calls);
+        try std.testing.expectEqual(@as(u32, 11), mock.present_calls);
+        try std.testing.expect(!mock.sc_in_flight[0] and !mock.sc_in_flight[1]);
+    }
 }
 
 comptime {

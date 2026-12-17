@@ -359,6 +359,8 @@ test {
     _ = native_font;
     _ = native_2d;
     _ = native_gles;
+    _ = native_d3d11;
+    _ = native_vulkan;
     if (build_options.backend == .impeller) {
         _ = impeller_backend;
     } else if (build_options.backend == .native) {

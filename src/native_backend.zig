@@ -2225,6 +2225,7 @@ pub const Engine = struct {
                 self.video_only_frames +|= 1;
                 return true;
             }
+            if (target == .vk_swapchain) return false;
         }
 
         const hooks = n2d.BackendHooks{
@@ -2273,6 +2274,10 @@ pub const Engine = struct {
                         )) {
                             self.partial_tile_frames +|= 1;
                             return true;
+                        }
+                        if (target == .vk_swapchain) {
+                            slot.vk_backing.valid = false;
+                            return false;
                         }
                     }
                 }

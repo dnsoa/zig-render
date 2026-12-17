@@ -31,14 +31,15 @@ pub const BackendDesc = union(enum) {
         /// Optional `PFN_vkGetInstanceProcAddr` (when `null`, dynamically loads `vulkan-1.dll`,
         /// `libvulkan.so.1`, or `libvulkan.1.dylib` / `libMoltenVK.dylib`).
         get_instance_proc_addr: ?*const anyopaque = null,
-        /// Optional host-owned `VkInstance` (borrowed when non-null).
+        /// Optional host-owned `VkInstance` (borrowed when non-null; pass alongside `physical_device`/`device` when sharing a host context).
         instance: ?*anyopaque = null,
-        /// Optional host-owned `VkPhysicalDevice`.
+        /// Optional host-owned `VkPhysicalDevice` (required when `device != null`).
         physical_device: ?*anyopaque = null,
         /// Optional host-owned `VkDevice` (borrowed when non-null).
         device: ?*anyopaque = null,
         /// Optional host-owned graphics `VkQueue` (required when `device != null`).
         queue: ?*anyopaque = null,
+        /// Graphics queue family index for `physical_device` / `queue` (used when `physical_device != null`).
         queue_family_index: u32 = 0,
     },
     headless,
