@@ -236,7 +236,7 @@ static NSString* const kZrNative2DMslSource = @
     "static float zrEvalClips(float2 root_px, int clip_idx, const device ZrGpuClip* clips) {\n"
     "  float cov = 1.0;\n"
     "  int ci = clip_idx;\n"
-    "  for (int i = 0; i < 8 && ci >= 0; ++i) {\n"
+    "  for (int i = 0; i < 32 && ci >= 0; ++i) {\n"
     "    ZrGpuClip c = clips[ci];\n"
     "    float2 lp = float2(\n"
     "      c.inv_mat.x * root_px.x + c.inv_mat.z * root_px.y + c.inv_trans.x,\n"
@@ -629,11 +629,33 @@ void zrMetalNative2DDestroy(void* renderer_ptr) {
   if (renderer_ptr != NULL) CFRelease(renderer_ptr);
 }
 
-void* zrMetalTexCreateRgba(const uint8_t* rgba, uint32_t width, uint32_t height) {
+void zrMetalNative2DPinTargetDevice(void* renderer_ptr,
+                                    void* layer_ptr,
+                                    void* test_dest_ptr,
+                                    int full_w,
+                                    int full_h) {
+  if (renderer_ptr == NULL || (layer_ptr == NULL && test_dest_ptr == NULL)) return;
+  @autoreleasepool {
+    ZrMetalNative2D* r = (__bridge ZrMetalNative2D*)renderer_ptr;
+    id<MTLDevice> dev = nil;
+    MTLPixelFormat fmt = MTLPixelFormatBGRA8Unorm;
+    zrResolveTarget(layer_ptr, test_dest_ptr, full_w, full_h, &dev, &fmt);
+    if (dev != nil) {
+      [r ensurePipelinesForDevice:dev format:fmt];
+    }
+  }
+}
+
+void* zrMetalNative2DUploadRgba(void* renderer_ptr,
+                                const uint8_t* rgba,
+                                uint32_t width,
+                                uint32_t height) {
   if (rgba == NULL || width == 0 || height == 0) return NULL;
   void* result = NULL;
   @autoreleasepool {
-    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    ZrMetalNative2D* r =
+        renderer_ptr != NULL ? (__bridge ZrMetalNative2D*)renderer_ptr : nil;
+    id<MTLDevice> dev = (r != nil && r.device != nil) ? r.device : MTLCreateSystemDefaultDevice();
     if (dev == nil) return NULL;
     MTLTextureDescriptor* desc =
         [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
@@ -651,6 +673,15 @@ void* zrMetalTexCreateRgba(const uint8_t* rgba, uint32_t width, uint32_t height)
     }
   }
   return result;
+}
+
+int zrMetalTexMatchesRendererDevice(void* renderer_ptr, void* tex_ptr) {
+  if (tex_ptr == NULL) return 0;
+  if (renderer_ptr == NULL) return 1;
+  ZrMetalNative2D* r = (__bridge ZrMetalNative2D*)renderer_ptr;
+  if (r.device == nil) return 1;
+  id<MTLTexture> tex = (__bridge id<MTLTexture>)tex_ptr;
+  return tex.device == r.device ? 1 : 0;
 }
 
 void zrMetalTexRelease(void* tex_ptr) {
@@ -897,7 +928,8 @@ int zrMetalNative2DRender(
         } else if (cmd->tex_kind == ZR_TEX_GRAD_ATLAS && r.gradTex != nil) {
           bindTex = r.gradTex;
         } else if (cmd->tex_kind == ZR_TEX_EXTERNAL_GPU && cmd->gpu_tex != NULL) {
-          bindTex = (__bridge id<MTLTexture>)cmd->gpu_tex;
+          id<MTLTexture> extTex = (__bridge id<MTLTexture>)cmd->gpu_tex;
+          if (extTex.device == dev) bindTex = extTex;
         } else if (cmd->tex_kind == ZR_TEX_TRANSIENT && transTexs != nil &&
                    cmd->transient_idx >= 0 && (NSUInteger)cmd->transient_idx < transTexs.count) {
           bindTex = transTexs[(NSUInteger)cmd->transient_idx];

@@ -97,7 +97,20 @@ extern fn zrIosurfaceRelease(iosurface: ?*anyopaque) void;
 
 extern fn zrMetalNative2DCreate() ?*anyopaque;
 extern fn zrMetalNative2DDestroy(renderer: ?*anyopaque) void;
-extern fn zrMetalTexCreateRgba(rgba: [*]const u8, width: u32, height: u32) ?*anyopaque;
+extern fn zrMetalNative2DPinTargetDevice(
+    renderer: ?*anyopaque,
+    layer: ?*anyopaque,
+    test_dest: ?*anyopaque,
+    full_w: c_int,
+    full_h: c_int,
+) void;
+extern fn zrMetalNative2DUploadRgba(
+    renderer: ?*anyopaque,
+    rgba: [*]const u8,
+    width: u32,
+    height: u32,
+) ?*anyopaque;
+extern fn zrMetalTexMatchesRendererDevice(renderer: ?*anyopaque, tex: ?*anyopaque) c_int;
 extern fn zrMetalTexRelease(tex: ?*anyopaque) void;
 extern fn zrMetalNative2DRender(
     renderer: ?*anyopaque,
@@ -450,14 +463,20 @@ pub const Engine = struct {
 
         if (comptime is_apple_metal) {
             if (self.mode == .metal) {
-                const mtl_tex = zrMetalTexCreateRgba(rgba.ptr, w, h) orelse return null;
+                const cpu_copy = self.gpa.dupe(u8, rgba) catch return null;
+                const mtl_tex = zrMetalNative2DUploadRgba(self.metal_renderer, rgba.ptr, w, h) orelse {
+                    self.gpa.free(cpu_copy);
+                    return null;
+                };
                 const inner = self.gpa.create(canvas.Texture.Inner) catch {
                     zrMetalTexRelease(mtl_tex);
+                    self.gpa.free(cpu_copy);
                     return null;
                 };
                 inner.* = .{
                     .gpa = self.gpa,
                     .byte_len = expected,
+                    .cpu_rgba = cpu_copy,
                     .native_tex = mtl_tex,
                 };
                 return .{ .inner = inner, .w = w, .h = h };
@@ -497,7 +516,7 @@ pub const Engine = struct {
 
         if (comptime is_apple_metal) {
             if (self.mode == .metal) {
-                const mtl_tex = zrMetalTexCreateRgba(rgba_ptr, w, h);
+                const mtl_tex = zrMetalNative2DUploadRgba(self.metal_renderer, rgba_ptr, w, h);
                 // Upload into Metal texture memory is synchronous; release producer buffer immediately.
                 on_release(release_ctx);
                 const valid_tex = mtl_tex orelse return null;
@@ -586,11 +605,25 @@ pub const Engine = struct {
     fn ensureTextureHook(raw: *anyopaque, tex: canvas.Texture) ?*anyopaque {
         const self: *Engine = @ptrCast(@alignCast(raw));
         const ti = tex.inner orelse return null;
-        if (ti.native_tex) |nt| return nt;
+        if (ti.native_tex) |nt| {
+            if (comptime is_apple_metal) {
+                if (self.mode == .metal and zrMetalTexMatchesRendererDevice(self.metal_renderer, nt) == 0) {
+                    if (ti.cpu_rgba) |rgba| {
+                        if (zrMetalNative2DUploadRgba(self.metal_renderer, rgba.ptr, tex.w, tex.h)) |rebound| {
+                            zrMetalTexRelease(nt);
+                            ti.native_tex = rebound;
+                            return rebound;
+                        }
+                    }
+                    return null;
+                }
+            }
+            return nt;
+        }
         if (comptime is_apple_metal) {
             if (self.mode == .metal) {
                 const rgba = ti.cpu_rgba orelse return null;
-                if (zrMetalTexCreateRgba(rgba.ptr, tex.w, tex.h)) |mtl_tex| {
+                if (zrMetalNative2DUploadRgba(self.metal_renderer, rgba.ptr, tex.w, tex.h)) |mtl_tex| {
                     ti.native_tex = mtl_tex;
                     return mtl_tex;
                 }
@@ -821,6 +854,9 @@ pub const Engine = struct {
         defer zrMetalPoolPop(pool);
         defer self.clearStagedBlobsLocked();
 
+        // Pin `ZrMetalNative2D.device` to target `CAMetalLayer.device` before lazy texture uploads.
+        zrMetalNative2DPinTargetDevice(mr, layer_ptr, test_dest_ptr, phys_w, phys_h);
+
         if (slot.metal_backing == null) {
             slot.metal_backing = zrMetalBackingCreate() orelse return false;
         }
@@ -845,6 +881,10 @@ pub const Engine = struct {
             .stageExternalRgba = Engine.stageExternalHook,
         };
 
+        if (self.glyph_atlas.full_hit) {
+            self.glyph_atlas.reset();
+        }
+
         const partial: compositor.PartialPlan = if (!backing_valid or plan.full_repaint or !plan.damage.hasAny())
             .full
         else
@@ -852,24 +892,14 @@ pub const Engine = struct {
 
         switch (partial) {
             .atlas => |*atlas| {
-                self.compiler.reset();
-                self.grad_atlas.resetForFrame();
-                var compile_ok = true;
-                for (atlas.slice()) |tile| {
-                    self.compiler.compileTile(
-                        plan,
-                        tile,
-                        slot.window_id,
-                        frame_seq,
-                        ext_reg,
-                        &self.glyph_atlas,
-                        &self.grad_atlas,
-                        hooks,
-                    ) catch {
-                        compile_ok = false;
-                        break;
-                    };
-                }
+                var compile_ok = self.compileTilesWithEvictionRetryLocked(
+                    plan,
+                    atlas.slice(),
+                    slot.window_id,
+                    frame_seq,
+                    ext_reg,
+                    hooks,
+                );
                 if (compile_ok) {
                     var regions: [compositor.MAX_DAMAGE_RECTS]ZrMetalCopyRegion = undefined;
                     for (atlas.slice(), 0..) |tile, i| {
@@ -901,36 +931,34 @@ pub const Engine = struct {
                         return true;
                     }
                 }
+                _ = &compile_ok;
                 zrMetalBackingInvalidate(mb, phys_w, phys_h);
                 self.clearStagedBlobsLocked();
             },
             .full => {},
         }
 
-        self.compiler.reset();
-        self.grad_atlas.resetForFrame();
-        self.compiler.compileTile(
+        const full_tile = [_]compositor.TileRects{.{
+            .render_x = 0,
+            .render_y = 0,
+            .render_w = phys_w,
+            .render_h = phys_h,
+            .copy_x = 0,
+            .copy_y = 0,
+            .copy_w = phys_w,
+            .copy_h = phys_h,
+        }};
+        if (!self.compileTilesWithEvictionRetryLocked(
             plan,
-            .{
-                .render_x = 0,
-                .render_y = 0,
-                .render_w = phys_w,
-                .render_h = phys_h,
-                .copy_x = 0,
-                .copy_y = 0,
-                .copy_w = phys_w,
-                .copy_h = phys_h,
-            },
+            &full_tile,
             slot.window_id,
             frame_seq,
             ext_reg,
-            &self.glyph_atlas,
-            &self.grad_atlas,
             hooks,
-        ) catch {
+        )) {
             zrMetalBackingInvalidate(mb, 0, 0);
             return false;
-        };
+        }
 
         if (self.submitMetalCompiledLocked(
             mr,
@@ -952,6 +980,40 @@ pub const Engine = struct {
         }
         zrMetalBackingInvalidate(mb, 0, 0);
         return false;
+    }
+
+    fn compileTilesWithEvictionRetryLocked(
+        self: *Engine,
+        plan: *const compositor.CompositePlan,
+        tiles: []const compositor.TileRects,
+        window_id: u32,
+        frame_seq: u64,
+        ext_reg: ?*ext.ExternalTextureRegistry,
+        hooks: n2d.BackendHooks,
+    ) bool {
+        var attempt: u8 = 0;
+        while (attempt < 2) : (attempt += 1) {
+            self.compiler.reset();
+            self.grad_atlas.resetForFrame();
+            for (tiles) |tile| {
+                self.compiler.compileTile(
+                    plan,
+                    tile,
+                    window_id,
+                    frame_seq,
+                    ext_reg,
+                    &self.glyph_atlas,
+                    &self.grad_atlas,
+                    hooks,
+                ) catch return false;
+            }
+            if (!self.glyph_atlas.full_hit or attempt == 1) return true;
+            // Cross-frame glyph cache filled `MAX_ATLAS_HEIGHT`; evict at whole-frame boundary
+            // and recompile this frame once so all glyph UVs stay coherent and zero glyphs drop.
+            self.glyph_atlas.reset();
+            self.clearStagedBlobsLocked();
+        }
+        return true;
     }
 };
 
@@ -1622,4 +1684,66 @@ test "Native Metal GPU: multi-rect PartialPlan.atlas updates two disjoint badges
     try expectColorNear(pixelAt(readback, 400, 364, 264), .{ 255, 255, 0, 255 }, 6);
     try expectColorNear(pixelAt(readback, 400, 200, 150), .{ 230, 51, 51, 255 }, 12);
     try expectColorNear(pixelAt(readback, 400, 70, 260), .{ 0, 255, 0, 255 }, 8);
+}
+
+test "R1-M2: GlyphAtlas 4096-row saturation evicts cleanly and renders post-overflow CJK glyphs on Metal GPU" {
+    if (comptime !is_apple_metal) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var engine = try Engine.init(gpa, io, .metal);
+    defer engine.deinit();
+
+    // Simulate an atlas whose shelves have consumed 4088 of 4096 rows across a long CJK session.
+    engine.glyph_atlas.shelf_y = 4088;
+    engine.glyph_atlas.shelf_h = 8;
+
+    var offscreen = try OffscreenTarget.initMetal(200, 100);
+    defer offscreen.deinit();
+
+    var fonts = canvas.FontContext.init(gpa);
+    defer fonts.deinit();
+
+    var pb = canvas.ParagraphBuilder.init(&fonts);
+    defer pb.deinit();
+    try pb.pushStyle(.{ .size = 36, .weight = .w700, .color = geom.Color.rgba(1, 1, 1, 1) });
+    try pb.addText("永字八法");
+    pb.popStyle();
+    var para = try pb.build(190);
+    defer para.release();
+
+    const vp = geom.Rect{ .x = 0, .y = 0, .w = 200, .h = 100 };
+    var rec = canvas.Recorder.init(gpa, vp);
+    defer rec.deinit();
+    try rec.fillRect(vp, geom.Color.rgba(0, 0, 0, 1));
+    try rec.drawParagraph(para, .{ .x = 12, .y = 16 });
+    var dl = try rec.finish();
+    defer dl.release();
+
+    var tree: compositor.LayerTree = .{};
+    defer tree.deinit(gpa);
+    var tracker: compositor.DamageTracker = .{};
+    defer tracker.deinit(gpa);
+    const root = try tree.addRoot(gpa);
+    _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = dl, .local_bounds = vp, .dl_gen = 1 });
+    const dmg = try tracker.compute(gpa, &tree, vp);
+    var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
+    defer plan.deinit(gpa);
+
+    try std.testing.expect(engine.presentPlan(1, offscreen.presentTarget(), 200, 100, 1, &plan, null));
+    try std.testing.expect(!engine.glyph_atlas.full_hit);
+    try std.testing.expect(engine.glyph_atlas.shelf_y < 200);
+
+    const readback = try gpa.alloc(u8, 200 * 100 * 4);
+    defer gpa.free(readback);
+    try std.testing.expect(offscreen.readRgba(readback));
+
+    var bright_glyph_px: usize = 0;
+    for (16..80) |yy| {
+        for (12..190) |xx| {
+            const px = pixelAt(readback, 200, @intCast(xx), @intCast(yy));
+            if (px[0] > 180 and px[1] > 180 and px[2] > 180) bright_glyph_px += 1;
+        }
+    }
+    try std.testing.expect(bright_glyph_px > 40);
 }

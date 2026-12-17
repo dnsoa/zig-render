@@ -327,6 +327,13 @@ const ContourSpan = struct {
     closed: bool,
 };
 
+const ActiveSpanEdge = struct {
+    xt: f32,
+    xb: f32,
+    xmid: f32,
+    winding: i32,
+};
+
 pub const FrameCompiler = struct {
     gpa: std.mem.Allocator,
     verts: std.ArrayListUnmanaged(GpuVertex) = .empty,
@@ -341,6 +348,7 @@ pub const FrameCompiler = struct {
     contours: std.ArrayListUnmanaged(ContourSpan) = .empty,
     path_edges: std.ArrayListUnmanaged(DirectedEdge) = .empty,
     slab_ys: std.ArrayListUnmanaged(f32) = .empty,
+    active_edges: std.ArrayListUnmanaged(ActiveSpanEdge) = .empty,
 
     layer_depth: u32 = 0,
     active_target_bounds: [4]i32 = .{ 0, 0, 0, 0 },
@@ -360,6 +368,7 @@ pub const FrameCompiler = struct {
         self.contours.deinit(self.gpa);
         self.path_edges.deinit(self.gpa);
         self.slab_ys.deinit(self.gpa);
+        self.active_edges.deinit(self.gpa);
     }
 
     pub fn reset(self: *FrameCompiler) void {
@@ -1501,14 +1510,6 @@ pub const FrameCompiler = struct {
         const first_v: u32 = @intCast(self.verts.items.len);
         const zero_col = [4]f32{ 0, 0, 0, 0 };
 
-        const ActiveSpanEdge = struct {
-            xt: f32,
-            xb: f32,
-            xmid: f32,
-            winding: i32,
-        };
-        var active: [256]ActiveSpanEdge = undefined;
-
         var yi: usize = 0;
         while (yi + 1 < self.slab_ys.items.len) : (yi += 1) {
             const y0 = self.slab_ys.items[yi];
@@ -1518,25 +1519,23 @@ pub const FrameCompiler = struct {
             if (y1 <= sc_y0 or y0 >= sc_y1) continue;
             const y_mid = (y0 + y1) * 0.5;
 
-            var act_n: usize = 0;
+            self.active_edges.clearRetainingCapacity();
             for (self.path_edges.items) |e| {
                 if (y_mid >= e.y0 and y_mid < e.y1) {
-                    if (act_n >= active.len) break;
                     const inv_eh = 1.0 / (e.y1 - e.y0);
                     const xt = e.x0 + (y0 - e.y0) * (e.x1 - e.x0) * inv_eh;
                     const xb = e.x0 + (y1 - e.y0) * (e.x1 - e.x0) * inv_eh;
-                    active[act_n] = .{
+                    try self.active_edges.append(self.gpa, .{
                         .xt = xt,
                         .xb = xb,
                         .xmid = (xt + xb) * 0.5,
                         .winding = e.winding,
-                    };
-                    act_n += 1;
+                    });
                 }
             }
-            if (act_n < 2) continue;
+            if (self.active_edges.items.len < 2) continue;
 
-            std.mem.sort(ActiveSpanEdge, active[0..act_n], {}, struct {
+            std.mem.sort(ActiveSpanEdge, self.active_edges.items, {}, struct {
                 fn less(_: void, lhs: ActiveSpanEdge, rhs: ActiveSpanEdge) bool {
                     return lhs.xmid < rhs.xmid;
                 }
@@ -1544,7 +1543,7 @@ pub const FrameCompiler = struct {
 
             var w_acc: i32 = 0;
             var left_e: ActiveSpanEdge = undefined;
-            for (active[0..act_n]) |ae| {
+            for (self.active_edges.items) |ae| {
                 const prev = w_acc;
                 w_acc += ae.winding;
                 if (prev == 0 and w_acc != 0) {
@@ -2001,4 +2000,83 @@ test "FrameCompiler batches primitives, merges same-state draws, and tessellates
     // All three untextured SrcOver draws merge into a single GPU draw batch!
     try std.testing.expectEqual(@as(usize, 1), fc.cmds.items.len);
     try std.testing.expect(fc.verts.items.len > 18);
+}
+
+test "R1-M1: emitFillPath handles >256 active crossing edges in a single scanband without dropping spans" {
+    const gpa = std.testing.allocator;
+
+    var fc = FrameCompiler.init(gpa);
+    defer fc.deinit();
+    var glyph_atlas = nfont.GlyphAtlas.init(gpa);
+    defer glyph_atlas.deinit();
+    var grad_atlas = GradientAtlas.init(gpa);
+    defer grad_atlas.deinit();
+
+    const DummyHooks = struct {
+        fn ensureTex(_: *anyopaque, _: canvas.Texture) ?*anyopaque {
+            return null;
+        }
+        fn stageExt(_: *anyopaque, _: ext.ExternalFrame) ?[]const u8 {
+            return null;
+        }
+    };
+    var dummy_ctx: u8 = 0;
+    const hooks = BackendHooks{
+        .ctx = &dummy_ctx,
+        .ensureTexture = DummyHooks.ensureTex,
+        .stageExternalRgba = DummyHooks.stageExt,
+    };
+
+    const vp = geom.Rect{ .x = 0, .y = 0, .w = 900, .h = 40 };
+    var pb = canvas.PathBuilder.init(gpa);
+    defer pb.deinit();
+
+    // 140 disjoint vertical bars -> 280 vertical edges crossing every horizontal scanband (exceeding 256).
+    var bar: usize = 0;
+    while (bar < 140) : (bar += 1) {
+        const x0: f32 = 4.0 + @as(f32, @floatFromInt(bar)) * 6.0;
+        const x1 = x0 + 3.0;
+        try pb.moveTo(.{ .x = x0, .y = 5 });
+        try pb.lineTo(.{ .x = x1, .y = 5 });
+        try pb.lineTo(.{ .x = x1, .y = 35 });
+        try pb.lineTo(.{ .x = x0, .y = 35 });
+        try pb.close();
+    }
+    var path = try pb.build();
+    defer path.release();
+
+    var rec = canvas.Recorder.init(gpa, vp);
+    defer rec.deinit();
+    try rec.fillPath(path, geom.Color.rgba(1, 1, 1, 1));
+    var dl = try rec.finish();
+    defer dl.release();
+
+    var tree: compositor.LayerTree = .{};
+    defer tree.deinit(gpa);
+    var tracker: compositor.DamageTracker = .{};
+    defer tracker.deinit(gpa);
+    const root = try tree.addRoot(gpa);
+    _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = dl, .local_bounds = vp, .dl_gen = 1 });
+    const dmg = try tracker.compute(gpa, &tree, vp);
+    var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
+    defer plan.deinit(gpa);
+
+    fc.reset();
+    try fc.compileTile(&plan, .{
+        .render_x = 0,
+        .render_y = 0,
+        .render_w = 900,
+        .render_h = 40,
+        .copy_x = 0,
+        .copy_y = 0,
+        .copy_w = 900,
+        .copy_h = 40,
+    }, 1, 1, null, &glyph_atlas, &grad_atlas, hooks);
+
+    // Bar #139 sits at x=[838..841]; verify opaque interior vertices were emitted past x=838.
+    var max_opaque_x: f32 = 0;
+    for (fc.verts.items) |v| {
+        if (v.color[3] > 0.99) max_opaque_x = @max(max_opaque_x, v.pos[0]);
+    }
+    try std.testing.expect(max_opaque_x > 839.0);
 }

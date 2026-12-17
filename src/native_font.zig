@@ -580,6 +580,7 @@ pub const TtfFont = struct {
         px_size: f32,
         oblique: f32,
     ) !?RasterizedBitmap {
+        if (!std.math.isFinite(px_size) or px_size <= 0 or !std.math.isFinite(oblique)) return null;
         const scale = @max(1.0, px_size) / @as(f32, @floatFromInt(self.units_per_em));
         const xf = geom.Mat2D{
             .a = scale,
@@ -600,10 +601,27 @@ pub const TtfFont = struct {
         var max_x: f32 = -std.math.inf(f32);
         var max_y: f32 = -std.math.inf(f32);
         for (edges.items) |e| {
+            if (!std.math.isFinite(e.x0) or !std.math.isFinite(e.y0) or
+                !std.math.isFinite(e.x1) or !std.math.isFinite(e.y1))
+            {
+                return null;
+            }
             min_x = @min(min_x, @min(e.x0, e.x1));
             min_y = @min(min_y, @min(e.y0, e.y1));
             max_x = @max(max_x, @max(e.x0, e.x1));
             max_y = @max(max_y, @max(e.y0, e.y1));
+        }
+
+        const fw = max_x - min_x;
+        const fh = max_y - min_y;
+        if (!std.math.isFinite(min_x) or !std.math.isFinite(min_y) or
+            !std.math.isFinite(max_x) or !std.math.isFinite(max_y) or
+            !std.math.isFinite(fw) or !std.math.isFinite(fh) or
+            @abs(min_x) > 1.0e7 or @abs(min_y) > 1.0e7 or
+            @abs(max_x) > 1.0e7 or @abs(max_y) > 1.0e7 or
+            fw <= 0 or fh <= 0 or fw > 1020.0 or fh > 1020.0)
+        {
+            return null;
         }
 
         const ix0: i32 = @as(i32, @intFromFloat(@floor(min_x))) - 1;
@@ -701,7 +719,7 @@ fn rasterizeFallbackCodepoint(
     cp: u21,
     px_size: f32,
 ) !?TtfFont.RasterizedBitmap {
-    if (cp <= 0x20) return null;
+    if (cp <= 0x20 or !std.math.isFinite(px_size) or px_size <= 0 or px_size > 1024.0) return null;
     const wide = (cp >= 0x1100 and cp <= 0x115F) or
         (cp >= 0x2E80 and cp <= 0xA4CF) or
         (cp >= 0xAC00 and cp <= 0xD7A3) or
@@ -1158,6 +1176,13 @@ pub fn paragraphBuild(
         y_cursor = def_line_h;
     }
 
+    // Allocate wrapper structs before `toOwnedSlice` so list-level `errdefer`s on `ct_fonts`
+    // and `ttf_blobs` still release retained `CTFontRef`s and heap blobs on OOM.
+    const np = try gpa.create(NativeParagraph);
+    errdefer gpa.destroy(np);
+    const inner = try gpa.create(canvas.Paragraph.Inner);
+    errdefer gpa.destroy(inner);
+
     const owned_lines = try lines_list.toOwnedSlice(gpa);
     errdefer gpa.free(owned_lines);
     const owned_lefts = try line_lefts_list.toOwnedSlice(gpa);
@@ -1165,12 +1190,14 @@ pub fn paragraphBuild(
     const owned_glyphs = try glyphs_list.toOwnedSlice(gpa);
     errdefer gpa.free(owned_glyphs);
     const owned_ct_fonts = try ct_fonts.toOwnedSlice(gpa);
-    errdefer gpa.free(owned_ct_fonts);
+    errdefer {
+        if (comptime is_apple_ct) {
+            for (owned_ct_fonts) |f| zrCtReleaseRef(f);
+        }
+        gpa.free(owned_ct_fonts);
+    }
     const owned_ttf_blobs = try ttf_blobs.toOwnedSlice(gpa);
-    errdefer gpa.free(owned_ttf_blobs);
 
-    const np = try gpa.create(NativeParagraph);
-    errdefer gpa.destroy(np);
     np.* = .{
         .gpa = gpa,
         .glyphs = owned_glyphs,
@@ -1179,7 +1206,6 @@ pub fn paragraphBuild(
         .retained_ttf_blobs = owned_ttf_blobs,
     };
 
-    const inner = try gpa.create(canvas.Paragraph.Inner);
     inner.* = .{
         .gpa = gpa,
         .text = owned_text,
@@ -1365,7 +1391,7 @@ fn shapeLineSegment(
             // even if `FontContext` is deinitialized first.
             var found_existing: ?[]u8 = null;
             for (ttf_blobs.items) |b| {
-                if (b.len == me.bytes.len and std.mem.eql(u8, b[0..@min(64, b.len)], me.bytes[0..@min(64, me.bytes.len)])) {
+                if (std.mem.eql(u8, b, me.bytes)) {
                     found_existing = b;
                     break;
                 }
@@ -1524,6 +1550,7 @@ pub const GlyphAtlas = struct {
     shelf_h: u32 = 0,
     dirty_y0: u32 = std.math.maxInt(u32),
     dirty_y1: u32 = 0,
+    full_hit: bool = false,
 
     pub fn init(gpa: std.mem.Allocator) GlyphAtlas {
         return .{ .gpa = gpa };
@@ -1534,6 +1561,17 @@ pub const GlyphAtlas = struct {
         self.entries.deinit(self.gpa);
         self.scratch.deinit(self.gpa);
         self.* = .{ .gpa = self.gpa };
+    }
+
+    pub fn reset(self: *GlyphAtlas) void {
+        self.entries.clearRetainingCapacity();
+        if (self.pixels.len > 0) @memset(self.pixels, 0);
+        self.shelf_x = 1;
+        self.shelf_y = 1;
+        self.shelf_h = 0;
+        self.dirty_y0 = 0;
+        self.dirty_y1 = self.height;
+        self.full_hit = false;
     }
 
     pub fn clearDirty(self: *GlyphAtlas) void {
@@ -1547,7 +1585,10 @@ pub const GlyphAtlas = struct {
 
     fn ensureHeight(self: *GlyphAtlas, min_h: u32) !bool {
         if (min_h <= self.height) return false;
-        if (min_h > MAX_ATLAS_HEIGHT) return error.GlyphAtlasFull;
+        if (min_h > MAX_ATLAS_HEIGHT) {
+            self.full_hit = true;
+            return error.GlyphAtlasFull;
+        }
 
         var new_h: u32 = if (self.height == 0) INITIAL_ATLAS_HEIGHT else self.height * 2;
         while (new_h < min_h) new_h *= 2;
@@ -1935,4 +1976,50 @@ test "Pure-Zig TtfFont parser, scanline rasterizer, and GlyphAtlas shelf packing
     }, 1.0, &grew);
     try std.testing.expect(entry.has_ink);
     try std.testing.expect(atlas.hasDirty());
+}
+
+test "R1-M3 & R1-M4: paragraphBuild OOM FailingAllocator sweep (0 leaks) and TtfFont extreme coord overflow guard" {
+    const gpa = std.testing.allocator;
+
+    const ttf_bytes = try buildMinimalTestTtf(gpa);
+    defer gpa.free(ttf_bytes);
+
+    // R1-M4: extreme px_size (> 1e9 -> scaled coords > 2^31) must return null cleanly without i32 panic.
+    const font = try TtfFont.parse(ttf_bytes);
+    try std.testing.expect((try font.rasterizeGlyph(gpa, 1, 1.0e9, 0.0)) == null);
+    try std.testing.expect((try font.rasterizeGlyph(gpa, 1, std.math.nan(f32), 0.0)) == null);
+    try std.testing.expect((try rasterizeFallbackCodepoint(gpa, 'A', 1.0e9)) == null);
+
+    // R1-M3: exhaustive FailingAllocator sweep across every allocation inside paragraphBuild.
+    const ctx = TypoContext.create(gpa).?;
+    defer ctx.destroy();
+    try ctx.registerFont(ttf_bytes, "OomTri");
+
+    const spans = [_]canvas.SpanOp{
+        .{ .push = .{ .family = "OomTri", .size = 18 } },
+        .{ .text = .{ .start = 0, .len = 7 } },
+        .pop,
+    };
+
+    var fail_at: usize = 0;
+    var saw_success = false;
+    while (fail_at < 64) : (fail_at += 1) {
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_at });
+        if (paragraphBuild(failing.allocator(), ctx, &spans, "AAA\nAAA", 120.0)) |p_val| {
+            var p = p_val;
+            if (p.inner) |pi| {
+                if (pi.native_para) |raw_np| {
+                    const np: *NativeParagraph = @ptrCast(@alignCast(raw_np));
+                    np.destroy();
+                    pi.native_para = null;
+                }
+            }
+            p.release();
+            saw_success = true;
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+    try std.testing.expect(saw_success);
 }
