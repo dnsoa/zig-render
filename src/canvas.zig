@@ -530,6 +530,7 @@ pub const Texture = struct {
         refs: std.atomic.Value(u32) = .init(1),
         byte_len: usize,
         cpu_rgba: ?[]u8 = null,
+        owned_rgba: ?[*]const u8 = null,
         native_tex: ?*anyopaque = null,
         on_release: ?ext.ReleaseFn = null,
         release_ctx: ?*anyopaque = null,

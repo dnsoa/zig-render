@@ -1257,8 +1257,8 @@ pub const NativeGles2D = struct {
                     if (sw <= 0 or sh <= 0) continue;
                     if (!self.blur_ping.ensure(gl, sw, sh) or !self.blur_pong.ensure(gl, sw, sh)) continue;
 
-                    const sigma = cmd.params[1];
-                    const radius: i32 = if (sigma > 0.1) @min(@as(i32, 48), @as(i32, @intFromFloat(@ceil(sigma * 3.0)))) else 0;
+                    const sigma = if (std.math.isNan(cmd.params[1])) @as(f32, 0.0) else std.math.clamp(cmd.params[1], 0.0, 16.0);
+                    const radius: i32 = if (sigma > 0.1) @intFromFloat(@ceil(sigma * 3.0)) else 0;
                     const f_sw: f32 = @floatFromInt(sw);
                     const f_sh: f32 = @floatFromInt(sh);
                     const f_sx: f32 = @floatFromInt(sx);

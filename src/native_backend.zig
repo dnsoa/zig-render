@@ -411,11 +411,11 @@ const NativeTexHandle = struct {
     }
 
     fn createGlOwned(gpa: std.mem.Allocator, tex_id: u32, graveyard: *GlTexGraveyard) ?*NativeTexHandle {
-        if (!graveyard.trackOwned(tex_id)) return null;
-        const h = gpa.create(NativeTexHandle) catch {
-            graveyard.retireOwned(tex_id);
+        const h = gpa.create(NativeTexHandle) catch return null;
+        if (!graveyard.trackOwned(tex_id)) {
+            gpa.destroy(h);
             return null;
-        };
+        }
         h.* = .{
             .gpa = gpa,
             .kind = .{ .gl_owned = .{ .tex_id = tex_id, .graveyard = graveyard.retain() } },
@@ -602,6 +602,8 @@ pub const Engine = struct {
         }
     }
 
+    /// Release all per-window GPU resources and engine state.
+    /// Under `.gles`, call on the thread where the EGL/GL context is current.
     pub fn deinit(self: *Engine) void {
         self.mu.lockUncancelable(self.io);
         for (self.slots.items) |*s| s.destroy(self.gl_procs);
@@ -636,6 +638,8 @@ pub const Engine = struct {
         return self.caps;
     }
 
+    /// Destroy cached backing/tile FBOs or Metal textures for `window_id`.
+    /// Under `.gles`, call on the thread where the EGL/GL context is current.
     pub fn destroyWindow(self: *Engine, window_id: u32) void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
@@ -682,35 +686,6 @@ pub const Engine = struct {
                 };
                 return .{ .inner = inner, .w = w, .h = h };
             }
-        }
-
-        if (self.mode == .gles) {
-            const cpu_copy = self.gpa.dupe(u8, rgba) catch return null;
-            var native_ptr: ?*anyopaque = null;
-            if (self.gl_procs) |gl| {
-                if (self.gl_graveyard) |gy| {
-                    gy.drainDead(gl);
-                    if (ngles.NativeGles2D.uploadRgbaTexture(gl, rgba.ptr, w, h)) |gid| {
-                        if (NativeTexHandle.createGlOwned(self.gpa, gid, gy)) |handle| {
-                            native_ptr = @ptrCast(handle);
-                        } else {
-                            gl.deleteTextures(1, &gid);
-                        }
-                    }
-                }
-            }
-            const inner = self.gpa.create(canvas.Texture.Inner) catch {
-                if (native_ptr) |np| textureRelease(np);
-                self.gpa.free(cpu_copy);
-                return null;
-            };
-            inner.* = .{
-                .gpa = self.gpa,
-                .byte_len = expected,
-                .cpu_rgba = cpu_copy,
-                .native_tex = native_ptr,
-            };
-            return .{ .inner = inner, .w = w, .h = h };
         }
 
         return canvas.Texture.createFromRgba(self.gpa, rgba, w, h);
@@ -768,32 +743,9 @@ pub const Engine = struct {
         }
 
         if (self.mode == .gles) {
-            const gl = self.gl_procs orelse {
-                on_release(release_ctx);
-                return null;
-            };
-            const gy = self.gl_graveyard orelse {
-                on_release(release_ctx);
-                return null;
-            };
-            gy.drainDead(gl);
-            const gid_opt = ngles.NativeGles2D.uploadRgbaTexture(gl, rgba_ptr, w, h);
-            on_release(release_ctx);
-            const gid = gid_opt orelse return null;
-            const handle = NativeTexHandle.createGlOwned(self.gpa, gid, gy) orelse {
-                gl.deleteTextures(1, &gid);
-                return null;
-            };
-            const inner = self.gpa.create(canvas.Texture.Inner) catch {
-                handle.destroy();
-                return null;
-            };
-            inner.* = .{
-                .gpa = self.gpa,
-                .byte_len = expected,
-                .native_tex = @ptrCast(handle),
-            };
-            return .{ .inner = inner, .w = w, .h = h };
+            var tex = canvas.Texture.createFromRgbaOwned(self.gpa, len, w, h, on_release, release_ctx) orelse return null;
+            tex.inner.?.owned_rgba = rgba_ptr;
+            return tex;
         }
 
         return canvas.Texture.createFromRgbaOwned(self.gpa, len, w, h, on_release, release_ctx);
@@ -915,11 +867,11 @@ pub const Engine = struct {
             }
         }
 
-        const rgba = ti.cpu_rgba orelse return null;
+        const src_ptr: [*]const u8 = if (ti.cpu_rgba) |s| s.ptr else (ti.owned_rgba orelse return null);
         switch (self.mode) {
             .metal => {
                 if (comptime is_apple_metal) {
-                    if (zrMetalNative2DUploadRgba(self.metal_renderer, rgba.ptr, tex.w, tex.h)) |mtl_tex| {
+                    if (zrMetalNative2DUploadRgba(self.metal_renderer, src_ptr, tex.w, tex.h)) |mtl_tex| {
                         const h = NativeTexHandle.createMetal(ti.gpa, mtl_tex) orelse {
                             zrMetalTexRelease(mtl_tex);
                             return null;
@@ -932,12 +884,21 @@ pub const Engine = struct {
             .gles => {
                 const gl = self.gl_procs orelse return null;
                 const gy = self.gl_graveyard orelse return null;
-                if (ngles.NativeGles2D.uploadRgbaTexture(gl, rgba.ptr, tex.w, tex.h)) |gid| {
+                if (ngles.NativeGles2D.uploadRgbaTexture(gl, src_ptr, tex.w, tex.h)) |gid| {
                     const h = NativeTexHandle.createGlOwned(ti.gpa, gid, gy) orelse {
                         gl.deleteTextures(1, &gid);
                         return null;
                     };
                     ti.native_tex = @ptrCast(h);
+                    if (ti.owned_rgba != null) {
+                        ti.owned_rgba = null;
+                        if (ti.on_release) |cb| {
+                            const ctx = ti.release_ctx;
+                            ti.on_release = null;
+                            ti.release_ctx = null;
+                            cb(ctx);
+                        }
+                    }
                     return @ptrFromInt(@as(usize, gid));
                 }
             },
@@ -2807,7 +2768,7 @@ test "Native GLES 3.0 + EGL (ANGLE): typography, concave cubic path, gradients, 
     }
     var owned_tex = engine.createTextureRgbaOwned(&cyan_px, cyan_px.len, 4, 4, ReleaseFlag.cb, &owned_released).?;
     defer owned_tex.release();
-    try std.testing.expect(owned_released);
+    try std.testing.expect(!owned_released);
 
     // 2. Borrowed host GL texture (`createTextureGl` magenta) — `release()` must NOT delete host GL ID.
     var mag_px: [4 * 4 * 4]u8 = undefined;
@@ -2905,16 +2866,43 @@ test "Native GLES 3.0 + EGL (ANGLE): typography, concave cubic path, gradients, 
         .dl_gen = 1,
     });
 
-    // Verify `GlStateGuard` preserves caller scissor box across `presentPlan`.
+    // Verify `GlStateGuard` preserves caller scissor box and texture units 0..2 across `presentPlan`.
+    const host_u0 = ngles.NativeGles2D.uploadRgbaTexture(gl, &cyan_px, 4, 4).?;
+    defer gl.deleteTextures(1, &host_u0);
+    const host_u1 = ngles.NativeGles2D.uploadRgbaTexture(gl, &mag_px, 4, 4).?;
+    defer gl.deleteTextures(1, &host_u1);
+    gl.activeTexture(gles_comp.GlProcs.GL_TEXTURE0);
+    gl.bindTexture(gles_comp.GlProcs.GL_TEXTURE_2D, host_u0);
+    gl.activeTexture(gles_comp.GlProcs.GL_TEXTURE1);
+    gl.bindTexture(gles_comp.GlProcs.GL_TEXTURE_2D, host_u1);
+    gl.activeTexture(gles_comp.GlProcs.GL_TEXTURE2);
+    gl.bindTexture(gles_comp.GlProcs.GL_TEXTURE_2D, host_gl_id);
     gl.scissor(7, 11, 53, 61);
+
     const dmg = try tracker.compute(gpa, &tree, vp);
     var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
     defer plan.deinit(gpa);
     try std.testing.expect(engine.presentPlan(1, .{ .gl_fbo = 0 }, 320, 200, 1, &plan, null));
+    try std.testing.expect(owned_released);
 
     var sc_after: [4]i32 = .{ 0, 0, 0, 0 };
     gl.getIntegerv(gles_comp.GlProcs.GL_SCISSOR_BOX, &sc_after);
     try std.testing.expectEqual([4]i32{ 7, 11, 53, 61 }, sc_after);
+
+    var active_after: i32 = 0;
+    gl.getIntegerv(gles_comp.GlProcs.GL_ACTIVE_TEXTURE, @ptrCast(&active_after));
+    try std.testing.expectEqual(@as(i32, @intCast(gles_comp.GlProcs.GL_TEXTURE2)), active_after);
+    var bound_u2: i32 = 0;
+    gl.getIntegerv(gles_comp.GlProcs.GL_TEXTURE_BINDING_2D, @ptrCast(&bound_u2));
+    try std.testing.expectEqual(@as(i32, @intCast(host_gl_id)), bound_u2);
+    gl.activeTexture(gles_comp.GlProcs.GL_TEXTURE1);
+    var bound_u1: i32 = 0;
+    gl.getIntegerv(gles_comp.GlProcs.GL_TEXTURE_BINDING_2D, @ptrCast(&bound_u1));
+    try std.testing.expectEqual(@as(i32, @intCast(host_u1)), bound_u1);
+    gl.activeTexture(gles_comp.GlProcs.GL_TEXTURE0);
+    var bound_u0: i32 = 0;
+    gl.getIntegerv(gles_comp.GlProcs.GL_TEXTURE_BINDING_2D, @ptrCast(&bound_u0));
+    try std.testing.expectEqual(@as(i32, @intCast(host_u0)), bound_u0);
 
     borrowed_tex.release();
     try std.testing.expect(angle.gl_is_texture(host_gl_id) != 0);
@@ -2949,4 +2937,170 @@ test "Native GLES 3.0 + EGL (ANGLE): typography, concave cubic path, gradients, 
         }
     }
     try std.testing.expect(bright_glyph_px > 20);
+}
+
+test "NativeTexHandle.createGlOwned: OOM rollback never double-queues GL texture ID in graveyard" {
+    const gpa = std.testing.allocator;
+    const gy = try GlTexGraveyard.create(gpa);
+
+    var succeeded = false;
+    var fail_idx: usize = 0;
+    while (fail_idx < 8) : (fail_idx += 1) {
+        var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
+        if (NativeTexHandle.createGlOwned(fa.allocator(), 777, gy)) |h| {
+            try std.testing.expectEqual(@as(usize, 1), gy.live.items.len);
+            try std.testing.expectEqual(@as(usize, 0), gy.dead.items.len);
+            h.destroy();
+            try std.testing.expectEqual(@as(usize, 0), gy.live.items.len);
+            try std.testing.expectEqual(@as(usize, 1), gy.dead.items.len);
+            try std.testing.expectEqual(@as(u32, 777), gy.dead.items[0]);
+            succeeded = true;
+            break;
+        } else {
+            try std.testing.expect(fa.has_induced_failure);
+            try std.testing.expectEqual(@as(usize, 0), gy.live.items.len);
+            try std.testing.expectEqual(@as(usize, 0), gy.dead.items.len);
+        }
+    }
+    try std.testing.expect(succeeded);
+    gy.shutdownAndDeleteAll(null);
+}
+
+test "Native GLES 3.0 + EGL (ANGLE): worker-thread createTextureRgba/Owned without EGL context + non-finite BackdropFilter sigma" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const angle = (try AngleTestContext.initPbuffer(gpa, 160, 100)) orelse return;
+    defer angle.deinit();
+
+    var engine = try Engine.init(gpa, io, angle.backendDesc());
+    defer engine.deinit();
+
+    var drawn_releases = std.atomic.Value(u32).init(0);
+    var unused_releases = std.atomic.Value(u32).init(0);
+    const ReleaseCounter = struct {
+        fn cb(raw: ?*anyopaque) callconv(.c) void {
+            const c: *std.atomic.Value(u32) = @ptrCast(@alignCast(raw.?));
+            _ = c.fetchAdd(1, .acq_rel);
+        }
+    };
+
+    var green_px: [4 * 4 * 4]u8 = undefined;
+    var amber_px: [4 * 4 * 4]u8 = undefined;
+    {
+        var i: usize = 0;
+        while (i < green_px.len) : (i += 4) {
+            green_px[i + 0] = 0;
+            green_px[i + 1] = 240;
+            green_px[i + 2] = 60;
+            green_px[i + 3] = 255;
+
+            amber_px[i + 0] = 255;
+            amber_px[i + 1] = 180;
+            amber_px[i + 2] = 0;
+            amber_px[i + 3] = 255;
+        }
+    }
+
+    const WorkerState = struct {
+        eng: *Engine,
+        green: *const [4 * 4 * 4]u8,
+        amber: *const [4 * 4 * 4]u8,
+        drawn_rel: *std.atomic.Value(u32),
+        unused_rel: *std.atomic.Value(u32),
+        out_rgba_tex: ?canvas.Texture = null,
+        out_owned_tex: ?canvas.Texture = null,
+        ok: bool = false,
+
+        fn run(st: *@This()) void {
+            const t1 = st.eng.createTextureRgba(st.green, 4, 4) orelse return;
+            const t2 = st.eng.createTextureRgbaOwned(
+                st.amber,
+                st.amber.len,
+                4,
+                4,
+                ReleaseCounter.cb,
+                st.drawn_rel,
+            ) orelse return;
+            var t3 = st.eng.createTextureRgbaOwned(
+                st.amber,
+                st.amber.len,
+                4,
+                4,
+                ReleaseCounter.cb,
+                st.unused_rel,
+            ) orelse return;
+            t3.release();
+            st.out_rgba_tex = t1;
+            st.out_owned_tex = t2;
+            st.ok = true;
+        }
+    };
+
+    var ws = WorkerState{
+        .eng = &engine,
+        .green = &green_px,
+        .amber = &amber_px,
+        .drawn_rel = &drawn_releases,
+        .unused_rel = &unused_releases,
+    };
+    const worker = try std.Thread.spawn(.{}, WorkerState.run, .{&ws});
+    worker.join();
+
+    try std.testing.expect(ws.ok);
+    try std.testing.expectEqual(@as(u32, 0), drawn_releases.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), unused_releases.load(.acquire));
+
+    var rgba_tex = ws.out_rgba_tex.?;
+    defer rgba_tex.release();
+    var owned_tex = ws.out_owned_tex.?;
+    defer owned_tex.release();
+
+    const vp = geom.Rect{ .x = 0, .y = 0, .w = 160, .h = 100 };
+    var rec = canvas.Recorder.init(gpa, vp);
+    defer rec.deinit();
+    try rec.fillRect(vp, geom.Color.rgba(0, 0, 0, 1));
+    try rec.drawTextureRect(.{ .x = 0, .y = 0, .w = 4, .h = 4 }, .{ .x = 10, .y = 10, .w = 30, .h = 30 }, rgba_tex, .nearest);
+    try rec.drawTextureRect(.{ .x = 0, .y = 0, .w = 4, .h = 4 }, .{ .x = 50, .y = 10, .w = 30, .h = 30 }, owned_tex, .nearest);
+    try rec.fillRect(.{ .x = 90, .y = 10, .w = 30, .h = 80 }, geom.Color.rgba(1, 0, 0, 1));
+    try rec.fillRect(.{ .x = 120, .y = 10, .w = 30, .h = 80 }, geom.Color.rgba(0, 0, 1, 1));
+    var dl = try rec.finish();
+    defer dl.release();
+
+    var tree: compositor.LayerTree = .{};
+    defer tree.deinit(gpa);
+    var tracker: compositor.DamageTracker = .{};
+    defer tracker.deinit(gpa);
+    const root = try tree.addRoot(gpa);
+    _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = dl, .local_bounds = vp, .dl_gen = 1 });
+    _ = try tree.addBackdropFilter(gpa, root, 2, .{
+        .filter = .{
+            .rect = .{ .x = 100, .y = 20, .w = 40, .h = 60 },
+            .radii = geom.CornerRadii.all(6),
+            .blur_sigma = std.math.inf(f32),
+        },
+        .dl_gen = 1,
+    });
+    _ = try tree.addBackdropFilter(gpa, root, 3, .{
+        .filter = .{
+            .rect = .{ .x = 10, .y = 60, .w = 30, .h = 30 },
+            .blur_sigma = std.math.nan(f32),
+        },
+        .dl_gen = 1,
+    });
+
+    const dmg = try tracker.compute(gpa, &tree, vp);
+    var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
+    defer plan.deinit(gpa);
+    try std.testing.expect(engine.presentPlan(1, .{ .gl_fbo = 0 }, 160, 100, 1, &plan, null));
+    try std.testing.expectEqual(@as(u32, 1), drawn_releases.load(.acquire));
+
+    const readback = try gpa.alloc(u8, 160 * 100 * 4);
+    defer gpa.free(readback);
+    try angle.readTopDownRgba(readback);
+
+    try expectColorNear(pixelAt(readback, 160, 25, 25), .{ 0, 240, 60, 255 }, 6);
+    try expectColorNear(pixelAt(readback, 160, 65, 25), .{ 255, 180, 0, 255 }, 6);
+    const blurred_seam = pixelAt(readback, 160, 120, 50);
+    try std.testing.expect(blurred_seam[0] > 70 and blurred_seam[2] > 70);
 }

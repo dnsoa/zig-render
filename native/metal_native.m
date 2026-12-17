@@ -1015,9 +1015,9 @@ int zrMetalNative2DRender(
 
         [enc endEncoding];
 
-        float sigma = cmd->params[1];
+        float raw_sigma = cmd->params[1];
+        float sigma = (isfinite(raw_sigma) && raw_sigma > 0.0f) ? (raw_sigma > 16.0f ? 16.0f : raw_sigma) : 0.0f;
         int radius = (sigma > 0.1f) ? (int)ceilf(sigma * 3.0f) : 0;
-        if (radius > 48) radius = 48;
 
         // Pass 1: Horizontal Gaussian blur from cur.tex[sx..sx+sw, sy..sy+sh] -> blurPing[0..sw, 0..sh]
         {

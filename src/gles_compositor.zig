@@ -787,12 +787,10 @@ pub const GlStateGuard = struct {
     prev_draw_fbo: i32 = 0,
     prev_read_fbo: i32 = 0,
     prev_active_tex: i32 = 0,
-    prev_tex2d: i32 = 0,
+    prev_tex2d: [3]i32 = .{ 0, 0, 0 },
     prev_array_buf: i32 = 0,
     prev_unpack_buf: i32 = 0,
-    prev_sampler0: i32 = 0,
-    prev_sampler1: i32 = 0,
-    prev_sampler2: i32 = 0,
+    prev_sampler: [3]i32 = .{ 0, 0, 0 },
     prev_color_mask: [4]i32 = .{ 1, 1, 1, 1 },
     prev_viewport: [4]i32 = .{ 0, 0, 0, 0 },
     prev_scissor_box: [4]i32 = .{ 0, 0, 0, 0 },
@@ -815,24 +813,22 @@ pub const GlStateGuard = struct {
         gl.getIntegerv(GlProcs.GL_DRAW_FRAMEBUFFER_BINDING, @ptrCast(&g.prev_draw_fbo));
         gl.getIntegerv(GlProcs.GL_READ_FRAMEBUFFER_BINDING, @ptrCast(&g.prev_read_fbo));
         gl.getIntegerv(GlProcs.GL_ACTIVE_TEXTURE, @ptrCast(&g.prev_active_tex));
-        gl.getIntegerv(GlProcs.GL_TEXTURE_BINDING_2D, @ptrCast(&g.prev_tex2d));
+        inline for (0..3) |u| {
+            gl.activeTexture(GlProcs.GL_TEXTURE0 + @as(u32, @intCast(u)));
+            gl.getIntegerv(GlProcs.GL_TEXTURE_BINDING_2D, @ptrCast(&g.prev_tex2d[u]));
+            if (gl.bindSampler) |bs| {
+                gl.getIntegerv(GlProcs.GL_SAMPLER_BINDING, @ptrCast(&g.prev_sampler[u]));
+                bs(@intCast(u), 0);
+            }
+        }
+        if (g.prev_active_tex != 0) {
+            gl.activeTexture(@intCast(g.prev_active_tex));
+        }
         gl.getIntegerv(GlProcs.GL_COLOR_WRITEMASK, &g.prev_color_mask);
         if (gl.bindBuffer) |bb| {
             gl.getIntegerv(GlProcs.GL_ARRAY_BUFFER_BINDING, @ptrCast(&g.prev_array_buf));
             gl.getIntegerv(GlProcs.GL_PIXEL_UNPACK_BUFFER_BINDING, @ptrCast(&g.prev_unpack_buf));
             bb(GlProcs.GL_PIXEL_UNPACK_BUFFER, 0);
-        }
-        if (gl.bindSampler) |bs| {
-            gl.activeTexture(GlProcs.GL_TEXTURE0);
-            gl.getIntegerv(GlProcs.GL_SAMPLER_BINDING, @ptrCast(&g.prev_sampler0));
-            gl.activeTexture(GlProcs.GL_TEXTURE1);
-            gl.getIntegerv(GlProcs.GL_SAMPLER_BINDING, @ptrCast(&g.prev_sampler1));
-            gl.activeTexture(GlProcs.GL_TEXTURE2);
-            gl.getIntegerv(GlProcs.GL_SAMPLER_BINDING, @ptrCast(&g.prev_sampler2));
-            bs(0, 0);
-            bs(1, 0);
-            bs(2, 0);
-            gl.activeTexture(@intCast(g.prev_active_tex));
         }
         gl.getIntegerv(GlProcs.GL_VIEWPORT, &g.prev_viewport);
         gl.getIntegerv(GlProcs.GL_SCISSOR_BOX, &g.prev_scissor_box);
@@ -874,18 +870,16 @@ pub const GlStateGuard = struct {
             bb(GlProcs.GL_ARRAY_BUFFER, @intCast(self.prev_array_buf));
             bb(GlProcs.GL_PIXEL_UNPACK_BUFFER, @intCast(self.prev_unpack_buf));
         }
-        if (gl.bindSampler) |bs| {
-            bs(0, @intCast(self.prev_sampler0));
-            bs(1, @intCast(self.prev_sampler1));
-            bs(2, @intCast(self.prev_sampler2));
+        inline for (0..3) |u| {
+            if (gl.bindSampler) |bs| {
+                bs(@intCast(u), @intCast(self.prev_sampler[u]));
+            }
+            gl.activeTexture(GlProcs.GL_TEXTURE0 + @as(u32, @intCast(u)));
+            gl.bindTexture(GlProcs.GL_TEXTURE_2D, @intCast(self.prev_tex2d[u]));
         }
-
-        gl.activeTexture(GlProcs.GL_TEXTURE2);
-        gl.bindTexture(GlProcs.GL_TEXTURE_2D, 0);
-        gl.activeTexture(GlProcs.GL_TEXTURE1);
-        gl.bindTexture(GlProcs.GL_TEXTURE_2D, 0);
-        gl.activeTexture(@intCast(self.prev_active_tex));
-        gl.bindTexture(GlProcs.GL_TEXTURE_2D, @intCast(self.prev_tex2d));
+        if (self.prev_active_tex != 0) {
+            gl.activeTexture(@intCast(self.prev_active_tex));
+        }
 
         if (gl.bindVertexArray) |bva| bva(@intCast(self.prev_vao));
         gl.useProgram(@intCast(self.prev_prog));

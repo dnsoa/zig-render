@@ -1004,17 +1004,43 @@ pub const MemoryFontEntry = struct {
 };
 
 pub const TypoContext = struct {
+    const SysFontSlot = struct {
+        state: std.atomic.Value(usize) = .init(0),
+
+        fn resolve(
+            self: *SysFontSlot,
+            gpa: std.mem.Allocator,
+            paths: []const []const u8,
+            home_names: []const []const u8,
+        ) ?*SharedFontBlob {
+            const cur = self.state.load(.acquire);
+            if (cur == 1) return null;
+            if (cur != 0) return @ptrFromInt(cur);
+
+            const loaded: ?*SharedFontBlob = if (comptime use_linux_android_sys_fonts)
+                loadFirstSystemFont(gpa, paths, home_names)
+            else
+                null;
+            const next: usize = if (loaded) |b| @intFromPtr(b) else 1;
+            if (self.state.cmpxchgStrong(0, next, .acq_rel, .acquire)) |winner| {
+                if (loaded) |b| b.release();
+                return if (winner == 1) null else @ptrFromInt(winner);
+            }
+            return loaded;
+        }
+
+        fn deinit(self: *SysFontSlot) void {
+            const v = self.state.load(.acquire);
+            if (v > 1) @as(*SharedFontBlob, @ptrFromInt(v)).release();
+        }
+    };
+
     gpa: std.mem.Allocator,
     fonts: std.ArrayListUnmanaged(MemoryFontEntry) = .empty,
-    sys_lock: std.atomic.Value(bool) = .init(false),
-    sys_sans_probed: bool = false,
-    sys_mono_probed: bool = false,
-    sys_serif_probed: bool = false,
-    sys_cjk_probed: bool = false,
-    sys_sans: ?*SharedFontBlob = null,
-    sys_mono: ?*SharedFontBlob = null,
-    sys_serif: ?*SharedFontBlob = null,
-    sys_cjk: ?*SharedFontBlob = null,
+    sys_sans: SysFontSlot = .{},
+    sys_mono: SysFontSlot = .{},
+    sys_serif: SysFontSlot = .{},
+    sys_cjk: SysFontSlot = .{},
 
     pub fn create(gpa: std.mem.Allocator) ?*TypoContext {
         const ctx = gpa.create(TypoContext) catch return null;
@@ -1033,21 +1059,11 @@ pub const TypoContext = struct {
             gpa.free(entry.alias);
         }
         self.fonts.deinit(gpa);
-        if (self.sys_sans) |b| b.release();
-        if (self.sys_mono) |b| b.release();
-        if (self.sys_serif) |b| b.release();
-        if (self.sys_cjk) |b| b.release();
+        self.sys_sans.deinit();
+        self.sys_mono.deinit();
+        self.sys_serif.deinit();
+        self.sys_cjk.deinit();
         gpa.destroy(self);
-    }
-
-    fn lockSys(self: *TypoContext) void {
-        while (self.sys_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
-            std.atomic.spinLoopHint();
-        }
-    }
-
-    fn unlockSys(self: *TypoContext) void {
-        self.sys_lock.store(false, .release);
     }
 
     pub fn registerFont(self: *TypoContext, font_bytes: []const u8, family_alias: []const u8) !void {
@@ -1096,47 +1112,16 @@ pub const TypoContext = struct {
     }
 
     fn resolvePrimarySystemFont(self: *TypoContext, family: []const u8) ?*SharedFontBlob {
-        self.lockSys();
-        defer self.unlockSys();
-
         if (std.ascii.eqlIgnoreCase(family, "monospace") or std.ascii.eqlIgnoreCase(family, "ui-monospace")) {
-            if (!self.sys_mono_probed) {
-                self.sys_mono_probed = true;
-                if (comptime use_linux_android_sys_fonts) {
-                    self.sys_mono = loadFirstSystemFont(self.gpa, &kLinuxAndroidMonoPaths, &kLinuxHomeMonoNames);
-                }
-            }
-            if (self.sys_mono) |m| return m;
+            if (self.sys_mono.resolve(self.gpa, &kLinuxAndroidMonoPaths, &kLinuxHomeMonoNames)) |m| return m;
         } else if (std.ascii.eqlIgnoreCase(family, "serif")) {
-            if (!self.sys_serif_probed) {
-                self.sys_serif_probed = true;
-                if (comptime use_linux_android_sys_fonts) {
-                    self.sys_serif = loadFirstSystemFont(self.gpa, &kLinuxAndroidSerifPaths, &.{});
-                }
-            }
-            if (self.sys_serif) |s| return s;
+            if (self.sys_serif.resolve(self.gpa, &kLinuxAndroidSerifPaths, &.{})) |s| return s;
         }
-
-        if (!self.sys_sans_probed) {
-            self.sys_sans_probed = true;
-            if (comptime use_linux_android_sys_fonts) {
-                self.sys_sans = loadFirstSystemFont(self.gpa, &kLinuxAndroidSansPaths, &kLinuxHomeSansNames);
-            }
-        }
-        return self.sys_sans;
+        return self.sys_sans.resolve(self.gpa, &kLinuxAndroidSansPaths, &kLinuxHomeSansNames);
     }
 
     fn resolveCjkSystemFont(self: *TypoContext) ?*SharedFontBlob {
-        self.lockSys();
-        defer self.unlockSys();
-
-        if (!self.sys_cjk_probed) {
-            self.sys_cjk_probed = true;
-            if (comptime use_linux_android_sys_fonts) {
-                self.sys_cjk = loadFirstSystemFont(self.gpa, &kLinuxAndroidCjkPaths, &kLinuxHomeCjkNames);
-            }
-        }
-        return self.sys_cjk;
+        return self.sys_cjk.resolve(self.gpa, &kLinuxAndroidCjkPaths, &kLinuxHomeCjkNames);
     }
 };
 
