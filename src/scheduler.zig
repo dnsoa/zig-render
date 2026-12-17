@@ -16,6 +16,15 @@ pub const BackendDesc = union(enum) {
         egl_proc_ctx: ?*anyopaque = null,
         egl_display: ?*anyopaque = null,
     },
+    /// Native Windows Direct3D 11.1+ backend (`0` external DLLs; dynamically loads inbox
+    /// `d3d11.dll`, `d3dcompiler_47.dll`, and `dwrite.dll`).
+    d3d11: struct {
+        /// Optional host-owned `ID3D11Device*` (AddRef'd by `Engine`; when `null`, `Engine`
+        /// creates a hardware `D3D_FEATURE_LEVEL_11_0+` device with automatic WARP fallback).
+        device: ?*anyopaque = null,
+        /// Force `D3D_DRIVER_TYPE_WARP` deterministic software adapter when `device == null`.
+        prefer_warp: bool = false,
+    },
     headless,
 };
 
@@ -26,6 +35,12 @@ pub const PresentTarget = union(enum) {
     metal_offscreen: *anyopaque,
     /// OpenGL ES target framebuffer (`0` for window default FBO).
     gl_fbo: u32,
+    /// Windows `IDXGISwapChain*` (renders into backbuffer 0 and calls `Present`).
+    dxgi_swapchain: *anyopaque,
+    /// Windows `ID3D11RenderTargetView*` bound directly without calling `Present`.
+    d3d11_rtv: *anyopaque,
+    /// Offscreen D3D11 render-target + CPU staging readback surface (`D3d11OffscreenTarget*`).
+    d3d11_offscreen: *anyopaque,
     headless,
 };
 
