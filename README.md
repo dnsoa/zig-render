@@ -58,7 +58,7 @@ zig build example -Dbackend=impeller --summary all
 
 ## Quick Start
 
-Wire `zig_render` in your consumer `build.zig` (and stage runtime DLLs on Windows when using `.impeller`):
+Wire `zig_render` in your consumer `build.zig` (and stage dynamic runtime libraries alongside the executable — required on Windows, and on macOS/Linux when linking Impeller dynamically via `-Dstatic-impeller=false`; a no-op for static/headless builds):
 
 ```zig
 const zig_render = @import("zig_render");
@@ -70,9 +70,7 @@ const zr_dep = b.dependency("zig_render", .{
 });
 exe.root_module.addImport("zig_render", zr_dep.module("zig_render"));
 
-if (target.result.os.tag == .windows) {
-    try zig_render.installRuntimeLibs(b, zr_dep, b.getInstallStep(), target, .bin);
-}
+try zig_render.installRuntimeLibs(b, zr_dep, b.getInstallStep(), target, .bin);
 ```
 
 Initialize `Engine`, publish a native `NV12` frame, and present a damage-tracked `CompositePlan`:

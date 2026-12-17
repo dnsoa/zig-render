@@ -168,7 +168,9 @@ fn configureImpellerModule(
     } else {
         mod.addLibraryPath(impeller_dyn_lib);
         mod.linkSystemLibrary("impeller", .{});
-        mod.addRPath(impeller_dyn_lib);
+        // Prefer executable-relative rpaths for staged runtime libs over the build-cache
+        // path, because Zig 0.17 lowers local-cache LazyPaths to cwd-relative -rpath
+        // entries when --cache-dir lies under the build cwd.
         switch (t.os.tag) {
             .macos, .ios => {
                 mod.addRPathSpecial("@loader_path");
@@ -179,6 +181,7 @@ fn configureImpellerModule(
                 mod.addRPathSpecial("$ORIGIN/../lib");
             },
         }
+        mod.addRPath(impeller_dyn_lib);
         if (t.os.tag == .linux) {
             for ([_][]const u8{ "pthread", "dl", "m", "rt" }) |sys_lib| {
                 mod.linkSystemLibrary(sys_lib, .{});
@@ -230,8 +233,43 @@ fn configureNativeModule(
     }
 }
 
-/// Stage runtime shared libraries (`impeller.dll`, `libEGL.dll`, `libGLESv2.dll`,
-/// `d3dcompiler_47.dll`) alongside consumer Windows executables (or macOS ANGLE dylibs).
+fn registerAngleRuntimeLibs(
+    b: *std.Build,
+    t: std.Target,
+    ang_prefix: []const u8,
+    ang_dep: *std.Build.Dependency,
+) void {
+    switch (t.os.tag) {
+        .macos => {
+            b.addNamedLazyPath("angle_runtime_egl", ang_dep.path("libEGL.dylib"));
+            b.addNamedLazyPath("angle_runtime_gles", ang_dep.path("libGLESv2.dylib"));
+        },
+        .windows => {
+            b.addNamedLazyPath("angle_runtime_egl", ang_dep.path(b.fmt("{s}bin/libEGL.dll", .{ang_prefix})));
+            b.addNamedLazyPath("angle_runtime_gles", ang_dep.path(b.fmt("{s}bin/libGLESv2.dll", .{ang_prefix})));
+            b.addNamedLazyPath("angle_runtime_d3dcompiler", ang_dep.path(b.fmt("{s}bin/d3dcompiler_47.dll", .{ang_prefix})));
+        },
+        else => {},
+    }
+}
+
+fn installNamedRuntimeLib(
+    b: *std.Build,
+    zb: *std.Build,
+    step: *std.Build.Step,
+    dest_dir: std.Build.InstallDir,
+    named_key: []const u8,
+    dest_name: []const u8,
+) bool {
+    const lp = zb.named_lazy_paths.get(named_key) orelse return false;
+    const inst = b.addInstallFileWithDir(lp, dest_dir, dest_name);
+    step.dependOn(&inst.step);
+    return true;
+}
+
+/// Stage dynamic runtime shared libraries (`impeller.dll`, `libimpeller.dylib`,
+/// `libimpeller.so`, and optional ANGLE `libEGL` / `libGLESv2` / `d3dcompiler_47`)
+/// into `dest_dir` alongside consumer executables.
 pub fn installRuntimeLibs(
     b: *std.Build,
     zr_dep: *std.Build.Dependency,
@@ -253,36 +291,29 @@ fn installRuntimeLibsFromBuilder(
     var missing_lazy = false;
 
     if (t.os.tag == .windows) {
-        if (impellerDepName(t)) |imp_name| {
-            if (zb.dependencyLazy(imp_name, .{})) |imp_dep| {
-                const inst = b.addInstallFileWithDir(imp_dep.path("lib/impeller.dll"), dest_dir, "impeller.dll");
-                step.dependOn(&inst.step);
-            } else |_| {
-                missing_lazy = true;
-            }
-        }
-        if (angleDepName(t)) |ang| {
-            if (zb.dependencyLazy(ang.dep, .{})) |ang_dep| {
-                for ([_][]const u8{ "libEGL.dll", "libGLESv2.dll", "d3dcompiler_47.dll" }) |dll| {
-                    const src_rel = b.fmt("{s}bin/{s}", .{ ang.prefix, dll });
-                    const inst = b.addInstallFileWithDir(ang_dep.path(src_rel), dest_dir, dll);
-                    step.dependOn(&inst.step);
+        _ = installNamedRuntimeLib(b, zb, step, dest_dir, "impeller_runtime_lib", "impeller.dll");
+        const has_angle_named = installNamedRuntimeLib(b, zb, step, dest_dir, "angle_runtime_egl", "libEGL.dll");
+        _ = installNamedRuntimeLib(b, zb, step, dest_dir, "angle_runtime_gles", "libGLESv2.dll");
+        _ = installNamedRuntimeLib(b, zb, step, dest_dir, "angle_runtime_d3dcompiler", "d3dcompiler_47.dll");
+        if (!has_angle_named) {
+            if (angleDepName(t)) |ang| {
+                if (zb.dependencyLazy(ang.dep, .{})) |ang_dep| {
+                    for ([_][]const u8{ "libEGL.dll", "libGLESv2.dll", "d3dcompiler_47.dll" }) |dll| {
+                        const src_rel = b.fmt("{s}bin/{s}", .{ ang.prefix, dll });
+                        const inst = b.addInstallFileWithDir(ang_dep.path(src_rel), dest_dir, dll);
+                        step.dependOn(&inst.step);
+                    }
+                } else |_| {
+                    missing_lazy = true;
                 }
-            } else |_| {
-                missing_lazy = true;
             }
         }
     } else if (t.os.tag == .macos) {
-        if (angleDepName(t)) |ang| {
-            if (zb.dependencyLazy(ang.dep, .{})) |ang_dep| {
-                for ([_][]const u8{ "libEGL.dylib", "libGLESv2.dylib" }) |dylib| {
-                    const inst = b.addInstallFileWithDir(ang_dep.path(dylib), dest_dir, dylib);
-                    step.dependOn(&inst.step);
-                }
-            } else |_| {
-                missing_lazy = true;
-            }
-        }
+        _ = installNamedRuntimeLib(b, zb, step, dest_dir, "impeller_runtime_lib", "libimpeller.dylib");
+        _ = installNamedRuntimeLib(b, zb, step, dest_dir, "angle_runtime_egl", "libEGL.dylib");
+        _ = installNamedRuntimeLib(b, zb, step, dest_dir, "angle_runtime_gles", "libGLESv2.dylib");
+    } else if (t.os.tag == .linux and t.abi != .android) {
+        _ = installNamedRuntimeLib(b, zb, step, dest_dir, "impeller_runtime_lib", "libimpeller.so");
     }
 
     if (missing_lazy) return error.LazyDependencyNeeded;
@@ -360,6 +391,7 @@ pub fn build(b: *std.Build) !void {
         if (with_angle) {
             if (angleDepName(target.result)) |ang| {
                 if (b.dependencyLazy(ang.dep, .{})) |ad| {
+                    registerAngleRuntimeLibs(b, target.result, ang.prefix, ad);
                     if (target.result.os.tag == .macos) macos_angle_dep = ad;
                 } else |_| {
                     missing_lazy = true;
@@ -378,7 +410,8 @@ pub fn build(b: *std.Build) !void {
         var impeller_dyn_lib = impeller_lib;
         if (target.result.os.tag == .macos and builtin.os.tag == .macos) {
             // Upstream Flutter macOS SDK ships LC_ID_DYLIB = "./libimpeller.dylib";
-            // rewrite to "@rpath/libimpeller.dylib" in a build-cache copy so LC_RPATH resolves from any cwd.
+            // rewrite to "@rpath/libimpeller.dylib" in a build-cache copy so @loader_path /
+            // @loader_path/../lib (when staged via installRuntimeLibs) resolves from any cwd.
             const patch_cmd = b.addSystemCommand(&.{
                 "/bin/sh",
                 "-c",
@@ -389,6 +422,15 @@ pub fn build(b: *std.Build) !void {
             const patched_dylib = patch_cmd.addOutputFileArg("libimpeller.dylib");
             b.addNamedLazyPath("impeller_macos_dylib", patched_dylib);
             impeller_dyn_lib = patched_dylib.dirname();
+            if (!static_impeller) {
+                b.addNamedLazyPath("impeller_runtime_lib", patched_dylib);
+            }
+        } else if (target.result.os.tag == .macos and !static_impeller) {
+            b.addNamedLazyPath("impeller_runtime_lib", impeller_lib.path(b, "libimpeller.dylib"));
+        } else if (target.result.os.tag == .windows) {
+            b.addNamedLazyPath("impeller_runtime_lib", impeller_lib.path(b, "impeller.dll"));
+        } else if (target.result.os.tag == .linux and target.result.abi != .android and !static_impeller) {
+            b.addNamedLazyPath("impeller_runtime_lib", impeller_lib.path(b, "libimpeller.so"));
         }
 
         const tc = b.addTranslateC(.{
@@ -410,6 +452,7 @@ pub fn build(b: *std.Build) !void {
         if (with_angle and native_drivers.gles) {
             if (angleDepName(target.result)) |ang| {
                 if (b.dependencyLazy(ang.dep, .{})) |ad| {
+                    registerAngleRuntimeLibs(b, target.result, ang.prefix, ad);
                     if (target.result.os.tag == .macos) macos_angle_dep = ad;
                 } else |_| {
                     return error.LazyDependencyNeeded;
@@ -444,7 +487,7 @@ pub fn build(b: *std.Build) !void {
         .root_module = example_mod,
     });
     const install_example = b.addInstallArtifact(example_exe, .{});
-    if (backend == .impeller and target.result.os.tag == .windows) {
+    if (backend == .impeller and (target.result.os.tag == .windows or !static_impeller)) {
         try installRuntimeLibsFromBuilder(b, b, &install_example.step, target, .bin);
     }
     const example_step = b.step("example", "Build and install the end-to-end compositor example");
