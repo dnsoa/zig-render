@@ -24,6 +24,7 @@ pub const PrimKind = enum(i32) {
     line_capsule = 6,
     tex_rgba = 7,
     glyph_mask = 8,
+    sweep_grad = 9,
 };
 
 pub const CmdKind = enum(i32) {
@@ -44,6 +45,29 @@ pub const TexKind = enum(i32) {
 pub const BlendKind = enum(i32) {
     src_over = 0,
     dst_out = 1,
+    clear = 2,
+    source = 3,
+    plus = 4,
+    multiply = 5,
+    mask_over = 6,
+
+    pub fn fromBlendMode(mode: geom.BlendMode) BlendKind {
+        return switch (mode) {
+            .clear => .clear,
+            .source => .source,
+            .source_over => .src_over,
+            .destination_out => .dst_out,
+            .plus => .plus,
+            .multiply => .multiply,
+        };
+    }
+
+    pub fn isNoopOnZeroColor(self: BlendKind) bool {
+        return switch (self) {
+            .clear, .source, .mask_over => false,
+            .src_over, .dst_out, .plus, .multiply => true,
+        };
+    }
 };
 
 pub const GpuVertex = extern struct {
@@ -136,6 +160,7 @@ pub const GradientAtlas = struct {
     pub fn addRamp(
         self: *GradientAtlas,
         stops: []const geom.GradientStop,
+        color_filter: ?geom.ColorFilter,
         out_grew_old_h: *?u32,
     ) !?f32 {
         out_grew_old_h.* = null;
@@ -203,15 +228,21 @@ pub const GradientAtlas = struct {
                     }
                 }
             }
-            const a = std.math.clamp(c.a, 0.0, 1.0);
-            const r = std.math.clamp(c.r, 0.0, 1.0) * a;
-            const g = std.math.clamp(c.g, 0.0, 1.0) * a;
-            const b = std.math.clamp(c.b, 0.0, 1.0) * a;
+            const ca = std.math.clamp(c.a, 0.0, 1.0);
+            var pm = [4]f32{
+                std.math.clamp(c.r, 0.0, 1.0) * ca,
+                std.math.clamp(c.g, 0.0, 1.0) * ca,
+                std.math.clamp(c.b, 0.0, 1.0) * ca,
+                ca,
+            };
+            if (color_filter) |cf| {
+                pm = cf.evalPremul(pm);
+            }
             const off = @as(usize, x) * 4;
-            row_bytes[off + 0] = @intFromFloat(@round(r * 255.0));
-            row_bytes[off + 1] = @intFromFloat(@round(g * 255.0));
-            row_bytes[off + 2] = @intFromFloat(@round(b * 255.0));
-            row_bytes[off + 3] = @intFromFloat(@round(a * 255.0));
+            row_bytes[off + 0] = @intFromFloat(@round(std.math.clamp(pm[0], 0.0, 1.0) * 255.0));
+            row_bytes[off + 1] = @intFromFloat(@round(std.math.clamp(pm[1], 0.0, 1.0) * 255.0));
+            row_bytes[off + 2] = @intFromFloat(@round(std.math.clamp(pm[2], 0.0, 1.0) * 255.0));
+            row_bytes[off + 3] = @intFromFloat(@round(std.math.clamp(pm[3], 0.0, 1.0) * 255.0));
         }
 
         return (@as(f32, @floatFromInt(row)) + 0.5) / @as(f32, @floatFromInt(self.height));
@@ -227,6 +258,48 @@ pub fn premulColor(c: geom.Color, extra_opacity: f32) [4]f32 {
         std.math.clamp(c.g, 0.0, 1.0) * a,
         std.math.clamp(c.b, 0.0, 1.0) * a,
         a,
+    };
+}
+
+fn resolvePaintPremul(c: geom.Color, extra_opacity: f32, cf_opt: ?geom.ColorFilter) [4]f32 {
+    var pm = premulColor(c, 1.0);
+    if (cf_opt) |cf| pm = cf.evalPremul(pm);
+    const op = std.math.clamp(extra_opacity, 0.0, 1.0);
+    return .{ pm[0] * op, pm[1] * op, pm[2] * op, pm[3] * op };
+}
+
+fn isZeroPremul(pm: [4]f32) bool {
+    return pm[0] <= 0.0005 and pm[1] <= 0.0005 and pm[2] <= 0.0005 and pm[3] <= 0.0005;
+}
+
+fn encodeColorFilterInPrim(prim: *GpuPrim, cf_opt: ?geom.ColorFilter) void {
+    const cf = cf_opt orelse return;
+    switch (cf) {
+        .matrix => |m| {
+            prim.flags |= (1 << 2);
+            prim.rect = .{ m[0], m[1], m[2], m[3] };
+            prim.radii = .{ m[5], m[6], m[7], m[8] };
+            prim.p0 = .{ m[10], m[11], m[12], m[13] };
+            prim.p1 = .{ m[15], m[16], m[17], m[18] };
+            prim.aux_rect = .{ m[4], m[9], m[14], m[19] };
+        },
+        .blend => |bl| {
+            prim.flags |= (2 << 2) | (@as(i32, @backingInt(bl.mode)) << 4);
+            prim.aux_rect = premulColor(bl.color, 1.0);
+        },
+    }
+}
+
+fn resolveImageFilterSigmasPx(imf_opt: ?geom.ImageFilter, ctm: geom.Mat2D) [2]f32 {
+    const imf = imf_opt orelse return .{ 0, 0 };
+    return switch (imf) {
+        .blur => |bl| blk: {
+            const raw_scale = ctm.maxAxisScale();
+            const scale = std.math.clamp(if (std.math.isFinite(raw_scale) and raw_scale > 0) raw_scale else 1.0, 0.25, 4.0);
+            const sx = if (std.math.isFinite(bl.sigma_x) and bl.sigma_x > 0) std.math.clamp(bl.sigma_x * scale, 0.0, 16.0) else 0.0;
+            const sy = if (std.math.isFinite(bl.sigma_y) and bl.sigma_y > 0) std.math.clamp(bl.sigma_y * scale, 0.0, 16.0) else 0.0;
+            break :blk .{ sx, sy };
+        },
     };
 }
 
@@ -302,16 +375,60 @@ pub const BackendHooks = struct {
 const MAX_LAYER_DEPTH: u32 = 8;
 const MAX_DL_RECURSION: u32 = 32;
 
+const ClipPathEntry = struct {
+    path: canvas.Path,
+    ctm: geom.Mat2D,
+};
+
+const OpenClipLayer = struct {
+    rect_px: [4]i32,
+    parent_scissor: [4]i32,
+    saved_target_bounds: [4]i32,
+    clip_base: u32,
+    clip_end: u32,
+};
+
 const State = struct {
     ctm: geom.Mat2D,
     scissor: [4]i32,
     clip_idx: i32,
     opacity: f32,
+    blend_mode: geom.BlendMode = .source_over,
+    color_filter: ?geom.ColorFilter = null,
+    image_filter: ?geom.ImageFilter = null,
+    clip_path_base: u32 = 0,
+    clip_path_count: u32 = 0,
+
     has_layer: bool = false,
     layer_rect_px: [4]i32 = .{ 0, 0, 0, 0 },
     layer_alpha: f32 = 1.0,
+    layer_blend: BlendKind = .src_over,
+    layer_color_filter: ?geom.ColorFilter = null,
+    layer_sigma_px: [2]f32 = .{ 0, 0 },
+    layer_clip_base: u32 = 0,
+    layer_clip_end: u32 = 0,
     parent_scissor: [4]i32 = .{ 0, 0, 0, 0 },
     parent_clip_idx: i32 = -1,
+};
+
+const DrawPassMode = enum {
+    direct,
+    blur_only,
+    clipped_single,
+    clipped_source_2pass,
+};
+
+const DrawPassIter = struct {
+    mode: DrawPassMode,
+    step: u8 = 0,
+    eff_blend: BlendKind,
+    has_blur: bool = false,
+    sigmas: [2]f32 = .{ 0, 0 },
+    clip_rect_px: [4]i32 = .{ 0, 0, 0, 0 },
+    blur_rect_px: [4]i32 = .{ 0, 0, 0, 0 },
+    saved_state: State = undefined,
+    saved_target_bounds: [4]i32 = .{ 0, 0, 0, 0 },
+    culled: bool = false,
 };
 
 const DirectedEdge = struct {
@@ -344,14 +461,20 @@ pub const FrameCompiler = struct {
     transients: std.ArrayListUnmanaged(TransientTexDesc) = .empty,
     owned_transient_bufs: std.ArrayListUnmanaged([]u8) = .empty,
     states: std.ArrayListUnmanaged(State) = .empty,
+    clip_path_stack: std.ArrayListUnmanaged(ClipPathEntry) = .empty,
 
-    // Reusable scratch buffers for path flattening & scanband tessellation (0 steady-state allocs).
+    // Reusable scratch buffers for path flattening, stroke expansion & scanband tessellation.
     contour_pts: std.ArrayListUnmanaged(geom.Point) = .empty,
     contours: std.ArrayListUnmanaged(ContourSpan) = .empty,
     path_edges: std.ArrayListUnmanaged(DirectedEdge) = .empty,
     slab_ys: std.ArrayListUnmanaged(f32) = .empty,
     active_edges: std.ArrayListUnmanaged(ActiveSpanEdge) = .empty,
+    stroke_dash_ops: std.ArrayListUnmanaged(canvas.PathOp) = .empty,
+    stroke_local_pts: std.ArrayListUnmanaged(geom.Point) = .empty,
+    stroke_local_subs: std.ArrayListUnmanaged(canvas.FlattenedSubpath) = .empty,
+    stroke_clean_pts: std.ArrayListUnmanaged(geom.Point) = .empty,
 
+    open_clip_layer: ?OpenClipLayer = null,
     layer_depth: u32 = 0,
     active_target_bounds: [4]i32 = .{ 0, 0, 0, 0 },
 
@@ -368,11 +491,16 @@ pub const FrameCompiler = struct {
         self.cmds.deinit(self.gpa);
         self.transients.deinit(self.gpa);
         self.states.deinit(self.gpa);
+        self.clip_path_stack.deinit(self.gpa);
         self.contour_pts.deinit(self.gpa);
         self.contours.deinit(self.gpa);
         self.path_edges.deinit(self.gpa);
         self.slab_ys.deinit(self.gpa);
         self.active_edges.deinit(self.gpa);
+        self.stroke_dash_ops.deinit(self.gpa);
+        self.stroke_local_pts.deinit(self.gpa);
+        self.stroke_local_subs.deinit(self.gpa);
+        self.stroke_clean_pts.deinit(self.gpa);
     }
 
     pub fn reset(self: *FrameCompiler) void {
@@ -384,6 +512,8 @@ pub const FrameCompiler = struct {
         self.cmds.clearRetainingCapacity();
         self.transients.clearRetainingCapacity();
         self.states.clearRetainingCapacity();
+        self.clip_path_stack.clearRetainingCapacity();
+        self.open_clip_layer = null;
         self.layer_depth = 0;
     }
 
@@ -413,6 +543,8 @@ pub const FrameCompiler = struct {
             .scale(scale, scale);
 
         self.states.clearRetainingCapacity();
+        self.clip_path_stack.clearRetainingCapacity();
+        self.open_clip_layer = null;
         self.layer_depth = 0;
         self.active_target_bounds = root_scissor;
         try self.states.append(self.gpa, .{
@@ -493,8 +625,380 @@ pub const FrameCompiler = struct {
             }
         }
 
+        try self.flushOpenClipLayer();
         while (self.states.items.len > 1) {
             try self.popState();
+        }
+    }
+
+    fn emitPopLayerCmd(
+        self: *FrameCompiler,
+        rect_px: [4]i32,
+        parent_scissor: [4]i32,
+        parent_clip_idx: i32,
+        alpha: f32,
+        blend: BlendKind,
+        color_filter: ?geom.ColorFilter,
+        sigmas_px: [2]f32,
+    ) !void {
+        const x0: f32 = @floatFromInt(rect_px[0]);
+        const y0: f32 = @floatFromInt(rect_px[1]);
+        const x1: f32 = @floatFromInt(rect_px[0] + rect_px[2]);
+        const y1: f32 = @floatFromInt(rect_px[1] + rect_px[3]);
+
+        var prim = GpuPrim{
+            .kind = @backingInt(PrimKind.tex_rgba),
+            .clip_idx = parent_clip_idx,
+            .px_scale = 1.0,
+            .flags = 1, // premultiplied offscreen layer
+            .color0 = .{ 1, 1, 1, std.math.clamp(alpha, 0.0, 1.0) },
+        };
+        encodeColorFilterInPrim(&prim, color_filter);
+
+        const prim_idx: u32 = @intCast(self.prims.items.len);
+        try self.prims.append(self.gpa, prim);
+
+        const first_v: u32 = @intCast(self.verts.items.len);
+        const col = [4]f32{ 1, 1, 1, 1 };
+        try self.emitQuadScreenVerts(
+            .{ .x = x0, .y = y0 },
+            .{ .x = x1, .y = y0 },
+            .{ .x = x1, .y = y1 },
+            .{ .x = x0, .y = y1 },
+            .{ 0, 0 },
+            .{ 1, 0 },
+            .{ 1, 1 },
+            .{ 0, 1 },
+            col,
+            prim_idx,
+        );
+
+        try self.cmds.append(self.gpa, .{
+            .kind = @backingInt(CmdKind.pop_layer),
+            .blend = @backingInt(blend),
+            .scissor = parent_scissor,
+            .rect_px = rect_px,
+            .clip_idx = parent_clip_idx,
+            .params = .{ sigmas_px[0], sigmas_px[1], 0, 0 },
+            .aux_prim_first_vert = first_v,
+            .aux_prim_vert_count = 6,
+        });
+    }
+
+    fn ensureOpenClipLayer(self: *FrameCompiler) !void {
+        if (self.open_clip_layer != null) return;
+        const cur = self.curState().*;
+        if (cur.clip_path_count <= cur.clip_path_base) return;
+        if (cur.scissor[2] <= 0 or cur.scissor[3] <= 0 or self.layer_depth >= MAX_LAYER_DEPTH) return;
+
+        const layer_px = cur.scissor;
+        try self.cmds.append(self.gpa, .{
+            .kind = @backingInt(CmdKind.push_layer),
+            .rect_px = layer_px,
+        });
+        self.open_clip_layer = .{
+            .rect_px = layer_px,
+            .parent_scissor = cur.scissor,
+            .saved_target_bounds = self.active_target_bounds,
+            .clip_base = cur.clip_path_base,
+            .clip_end = cur.clip_path_count,
+        };
+        self.layer_depth += 1;
+        self.active_target_bounds = layer_px;
+    }
+
+    fn flushOpenClipLayer(self: *FrameCompiler) !void {
+        const ocl = self.open_clip_layer orelse return;
+        self.open_clip_layer = null;
+
+        const end = @min(@as(usize, ocl.clip_end), self.clip_path_stack.items.len);
+        const base = @min(@as(usize, ocl.clip_base), end);
+        for (self.clip_path_stack.items[base..end]) |entry| {
+            try self.emitClipPathComplementDstOut(ocl.rect_px, entry.path, entry.ctm);
+        }
+
+        if (self.layer_depth > 0) self.layer_depth -= 1;
+        self.active_target_bounds = ocl.saved_target_bounds;
+        try self.emitPopLayerCmd(ocl.rect_px, ocl.parent_scissor, -1, 1.0, .src_over, null, .{ 0, 0 });
+    }
+
+    fn applyClipSliceComplementDstOut(self: *FrameCompiler, rect_px: [4]i32, base: u32, end: u32) !void {
+        const clamped_end = @min(@as(usize, end), self.clip_path_stack.items.len);
+        const clamped_base = @min(@as(usize, base), clamped_end);
+        for (self.clip_path_stack.items[clamped_base..clamped_end]) |entry| {
+            try self.emitClipPathComplementDstOut(rect_px, entry.path, entry.ctm);
+        }
+    }
+
+    fn beginDrawPasses(
+        self: *FrameCompiler,
+        local_bounds_opt: ?geom.Rect,
+        override_blend: ?BlendKind,
+    ) !DrawPassIter {
+        const cur = self.curState().*;
+        if (cur.scissor[2] <= 0 or cur.scissor[3] <= 0) {
+            return .{ .mode = .direct, .eff_blend = .src_over, .culled = true };
+        }
+        const eff_blend = override_blend orelse BlendKind.fromBlendMode(cur.blend_mode);
+        const sigmas = if (override_blend == null) resolveImageFilterSigmasPx(cur.image_filter, cur.ctm) else [2]f32{ 0, 0 };
+        const active_clips = cur.clip_path_count > cur.clip_path_base;
+        const need_layers: u32 = (if (active_clips) @as(u32, 1) else 0) + (if (sigmas[0] > 0.05 or sigmas[1] > 0.05) @as(u32, 1) else 0);
+        const has_blur = (sigmas[0] > 0.05 or sigmas[1] > 0.05) and (self.layer_depth + need_layers <= MAX_LAYER_DEPTH);
+
+        if (!has_blur and (!active_clips or eff_blend == .src_over)) {
+            if (active_clips) {
+                try self.ensureOpenClipLayer();
+            } else {
+                try self.flushOpenClipLayer();
+            }
+            return .{ .mode = .direct, .eff_blend = eff_blend };
+        }
+
+        try self.flushOpenClipLayer();
+
+        var blur_px = cur.scissor;
+        if (has_blur) {
+            const hx = @ceil(sigmas[0] * 3.0) + 2.0;
+            const hy = @ceil(sigmas[1] * 3.0) + 2.0;
+            const hx_i: i32 = @intFromFloat(hx);
+            const hy_i: i32 = @intFromFloat(hy);
+            const padded_clamp = [4]i32{
+                cur.scissor[0] - hx_i,
+                cur.scissor[1] - hy_i,
+                cur.scissor[2] + 2 * hx_i,
+                cur.scissor[3] + 2 * hy_i,
+            };
+            if (local_bounds_opt) |lb| {
+                if (!lb.isValid()) return .{ .mode = .direct, .eff_blend = eff_blend, .culled = true };
+                const mapped = cur.ctm.mapRect(lb);
+                const exp_r = geom.Rect{
+                    .x = mapped.x - hx,
+                    .y = mapped.y - hy,
+                    .w = mapped.w + 2.0 * hx,
+                    .h = mapped.h + 2.0 * hy,
+                };
+                blur_px = rectToScissor(exp_r, padded_clamp);
+            } else {
+                blur_px = padded_clamp;
+            }
+            if (blur_px[2] <= 0 or blur_px[3] <= 0) {
+                return .{ .mode = .direct, .eff_blend = eff_blend, .culled = true };
+            }
+        }
+
+        if (!active_clips) {
+            return .{
+                .mode = .blur_only,
+                .eff_blend = eff_blend,
+                .has_blur = true,
+                .sigmas = sigmas,
+                .blur_rect_px = blur_px,
+                .saved_state = cur,
+                .saved_target_bounds = self.active_target_bounds,
+            };
+        }
+
+        if (self.layer_depth >= MAX_LAYER_DEPTH) {
+            return .{ .mode = .direct, .eff_blend = eff_blend };
+        }
+
+        return .{
+            .mode = if (eff_blend == .source) .clipped_source_2pass else .clipped_single,
+            .eff_blend = eff_blend,
+            .has_blur = has_blur,
+            .sigmas = sigmas,
+            .clip_rect_px = cur.scissor,
+            .blur_rect_px = blur_px,
+            .saved_state = cur,
+            .saved_target_bounds = self.active_target_bounds,
+        };
+    }
+
+    fn nextDrawPass(self: *FrameCompiler, it: *DrawPassIter) !?BlendKind {
+        if (it.culled) return null;
+        switch (it.mode) {
+            .direct => {
+                if (it.step > 0) return null;
+                it.step = 1;
+                return it.eff_blend;
+            },
+            .blur_only => {
+                if (it.step == 0) {
+                    it.step = 1;
+                    try self.cmds.append(self.gpa, .{
+                        .kind = @backingInt(CmdKind.push_layer),
+                        .rect_px = it.blur_rect_px,
+                    });
+                    self.layer_depth += 1;
+                    self.active_target_bounds = it.blur_rect_px;
+                    const st = self.curState();
+                    st.scissor = it.blur_rect_px;
+                    st.clip_idx = -1;
+                    return if (it.eff_blend == .clear) .mask_over else .src_over;
+                }
+                if (it.step == 1) {
+                    it.step = 2;
+                    self.curState().* = it.saved_state;
+                    if (self.layer_depth > 0) self.layer_depth -= 1;
+                    self.active_target_bounds = it.saved_target_bounds;
+                    const pop_blend: BlendKind = if (it.eff_blend == .clear) .dst_out else it.eff_blend;
+                    try self.emitPopLayerCmd(
+                        it.blur_rect_px,
+                        it.saved_state.scissor,
+                        it.saved_state.clip_idx,
+                        1.0,
+                        pop_blend,
+                        null,
+                        it.sigmas,
+                    );
+                }
+                return null;
+            },
+            .clipped_single => {
+                if (it.step == 0) {
+                    it.step = 1;
+                    try self.cmds.append(self.gpa, .{
+                        .kind = @backingInt(CmdKind.push_layer),
+                        .rect_px = it.clip_rect_px,
+                    });
+                    self.layer_depth += 1;
+                    self.active_target_bounds = it.clip_rect_px;
+                    if (it.has_blur) {
+                        try self.cmds.append(self.gpa, .{
+                            .kind = @backingInt(CmdKind.push_layer),
+                            .rect_px = it.blur_rect_px,
+                        });
+                        self.layer_depth += 1;
+                        self.active_target_bounds = it.blur_rect_px;
+                        self.curState().scissor = it.blur_rect_px;
+                    } else {
+                        self.curState().scissor = it.clip_rect_px;
+                    }
+                    self.curState().clip_idx = -1;
+                    return if (it.eff_blend == .clear) .mask_over else .src_over;
+                }
+                if (it.step == 1) {
+                    it.step = 2;
+                    if (it.has_blur) {
+                        if (self.layer_depth > 0) self.layer_depth -= 1;
+                        self.active_target_bounds = it.clip_rect_px;
+                        try self.emitPopLayerCmd(it.blur_rect_px, it.clip_rect_px, -1, 1.0, .src_over, null, it.sigmas);
+                    }
+                    try self.applyClipSliceComplementDstOut(
+                        it.clip_rect_px,
+                        it.saved_state.clip_path_base,
+                        it.saved_state.clip_path_count,
+                    );
+                    self.curState().* = it.saved_state;
+                    if (self.layer_depth > 0) self.layer_depth -= 1;
+                    self.active_target_bounds = it.saved_target_bounds;
+                    const pop_blend: BlendKind = if (it.eff_blend == .clear) .dst_out else it.eff_blend;
+                    try self.emitPopLayerCmd(
+                        it.clip_rect_px,
+                        it.saved_state.scissor,
+                        it.saved_state.clip_idx,
+                        1.0,
+                        pop_blend,
+                        null,
+                        .{ 0, 0 },
+                    );
+                }
+                return null;
+            },
+            .clipped_source_2pass => {
+                if (it.step == 0) {
+                    it.step = 1;
+                    try self.cmds.append(self.gpa, .{
+                        .kind = @backingInt(CmdKind.push_layer),
+                        .rect_px = it.clip_rect_px,
+                    });
+                    self.layer_depth += 1;
+                    self.active_target_bounds = it.clip_rect_px;
+                    if (it.has_blur) {
+                        try self.cmds.append(self.gpa, .{
+                            .kind = @backingInt(CmdKind.push_layer),
+                            .rect_px = it.blur_rect_px,
+                        });
+                        self.layer_depth += 1;
+                        self.active_target_bounds = it.blur_rect_px;
+                        self.curState().scissor = it.blur_rect_px;
+                    } else {
+                        self.curState().scissor = it.clip_rect_px;
+                    }
+                    self.curState().clip_idx = -1;
+                    return .mask_over;
+                }
+                if (it.step == 1) {
+                    it.step = 2;
+                    if (it.has_blur) {
+                        if (self.layer_depth > 0) self.layer_depth -= 1;
+                        self.active_target_bounds = it.clip_rect_px;
+                        try self.emitPopLayerCmd(it.blur_rect_px, it.clip_rect_px, -1, 1.0, .src_over, null, it.sigmas);
+                    }
+                    try self.applyClipSliceComplementDstOut(
+                        it.clip_rect_px,
+                        it.saved_state.clip_path_base,
+                        it.saved_state.clip_path_count,
+                    );
+                    if (self.layer_depth > 0) self.layer_depth -= 1;
+                    self.active_target_bounds = it.saved_target_bounds;
+                    try self.emitPopLayerCmd(
+                        it.clip_rect_px,
+                        it.saved_state.scissor,
+                        it.saved_state.clip_idx,
+                        1.0,
+                        .dst_out,
+                        null,
+                        .{ 0, 0 },
+                    );
+
+                    try self.cmds.append(self.gpa, .{
+                        .kind = @backingInt(CmdKind.push_layer),
+                        .rect_px = it.clip_rect_px,
+                    });
+                    self.layer_depth += 1;
+                    self.active_target_bounds = it.clip_rect_px;
+                    if (it.has_blur) {
+                        try self.cmds.append(self.gpa, .{
+                            .kind = @backingInt(CmdKind.push_layer),
+                            .rect_px = it.blur_rect_px,
+                        });
+                        self.layer_depth += 1;
+                        self.active_target_bounds = it.blur_rect_px;
+                        self.curState().scissor = it.blur_rect_px;
+                    } else {
+                        self.curState().scissor = it.clip_rect_px;
+                    }
+                    self.curState().clip_idx = -1;
+                    return .src_over;
+                }
+                if (it.step == 2) {
+                    it.step = 3;
+                    if (it.has_blur) {
+                        if (self.layer_depth > 0) self.layer_depth -= 1;
+                        self.active_target_bounds = it.clip_rect_px;
+                        try self.emitPopLayerCmd(it.blur_rect_px, it.clip_rect_px, -1, 1.0, .src_over, null, it.sigmas);
+                    }
+                    try self.applyClipSliceComplementDstOut(
+                        it.clip_rect_px,
+                        it.saved_state.clip_path_base,
+                        it.saved_state.clip_path_count,
+                    );
+                    self.curState().* = it.saved_state;
+                    if (self.layer_depth > 0) self.layer_depth -= 1;
+                    self.active_target_bounds = it.saved_target_bounds;
+                    try self.emitPopLayerCmd(
+                        it.clip_rect_px,
+                        it.saved_state.scissor,
+                        it.saved_state.clip_idx,
+                        1.0,
+                        .plus,
+                        null,
+                        .{ 0, 0 },
+                    );
+                }
+                return null;
+            },
         }
     }
 
@@ -513,6 +1017,8 @@ pub const FrameCompiler = struct {
             try self.states.append(self.gpa, next);
             return;
         }
+
+        try self.flushOpenClipLayer();
 
         const mapped = cur.ctm.mapRect(local_bounds.expand(2.0));
         const layer_px = rectToScissor(mapped, cur.scissor);
@@ -536,70 +1042,155 @@ pub const FrameCompiler = struct {
             .scissor = layer_px,
             .clip_idx = -1,
             .opacity = 1.0,
+            .clip_path_base = cur.clip_path_count,
+            .clip_path_count = cur.clip_path_count,
             .has_layer = true,
             .layer_rect_px = layer_px,
             .layer_alpha = alpha * cur.opacity,
+            .layer_blend = .src_over,
+            .layer_clip_base = cur.clip_path_base,
+            .layer_clip_end = cur.clip_path_count,
             .parent_scissor = cur.scissor,
             .parent_clip_idx = cur.clip_idx,
         });
     }
 
+    fn pushSaveLayerState(self: *FrameCompiler, local_bounds: geom.Rect, opts: geom.LayerOptions) !void {
+        const cur = self.curState().*;
+        const alpha = std.math.clamp(opts.opacity, 0.0, 1.0);
+        const l_blend = BlendKind.fromBlendMode(opts.blend_mode);
+        const sigmas = resolveImageFilterSigmasPx(opts.image_filter, cur.ctm);
+        const has_blur = sigmas[0] > 0.05 or sigmas[1] > 0.05;
+        const active_clips = cur.clip_path_count > cur.clip_path_base;
+
+        if (self.layer_depth >= MAX_LAYER_DEPTH) {
+            var next = cur;
+            next.has_layer = false;
+            next.opacity *= alpha;
+            next.blend_mode = opts.blend_mode;
+            if (opts.color_filter) |cf| next.color_filter = cf;
+            if (opts.image_filter) |imf| next.image_filter = imf;
+            try self.states.append(self.gpa, next);
+            return;
+        }
+
+        var parent_handles_clips = false;
+        if (active_clips and l_blend == .src_over and has_blur and self.layer_depth + 2 <= MAX_LAYER_DEPTH) {
+            try self.ensureOpenClipLayer();
+            parent_handles_clips = true;
+        } else {
+            try self.flushOpenClipLayer();
+        }
+
+        var layer_px = cur.scissor;
+        if (has_blur) {
+            const hx = @ceil(sigmas[0] * 3.0) + 2.0;
+            const hy = @ceil(sigmas[1] * 3.0) + 2.0;
+            const hx_i: i32 = @intFromFloat(hx);
+            const hy_i: i32 = @intFromFloat(hy);
+            const padded_clamp = [4]i32{
+                cur.scissor[0] - hx_i,
+                cur.scissor[1] - hy_i,
+                cur.scissor[2] + 2 * hx_i,
+                cur.scissor[3] + 2 * hy_i,
+            };
+            if (local_bounds.isValid()) {
+                const mapped = cur.ctm.mapRect(local_bounds.expand(2.0));
+                const exp_r = geom.Rect{
+                    .x = mapped.x - hx,
+                    .y = mapped.y - hy,
+                    .w = mapped.w + 2.0 * hx,
+                    .h = mapped.h + 2.0 * hy,
+                };
+                layer_px = rectToScissor(exp_r, padded_clamp);
+            } else {
+                layer_px = padded_clamp;
+            }
+        } else if (local_bounds.isValid()) {
+            const mapped = cur.ctm.mapRect(local_bounds.expand(2.0));
+            layer_px = rectToScissor(mapped, cur.scissor);
+        }
+
+        if (layer_px[2] <= 0 or layer_px[3] <= 0) {
+            var culled = cur;
+            culled.has_layer = false;
+            culled.scissor = .{ cur.scissor[0], cur.scissor[1], 0, 0 };
+            try self.states.append(self.gpa, culled);
+            return;
+        }
+
+        try self.cmds.append(self.gpa, .{
+            .kind = @backingInt(CmdKind.push_layer),
+            .rect_px = layer_px,
+        });
+        self.layer_depth += 1;
+        self.active_target_bounds = layer_px;
+
+        const clip_base_on_pop: u32 = if (parent_handles_clips) cur.clip_path_count else cur.clip_path_base;
+        try self.states.append(self.gpa, .{
+            .ctm = cur.ctm,
+            .scissor = layer_px,
+            .clip_idx = -1,
+            .opacity = 1.0,
+            .clip_path_base = cur.clip_path_count,
+            .clip_path_count = cur.clip_path_count,
+            .has_layer = true,
+            .layer_rect_px = layer_px,
+            .layer_alpha = alpha * cur.opacity,
+            .layer_blend = l_blend,
+            .layer_color_filter = opts.color_filter,
+            .layer_sigma_px = sigmas,
+            .layer_clip_base = clip_base_on_pop,
+            .layer_clip_end = cur.clip_path_count,
+            .parent_scissor = cur.scissor,
+            .parent_clip_idx = if (parent_handles_clips) -1 else cur.clip_idx,
+        });
+    }
+
     fn popState(self: *FrameCompiler) !void {
         if (self.states.items.len <= 1) return;
+        const top_clips = self.states.items[self.states.items.len - 1].clip_path_count;
+        const parent_clips = self.states.items[self.states.items.len - 2].clip_path_count;
+        if (top_clips != parent_clips or self.states.items[self.states.items.len - 1].has_layer) {
+            try self.flushOpenClipLayer();
+        }
+
         const popped = self.states.pop().?;
+        if (self.clip_path_stack.items.len > parent_clips) {
+            self.clip_path_stack.items.len = parent_clips;
+        }
         if (!popped.has_layer) return;
+
+        if (popped.layer_clip_end > popped.layer_clip_base and
+            popped.layer_sigma_px[0] <= 0.05 and popped.layer_sigma_px[1] <= 0.05)
+        {
+            try self.applyClipSliceComplementDstOut(popped.layer_rect_px, popped.layer_clip_base, popped.layer_clip_end);
+        }
 
         if (self.layer_depth > 0) self.layer_depth -= 1;
         // Restore active_target_bounds to the enclosing layer (or root tile).
-        var restored_bounds = self.states.items[0].scissor;
-        var si = self.states.items.len;
-        while (si > 0) {
-            si -= 1;
-            if (self.states.items[si].has_layer) {
-                restored_bounds = self.states.items[si].layer_rect_px;
-                break;
+        var restored_bounds = if (self.open_clip_layer) |ocl| ocl.rect_px else self.states.items[0].scissor;
+        if (self.open_clip_layer == null) {
+            var si = self.states.items.len;
+            while (si > 0) {
+                si -= 1;
+                if (self.states.items[si].has_layer) {
+                    restored_bounds = self.states.items[si].layer_rect_px;
+                    break;
+                }
             }
         }
         self.active_target_bounds = restored_bounds;
 
-        const r = popped.layer_rect_px;
-        const x0: f32 = @floatFromInt(r[0]);
-        const y0: f32 = @floatFromInt(r[1]);
-        const x1: f32 = @floatFromInt(r[0] + r[2]);
-        const y1: f32 = @floatFromInt(r[1] + r[3]);
-
-        const prim_idx: u32 = @intCast(self.prims.items.len);
-        try self.prims.append(self.gpa, .{
-            .kind = @backingInt(PrimKind.tex_rgba),
-            .clip_idx = popped.parent_clip_idx,
-            .px_scale = 1.0,
-            .flags = 1, // premultiplied offscreen layer
-            .color0 = .{ 1, 1, 1, std.math.clamp(popped.layer_alpha, 0.0, 1.0) },
-        });
-
-        const first_v: u32 = @intCast(self.verts.items.len);
-        const col = [4]f32{ 1, 1, 1, 1 };
-        try self.emitQuadScreenVerts(
-            .{ .x = x0, .y = y0 },
-            .{ .x = x1, .y = y0 },
-            .{ .x = x1, .y = y1 },
-            .{ .x = x0, .y = y1 },
-            .{ 0, 0 },
-            .{ 1, 0 },
-            .{ 1, 1 },
-            .{ 0, 1 },
-            col,
-            prim_idx,
+        try self.emitPopLayerCmd(
+            popped.layer_rect_px,
+            popped.parent_scissor,
+            popped.parent_clip_idx,
+            popped.layer_alpha,
+            popped.layer_blend,
+            popped.layer_color_filter,
+            popped.layer_sigma_px,
         );
-
-        try self.cmds.append(self.gpa, .{
-            .kind = @backingInt(CmdKind.pop_layer),
-            .scissor = popped.parent_scissor,
-            .rect_px = r,
-            .clip_idx = popped.parent_clip_idx,
-            .aux_prim_first_vert = first_v,
-            .aux_prim_vert_count = 6,
-        });
     }
 
     fn applyClipRRect(self: *FrameCompiler, rr: geom.RRect) !void {
@@ -633,6 +1224,27 @@ pub const FrameCompiler = struct {
         cur.clip_idx = new_idx;
     }
 
+    fn applyClipPath(self: *FrameCompiler, path: canvas.Path) !void {
+        try self.flushOpenClipLayer();
+        const cur = self.curState();
+        const pi = path.inner orelse {
+            cur.scissor = .{ cur.scissor[0], cur.scissor[1], 0, 0 };
+            return;
+        };
+        const b = pi.bounds;
+        if (!b.isValid() or pi.ops.len < 2) {
+            cur.scissor = .{ cur.scissor[0], cur.scissor[1], 0, 0 };
+            return;
+        }
+        const mapped = cur.ctm.mapRect(b).expand(2.0);
+        cur.scissor = intersectScissor(cur.scissor, rectToScissor(mapped, cur.scissor));
+        if (self.clip_path_stack.items.len > cur.clip_path_count) {
+            self.clip_path_stack.items.len = cur.clip_path_count;
+        }
+        try self.clip_path_stack.append(self.gpa, .{ .path = path, .ctm = cur.ctm });
+        cur.clip_path_count = @intCast(self.clip_path_stack.items.len);
+    }
+
     fn replayDisplayList(
         self: *FrameCompiler,
         dl: canvas.DisplayList,
@@ -655,6 +1267,10 @@ pub const FrameCompiler = struct {
             const hit = intersectScissor(cur_st.scissor, rectToScissor(screen_bb, cur_st.scissor));
             if (hit[2] <= 0 or hit[3] <= 0) return;
         }
+        // Isolate top-level DL state mutations (clipPath, blendMode, filters, CTM) from sibling DLs.
+        var dl_frame = cur_st;
+        dl_frame.has_layer = false;
+        try self.states.append(self.gpa, dl_frame);
         const save_floor = self.states.items.len;
 
         for (inner.ops) |op| {
@@ -663,6 +1279,9 @@ pub const FrameCompiler = struct {
                     var next = self.curState().*;
                     next.has_layer = false;
                     try self.states.append(self.gpa, next);
+                },
+                .save_layer => |sl| {
+                    try self.pushSaveLayerState(sl.bounds, sl.opts);
                 },
                 .restore => {
                     if (self.states.items.len > save_floor) {
@@ -684,14 +1303,26 @@ pub const FrameCompiler = struct {
                 .clip_rrect => |rr| {
                     try self.applyClipRRect(rr);
                 },
+                .clip_path => |cp| {
+                    try self.applyClipPath(cp.path);
+                },
+                .set_blend_mode => |bm| {
+                    self.curState().blend_mode = bm;
+                },
+                .set_color_filter => |cf| {
+                    self.curState().color_filter = cf;
+                },
+                .set_image_filter => |imf| {
+                    self.curState().image_filter = imf;
+                },
                 .draw_paint => |col| {
                     try self.emitDrawPaint(col);
                 },
                 .fill_rect => |fr| {
-                    try self.emitRRectFill(.{ .rect = fr.rect }, fr.color, .src_over);
+                    try self.emitRRectFill(.{ .rect = fr.rect }, fr.color, null);
                 },
                 .fill_rrect => |frr| {
-                    try self.emitRRectFill(frr.rrect, frr.color, .src_over);
+                    try self.emitRRectFill(frr.rrect, frr.color, null);
                 },
                 .clear_rrect => |rr| {
                     try self.emitRRectFill(rr, geom.Color.rgba(0, 0, 0, 1), .dst_out);
@@ -711,6 +1342,12 @@ pub const FrameCompiler = struct {
                         try self.emitRadialGradient(rg.rrect, rg.center, rg.radius, inner.grad_stops[rg.stops_off..end_idx], grad_atlas);
                     }
                 },
+                .fill_sweep_gradient => |sg| {
+                    const end_idx = @min(@as(usize, sg.stops_off) + @as(usize, sg.stops_len), inner.grad_stops.len);
+                    if (end_idx > sg.stops_off + 1) {
+                        try self.emitSweepGradient(sg.rrect, sg.center, sg.start_deg, sg.end_deg, inner.grad_stops[sg.stops_off..end_idx], grad_atlas);
+                    }
+                },
                 .box_shadow => |bs| {
                     try self.emitBoxShadow(bs);
                 },
@@ -724,7 +1361,21 @@ pub const FrameCompiler = struct {
                     try self.emitFillPath(fp.path, fp.color);
                 },
                 .stroke_path => |sp| {
-                    try self.emitStrokePath(sp.path, sp.color, sp.width);
+                    const dash_end = @min(@as(usize, sp.dash_off) + @as(usize, sp.dash_len), inner.dash_intervals.len);
+                    const dash_slice: []const f32 = if (sp.dash_len >= 2 and dash_end >= @as(usize, sp.dash_off) + 2)
+                        inner.dash_intervals[sp.dash_off..dash_end]
+                    else
+                        &.{};
+                    try self.emitStrokePath(
+                        sp.path,
+                        sp.color,
+                        sp.width,
+                        sp.cap,
+                        sp.join,
+                        sp.miter_limit,
+                        dash_slice,
+                        sp.dash_offset,
+                    );
                 },
                 .draw_texture => |dt| {
                     try self.emitDrawTexture(dt.tex, dt.src, dt.dst, dt.tex_w, dt.tex_h, dt.sampling, hooks);
@@ -742,12 +1393,24 @@ pub const FrameCompiler = struct {
                 .draw_display_list => |dd| {
                     if (!dd.child.valid() or dd.opacity <= 0.001) continue;
                     const clamped_op = std.math.clamp(dd.opacity, 0.0, 1.0);
-                    var translated = self.curState().*;
+                    const pre = self.curState().*;
+                    const has_effect = pre.blend_mode != .source_over or pre.color_filter != null or pre.image_filter != null;
+
+                    var translated = pre;
                     translated.has_layer = false;
                     translated.ctm = translated.ctm.translate(dd.offset.x, dd.offset.y);
                     try self.states.append(self.gpa, translated);
 
-                    if (clamped_op < 0.999 and dd.child.opCount() > 1 and dd.bounds.isValid()) {
+                    if (has_effect) {
+                        try self.pushSaveLayerState(dd.bounds, .{
+                            .opacity = clamped_op,
+                            .blend_mode = pre.blend_mode,
+                            .color_filter = pre.color_filter,
+                            .image_filter = pre.image_filter,
+                        });
+                        try self.replayDisplayList(dd.child, window_id, frame_seq, ext_reg, glyph_atlas, grad_atlas, hooks, depth + 1);
+                        try self.popState();
+                    } else if (clamped_op < 0.999 and dd.child.opCount() > 1 and dd.bounds.isValid()) {
                         try self.pushOpacityState(dd.bounds, clamped_op);
                         try self.replayDisplayList(dd.child, window_id, frame_seq, ext_reg, glyph_atlas, grad_atlas, hooks, depth + 1);
                         try self.popState();
@@ -760,7 +1423,7 @@ pub const FrameCompiler = struct {
             }
         }
 
-        while (self.states.items.len > save_floor) {
+        while (self.states.items.len >= save_floor) {
             try self.popState();
         }
     }
@@ -780,8 +1443,9 @@ pub const FrameCompiler = struct {
         const b_val = @backingInt(blend);
         const t_val = @backingInt(tex_kind);
         const s_val: i32 = if (sampling == .nearest) 1 else 0;
+        const can_merge = blend != .source and blend != .multiply;
 
-        if (self.cmds.items.len > 0) {
+        if (can_merge and self.cmds.items.len > 0) {
             const last = &self.cmds.items[self.cmds.items.len - 1];
             if (last.kind == @backingInt(CmdKind.draw_batch) and
                 last.blend == b_val and
@@ -881,106 +1545,128 @@ pub const FrameCompiler = struct {
     fn emitDrawPaint(self: *FrameCompiler, color: geom.Color) !void {
         const cur = self.curState().*;
         if (cur.scissor[2] <= 0 or cur.scissor[3] <= 0) return;
-        const pm = premulColor(color, cur.opacity);
-        if (pm[3] <= 0.0005) return;
+        const eff_blend = BlendKind.fromBlendMode(cur.blend_mode);
+        const pm = resolvePaintPremul(color, cur.opacity, cur.color_filter);
+        if (isZeroPremul(pm) and eff_blend.isNoopOnZeroColor()) return;
 
-        const prim_idx: u32 = @intCast(self.prims.items.len);
-        try self.prims.append(self.gpa, .{
-            .kind = @backingInt(PrimKind.solid_tri),
-            .clip_idx = cur.clip_idx,
-            .px_scale = 1.0,
-            .color0 = pm,
-        });
+        var scope = try self.beginDrawPasses(null, null);
+        while (try self.nextDrawPass(&scope)) |pass_blend| {
+            const st = self.curState().*;
+            const prim_idx: u32 = @intCast(self.prims.items.len);
+            try self.prims.append(self.gpa, .{
+                .kind = @backingInt(PrimKind.solid_tri),
+                .clip_idx = st.clip_idx,
+                .px_scale = 1.0,
+                .flags = 0,
+                .color0 = pm,
+            });
 
-        const x0: f32 = @floatFromInt(cur.scissor[0]);
-        const y0: f32 = @floatFromInt(cur.scissor[1]);
-        const x1: f32 = @floatFromInt(cur.scissor[0] + cur.scissor[2]);
-        const y1: f32 = @floatFromInt(cur.scissor[1] + cur.scissor[3]);
+            const x0: f32 = @floatFromInt(st.scissor[0]);
+            const y0: f32 = @floatFromInt(st.scissor[1]);
+            const x1: f32 = @floatFromInt(st.scissor[0] + st.scissor[2]);
+            const y1: f32 = @floatFromInt(st.scissor[1] + st.scissor[3]);
 
-        const first_v: u32 = @intCast(self.verts.items.len);
-        try self.emitQuadScreenVerts(
-            .{ .x = x0, .y = y0 },
-            .{ .x = x1, .y = y0 },
-            .{ .x = x1, .y = y1 },
-            .{ .x = x0, .y = y1 },
-            .{ 0, 0 },
-            .{ 0, 0 },
-            .{ 0, 0 },
-            .{ 0, 0 },
-            pm,
-            prim_idx,
-        );
-        try self.appendBatchVerts(.src_over, .none, null, 0, .linear, cur.scissor, first_v, 6);
+            const first_v: u32 = @intCast(self.verts.items.len);
+            try self.emitQuadScreenVerts(
+                .{ .x = x0, .y = y0 },
+                .{ .x = x1, .y = y0 },
+                .{ .x = x1, .y = y1 },
+                .{ .x = x0, .y = y1 },
+                .{ 0, 0 },
+                .{ 0, 0 },
+                .{ 0, 0 },
+                .{ 0, 0 },
+                pm,
+                prim_idx,
+            );
+            try self.appendBatchVerts(pass_blend, .none, null, 0, .linear, st.scissor, first_v, 6);
+        }
     }
 
-    fn emitRRectFill(self: *FrameCompiler, rr: geom.RRect, color: geom.Color, blend: BlendKind) !void {
+    fn emitRRectFill(self: *FrameCompiler, rr: geom.RRect, color: geom.Color, override_blend: ?BlendKind) !void {
         const cur = self.curState().*;
         if (!rr.rect.isValid()) return;
-        const pm = if (blend == .dst_out) [4]f32{ 0, 0, 0, 1 } else premulColor(color, cur.opacity);
-        if (pm[3] <= 0.0005) return;
+        const eff_blend = override_blend orelse BlendKind.fromBlendMode(cur.blend_mode);
+        const pm = if (override_blend == .dst_out)
+            [4]f32{ 0, 0, 0, 1 }
+        else
+            resolvePaintPremul(color, cur.opacity, cur.color_filter);
+        if (isZeroPremul(pm) and eff_blend.isNoopOnZeroColor()) return;
 
         const pxs = localPxScale(cur.ctm);
-        const pad = 1.5 * pxs;
-        try self.emitLocalQuadBatch(
-            rr.rect.expand(pad),
-            .{
-                .kind = @backingInt(PrimKind.rrect_fill),
-                .clip_idx = cur.clip_idx,
-                .px_scale = pxs,
-                .rect = .{ rr.rect.x, rr.rect.y, rr.rect.w, rr.rect.h },
-                .radii = .{
-                    @max(0.0, rr.radii.top_left),
-                    @max(0.0, rr.radii.top_right),
-                    @max(0.0, rr.radii.bottom_right),
-                    @max(0.0, rr.radii.bottom_left),
+        const quad = rr.rect.expand(1.5 * pxs);
+        var scope = try self.beginDrawPasses(quad, override_blend);
+        while (try self.nextDrawPass(&scope)) |pass_blend| {
+            const st = self.curState().*;
+            try self.emitLocalQuadBatch(
+                quad,
+                .{
+                    .kind = @backingInt(PrimKind.rrect_fill),
+                    .clip_idx = st.clip_idx,
+                    .px_scale = pxs,
+                    .rect = .{ rr.rect.x, rr.rect.y, rr.rect.w, rr.rect.h },
+                    .radii = .{
+                        @max(0.0, rr.radii.top_left),
+                        @max(0.0, rr.radii.top_right),
+                        @max(0.0, rr.radii.bottom_right),
+                        @max(0.0, rr.radii.bottom_left),
+                    },
+                    .color0 = pm,
                 },
-                .color0 = pm,
-            },
-            blend,
-            .none,
-            null,
-            0,
-            .linear,
-        );
+                pass_blend,
+                .none,
+                null,
+                0,
+                .linear,
+            );
+        }
     }
 
     fn emitRRectStroke(self: *FrameCompiler, rr: geom.RRect, color: geom.Color, width: f32) !void {
         const cur = self.curState().*;
         if (!rr.rect.isValid() or width <= 0.01) return;
-        const pm = premulColor(color, cur.opacity);
-        if (pm[3] <= 0.0005) return;
+        const eff_blend = BlendKind.fromBlendMode(cur.blend_mode);
+        const pm = resolvePaintPremul(color, cur.opacity, cur.color_filter);
+        if (isZeroPremul(pm) and eff_blend.isNoopOnZeroColor()) return;
 
         const pxs = localPxScale(cur.ctm);
-        const pad = width * 0.5 + 1.5 * pxs;
-        try self.emitLocalQuadBatch(
-            rr.rect.expand(pad),
-            .{
-                .kind = @backingInt(PrimKind.rrect_stroke),
-                .clip_idx = cur.clip_idx,
-                .px_scale = pxs,
-                .rect = .{ rr.rect.x, rr.rect.y, rr.rect.w, rr.rect.h },
-                .radii = .{
-                    @max(0.0, rr.radii.top_left),
-                    @max(0.0, rr.radii.top_right),
-                    @max(0.0, rr.radii.bottom_right),
-                    @max(0.0, rr.radii.bottom_left),
+        const quad = rr.rect.expand(width * 0.5 + 1.5 * pxs);
+        var scope = try self.beginDrawPasses(quad, null);
+        while (try self.nextDrawPass(&scope)) |pass_blend| {
+            const st = self.curState().*;
+            try self.emitLocalQuadBatch(
+                quad,
+                .{
+                    .kind = @backingInt(PrimKind.rrect_stroke),
+                    .clip_idx = st.clip_idx,
+                    .px_scale = pxs,
+                    .rect = .{ rr.rect.x, rr.rect.y, rr.rect.w, rr.rect.h },
+                    .radii = .{
+                        @max(0.0, rr.radii.top_left),
+                        @max(0.0, rr.radii.top_right),
+                        @max(0.0, rr.radii.bottom_right),
+                        @max(0.0, rr.radii.bottom_left),
+                    },
+                    .color0 = pm,
+                    .p0 = .{ width, 0, 0, 0 },
                 },
-                .color0 = pm,
-                .p0 = .{ width, 0, 0, 0 },
-            },
-            .src_over,
-            .none,
-            null,
-            0,
-            .linear,
-        );
+                pass_blend,
+                .none,
+                null,
+                0,
+                .linear,
+            );
+        }
     }
 
     fn rescaleGradPrimsOnGrow(self: *FrameCompiler, old_h: u32, new_h: u32) void {
         if (old_h == 0 or new_h == 0 or old_h == new_h) return;
         const ratio = @as(f32, @floatFromInt(old_h)) / @as(f32, @floatFromInt(new_h));
         for (self.prims.items) |*p| {
-            if (p.kind == @backingInt(PrimKind.linear_grad) or p.kind == @backingInt(PrimKind.radial_grad)) {
+            if (p.kind == @backingInt(PrimKind.linear_grad) or
+                p.kind == @backingInt(PrimKind.radial_grad) or
+                p.kind == @backingInt(PrimKind.sweep_grad))
+            {
                 p.p1[1] *= ratio;
             }
         }
@@ -995,34 +1681,41 @@ pub const FrameCompiler = struct {
         grad_atlas: *GradientAtlas,
     ) !void {
         const cur = self.curState().*;
-        if (!rr.rect.isValid() or cur.opacity <= 0.001) return;
+        const eff_blend = BlendKind.fromBlendMode(cur.blend_mode);
+        if (!rr.rect.isValid()) return;
+        if (cur.opacity <= 0.001 and eff_blend.isNoopOnZeroColor()) return;
         var grew: ?u32 = null;
-        const v_coord = (try grad_atlas.addRamp(stops, &grew)) orelse return;
+        const v_coord = (try grad_atlas.addRamp(stops, cur.color_filter, &grew)) orelse return;
         if (grew) |oh| self.rescaleGradPrimsOnGrow(oh, grad_atlas.height);
 
         const pxs = localPxScale(cur.ctm);
-        try self.emitLocalQuadBatch(
-            rr.rect.expand(1.5 * pxs),
-            .{
-                .kind = @backingInt(PrimKind.linear_grad),
-                .clip_idx = cur.clip_idx,
-                .px_scale = pxs,
-                .rect = .{ rr.rect.x, rr.rect.y, rr.rect.w, rr.rect.h },
-                .radii = .{
-                    @max(0.0, rr.radii.top_left),
-                    @max(0.0, rr.radii.top_right),
-                    @max(0.0, rr.radii.bottom_right),
-                    @max(0.0, rr.radii.bottom_left),
+        const quad = rr.rect.expand(1.5 * pxs);
+        var scope = try self.beginDrawPasses(quad, null);
+        while (try self.nextDrawPass(&scope)) |pass_blend| {
+            const st = self.curState().*;
+            try self.emitLocalQuadBatch(
+                quad,
+                .{
+                    .kind = @backingInt(PrimKind.linear_grad),
+                    .clip_idx = st.clip_idx,
+                    .px_scale = pxs,
+                    .rect = .{ rr.rect.x, rr.rect.y, rr.rect.w, rr.rect.h },
+                    .radii = .{
+                        @max(0.0, rr.radii.top_left),
+                        @max(0.0, rr.radii.top_right),
+                        @max(0.0, rr.radii.bottom_right),
+                        @max(0.0, rr.radii.bottom_left),
+                    },
+                    .p0 = .{ start.x, start.y, end.x, end.y },
+                    .p1 = .{ cur.opacity, v_coord, 0, 0 },
                 },
-                .p0 = .{ start.x, start.y, end.x, end.y },
-                .p1 = .{ cur.opacity, v_coord, 0, 0 },
-            },
-            .src_over,
-            .grad_atlas,
-            null,
-            0,
-            .linear,
-        );
+                pass_blend,
+                .grad_atlas,
+                null,
+                0,
+                .linear,
+            );
+        }
     }
 
     fn emitRadialGradient(
@@ -1034,41 +1727,99 @@ pub const FrameCompiler = struct {
         grad_atlas: *GradientAtlas,
     ) !void {
         const cur = self.curState().*;
-        if (!rr.rect.isValid() or radius <= 0 or cur.opacity <= 0.001) return;
+        const eff_blend = BlendKind.fromBlendMode(cur.blend_mode);
+        if (!rr.rect.isValid() or radius <= 0) return;
+        if (cur.opacity <= 0.001 and eff_blend.isNoopOnZeroColor()) return;
         var grew: ?u32 = null;
-        const v_coord = (try grad_atlas.addRamp(stops, &grew)) orelse return;
+        const v_coord = (try grad_atlas.addRamp(stops, cur.color_filter, &grew)) orelse return;
         if (grew) |oh| self.rescaleGradPrimsOnGrow(oh, grad_atlas.height);
 
         const pxs = localPxScale(cur.ctm);
-        try self.emitLocalQuadBatch(
-            rr.rect.expand(1.5 * pxs),
-            .{
-                .kind = @backingInt(PrimKind.radial_grad),
-                .clip_idx = cur.clip_idx,
-                .px_scale = pxs,
-                .rect = .{ rr.rect.x, rr.rect.y, rr.rect.w, rr.rect.h },
-                .radii = .{
-                    @max(0.0, rr.radii.top_left),
-                    @max(0.0, rr.radii.top_right),
-                    @max(0.0, rr.radii.bottom_right),
-                    @max(0.0, rr.radii.bottom_left),
+        const quad = rr.rect.expand(1.5 * pxs);
+        var scope = try self.beginDrawPasses(quad, null);
+        while (try self.nextDrawPass(&scope)) |pass_blend| {
+            const st = self.curState().*;
+            try self.emitLocalQuadBatch(
+                quad,
+                .{
+                    .kind = @backingInt(PrimKind.radial_grad),
+                    .clip_idx = st.clip_idx,
+                    .px_scale = pxs,
+                    .rect = .{ rr.rect.x, rr.rect.y, rr.rect.w, rr.rect.h },
+                    .radii = .{
+                        @max(0.0, rr.radii.top_left),
+                        @max(0.0, rr.radii.top_right),
+                        @max(0.0, rr.radii.bottom_right),
+                        @max(0.0, rr.radii.bottom_left),
+                    },
+                    .p0 = .{ center.x, center.y, radius, 0 },
+                    .p1 = .{ cur.opacity, v_coord, 0, 0 },
                 },
-                .p0 = .{ center.x, center.y, radius, 0 },
-                .p1 = .{ cur.opacity, v_coord, 0, 0 },
-            },
-            .src_over,
-            .grad_atlas,
-            null,
-            0,
-            .linear,
-        );
+                pass_blend,
+                .grad_atlas,
+                null,
+                0,
+                .linear,
+            );
+        }
+    }
+
+    fn emitSweepGradient(
+        self: *FrameCompiler,
+        rr: geom.RRect,
+        center: geom.Point,
+        start_deg: f32,
+        end_deg: f32,
+        stops: []const geom.GradientStop,
+        grad_atlas: *GradientAtlas,
+    ) !void {
+        const cur = self.curState().*;
+        const eff_blend = BlendKind.fromBlendMode(cur.blend_mode);
+        const span_deg = end_deg - start_deg;
+        if (!rr.rect.isValid() or @abs(span_deg) <= 1e-4) return;
+        if (cur.opacity <= 0.001 and eff_blend.isNoopOnZeroColor()) return;
+        var grew: ?u32 = null;
+        const v_coord = (try grad_atlas.addRamp(stops, cur.color_filter, &grew)) orelse return;
+        if (grew) |oh| self.rescaleGradPrimsOnGrow(oh, grad_atlas.height);
+
+        const t_bias = start_deg / 360.0;
+        const t_scale = 360.0 / span_deg;
+        const pxs = localPxScale(cur.ctm);
+        const quad = rr.rect.expand(1.5 * pxs);
+        var scope = try self.beginDrawPasses(quad, null);
+        while (try self.nextDrawPass(&scope)) |pass_blend| {
+            const st = self.curState().*;
+            try self.emitLocalQuadBatch(
+                quad,
+                .{
+                    .kind = @backingInt(PrimKind.sweep_grad),
+                    .clip_idx = st.clip_idx,
+                    .px_scale = pxs,
+                    .rect = .{ rr.rect.x, rr.rect.y, rr.rect.w, rr.rect.h },
+                    .radii = .{
+                        @max(0.0, rr.radii.top_left),
+                        @max(0.0, rr.radii.top_right),
+                        @max(0.0, rr.radii.bottom_right),
+                        @max(0.0, rr.radii.bottom_left),
+                    },
+                    .p0 = .{ center.x, center.y, t_bias, t_scale },
+                    .p1 = .{ cur.opacity, v_coord, 0, 0 },
+                },
+                pass_blend,
+                .grad_atlas,
+                null,
+                0,
+                .linear,
+            );
+        }
     }
 
     fn emitBoxShadow(self: *FrameCompiler, s: canvas.BoxShadow) !void {
         const cur = self.curState().*;
         if (!s.rect.isValid() or s.color.a <= 0.001) return;
-        const pm = premulColor(s.color, cur.opacity);
-        if (pm[3] <= 0.0005) return;
+        const eff_blend = BlendKind.fromBlendMode(cur.blend_mode);
+        const pm = resolvePaintPremul(s.color, cur.opacity, cur.color_filter);
+        if (isZeroPremul(pm) and eff_blend.isNoopOnZeroColor()) return;
 
         const pxs = localPxScale(cur.ctm);
         const sigma = @max(0.0, s.blur_radius) * 0.5;
@@ -1084,37 +1835,41 @@ pub const FrameCompiler = struct {
                 .h = sh,
             };
             const sr_radii = inflateRadii(s.radii, s.spread);
-            const pad = sigma * 3.0 + 2.0 * pxs;
-            try self.emitLocalQuadBatch(
-                shadow_rect.expand(pad),
-                .{
-                    .kind = @backingInt(PrimKind.box_shadow),
-                    .clip_idx = cur.clip_idx,
-                    .px_scale = pxs,
-                    .flags = 0,
-                    .rect = .{ shadow_rect.x, shadow_rect.y, shadow_rect.w, shadow_rect.h },
-                    .radii = .{ sr_radii.top_left, sr_radii.top_right, sr_radii.bottom_right, sr_radii.bottom_left },
-                    .color0 = pm,
-                    .p0 = .{ sigma, 0, 0, 0 },
-                    .aux_rect = .{ s.rect.x, s.rect.y, s.rect.w, s.rect.h },
-                    .aux_radii = .{
-                        @max(0.0, s.radii.top_left),
-                        @max(0.0, s.radii.top_right),
-                        @max(0.0, s.radii.bottom_right),
-                        @max(0.0, s.radii.bottom_left),
+            const quad = shadow_rect.expand(sigma * 3.0 + 2.0 * pxs);
+            var scope = try self.beginDrawPasses(quad, null);
+            while (try self.nextDrawPass(&scope)) |pass_blend| {
+                const st = self.curState().*;
+                try self.emitLocalQuadBatch(
+                    quad,
+                    .{
+                        .kind = @backingInt(PrimKind.box_shadow),
+                        .clip_idx = st.clip_idx,
+                        .px_scale = pxs,
+                        .flags = 0,
+                        .rect = .{ shadow_rect.x, shadow_rect.y, shadow_rect.w, shadow_rect.h },
+                        .radii = .{ sr_radii.top_left, sr_radii.top_right, sr_radii.bottom_right, sr_radii.bottom_left },
+                        .color0 = pm,
+                        .p0 = .{ sigma, 0, 0, 0 },
+                        .aux_rect = .{ s.rect.x, s.rect.y, s.rect.w, s.rect.h },
+                        .aux_radii = .{
+                            @max(0.0, s.radii.top_left),
+                            @max(0.0, s.radii.top_right),
+                            @max(0.0, s.radii.bottom_right),
+                            @max(0.0, s.radii.bottom_left),
+                        },
                     },
-                },
-                .src_over,
-                .none,
-                null,
-                0,
-                .linear,
-            );
+                    pass_blend,
+                    .none,
+                    null,
+                    0,
+                    .linear,
+                );
+            }
         } else {
             const iw = s.rect.w - 2.0 * s.spread;
             const ih = s.rect.h - 2.0 * s.spread;
             if (iw <= 0 or ih <= 0) {
-                return self.emitRRectFill(.{ .rect = s.rect, .radii = s.radii }, s.color, .src_over);
+                return self.emitRRectFill(.{ .rect = s.rect, .radii = s.radii }, s.color, null);
             }
             const inner_rect = geom.Rect{
                 .x = s.rect.x + s.offset.x + s.spread,
@@ -1123,35 +1878,41 @@ pub const FrameCompiler = struct {
                 .h = ih,
             };
             const ir_radii = inflateRadii(s.radii, -s.spread);
-            try self.emitLocalQuadBatch(
-                s.rect.expand(1.5 * pxs),
-                .{
-                    .kind = @backingInt(PrimKind.box_shadow),
-                    .clip_idx = cur.clip_idx,
-                    .px_scale = pxs,
-                    .flags = 1,
-                    .rect = .{ inner_rect.x, inner_rect.y, inner_rect.w, inner_rect.h },
-                    .radii = .{ ir_radii.top_left, ir_radii.top_right, ir_radii.bottom_right, ir_radii.bottom_left },
-                    .color0 = pm,
-                    .p0 = .{ sigma, 0, 0, 0 },
-                    .aux_rect = .{ s.rect.x, s.rect.y, s.rect.w, s.rect.h },
-                    .aux_radii = .{
-                        @max(0.0, s.radii.top_left),
-                        @max(0.0, s.radii.top_right),
-                        @max(0.0, s.radii.bottom_right),
-                        @max(0.0, s.radii.bottom_left),
+            const quad = s.rect.expand(1.5 * pxs);
+            var scope = try self.beginDrawPasses(quad, null);
+            while (try self.nextDrawPass(&scope)) |pass_blend| {
+                const st = self.curState().*;
+                try self.emitLocalQuadBatch(
+                    quad,
+                    .{
+                        .kind = @backingInt(PrimKind.box_shadow),
+                        .clip_idx = st.clip_idx,
+                        .px_scale = pxs,
+                        .flags = 1,
+                        .rect = .{ inner_rect.x, inner_rect.y, inner_rect.w, inner_rect.h },
+                        .radii = .{ ir_radii.top_left, ir_radii.top_right, ir_radii.bottom_right, ir_radii.bottom_left },
+                        .color0 = pm,
+                        .p0 = .{ sigma, 0, 0, 0 },
+                        .aux_rect = .{ s.rect.x, s.rect.y, s.rect.w, s.rect.h },
+                        .aux_radii = .{
+                            @max(0.0, s.radii.top_left),
+                            @max(0.0, s.radii.top_right),
+                            @max(0.0, s.radii.bottom_right),
+                            @max(0.0, s.radii.bottom_left),
+                        },
                     },
-                },
-                .src_over,
-                .none,
-                null,
-                0,
-                .linear,
-            );
+                    pass_blend,
+                    .none,
+                    null,
+                    0,
+                    .linear,
+                );
+            }
         }
     }
 
     fn emitBackdropFilter(self: *FrameCompiler, bf: geom.BackdropFilter) !void {
+        try self.flushOpenClipLayer();
         const cur = self.curState().*;
         if (cur.scissor[2] <= 0 or cur.scissor[3] <= 0 or !bf.rect.isValid()) return;
         const op = std.math.clamp(bf.opacity * cur.opacity, 0.0, 1.0);
@@ -1280,8 +2041,9 @@ pub const FrameCompiler = struct {
     fn emitLine(self: *FrameCompiler, p0: geom.Point, p1: geom.Point, color: geom.Color, width: f32) !void {
         const cur = self.curState().*;
         if (width <= 0.01) return;
-        const pm = premulColor(color, cur.opacity);
-        if (pm[3] <= 0.0005) return;
+        const eff_blend = BlendKind.fromBlendMode(cur.blend_mode);
+        const pm = resolvePaintPremul(color, cur.opacity, cur.color_filter);
+        if (isZeroPremul(pm) and eff_blend.isNoopOnZeroColor()) return;
 
         const pxs = localPxScale(cur.ctm);
         const hw = width * 0.5;
@@ -1290,23 +2052,28 @@ pub const FrameCompiler = struct {
         const min_y = @min(p0.y, p1.y) - pad;
         const max_x = @max(p0.x, p1.x) + pad;
         const max_y = @max(p0.y, p1.y) + pad;
+        const quad = geom.Rect{ .x = min_x, .y = min_y, .w = max_x - min_x, .h = max_y - min_y };
 
-        try self.emitLocalQuadBatch(
-            .{ .x = min_x, .y = min_y, .w = max_x - min_x, .h = max_y - min_y },
-            .{
-                .kind = @backingInt(PrimKind.line_capsule),
-                .clip_idx = cur.clip_idx,
-                .px_scale = pxs,
-                .color0 = pm,
-                .p0 = .{ p0.x, p0.y, p1.x, p1.y },
-                .p1 = .{ hw, 0, 0, 0 },
-            },
-            .src_over,
-            .none,
-            null,
-            0,
-            .linear,
-        );
+        var scope = try self.beginDrawPasses(quad, null);
+        while (try self.nextDrawPass(&scope)) |pass_blend| {
+            const st = self.curState().*;
+            try self.emitLocalQuadBatch(
+                quad,
+                .{
+                    .kind = @backingInt(PrimKind.line_capsule),
+                    .clip_idx = st.clip_idx,
+                    .px_scale = pxs,
+                    .color0 = pm,
+                    .p0 = .{ p0.x, p0.y, p1.x, p1.y },
+                    .p1 = .{ hw, 0, 0, 0 },
+                },
+                pass_blend,
+                .none,
+                null,
+                0,
+                .linear,
+            );
+        }
     }
 
     // ---- Adaptive Bézier Flattening + Non-Zero Winding Scanband Tessellator --
@@ -1360,6 +2127,22 @@ pub const FrameCompiler = struct {
         const mid = geom.Point{ .x = (q0.x + q1.x) * 0.5, .y = (q0.y + q1.y) * 0.5 };
         try self.flattenCubicScreen(p0, m01, q0, mid, depth + 1);
         try self.flattenCubicScreen(mid, q1, m23, p3, depth + 1);
+    }
+
+    fn computeContoursBounds(self: *const FrameCompiler) geom.Rect {
+        if (self.contour_pts.items.len == 0) return .{};
+        var min_x = std.math.inf(f32);
+        var min_y = std.math.inf(f32);
+        var max_x = -std.math.inf(f32);
+        var max_y = -std.math.inf(f32);
+        for (self.contour_pts.items) |p| {
+            min_x = @min(min_x, p.x);
+            min_y = @min(min_y, p.y);
+            max_x = @max(max_x, p.x);
+            max_y = @max(max_y, p.y);
+        }
+        if (max_x <= min_x or max_y <= min_y) return .{};
+        return .{ .x = min_x, .y = min_y, .w = max_x - min_x, .h = max_y - min_y };
     }
 
     fn flattenPathToScreenContours(self: *FrameCompiler, ops: []const canvas.PathOp, ctm: geom.Mat2D) !geom.Rect {
@@ -1429,34 +2212,10 @@ pub const FrameCompiler = struct {
             const len: u32 = @as(u32, @intCast(self.contour_pts.items.len)) - cur_start;
             if (len >= 2) try self.contours.append(self.gpa, .{ .start = cur_start, .len = len, .closed = false });
         }
-
-        if (self.contour_pts.items.len == 0) return .{};
-        var min_x = std.math.inf(f32);
-        var min_y = std.math.inf(f32);
-        var max_x = -std.math.inf(f32);
-        var max_y = -std.math.inf(f32);
-        for (self.contour_pts.items) |p| {
-            min_x = @min(min_x, p.x);
-            min_y = @min(min_y, p.y);
-            max_x = @max(max_x, p.x);
-            max_y = @max(max_y, p.y);
-        }
-        return .{ .x = min_x, .y = min_y, .w = max_x - min_x, .h = max_y - min_y };
+        return self.computeContoursBounds();
     }
 
-    fn emitFillPath(self: *FrameCompiler, path: canvas.Path, color: geom.Color) !void {
-        const cur = self.curState().*;
-        if (cur.scissor[2] <= 0 or cur.scissor[3] <= 0) return;
-        const pi = path.inner orelse return;
-        if (pi.ops.len < 2) return;
-        const pm = premulColor(color, cur.opacity);
-        if (pm[3] <= 0.0005) return;
-
-        const bb = try self.flattenPathToScreenContours(pi.ops, cur.ctm);
-        if (self.contours.items.len == 0 or bb.w <= 0.01 or bb.h <= 0.01) return;
-        const vis = intersectScissor(cur.scissor, rectToScissor(bb.expand(2.0), cur.scissor));
-        if (vis[2] <= 0 or vis[3] <= 0) return;
-
+    fn buildScanbandEdgesAndSlabs(self: *FrameCompiler, bb: geom.Rect, sc_y0: f32, sc_y1: f32) !bool {
         self.path_edges.clearRetainingCapacity();
         for (self.contours.items) |c| {
             if (c.len < 3 and !c.closed) continue;
@@ -1473,12 +2232,9 @@ pub const FrameCompiler = struct {
                 }
             }
         }
-        if (self.path_edges.items.len < 2) return;
+        if (self.path_edges.items.len < 2) return false;
 
         self.slab_ys.clearRetainingCapacity();
-        const sc_y0: f32 = @floatFromInt(vis[1]);
-        const sc_y1: f32 = @floatFromInt(vis[1] + vis[3]);
-
         if (self.path_edges.items.len <= 192) {
             for (self.path_edges.items) |e| {
                 if (e.y0 >= sc_y0 - 1.0 and e.y0 <= sc_y1 + 1.0) try self.slab_ys.append(self.gpa, e.y0);
@@ -1487,7 +2243,6 @@ pub const FrameCompiler = struct {
             try self.slab_ys.append(self.gpa, @max(bb.y, sc_y0));
             try self.slab_ys.append(self.gpa, @min(bb.y + bb.h, sc_y1));
 
-            // Add pairwise edge-edge intersection Ys so self-intersecting / concave crossings split cleanly.
             for (self.path_edges.items, 0..) |e1, i| {
                 for (self.path_edges.items[i + 1 ..]) |e2| {
                     const y_lo = @max(e1.y0, e2.y0);
@@ -1507,25 +2262,40 @@ pub const FrameCompiler = struct {
             }
             std.mem.sort(f32, self.slab_ys.items, {}, std.sort.asc(f32));
         } else {
-            // Dense SVG fallback: 1px horizontal scanbands bounded strictly to visible height.
             var y = @floor(@max(bb.y, sc_y0));
             const y_end = @ceil(@min(bb.y + bb.h, sc_y1));
             while (y <= y_end) : (y += 1.0) {
                 try self.slab_ys.append(self.gpa, y);
             }
         }
+        return self.slab_ys.items.len >= 2;
+    }
 
-        if (self.slab_ys.items.len < 2) return;
+    fn emitCurrentContoursBatch(
+        self: *FrameCompiler,
+        bb: geom.Rect,
+        pm: [4]f32,
+        scissor: [4]i32,
+        clip_idx: i32,
+        blend: BlendKind,
+    ) !void {
+        if (self.contours.items.len == 0 or bb.w <= 0.01 or bb.h <= 0.01) return;
+        const vis = intersectScissor(scissor, rectToScissor(bb.expand(2.0), scissor));
+        if (vis[2] <= 0 or vis[3] <= 0) return;
+
+        const sc_y0: f32 = @floatFromInt(vis[1]);
+        const sc_y1: f32 = @floatFromInt(vis[1] + vis[3]);
+        if (!try self.buildScanbandEdgesAndSlabs(bb, sc_y0, sc_y1)) return;
 
         const prim_idx: u32 = @intCast(self.prims.items.len);
         try self.prims.append(self.gpa, .{
             .kind = @backingInt(PrimKind.solid_tri),
-            .clip_idx = cur.clip_idx,
+            .clip_idx = clip_idx,
             .px_scale = 1.0,
+            .flags = 1, // coverage in v_color.a, paint color in prim.color0
             .color0 = pm,
         });
         const first_v: u32 = @intCast(self.verts.items.len);
-        const zero_col = [4]f32{ 0, 0, 0, 0 };
 
         var yi: usize = 0;
         while (yi + 1 < self.slab_ys.items.len) : (yi += 1) {
@@ -1575,21 +2345,16 @@ pub const FrameCompiler = struct {
                     const span_top = right_e.xt - left_e.xt;
                     const span_bot = right_e.xb - left_e.xb;
 
-                    if (span_top > aa_l + aa_r and span_bot > aa_l + aa_r) {
-                        // Left AA skirt (0 -> pm)
-                        try self.emitTrapezoid(y0, y1, left_e.xt - aa_l, left_e.xt + aa_l, left_e.xb - aa_l, left_e.xb + aa_l, zero_col, pm, prim_idx);
-                        // Solid non-overlapping interior (pm -> pm)
-                        try self.emitTrapezoid(y0, y1, left_e.xt + aa_l, right_e.xt - aa_r, left_e.xb + aa_l, right_e.xb - aa_r, pm, pm, prim_idx);
-                        // Right AA skirt (pm -> 0)
-                        try self.emitTrapezoid(y0, y1, right_e.xt - aa_r, right_e.xt + aa_r, right_e.xb - aa_r, right_e.xb + aa_r, pm, zero_col, prim_idx);
+                    const aa_sum = @max(aa_l + aa_r, 1e-4);
+                    if ((span_top < aa_sum and span_bot > aa_sum) or (span_top > aa_sum and span_bot < aa_sum)) {
+                        const t = std.math.clamp((aa_sum - span_top) / (span_bot - span_top), 0.0, 1.0);
+                        const ym = y0 + t * h;
+                        const lm = left_e.xt + t * (left_e.xb - left_e.xt);
+                        const rm = right_e.xt + t * (right_e.xb - right_e.xt);
+                        try self.emitFillSpanSubSlab(y0, ym, left_e.xt, right_e.xt, lm, rm, aa_l, aa_r, prim_idx);
+                        try self.emitFillSpanSubSlab(ym, y1, lm, rm, left_e.xb, right_e.xb, aa_l, aa_r, prim_idx);
                     } else {
-                        // Sub-pixel / narrow tip: emit center-peaked soft trapezoid without overdraw.
-                        const mid_t = (left_e.xt + right_e.xt) * 0.5;
-                        const mid_b = (left_e.xb + right_e.xb) * 0.5;
-                        const cov = std.math.clamp(@max(span_top, span_bot) / @max(aa_l + aa_r, 1.0), 0.0, 1.0);
-                        const peak = [4]f32{ pm[0] * cov, pm[1] * cov, pm[2] * cov, pm[3] * cov };
-                        try self.emitTrapezoid(y0, y1, left_e.xt - aa_l, mid_t, left_e.xb - aa_l, mid_b, zero_col, peak, prim_idx);
-                        try self.emitTrapezoid(y0, y1, mid_t, right_e.xt + aa_r, mid_b, right_e.xb + aa_r, peak, zero_col, prim_idx);
+                        try self.emitFillSpanSubSlab(y0, y1, left_e.xt, right_e.xt, left_e.xb, right_e.xb, aa_l, aa_r, prim_idx);
                     }
                 }
             }
@@ -1597,7 +2362,236 @@ pub const FrameCompiler = struct {
 
         const emitted: u32 = @as(u32, @intCast(self.verts.items.len)) - first_v;
         if (emitted > 0) {
-            try self.appendBatchVerts(.src_over, .none, null, 0, .linear, cur.scissor, first_v, emitted);
+            try self.appendBatchVerts(blend, .none, null, 0, .linear, scissor, first_v, emitted);
+        }
+    }
+
+    fn emitFillSpanSubSlab(
+        self: *FrameCompiler,
+        ya: f32,
+        yb: f32,
+        l_t: f32,
+        r_t: f32,
+        l_b: f32,
+        r_b: f32,
+        aa_l: f32,
+        aa_r: f32,
+        prim_idx: u32,
+    ) !void {
+        if (yb <= ya + 1e-5) return;
+        const zero_cov = [4]f32{ 0, 0, 0, 0 };
+        const full_cov = [4]f32{ 1, 1, 1, 1 };
+        const aa_sum = @max(aa_l + aa_r, 1e-4);
+        const st = r_t - l_t;
+        const sb = r_b - l_b;
+        if (st >= aa_sum - 1e-4 and sb >= aa_sum - 1e-4) {
+            try self.emitTrapezoid(ya, yb, l_t - aa_l, l_t + aa_l, l_b - aa_l, l_b + aa_l, zero_cov, full_cov, prim_idx);
+            try self.emitTrapezoid(ya, yb, l_t + aa_l, r_t - aa_r, l_b + aa_l, r_b - aa_r, full_cov, full_cov, prim_idx);
+            try self.emitTrapezoid(ya, yb, r_t - aa_r, r_t + aa_r, r_b - aa_r, r_b + aa_r, full_cov, zero_cov, prim_idx);
+        } else {
+            const w_l = aa_l / aa_sum;
+            const w_r = 1.0 - w_l;
+            const mid_t = l_t * w_r + r_t * w_l;
+            const mid_b = l_b * w_r + r_b * w_l;
+            const peak_t = [4]f32{ 1, 1, 1, std.math.clamp(st / aa_sum, 0.0, 1.0) };
+            const peak_b = [4]f32{ 1, 1, 1, std.math.clamp(sb / aa_sum, 0.0, 1.0) };
+            try self.emitTrapezoidCorners(ya, yb, l_t - aa_l, mid_t, l_b - aa_l, mid_b, zero_cov, peak_t, zero_cov, peak_b, prim_idx);
+            try self.emitTrapezoidCorners(ya, yb, mid_t, r_t + aa_r, mid_b, r_b + aa_r, peak_t, zero_cov, peak_b, zero_cov, prim_idx);
+        }
+    }
+
+    fn emitComplementSpanSubSlab(
+        self: *FrameCompiler,
+        ya: f32,
+        yb: f32,
+        l_t: f32,
+        r_t: f32,
+        l_b: f32,
+        r_b: f32,
+        l_out_a: f32,
+        r_out_a: f32,
+        l_out_b: f32,
+        r_out_b: f32,
+        aa_l: f32,
+        aa_r: f32,
+        prim_idx: u32,
+    ) !void {
+        if (yb <= ya + 1e-5) return;
+        const zero_cov = [4]f32{ 0, 0, 0, 0 };
+        const full_cov = [4]f32{ 1, 1, 1, 1 };
+        const aa_sum = @max(aa_l + aa_r, 1e-4);
+        const st = r_t - l_t;
+        const sb = r_b - l_b;
+        if (st >= aa_sum - 1e-4 and sb >= aa_sum - 1e-4) {
+            const l_in_a = std.math.clamp(l_t + aa_l, l_out_a, r_out_a);
+            const l_in_b = std.math.clamp(l_b + aa_l, l_out_b, r_out_b);
+            try self.emitTrapezoid(ya, yb, l_out_a, l_in_a, l_out_b, l_in_b, full_cov, zero_cov, prim_idx);
+
+            const r_in_a = std.math.clamp(r_t - aa_r, l_in_a, r_out_a);
+            const r_in_b = std.math.clamp(r_b - aa_r, l_in_b, r_out_b);
+            try self.emitTrapezoid(ya, yb, r_in_a, r_out_a, r_in_b, r_out_b, zero_cov, full_cov, prim_idx);
+        } else {
+            const w_l = aa_l / aa_sum;
+            const w_r = 1.0 - w_l;
+            const mid_a = std.math.clamp(l_t * w_r + r_t * w_l, l_out_a, r_out_a);
+            const mid_b = std.math.clamp(l_b * w_r + r_b * w_l, l_out_b, r_out_b);
+            const val_a = [4]f32{ 1, 1, 1, 1.0 - std.math.clamp(st / aa_sum, 0.0, 1.0) };
+            const val_b = [4]f32{ 1, 1, 1, 1.0 - std.math.clamp(sb / aa_sum, 0.0, 1.0) };
+            try self.emitTrapezoidCorners(ya, yb, l_out_a, mid_a, l_out_b, mid_b, full_cov, val_a, full_cov, val_b, prim_idx);
+            try self.emitTrapezoidCorners(ya, yb, mid_a, r_out_a, mid_b, r_out_b, val_a, full_cov, val_b, full_cov, prim_idx);
+        }
+    }
+
+    fn emitClipPathComplementDstOut(
+        self: *FrameCompiler,
+        layer_rect_px: [4]i32,
+        path: canvas.Path,
+        path_ctm: geom.Mat2D,
+    ) !void {
+        if (layer_rect_px[2] <= 0 or layer_rect_px[3] <= 0) return;
+        const lx0: f32 = @floatFromInt(layer_rect_px[0]);
+        const ly0: f32 = @floatFromInt(layer_rect_px[1]);
+        const lx1: f32 = @floatFromInt(layer_rect_px[0] + layer_rect_px[2]);
+        const ly1: f32 = @floatFromInt(layer_rect_px[1] + layer_rect_px[3]);
+
+        const mask_pm = [4]f32{ 0, 0, 0, 1 };
+        const full_cov = [4]f32{ 1, 1, 1, 1 };
+
+        const prim_idx: u32 = @intCast(self.prims.items.len);
+        try self.prims.append(self.gpa, .{
+            .kind = @backingInt(PrimKind.solid_tri),
+            .clip_idx = -1,
+            .px_scale = 1.0,
+            .flags = 1,
+            .color0 = mask_pm,
+        });
+        const first_v: u32 = @intCast(self.verts.items.len);
+
+        const pi = path.inner orelse {
+            try self.emitTrapezoid(ly0, ly1, lx0, lx1, lx0, lx1, full_cov, full_cov, prim_idx);
+            try self.appendBatchVerts(.dst_out, .none, null, 0, .linear, layer_rect_px, first_v, 6);
+            return;
+        };
+
+        const bb = try self.flattenPathToScreenContours(pi.ops, path_ctm);
+        if (self.contours.items.len == 0 or bb.w <= 0.01 or bb.h <= 0.01 or
+            !try self.buildScanbandEdgesAndSlabs(bb, ly0, ly1))
+        {
+            try self.emitTrapezoid(ly0, ly1, lx0, lx1, lx0, lx1, full_cov, full_cov, prim_idx);
+            try self.appendBatchVerts(.dst_out, .none, null, 0, .linear, layer_rect_px, first_v, 6);
+            return;
+        }
+
+        var prev_y = ly0;
+        var yi: usize = 0;
+        while (yi + 1 < self.slab_ys.items.len) : (yi += 1) {
+            const raw_y0 = self.slab_ys.items[yi];
+            const raw_y1 = self.slab_ys.items[yi + 1];
+            const y0 = std.math.clamp(raw_y0, ly0, ly1);
+            const y1 = std.math.clamp(raw_y1, ly0, ly1);
+            if (y1 <= y0 + 1e-4) continue;
+
+            if (y0 > prev_y + 1e-4) {
+                try self.emitTrapezoid(prev_y, y0, lx0, lx1, lx0, lx1, full_cov, full_cov, prim_idx);
+            }
+            prev_y = y1;
+
+            const h = y1 - y0;
+            const y_mid = (y0 + y1) * 0.5;
+            self.active_edges.clearRetainingCapacity();
+            for (self.path_edges.items) |e| {
+                if (y_mid >= e.y0 and y_mid < e.y1) {
+                    const inv_eh = 1.0 / (e.y1 - e.y0);
+                    const xt = e.x0 + (y0 - e.y0) * (e.x1 - e.x0) * inv_eh;
+                    const xb = e.x0 + (y1 - e.y0) * (e.x1 - e.x0) * inv_eh;
+                    try self.active_edges.append(self.gpa, .{
+                        .xt = xt,
+                        .xb = xb,
+                        .xmid = (xt + xb) * 0.5,
+                        .winding = e.winding,
+                    });
+                }
+            }
+            if (self.active_edges.items.len < 2) {
+                try self.emitTrapezoid(y0, y1, lx0, lx1, lx0, lx1, full_cov, full_cov, prim_idx);
+                continue;
+            }
+
+            std.mem.sort(ActiveSpanEdge, self.active_edges.items, {}, struct {
+                fn less(_: void, lhs: ActiveSpanEdge, rhs: ActiveSpanEdge) bool {
+                    return lhs.xmid < rhs.xmid;
+                }
+            }.less);
+
+            var cur_xt = lx0;
+            var cur_xb = lx0;
+            var w_acc: i32 = 0;
+            var left_e: ActiveSpanEdge = undefined;
+            for (self.active_edges.items) |ae| {
+                const prev = w_acc;
+                w_acc += ae.winding;
+                if (prev == 0 and w_acc != 0) {
+                    left_e = ae;
+                } else if (prev != 0 and w_acc == 0) {
+                    const right_e = ae;
+                    const slope_l = (left_e.xb - left_e.xt) / h;
+                    const slope_r = (right_e.xb - right_e.xt) / h;
+                    const aa_l = @min(2.5, 0.5 * @sqrt(1.0 + slope_l * slope_l));
+                    const aa_r = @min(2.5, 0.5 * @sqrt(1.0 + slope_r * slope_r));
+                    const span_top = right_e.xt - left_e.xt;
+                    const span_bot = right_e.xb - left_e.xb;
+
+                    const l_out_t = std.math.clamp(left_e.xt - aa_l, cur_xt, lx1);
+                    const l_out_b = std.math.clamp(left_e.xb - aa_l, cur_xb, lx1);
+                    const r_out_t = std.math.clamp(right_e.xt + aa_r, l_out_t, lx1);
+                    const r_out_b = std.math.clamp(right_e.xb + aa_r, l_out_b, lx1);
+                    try self.emitTrapezoid(y0, y1, cur_xt, l_out_t, cur_xb, l_out_b, full_cov, full_cov, prim_idx);
+
+                    const aa_sum = @max(aa_l + aa_r, 1e-4);
+                    if ((span_top < aa_sum and span_bot > aa_sum) or (span_top > aa_sum and span_bot < aa_sum)) {
+                        const t = std.math.clamp((aa_sum - span_top) / (span_bot - span_top), 0.0, 1.0);
+                        const ym = y0 + t * h;
+                        const lm = left_e.xt + t * (left_e.xb - left_e.xt);
+                        const rm = right_e.xt + t * (right_e.xb - right_e.xt);
+                        const l_out_m = l_out_t + t * (l_out_b - l_out_t);
+                        const r_out_m = r_out_t + t * (r_out_b - r_out_t);
+                        try self.emitComplementSpanSubSlab(y0, ym, left_e.xt, right_e.xt, lm, rm, l_out_t, r_out_t, l_out_m, r_out_m, aa_l, aa_r, prim_idx);
+                        try self.emitComplementSpanSubSlab(ym, y1, lm, rm, left_e.xb, right_e.xb, l_out_m, r_out_m, l_out_b, r_out_b, aa_l, aa_r, prim_idx);
+                    } else {
+                        try self.emitComplementSpanSubSlab(y0, y1, left_e.xt, right_e.xt, left_e.xb, right_e.xb, l_out_t, r_out_t, l_out_b, r_out_b, aa_l, aa_r, prim_idx);
+                    }
+                    cur_xt = r_out_t;
+                    cur_xb = r_out_b;
+                }
+            }
+
+            try self.emitTrapezoid(y0, y1, cur_xt, lx1, cur_xb, lx1, full_cov, full_cov, prim_idx);
+        }
+
+        if (ly1 > prev_y + 1e-4) {
+            try self.emitTrapezoid(prev_y, ly1, lx0, lx1, lx0, lx1, full_cov, full_cov, prim_idx);
+        }
+
+        const emitted: u32 = @as(u32, @intCast(self.verts.items.len)) - first_v;
+        if (emitted > 0) {
+            try self.appendBatchVerts(.dst_out, .none, null, 0, .linear, layer_rect_px, first_v, emitted);
+        }
+    }
+
+    fn emitFillPath(self: *FrameCompiler, path: canvas.Path, color: geom.Color) !void {
+        const cur = self.curState().*;
+        if (cur.scissor[2] <= 0 or cur.scissor[3] <= 0) return;
+        const pi = path.inner orelse return;
+        if (pi.ops.len < 2) return;
+        const eff_blend = BlendKind.fromBlendMode(cur.blend_mode);
+        const pm = resolvePaintPremul(color, cur.opacity, cur.color_filter);
+        if (isZeroPremul(pm) and eff_blend.isNoopOnZeroColor()) return;
+
+        var scope = try self.beginDrawPasses(pi.bounds.expand(2.0), null);
+        while (try self.nextDrawPass(&scope)) |pass_blend| {
+            const st = self.curState().*;
+            const bb = try self.flattenPathToScreenContours(pi.ops, st.ctm);
+            try self.emitCurrentContoursBatch(bb, pm, st.scissor, st.clip_idx, pass_blend);
         }
     }
 
@@ -1613,128 +2607,389 @@ pub const FrameCompiler = struct {
         col_r: [4]f32,
         prim_idx: u32,
     ) !void {
+        return self.emitTrapezoidCorners(y0, y1, xt_l, xt_r, xb_l, xb_r, col_l, col_r, col_l, col_r, prim_idx);
+    }
+
+    fn emitTrapezoidCorners(
+        self: *FrameCompiler,
+        y0: f32,
+        y1: f32,
+        xt_l: f32,
+        xt_r: f32,
+        xb_l: f32,
+        xb_r: f32,
+        col_tl: [4]f32,
+        col_tr: [4]f32,
+        col_bl: [4]f32,
+        col_br: [4]f32,
+        prim_idx: u32,
+    ) !void {
         if (xt_r <= xt_l + 1e-4 and xb_r <= xb_l + 1e-4) return;
         const uv = [2]f32{ 0, 0 };
         try self.verts.appendSlice(self.gpa, &.{
-            .{ .pos = .{ xt_l, y0 }, .uv = uv, .color = col_l, .prim_idx = prim_idx },
-            .{ .pos = .{ xt_r, y0 }, .uv = uv, .color = col_r, .prim_idx = prim_idx },
-            .{ .pos = .{ xb_r, y1 }, .uv = uv, .color = col_r, .prim_idx = prim_idx },
-            .{ .pos = .{ xt_l, y0 }, .uv = uv, .color = col_l, .prim_idx = prim_idx },
-            .{ .pos = .{ xb_r, y1 }, .uv = uv, .color = col_r, .prim_idx = prim_idx },
-            .{ .pos = .{ xb_l, y1 }, .uv = uv, .color = col_l, .prim_idx = prim_idx },
+            .{ .pos = .{ xt_l, y0 }, .uv = uv, .color = col_tl, .prim_idx = prim_idx },
+            .{ .pos = .{ xt_r, y0 }, .uv = uv, .color = col_tr, .prim_idx = prim_idx },
+            .{ .pos = .{ xb_r, y1 }, .uv = uv, .color = col_br, .prim_idx = prim_idx },
+            .{ .pos = .{ xt_l, y0 }, .uv = uv, .color = col_tl, .prim_idx = prim_idx },
+            .{ .pos = .{ xb_r, y1 }, .uv = uv, .color = col_br, .prim_idx = prim_idx },
+            .{ .pos = .{ xb_l, y1 }, .uv = uv, .color = col_bl, .prim_idx = prim_idx },
         });
     }
 
-    fn emitStrokePath(self: *FrameCompiler, path: canvas.Path, color: geom.Color, width: f32) !void {
+    fn appendPositiveScreenContour(self: *FrameCompiler, local_poly: []const geom.Point, ctm: geom.Mat2D) !void {
+        if (local_poly.len < 3) return;
+        const start_idx: u32 = @intCast(self.contour_pts.items.len);
+        for (local_poly) |pt| {
+            try self.contour_pts.append(self.gpa, ctm.mapPoint(pt.x, pt.y));
+        }
+        const sp = self.contour_pts.items[start_idx..];
+        var area2: f32 = 0.0;
+        for (sp, 0..) |a, i| {
+            const b = sp[(i + 1) % sp.len];
+            area2 += a.x * b.y - b.x * a.y;
+        }
+        if (@abs(area2) <= 1e-5) {
+            self.contour_pts.items.len = start_idx;
+            return;
+        }
+        if (area2 < 0.0) {
+            std.mem.reverse(geom.Point, sp);
+        }
+        try self.contours.append(self.gpa, .{
+            .start = start_idx,
+            .len = @intCast(sp.len),
+            .closed = true,
+        });
+    }
+
+    fn appendStrokeArcFan(
+        self: *FrameCompiler,
+        center: geom.Point,
+        e1: geom.Point,
+        e2: geom.Point,
+        hw: f32,
+        sweep_rad: f32,
+        steps: usize,
+        ctm: geom.Mat2D,
+    ) !void {
+        var fan_buf: [36]geom.Point = undefined;
+        const clamped_steps = std.math.clamp(steps, 2, fan_buf.len - 2);
+        fan_buf[0] = center;
+        var i: usize = 0;
+        while (i <= clamped_steps) : (i += 1) {
+            const ang = sweep_rad * (@as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(clamped_steps)));
+            const cs = @cos(ang);
+            const sn = @sin(ang);
+            fan_buf[1 + i] = .{
+                .x = center.x + (e1.x * cs + e2.x * sn) * hw,
+                .y = center.y + (e1.y * cs + e2.y * sn) * hw,
+            };
+        }
+        try self.appendPositiveScreenContour(fan_buf[0 .. clamped_steps + 2], ctm);
+    }
+
+    fn buildStrokeOutlineScreenContours(
+        self: *FrameCompiler,
+        ops: []const canvas.PathOp,
+        ctm: geom.Mat2D,
+        width: f32,
+        cap: geom.StrokeCap,
+        join: geom.StrokeJoin,
+        miter_limit: f32,
+        dash_slice: []const f32,
+        dash_offset: f32,
+    ) !geom.Rect {
+        const scale = @max(ctm.maxAxisScale(), 0.25);
+        const tol = 0.25 / scale;
+        const hw = width * 0.5;
+        const hw_px = hw * scale;
+
+        if (dash_slice.len >= 2) {
+            try canvas.buildDashedPathOps(self.gpa, ops, dash_slice, dash_offset, tol, &self.stroke_dash_ops);
+            if (self.stroke_dash_ops.items.len == 0) {
+                self.contour_pts.clearRetainingCapacity();
+                self.contours.clearRetainingCapacity();
+                return .{};
+            }
+            try canvas.flattenPathOps(self.gpa, self.stroke_dash_ops.items, tol, &self.stroke_local_pts, &self.stroke_local_subs);
+        } else {
+            try canvas.flattenPathOps(self.gpa, ops, tol, &self.stroke_local_pts, &self.stroke_local_subs);
+        }
+
+        self.contour_pts.clearRetainingCapacity();
+        self.contours.clearRetainingCapacity();
+        if (self.stroke_local_subs.items.len == 0) return .{};
+
+        const cap_steps = std.math.clamp(@as(usize, @intFromFloat(@ceil(hw_px * 1.25))), 6, 28);
+        const eff_miter = @max(1.0, miter_limit);
+        const miter_lim_sq = eff_miter * eff_miter;
+
+        for (self.stroke_local_subs.items) |sub| {
+            if (sub.len < 2) continue;
+            const raw_pts = self.stroke_local_pts.items[sub.start .. sub.start + sub.len];
+
+            self.stroke_clean_pts.clearRetainingCapacity();
+            try self.stroke_clean_pts.append(self.gpa, raw_pts[0]);
+            for (raw_pts[1..]) |pt| {
+                const prev = self.stroke_clean_pts.items[self.stroke_clean_pts.items.len - 1];
+                const dx = pt.x - prev.x;
+                const dy = pt.y - prev.y;
+                if (dx * dx + dy * dy > 1e-8) {
+                    try self.stroke_clean_pts.append(self.gpa, pt);
+                }
+            }
+            if (sub.closed and self.stroke_clean_pts.items.len >= 2) {
+                const first = self.stroke_clean_pts.items[0];
+                const last = self.stroke_clean_pts.items[self.stroke_clean_pts.items.len - 1];
+                const dx = last.x - first.x;
+                const dy = last.y - first.y;
+                if (dx * dx + dy * dy <= 1e-8) {
+                    _ = self.stroke_clean_pts.pop();
+                }
+            }
+
+            const v = self.stroke_clean_pts.items;
+            if (v.len < 2) {
+                const p = raw_pts[0];
+                switch (cap) {
+                    .butt => {},
+                    .square => {
+                        const sq = [4]geom.Point{
+                            .{ .x = p.x - hw, .y = p.y - hw },
+                            .{ .x = p.x + hw, .y = p.y - hw },
+                            .{ .x = p.x + hw, .y = p.y + hw },
+                            .{ .x = p.x - hw, .y = p.y + hw },
+                        };
+                        try self.appendPositiveScreenContour(&sq, ctm);
+                    },
+                    .round => {
+                        try self.appendStrokeArcFan(p, .{ .x = 1, .y = 0 }, .{ .x = 0, .y = 1 }, hw, std.math.pi, cap_steps, ctm);
+                        try self.appendStrokeArcFan(p, .{ .x = -1, .y = 0 }, .{ .x = 0, .y = -1 }, hw, std.math.pi, cap_steps, ctm);
+                    },
+                }
+                continue;
+            }
+
+            const is_closed = sub.closed and v.len >= 2;
+            const seg_count: usize = if (is_closed) v.len else v.len - 1;
+
+            var k: usize = 0;
+            while (k < seg_count) : (k += 1) {
+                const a = v[k];
+                const b = v[(k + 1) % v.len];
+                const dx = b.x - a.x;
+                const dy = b.y - a.y;
+                const len = @sqrt(dx * dx + dy * dy);
+                if (len <= 1e-5) continue;
+                const ux = dx / len;
+                const uy = dy / len;
+                const nx = -uy * hw;
+                const ny = ux * hw;
+
+                const quad = [4]geom.Point{
+                    .{ .x = a.x - nx, .y = a.y - ny },
+                    .{ .x = b.x - nx, .y = b.y - ny },
+                    .{ .x = b.x + nx, .y = b.y + ny },
+                    .{ .x = a.x + nx, .y = a.y + ny },
+                };
+                try self.appendPositiveScreenContour(&quad, ctm);
+            }
+
+            if (!is_closed) {
+                // Start cap at v[0]
+                {
+                    const a = v[0];
+                    const b = v[1];
+                    const len = @max(@sqrt((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)), 1e-5);
+                    const ux = (b.x - a.x) / len;
+                    const uy = (b.y - a.y) / len;
+                    const un = geom.Point{ .x = -uy, .y = ux };
+                    switch (cap) {
+                        .butt => {},
+                        .square => {
+                            const nx = un.x * hw;
+                            const ny = un.y * hw;
+                            const ex = -ux * hw;
+                            const ey = -uy * hw;
+                            const sq = [4]geom.Point{
+                                .{ .x = a.x + ex - nx, .y = a.y + ey - ny },
+                                .{ .x = a.x - nx, .y = a.y - ny },
+                                .{ .x = a.x + nx, .y = a.y + ny },
+                                .{ .x = a.x + ex + nx, .y = a.y + ey + ny },
+                            };
+                            try self.appendPositiveScreenContour(&sq, ctm);
+                        },
+                        .round => {
+                            try self.appendStrokeArcFan(
+                                a,
+                                .{ .x = -un.x, .y = -un.y },
+                                .{ .x = -ux, .y = -uy },
+                                hw,
+                                std.math.pi,
+                                cap_steps,
+                                ctm,
+                            );
+                        },
+                    }
+                }
+                // End cap at v[v.len - 1]
+                {
+                    const a = v[v.len - 2];
+                    const b = v[v.len - 1];
+                    const len = @max(@sqrt((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)), 1e-5);
+                    const ux = (b.x - a.x) / len;
+                    const uy = (b.y - a.y) / len;
+                    const un = geom.Point{ .x = -uy, .y = ux };
+                    switch (cap) {
+                        .butt => {},
+                        .square => {
+                            const nx = un.x * hw;
+                            const ny = un.y * hw;
+                            const ex = ux * hw;
+                            const ey = uy * hw;
+                            const sq = [4]geom.Point{
+                                .{ .x = b.x - nx, .y = b.y - ny },
+                                .{ .x = b.x + ex - nx, .y = b.y + ey - ny },
+                                .{ .x = b.x + ex + nx, .y = b.y + ey + ny },
+                                .{ .x = b.x + nx, .y = b.y + ny },
+                            };
+                            try self.appendPositiveScreenContour(&sq, ctm);
+                        },
+                        .round => {
+                            try self.appendStrokeArcFan(
+                                b,
+                                .{ .x = -un.x, .y = -un.y },
+                                .{ .x = ux, .y = uy },
+                                hw,
+                                std.math.pi,
+                                cap_steps,
+                                ctm,
+                            );
+                        },
+                    }
+                }
+            }
+
+            const join_count: usize = if (is_closed) v.len else (if (v.len >= 3) v.len - 2 else 0);
+            var ji: usize = 0;
+            while (ji < join_count) : (ji += 1) {
+                const prev_i = if (is_closed) (ji + v.len - 1) % v.len else ji;
+                const cur_i = if (is_closed) ji else ji + 1;
+                const next_i = if (is_closed) (ji + 1) % v.len else ji + 2;
+
+                const p_prev = v[prev_i];
+                const p = v[cur_i];
+                const p_next = v[next_i];
+
+                const d0x = p.x - p_prev.x;
+                const d0y = p.y - p_prev.y;
+                const l0 = @sqrt(d0x * d0x + d0y * d0y);
+                const d1x = p_next.x - p.x;
+                const d1y = p_next.y - p.y;
+                const l1 = @sqrt(d1x * d1x + d1y * d1y);
+                if (l0 <= 1e-5 or l1 <= 1e-5) continue;
+
+                const dir0 = geom.Point{ .x = d0x / l0, .y = d0y / l0 };
+                const dir1 = geom.Point{ .x = d1x / l1, .y = d1y / l1 };
+                const cross = dir0.x * dir1.y - dir0.y * dir1.x;
+                const dot = dir0.x * dir1.x + dir0.y * dir1.y;
+
+                if (@abs(cross) <= 1e-5) {
+                    if (dot < 0.0 and join == .round) {
+                        const un0 = geom.Point{ .x = -dir0.y, .y = dir0.x };
+                        try self.appendStrokeArcFan(p, .{ .x = -un0.x, .y = -un0.y }, dir0, hw, std.math.pi, cap_steps, ctm);
+                    }
+                    continue;
+                }
+
+                const on0: geom.Point = if (cross > 0.0)
+                    .{ .x = dir0.y, .y = -dir0.x }
+                else
+                    .{ .x = -dir0.y, .y = dir0.x };
+                const on1: geom.Point = if (cross > 0.0)
+                    .{ .x = dir1.y, .y = -dir1.x }
+                else
+                    .{ .x = -dir1.y, .y = dir1.x };
+
+                const out_p0 = geom.Point{ .x = p.x + on0.x * hw, .y = p.y + on0.y * hw };
+                const out_p1 = geom.Point{ .x = p.x + on1.x * hw, .y = p.y + on1.y * hw };
+
+                switch (join) {
+                    .bevel => {
+                        const tri = [3]geom.Point{ p, out_p0, out_p1 };
+                        try self.appendPositiveScreenContour(&tri, ctm);
+                    },
+                    .miter => {
+                        const bx = on0.x + on1.x;
+                        const by = on0.y + on1.y;
+                        const b_len_sq = bx * bx + by * by;
+                        if (b_len_sq > 1e-6 and b_len_sq * miter_lim_sq >= 4.0) {
+                            const scale_m = (2.0 * hw) / b_len_sq;
+                            const tip = geom.Point{ .x = p.x + bx * scale_m, .y = p.y + by * scale_m };
+                            const quad = [4]geom.Point{ p, out_p0, tip, out_p1 };
+                            try self.appendPositiveScreenContour(&quad, ctm);
+                        } else {
+                            const tri = [3]geom.Point{ p, out_p0, out_p1 };
+                            try self.appendPositiveScreenContour(&tri, ctm);
+                        }
+                    },
+                    .round => {
+                        const cos_th = std.math.clamp(on0.x * on1.x + on0.y * on1.y, -1.0, 1.0);
+                        const theta = std.math.acos(cos_th);
+                        const j_steps = std.math.clamp(@as(usize, @intFromFloat(@ceil(hw_px * theta * 0.45))), 3, 24);
+                        try self.appendStrokeArcFan(p, on0, dir0, hw, theta, j_steps, ctm);
+                    },
+                }
+            }
+        }
+
+        return self.computeContoursBounds();
+    }
+
+    fn emitStrokePath(
+        self: *FrameCompiler,
+        path: canvas.Path,
+        color: geom.Color,
+        width: f32,
+        cap: geom.StrokeCap,
+        join: geom.StrokeJoin,
+        miter_limit: f32,
+        dash_slice: []const f32,
+        dash_offset: f32,
+    ) !void {
         const cur = self.curState().*;
         if (cur.scissor[2] <= 0 or cur.scissor[3] <= 0 or width <= 0.01) return;
         const pi = path.inner orelse return;
         if (pi.ops.len < 2) return;
 
-        const eff_alpha = std.math.clamp(color.a * cur.opacity, 0.0, 1.0);
-        if (eff_alpha <= 0.0005) return;
+        const eff_blend = BlendKind.fromBlendMode(cur.blend_mode);
+        const pm = resolvePaintPremul(color, cur.opacity, cur.color_filter);
+        if (isZeroPremul(pm) and eff_blend.isNoopOnZeroColor()) return;
 
         const scale = cur.ctm.maxAxisScale();
-        const hw_px = width * 0.5 * scale;
-        if (hw_px <= 0.01) return;
+        if (width * 0.5 * scale <= 0.01) return;
 
-        const bb_screen = try self.flattenPathToScreenContours(pi.ops, cur.ctm);
-        if (self.contours.items.len == 0) return;
-
-        var total_segs: usize = 0;
-        for (self.contours.items) |c| {
-            if (c.len >= 2) total_segs += if (c.closed) c.len else c.len - 1;
-        }
-        if (total_segs == 0) return;
-
-        // Snapshot flattened screen points before any recursive state / prim calls.
-        const pts_copy = try self.gpa.dupe(geom.Point, self.contour_pts.items);
-        defer self.gpa.free(pts_copy);
-        const contours_copy = try self.gpa.dupe(ContourSpan, self.contours.items);
-        defer self.gpa.free(contours_copy);
-
-        // When semi-transparent and multi-segment, isolate in a transient group layer so round
-        // caps/joins at shared vertices blend uniformly at `eff_alpha` without double-alpha.
-        var isolated_layer = false;
-        if (eff_alpha < 0.999 and total_segs > 1 and self.layer_depth < MAX_LAYER_DEPTH) {
-            const layer_px = rectToScissor(bb_screen.expand(hw_px + 2.5), cur.scissor);
-            if (layer_px[2] > 0 and layer_px[3] > 0) {
-                try self.cmds.append(self.gpa, .{
-                    .kind = @backingInt(CmdKind.push_layer),
-                    .rect_px = layer_px,
-                });
-                self.layer_depth += 1;
-                self.active_target_bounds = layer_px;
-                try self.states.append(self.gpa, .{
-                    .ctm = geom.Mat2D.identity(),
-                    .scissor = layer_px,
-                    .clip_idx = -1,
-                    .opacity = 1.0,
-                    .has_layer = true,
-                    .layer_rect_px = layer_px,
-                    .layer_alpha = eff_alpha,
-                    .parent_scissor = cur.scissor,
-                    .parent_clip_idx = cur.clip_idx,
-                });
-                isolated_layer = true;
-            }
-        }
-
-        const seg_color: geom.Color = if (isolated_layer)
-            .{ .r = color.r, .g = color.g, .b = color.b, .a = 1.0 }
+        const miter_pad = if (join == .miter) @max(1.0, miter_limit) else 1.5;
+        const local_pad = width * 0.5 * miter_pad + 2.0;
+        const raw_b = if (pi.bounds.isValid())
+            pi.bounds.expand(local_pad)
         else
-            color;
+            geom.Rect{ .x = -1.0e4, .y = -1.0e4, .w = 2.0e4, .h = 2.0e4 };
 
-        const active_st = self.curState().*;
-        const pm = premulColor(seg_color, active_st.opacity);
-        const pad = hw_px + 1.5;
-        const first_v: u32 = @intCast(self.verts.items.len);
-
-        for (contours_copy) |c| {
-            if (c.len < 2) continue;
-            const seg_n: usize = if (c.closed) c.len else c.len - 1;
-            const pts = pts_copy[c.start .. c.start + c.len];
-            var si: usize = 0;
-            while (si < seg_n) : (si += 1) {
-                const a = pts[si];
-                const b = pts[(si + 1) % pts.len];
-                const min_x = @min(a.x, b.x) - pad;
-                const min_y = @min(a.y, b.y) - pad;
-                const max_x = @max(a.x, b.x) + pad;
-                const max_y = @max(a.y, b.y) + pad;
-
-                const prim_idx: u32 = @intCast(self.prims.items.len);
-                try self.prims.append(self.gpa, .{
-                    .kind = @backingInt(PrimKind.line_capsule),
-                    .clip_idx = active_st.clip_idx,
-                    .px_scale = 1.0,
-                    .color0 = pm,
-                    .p0 = .{ a.x, a.y, b.x, b.y },
-                    .p1 = .{ hw_px, 0, 0, 0 },
-                });
-
-                try self.emitQuadScreenVerts(
-                    .{ .x = min_x, .y = min_y },
-                    .{ .x = max_x, .y = min_y },
-                    .{ .x = max_x, .y = max_y },
-                    .{ .x = min_x, .y = max_y },
-                    .{ min_x, min_y },
-                    .{ max_x, min_y },
-                    .{ max_x, max_y },
-                    .{ min_x, max_y },
-                    pm,
-                    prim_idx,
-                );
-            }
-        }
-
-        const emitted: u32 = @as(u32, @intCast(self.verts.items.len)) - first_v;
-        if (emitted > 0) {
-            try self.appendBatchVerts(.src_over, .none, null, 0, .linear, active_st.scissor, first_v, emitted);
-        }
-
-        if (isolated_layer) {
-            try self.popState();
+        var scope = try self.beginDrawPasses(raw_b, null);
+        while (try self.nextDrawPass(&scope)) |pass_blend| {
+            const st = self.curState().*;
+            const bb = try self.buildStrokeOutlineScreenContours(
+                pi.ops,
+                st.ctm,
+                width,
+                cap,
+                join,
+                miter_limit,
+                dash_slice,
+                dash_offset,
+            );
+            try self.emitCurrentContoursBatch(bb, pm, st.scissor, st.clip_idx, pass_blend);
         }
     }
 
@@ -1752,7 +3007,8 @@ pub const FrameCompiler = struct {
     ) !void {
         const cur = self.curState().*;
         if (cur.scissor[2] <= 0 or cur.scissor[3] <= 0 or !dst.isValid() or tex_w == 0 or tex_h == 0) return;
-        if (cur.opacity <= 0.001) return;
+        const eff_blend = BlendKind.fromBlendMode(cur.blend_mode);
+        if (cur.opacity <= 0.001 and eff_blend.isNoopOnZeroColor()) return;
 
         const ti = tex.inner orelse return;
         var tex_kind: TexKind = .external_gpu;
@@ -1779,24 +3035,31 @@ pub const FrameCompiler = struct {
         const u_max = (src.x + src.w) * inv_w;
         const v_max = (src.y + src.h) * inv_h;
 
-        const p0 = cur.ctm.mapPoint(dst.x, dst.y);
-        const p1 = cur.ctm.mapPoint(dst.x + dst.w, dst.y);
-        const p2 = cur.ctm.mapPoint(dst.x + dst.w, dst.y + dst.h);
-        const p3 = cur.ctm.mapPoint(dst.x, dst.y + dst.h);
+        var scope = try self.beginDrawPasses(dst, null);
+        while (try self.nextDrawPass(&scope)) |pass_blend| {
+            const st = self.curState().*;
+            const p0 = st.ctm.mapPoint(dst.x, dst.y);
+            const p1 = st.ctm.mapPoint(dst.x + dst.w, dst.y);
+            const p2 = st.ctm.mapPoint(dst.x + dst.w, dst.y + dst.h);
+            const p3 = st.ctm.mapPoint(dst.x, dst.y + dst.h);
 
-        const prim_idx: u32 = @intCast(self.prims.items.len);
-        try self.prims.append(self.gpa, .{
-            .kind = @backingInt(PrimKind.tex_rgba),
-            .clip_idx = cur.clip_idx,
-            .px_scale = 1.0,
-            .flags = 0,
-            .color0 = .{ 1, 1, 1, std.math.clamp(cur.opacity, 0.0, 1.0) },
-        });
+            var prim = GpuPrim{
+                .kind = @backingInt(PrimKind.tex_rgba),
+                .clip_idx = st.clip_idx,
+                .px_scale = 1.0,
+                .flags = 0,
+                .color0 = .{ 1, 1, 1, std.math.clamp(cur.opacity, 0.0, 1.0) },
+            };
+            encodeColorFilterInPrim(&prim, cur.color_filter);
 
-        const first_v: u32 = @intCast(self.verts.items.len);
-        const white = [4]f32{ 1, 1, 1, 1 };
-        try self.emitQuadScreenVerts(p0, p1, p2, p3, .{ u_min, v_min }, .{ u_max, v_min }, .{ u_max, v_max }, .{ u_min, v_max }, white, prim_idx);
-        try self.appendBatchVerts(.src_over, tex_kind, gpu_ptr, trans_idx, sampling, cur.scissor, first_v, 6);
+            const prim_idx: u32 = @intCast(self.prims.items.len);
+            try self.prims.append(self.gpa, prim);
+
+            const first_v: u32 = @intCast(self.verts.items.len);
+            const white = [4]f32{ 1, 1, 1, 1 };
+            try self.emitQuadScreenVerts(p0, p1, p2, p3, .{ u_min, v_min }, .{ u_max, v_min }, .{ u_max, v_max }, .{ u_min, v_max }, white, prim_idx);
+            try self.appendBatchVerts(pass_blend, tex_kind, gpu_ptr, trans_idx, sampling, st.scissor, first_v, 6);
+        }
     }
 
     fn emitInlineExternalFrame(
@@ -1807,7 +3070,9 @@ pub const FrameCompiler = struct {
     ) !void {
         const cur = self.curState().*;
         if (cur.scissor[2] <= 0 or cur.scissor[3] <= 0 or !cmd.dst.isValid()) return;
-        if (frame.width == 0 or frame.height == 0 or cur.opacity <= 0.001) return;
+        const eff_blend = BlendKind.fromBlendMode(cur.blend_mode);
+        if (frame.width == 0 or frame.height == 0) return;
+        if (cur.opacity <= 0.001 and eff_blend.isNoopOnZeroColor()) return;
 
         const rgba = hooks.stageExternalRgba(hooks.ctx, frame) orelse return;
         const trans_idx: i32 = @intCast(self.transients.items.len);
@@ -1818,7 +3083,6 @@ pub const FrameCompiler = struct {
             .stride = frame.width * 4,
         });
 
-        // Compute rotated + mirrored corner UVs matching Metal/GLES video shaders.
         const corners = [4][2]f32{ .{ 0, 0 }, .{ 1, 0 }, .{ 1, 1 }, .{ 0, 1 } };
         var uvs: [4][2]f32 = undefined;
         for (corners, 0..) |c, i| {
@@ -1833,24 +3097,31 @@ pub const FrameCompiler = struct {
         }
 
         const dst = cmd.dst;
-        const p0 = cur.ctm.mapPoint(dst.x, dst.y);
-        const p1 = cur.ctm.mapPoint(dst.x + dst.w, dst.y);
-        const p2 = cur.ctm.mapPoint(dst.x + dst.w, dst.y + dst.h);
-        const p3 = cur.ctm.mapPoint(dst.x, dst.y + dst.h);
+        var scope = try self.beginDrawPasses(dst, null);
+        while (try self.nextDrawPass(&scope)) |pass_blend| {
+            const st = self.curState().*;
+            const p0 = st.ctm.mapPoint(dst.x, dst.y);
+            const p1 = st.ctm.mapPoint(dst.x + dst.w, dst.y);
+            const p2 = st.ctm.mapPoint(dst.x + dst.w, dst.y + dst.h);
+            const p3 = st.ctm.mapPoint(dst.x, dst.y + dst.h);
 
-        const prim_idx: u32 = @intCast(self.prims.items.len);
-        try self.prims.append(self.gpa, .{
-            .kind = @backingInt(PrimKind.tex_rgba),
-            .clip_idx = cur.clip_idx,
-            .px_scale = 1.0,
-            .flags = 0,
-            .color0 = .{ 1, 1, 1, std.math.clamp(cur.opacity, 0.0, 1.0) },
-        });
+            var prim = GpuPrim{
+                .kind = @backingInt(PrimKind.tex_rgba),
+                .clip_idx = st.clip_idx,
+                .px_scale = 1.0,
+                .flags = 0,
+                .color0 = .{ 1, 1, 1, std.math.clamp(cur.opacity, 0.0, 1.0) },
+            };
+            encodeColorFilterInPrim(&prim, cur.color_filter);
 
-        const first_v: u32 = @intCast(self.verts.items.len);
-        const white = [4]f32{ 1, 1, 1, 1 };
-        try self.emitQuadScreenVerts(p0, p1, p2, p3, uvs[0], uvs[1], uvs[2], uvs[3], white, prim_idx);
-        try self.appendBatchVerts(.src_over, .transient, null, trans_idx, cmd.sampling, cur.scissor, first_v, 6);
+            const prim_idx: u32 = @intCast(self.prims.items.len);
+            try self.prims.append(self.gpa, prim);
+
+            const first_v: u32 = @intCast(self.verts.items.len);
+            const white = [4]f32{ 1, 1, 1, 1 };
+            try self.emitQuadScreenVerts(p0, p1, p2, p3, uvs[0], uvs[1], uvs[2], uvs[3], white, prim_idx);
+            try self.appendBatchVerts(pass_blend, .transient, null, trans_idx, cmd.sampling, st.scissor, first_v, 6);
+        }
     }
 
     fn rescaleGlyphVertsOnGrow(self: *FrameCompiler, old_h: u32, new_h: u32) void {
@@ -1859,7 +3130,7 @@ pub const FrameCompiler = struct {
         for (self.verts.items) |*v| {
             if (v.prim_idx < self.prims.items.len) {
                 const prim = self.prims.items[v.prim_idx];
-                if (prim.kind == @backingInt(PrimKind.glyph_mask) and prim.p0[0] == 0.0) {
+                if (prim.kind == @backingInt(PrimKind.glyph_mask) and (prim.flags & 2) == 0) {
                     v.uv[1] *= ratio;
                 }
             }
@@ -1872,16 +3143,20 @@ pub const FrameCompiler = struct {
         clip_idx: i32,
         is_color: bool,
         is_transient: bool,
+        color_filter: ?geom.ColorFilter,
     ) !u32 {
         if (slot.*) |existing| return existing;
         const idx: u32 = @intCast(self.prims.items.len);
-        try self.prims.append(self.gpa, .{
+        var prim = GpuPrim{
             .kind = @backingInt(PrimKind.glyph_mask),
             .clip_idx = clip_idx,
             .px_scale = 1.0,
-            .flags = if (is_color) 1 else 0,
-            .p0 = .{ if (is_transient) 1.0 else 0.0, 0, 0, 0 },
-        });
+            .flags = (if (is_color) @as(i32, 1) else 0) | (if (is_transient) @as(i32, 2) else 0),
+        };
+        if (is_color) {
+            encodeColorFilterInPrim(&prim, color_filter);
+        }
+        try self.prims.append(self.gpa, prim);
         slot.* = idx;
         return idx;
     }
@@ -1894,120 +3169,154 @@ pub const FrameCompiler = struct {
     ) !void {
         if (comptime build_options.backend == .impeller) return;
         const cur = self.curState().*;
-        if (cur.scissor[2] <= 0 or cur.scissor[3] <= 0 or cur.opacity <= 0.001) return;
+        const eff_blend = BlendKind.fromBlendMode(cur.blend_mode);
+        if (cur.scissor[2] <= 0 or cur.scissor[3] <= 0) return;
+        if (cur.opacity <= 0.001 and eff_blend.isNoopOnZeroColor()) return;
         const pi = para.inner orelse return;
         const raw_np = pi.native_para orelse return;
         const np: *const nfont.NativeParagraph = @ptrCast(@alignCast(raw_np));
         if (np.glyphs.len == 0) return;
 
-        const raster_sc = std.math.clamp(cur.ctm.maxAxisScale(), 0.5, 4.0);
-        const inv_sc = 1.0 / raster_sc;
+        const m = para.metrics();
+        const para_bounds = geom.Rect{
+            .x = origin.x - 4.0,
+            .y = origin.y - 4.0,
+            .w = @max(@max(m.longest_line_width, m.width), 1.0) + 8.0,
+            .h = @max(m.height, 1.0) + 8.0,
+        };
 
-        var mono_prim_opt: ?u32 = null;
-        var color_prim_opt: ?u32 = null;
-        var trans_mono_prim_opt: ?u32 = null;
-        var trans_color_prim_opt: ?u32 = null;
-        var batch_first_v: u32 = @intCast(self.verts.items.len);
-
-        for (np.glyphs) |g| {
-            var grew_old_h: ?u32 = null;
-            const resolved = glyph_atlas.resolveGlyphOrTransient(g, raster_sc, &grew_old_h) catch continue;
-            if (grew_old_h) |oh| self.rescaleGlyphVertsOnGrow(oh, glyph_atlas.height);
-
-            switch (resolved) {
-                .empty => continue,
-                .atlas => |entry| {
-                    if (!entry.has_ink or entry.px_w == 0 or entry.px_h == 0 or glyph_atlas.height == 0) continue;
-
-                    const prim_idx = try self.ensureGlyphPrim(
-                        if (entry.is_color) &color_prim_opt else &mono_prim_opt,
-                        cur.clip_idx,
-                        entry.is_color,
-                        false,
-                    );
-
-                    const gx = origin.x + g.x + @as(f32, @floatFromInt(entry.bearing_x)) * inv_sc;
-                    const gy = origin.y + g.baseline_y + @as(f32, @floatFromInt(entry.bearing_y)) * inv_sc;
-                    const gw = @as(f32, @floatFromInt(entry.px_w)) * inv_sc;
-                    const gh = @as(f32, @floatFromInt(entry.px_h)) * inv_sc;
-
-                    const p0 = cur.ctm.mapPoint(gx, gy);
-                    const p1 = cur.ctm.mapPoint(gx + gw, gy);
-                    const p2 = cur.ctm.mapPoint(gx + gw, gy + gh);
-                    const p3 = cur.ctm.mapPoint(gx, gy + gh);
-
-                    const inv_aw = 1.0 / @as(f32, @floatFromInt(nfont.ATLAS_WIDTH));
-                    const inv_ah = 1.0 / @as(f32, @floatFromInt(glyph_atlas.height));
-                    const u_min = @as(f32, @floatFromInt(entry.px_x)) * inv_aw;
-                    const v_min = @as(f32, @floatFromInt(entry.px_y)) * inv_ah;
-                    const u_max = @as(f32, @floatFromInt(@as(u32, entry.px_x) + @as(u32, entry.px_w))) * inv_aw;
-                    const v_max = @as(f32, @floatFromInt(@as(u32, entry.px_y) + @as(u32, entry.px_h))) * inv_ah;
-
-                    const vcol = if (entry.is_color)
-                        [4]f32{ 1, 1, 1, std.math.clamp(g.color.a * cur.opacity, 0.0, 1.0) }
-                    else
-                        premulColor(g.color, cur.opacity);
-
-                    try self.emitQuadScreenVerts(p0, p1, p2, p3, .{ u_min, v_min }, .{ u_max, v_min }, .{ u_max, v_max }, .{ u_min, v_max }, vcol, prim_idx);
-                },
-                .transient => |tg| {
-                    var tg_owned = true;
-                    errdefer if (tg_owned) self.gpa.free(tg.rgba);
-                    if (tg.width == 0 or tg.height == 0) {
-                        self.gpa.free(tg.rgba);
-                        tg_owned = false;
-                        continue;
-                    }
-
-                    const cur_v: u32 = @intCast(self.verts.items.len);
-                    if (cur_v > batch_first_v) {
-                        try self.appendBatchVerts(.src_over, .glyph_atlas, null, 0, .linear, cur.scissor, batch_first_v, cur_v - batch_first_v);
-                    }
-
-                    try self.owned_transient_bufs.append(self.gpa, tg.rgba);
-                    tg_owned = false;
-
-                    const trans_idx: i32 = @intCast(self.transients.items.len);
-                    try self.transients.append(self.gpa, .{
-                        .rgba_ptr = tg.rgba.ptr,
-                        .width = tg.width,
-                        .height = tg.height,
-                        .stride = tg.width * 4,
-                    });
-
-                    const prim_idx = try self.ensureGlyphPrim(
-                        if (tg.is_color) &trans_color_prim_opt else &trans_mono_prim_opt,
-                        cur.clip_idx,
-                        tg.is_color,
-                        true,
-                    );
-
-                    const gx = origin.x + g.x + @as(f32, @floatFromInt(tg.bearing_x)) * inv_sc;
-                    const gy = origin.y + g.baseline_y + @as(f32, @floatFromInt(tg.bearing_y)) * inv_sc;
-                    const gw = @as(f32, @floatFromInt(tg.width)) * inv_sc;
-                    const gh = @as(f32, @floatFromInt(tg.height)) * inv_sc;
-
-                    const p0 = cur.ctm.mapPoint(gx, gy);
-                    const p1 = cur.ctm.mapPoint(gx + gw, gy);
-                    const p2 = cur.ctm.mapPoint(gx + gw, gy + gh);
-                    const p3 = cur.ctm.mapPoint(gx, gy + gh);
-
-                    const vcol = if (tg.is_color)
-                        [4]f32{ 1, 1, 1, std.math.clamp(g.color.a * cur.opacity, 0.0, 1.0) }
-                    else
-                        premulColor(g.color, cur.opacity);
-
-                    const ov_first_v: u32 = @intCast(self.verts.items.len);
-                    try self.emitQuadScreenVerts(p0, p1, p2, p3, .{ 0, 0 }, .{ 1, 0 }, .{ 1, 1 }, .{ 0, 1 }, vcol, prim_idx);
-                    try self.appendBatchVerts(.src_over, .transient, null, trans_idx, .linear, cur.scissor, ov_first_v, 6);
-                    batch_first_v = @intCast(self.verts.items.len);
-                },
-            }
+        var group_wrapped = false;
+        if ((eff_blend == .source or eff_blend == .multiply) and
+            cur.clip_path_count == cur.clip_path_base and
+            cur.image_filter == null and
+            self.layer_depth < MAX_LAYER_DEPTH)
+        {
+            try self.pushSaveLayerState(para_bounds, .{
+                .opacity = 1.0,
+                .blend_mode = cur.blend_mode,
+            });
+            self.curState().opacity = cur.opacity;
+            self.curState().color_filter = cur.color_filter;
+            group_wrapped = true;
         }
+        defer if (group_wrapped) {
+            self.popState() catch {};
+        };
 
-        const emitted: u32 = @as(u32, @intCast(self.verts.items.len)) - batch_first_v;
-        if (emitted > 0) {
-            try self.appendBatchVerts(.src_over, .glyph_atlas, null, 0, .linear, cur.scissor, batch_first_v, emitted);
+        var scope = try self.beginDrawPasses(para_bounds, null);
+        while (try self.nextDrawPass(&scope)) |pass_blend| {
+            const st = self.curState().*;
+            const raster_sc = std.math.clamp(st.ctm.maxAxisScale(), 0.5, 4.0);
+            const inv_sc = 1.0 / raster_sc;
+
+            var mono_prim_opt: ?u32 = null;
+            var color_prim_opt: ?u32 = null;
+            var trans_mono_prim_opt: ?u32 = null;
+            var trans_color_prim_opt: ?u32 = null;
+            var batch_first_v: u32 = @intCast(self.verts.items.len);
+
+            for (np.glyphs) |g| {
+                var grew_old_h: ?u32 = null;
+                const resolved = glyph_atlas.resolveGlyphOrTransient(g, raster_sc, &grew_old_h) catch continue;
+                if (grew_old_h) |oh| self.rescaleGlyphVertsOnGrow(oh, glyph_atlas.height);
+
+                switch (resolved) {
+                    .empty => continue,
+                    .atlas => |entry| {
+                        if (!entry.has_ink or entry.px_w == 0 or entry.px_h == 0 or glyph_atlas.height == 0) continue;
+
+                        const prim_idx = try self.ensureGlyphPrim(
+                            if (entry.is_color) &color_prim_opt else &mono_prim_opt,
+                            st.clip_idx,
+                            entry.is_color,
+                            false,
+                            st.color_filter,
+                        );
+
+                        const gx = origin.x + g.x + @as(f32, @floatFromInt(entry.bearing_x)) * inv_sc;
+                        const gy = origin.y + g.baseline_y + @as(f32, @floatFromInt(entry.bearing_y)) * inv_sc;
+                        const gw = @as(f32, @floatFromInt(entry.px_w)) * inv_sc;
+                        const gh = @as(f32, @floatFromInt(entry.px_h)) * inv_sc;
+
+                        const p0 = st.ctm.mapPoint(gx, gy);
+                        const p1 = st.ctm.mapPoint(gx + gw, gy);
+                        const p2 = st.ctm.mapPoint(gx + gw, gy + gh);
+                        const p3 = st.ctm.mapPoint(gx, gy + gh);
+
+                        const inv_aw = 1.0 / @as(f32, @floatFromInt(nfont.ATLAS_WIDTH));
+                        const inv_ah = 1.0 / @as(f32, @floatFromInt(glyph_atlas.height));
+                        const u_min = @as(f32, @floatFromInt(entry.px_x)) * inv_aw;
+                        const v_min = @as(f32, @floatFromInt(entry.px_y)) * inv_ah;
+                        const u_max = @as(f32, @floatFromInt(@as(u32, entry.px_x) + @as(u32, entry.px_w))) * inv_aw;
+                        const v_max = @as(f32, @floatFromInt(@as(u32, entry.px_y) + @as(u32, entry.px_h))) * inv_ah;
+
+                        const vcol = if (entry.is_color)
+                            [4]f32{ 1, 1, 1, std.math.clamp(g.color.a * st.opacity, 0.0, 1.0) }
+                        else
+                            resolvePaintPremul(g.color, st.opacity, st.color_filter);
+
+                        try self.emitQuadScreenVerts(p0, p1, p2, p3, .{ u_min, v_min }, .{ u_max, v_min }, .{ u_max, v_max }, .{ u_min, v_max }, vcol, prim_idx);
+                    },
+                    .transient => |tg| {
+                        var tg_owned = true;
+                        errdefer if (tg_owned) self.gpa.free(tg.rgba);
+                        if (tg.width == 0 or tg.height == 0) {
+                            self.gpa.free(tg.rgba);
+                            tg_owned = false;
+                            continue;
+                        }
+
+                        const cur_v: u32 = @intCast(self.verts.items.len);
+                        if (cur_v > batch_first_v) {
+                            try self.appendBatchVerts(pass_blend, .glyph_atlas, null, 0, .linear, st.scissor, batch_first_v, cur_v - batch_first_v);
+                        }
+
+                        try self.owned_transient_bufs.append(self.gpa, tg.rgba);
+                        tg_owned = false;
+
+                        const trans_idx: i32 = @intCast(self.transients.items.len);
+                        try self.transients.append(self.gpa, .{
+                            .rgba_ptr = tg.rgba.ptr,
+                            .width = tg.width,
+                            .height = tg.height,
+                            .stride = tg.width * 4,
+                        });
+
+                        const prim_idx = try self.ensureGlyphPrim(
+                            if (tg.is_color) &trans_color_prim_opt else &trans_mono_prim_opt,
+                            st.clip_idx,
+                            tg.is_color,
+                            true,
+                            st.color_filter,
+                        );
+
+                        const gx = origin.x + g.x + @as(f32, @floatFromInt(tg.bearing_x)) * inv_sc;
+                        const gy = origin.y + g.baseline_y + @as(f32, @floatFromInt(tg.bearing_y)) * inv_sc;
+                        const gw = @as(f32, @floatFromInt(tg.width)) * inv_sc;
+                        const gh = @as(f32, @floatFromInt(tg.height)) * inv_sc;
+
+                        const p0 = st.ctm.mapPoint(gx, gy);
+                        const p1 = st.ctm.mapPoint(gx + gw, gy);
+                        const p2 = st.ctm.mapPoint(gx + gw, gy + gh);
+                        const p3 = st.ctm.mapPoint(gx, gy + gh);
+
+                        const vcol = if (tg.is_color)
+                            [4]f32{ 1, 1, 1, std.math.clamp(g.color.a * st.opacity, 0.0, 1.0) }
+                        else
+                            resolvePaintPremul(g.color, st.opacity, st.color_filter);
+
+                        const ov_first_v: u32 = @intCast(self.verts.items.len);
+                        try self.emitQuadScreenVerts(p0, p1, p2, p3, .{ 0, 0 }, .{ 1, 0 }, .{ 1, 1 }, .{ 0, 1 }, vcol, prim_idx);
+                        try self.appendBatchVerts(pass_blend, .transient, null, trans_idx, .linear, st.scissor, ov_first_v, 6);
+                        batch_first_v = @intCast(self.verts.items.len);
+                    },
+                }
+            }
+
+            const emitted: u32 = @as(u32, @intCast(self.verts.items.len)) - batch_first_v;
+            if (emitted > 0) {
+                try self.appendBatchVerts(pass_blend, .glyph_atlas, null, 0, .linear, st.scissor, batch_first_v, emitted);
+            }
         }
     }
 };

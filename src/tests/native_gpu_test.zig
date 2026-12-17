@@ -3541,3 +3541,366 @@ test "P3: Cross-backend Surface invalidation, DPI switch & DeviceLost recovery (
         }
     }
 }
+
+test "P4: Cross-Backend Hardware Golden Pixel Parity (<= +-4/255): clipPath, 6 BlendModes, strokePathStyled (cap/join/dash), SweepGradient, ColorFilter & ImageFilter" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const W: u32 = 320;
+    const H: u32 = 240;
+
+    var sw_engine = try Engine.init(gpa, io, .software);
+    defer sw_engine.deinit();
+    var sw_out = try nsw.SwOffscreenTarget.init(gpa, W, H);
+    defer sw_out.deinit();
+
+    var metal_engine: ?Engine = null;
+    var metal_out: OffscreenTarget = .{};
+    defer {
+        metal_out.deinit();
+        if (metal_engine) |*e| e.deinit();
+    }
+    if (comptime is_apple_metal) {
+        metal_engine = try Engine.init(gpa, io, .metal);
+        metal_out = try OffscreenTarget.initMetal(W, H);
+    }
+
+    const angle_ctx: ?*AngleTestContext = try AngleTestContext.initPbuffer(gpa, W, H);
+    var gles_engine: ?Engine = null;
+    defer {
+        if (gles_engine) |*e| e.deinit();
+        if (angle_ctx) |a| a.deinit();
+    }
+    if (angle_ctx) |a| {
+        gles_engine = try Engine.init(gpa, io, a.backendDesc());
+    }
+
+    var d3d_engine: ?Engine = null;
+    var d3d_out: ?nd3d.D3d11OffscreenTarget = null;
+    defer {
+        if (d3d_out) |*o| o.deinit();
+        if (d3d_engine) |*e| e.deinit();
+    }
+    if (comptime is_windows_d3d11) {
+        d3d_engine = try Engine.init(gpa, io, .{ .d3d11 = .{ .prefer_warp = true } });
+        d3d_out = try nd3d.D3d11OffscreenTarget.init(d3d_engine.?.rawD3d11Device().?, W, H);
+    }
+
+    var vk_engine: ?Engine = if (comptime build_options.native_vulkan)
+        Engine.init(gpa, io, .{ .vulkan = .{} }) catch |err| switch (err) {
+            error.VulkanLoaderUnavailable, error.VulkanNoPhysicalDevice, error.VulkanInstanceCreateFailed => null,
+            else => return err,
+        }
+    else
+        null;
+    var vk_out: ?nvk.VkOffscreenTarget = null;
+    defer {
+        if (vk_out) |*o| o.deinit();
+        if (vk_engine) |*e| e.deinit();
+    }
+    if (vk_engine) |*ve| {
+        vk_out = try nvk.VkOffscreenTarget.init(ve.vulkanRenderer().?, W, H);
+    }
+
+    const makeDiamond = struct {
+        fn build(alloc: std.mem.Allocator, cx: f32, cy: f32, r: f32) !canvas.Path {
+            var b = canvas.PathBuilder.init(alloc);
+            defer b.deinit();
+            try b.moveTo(.{ .x = cx, .y = cy - r });
+            try b.lineTo(.{ .x = cx + r, .y = cy });
+            try b.lineTo(.{ .x = cx, .y = cy + r });
+            try b.lineTo(.{ .x = cx - r, .y = cy });
+            try b.close();
+            return b.build();
+        }
+    }.build;
+
+    var diamond1 = try makeDiamond(gpa, 36, 36, 22);
+    defer diamond1.release();
+    var diamond2 = try makeDiamond(gpa, 96, 36, 22);
+    defer diamond2.release();
+    var diamond3 = try makeDiamond(gpa, 156, 36, 22);
+    defer diamond3.release();
+
+    const makeHLine = struct {
+        fn build(alloc: std.mem.Allocator, x0: f32, x1: f32, y: f32) !canvas.Path {
+            var b = canvas.PathBuilder.init(alloc);
+            defer b.deinit();
+            try b.moveTo(.{ .x = x0, .y = y });
+            try b.lineTo(.{ .x = x1, .y = y });
+            return b.build();
+        }
+    }.build;
+
+    var cap_butt_p = try makeHLine(gpa, 18, 48, 134);
+    defer cap_butt_p.release();
+    var cap_sq_p = try makeHLine(gpa, 18, 48, 154);
+    defer cap_sq_p.release();
+    var cap_rnd_p = try makeHLine(gpa, 18, 48, 174);
+    defer cap_rnd_p.release();
+    var dash_p = try makeHLine(gpa, 224, 312, 154);
+    defer dash_p.release();
+
+    const makeCorner = struct {
+        fn build(alloc: std.mem.Allocator, cx: f32, cy: f32) !canvas.Path {
+            var b = canvas.PathBuilder.init(alloc);
+            defer b.deinit();
+            try b.moveTo(.{ .x = cx - 18, .y = cy });
+            try b.lineTo(.{ .x = cx, .y = cy });
+            try b.lineTo(.{ .x = cx, .y = cy + 18 });
+            return b.build();
+        }
+    }.build;
+
+    var join_miter_p = try makeCorner(gpa, 92, 154);
+    defer join_miter_p.release();
+    var join_round_p = try makeCorner(gpa, 144, 154);
+    defer join_round_p.release();
+    var join_bevel_p = try makeCorner(gpa, 196, 154);
+    defer join_bevel_p.release();
+
+    var red_tex_px: [4 * 4 * 4]u8 = undefined;
+    {
+        var i: usize = 0;
+        while (i < red_tex_px.len) : (i += 4) {
+            red_tex_px[i + 0] = 255;
+            red_tex_px[i + 1] = 0;
+            red_tex_px[i + 2] = 0;
+            red_tex_px[i + 3] = 255;
+        }
+    }
+    var red_tex = canvas.Texture.createFromRgba(gpa, &red_tex_px, 4, 4).?;
+    defer red_tex.release();
+
+    const vp = geom.Rect{ .x = 0, .y = 0, .w = W, .h = H };
+    const bg_col = geom.Color.rgba(0.05, 0.06, 0.08, 1.0);
+    var rec = canvas.Recorder.init(gpa, vp);
+    defer rec.deinit();
+    try rec.fillRect(vp, bg_col);
+
+    // Zone A: Arbitrary clipPath (source_over, plus, source) + 360-deg SweepGradient
+    try rec.fillRect(.{ .x = 10, .y = 10, .w = 52, .h = 52 }, geom.Color.rgba(0.1, 0.2, 0.5, 1.0));
+    try rec.save();
+    try rec.clipPath(diamond1);
+    try rec.fillRect(.{ .x = 10, .y = 10, .w = 52, .h = 52 }, geom.Color.rgba(0.9, 0.2, 0.1, 1.0));
+    try rec.restore();
+
+    try rec.fillRect(.{ .x = 70, .y = 10, .w = 52, .h = 52 }, geom.Color.rgba(0.1, 0.6, 0.2, 1.0));
+    try rec.save();
+    try rec.clipPath(diamond2);
+    try rec.setBlendMode(.plus);
+    try rec.fillRect(.{ .x = 70, .y = 10, .w = 52, .h = 52 }, geom.Color.rgba(0.7, 0.2, 0.3, 1.0));
+    try rec.restore();
+
+    try rec.fillRect(.{ .x = 130, .y = 10, .w = 52, .h = 52 }, geom.Color.rgba(0.9, 0.5, 0.1, 1.0));
+    try rec.save();
+    try rec.clipPath(diamond3);
+    try rec.setBlendMode(.source);
+    try rec.fillRect(.{ .x = 130, .y = 10, .w = 52, .h = 52 }, geom.Color.rgba(0.0, 0.8, 1.0, 0.5));
+    try rec.restore();
+
+    try rec.fillSweepGradient(.{ .x = 220, .y = 8, .w = 56, .h = 56 }, geom.CornerRadii.all(28), .{
+        .center = .{ .x = 248, .y = 36 },
+        .start_deg = 0,
+        .end_deg = 360,
+        .stops = &.{
+            .{ .offset = 0.00, .color = geom.Color.rgba(1, 0, 0, 1) },
+            .{ .offset = 0.25, .color = geom.Color.rgba(0, 1, 0, 1) },
+            .{ .offset = 0.50, .color = geom.Color.rgba(0, 0, 1, 1) },
+            .{ .offset = 0.75, .color = geom.Color.rgba(1, 1, 0, 1) },
+            .{ .offset = 1.00, .color = geom.Color.rgba(1, 0, 0, 1) },
+        },
+    });
+
+    // Zone B: All 6 BlendModes over translucent backdrop (dst_pm = 0.2, 0.4, 0.5, 0.5)
+    const modes = [_]geom.BlendMode{ .clear, .source, .source_over, .destination_out, .plus, .multiply };
+    for (modes, 0..) |m, idx| {
+        const tx: f32 = 10.0 + @as(f32, @floatFromInt(idx)) * 50.0;
+        try rec.save();
+        try rec.setBlendMode(.source);
+        try rec.fillRect(.{ .x = tx, .y = 74, .w = 42, .h = 38 }, geom.Color.rgba(0.4, 0.8, 1.0, 0.5));
+        try rec.setBlendMode(m);
+        try rec.fillRect(.{ .x = tx + 7, .y = 81, .w = 28, .h = 24 }, geom.Color.rgba(0.8, 0.5, 0.2, 0.5));
+        try rec.restore();
+    }
+
+    // Zone C: strokePathStyled caps (butt/square/round), joins (miter/round/bevel), and dash+offset
+    const stroke_col = geom.Color.rgba(0.95, 0.85, 0.2, 1.0);
+    try rec.strokePathStyled(cap_butt_p, stroke_col, .{ .width = 16.0, .cap = .butt });
+    try rec.strokePathStyled(cap_sq_p, stroke_col, .{ .width = 16.0, .cap = .square });
+    try rec.strokePathStyled(cap_rnd_p, stroke_col, .{ .width = 16.0, .cap = .round });
+
+    try rec.strokePathStyled(join_miter_p, geom.Color.rgba(0.2, 0.9, 0.6, 1.0), .{ .width = 32.0, .join = .miter, .miter_limit = 4.0 });
+    try rec.strokePathStyled(join_round_p, geom.Color.rgba(0.2, 0.9, 0.6, 1.0), .{ .width = 32.0, .join = .round });
+    try rec.strokePathStyled(join_bevel_p, geom.Color.rgba(0.2, 0.9, 0.6, 1.0), .{ .width = 32.0, .join = .bevel });
+
+    try rec.strokePathStyled(dash_p, geom.Color.rgba(1.0, 0.4, 0.8, 1.0), .{
+        .width = 12.0,
+        .cap = .butt,
+        .dash = &.{ 16.0, 12.0 },
+        .dash_offset = 4.0,
+    });
+
+    // Zone D: ColorFilter (invert shape, grayscale RGBA texture, tint saveLayer) & ImageFilter (uniform + anisotropic blurXY)
+    try rec.save();
+    try rec.setColorFilter(geom.ColorFilter.invert());
+    try rec.fillRect(.{ .x = 10, .y = 192, .w = 34, .h = 34 }, geom.Color.rgba(0.2, 0.6, 0.9, 1.0));
+    try rec.setColorFilter(geom.ColorFilter.grayscale());
+    try rec.drawTextureRect(.{ .x = 0, .y = 0, .w = 4, .h = 4 }, .{ .x = 52, .y = 192, .w = 34, .h = 34 }, red_tex, .nearest);
+    try rec.restore();
+
+    try rec.saveLayer(.{ .x = 94, .y = 192, .w = 40, .h = 34 }, .{
+        .opacity = 0.8,
+        .color_filter = geom.ColorFilter.tint(geom.Color.rgba(0.0, 1.0, 0.5, 1.0), .multiply),
+    });
+    try rec.fillRect(.{ .x = 94, .y = 192, .w = 40, .h = 34 }, geom.Color.rgba(1.0, 0.5, 0.5, 1.0));
+    try rec.restore();
+
+    try rec.save();
+    try rec.setImageFilter(geom.ImageFilter.blurUniform(4.0));
+    try rec.fillRect(.{ .x = 158, .y = 198, .w = 32, .h = 24 }, geom.Color.rgba(1.0, 1.0, 1.0, 1.0));
+    try rec.restore();
+
+    try rec.saveLayer(.{ .x = 216, .y = 188, .w = 96, .h = 46 }, .{
+        .image_filter = geom.ImageFilter.blurXY(6.0, 0.0),
+    });
+    try rec.fillRect(.{ .x = 248, .y = 198, .w = 32, .h = 24 }, geom.Color.rgba(0.0, 1.0, 1.0, 1.0));
+    try rec.restore();
+
+    var dl = try rec.finish();
+    defer dl.release();
+
+    var tree: compositor.LayerTree = .{};
+    defer tree.deinit(gpa);
+    const root = try tree.addRoot(gpa);
+    _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = dl, .local_bounds = vp, .dl_gen = 1 });
+
+    var tracker: compositor.DamageTracker = .{};
+    defer tracker.deinit(gpa);
+    var ext_reg = ext.ExternalTextureRegistry.init(gpa, io);
+    defer ext_reg.deinit();
+
+    const dmg = try tracker.compute(gpa, &tree, vp);
+    var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
+    defer plan.deinit(gpa);
+
+    try std.testing.expect(sw_engine.presentPlan(21, sw_out.presentTarget(), W, H, 1, &plan, &ext_reg));
+    const sw_px = sw_out.pixels();
+
+    // Analytical reference checks on SIMD Software golden output
+    try expectColorNear(pixelAt(sw_px, W, 36, 36), .{ 230, 51, 26, 255 }, 3);
+    try expectColorNear(pixelAt(sw_px, W, 14, 14), .{ 26, 51, 128, 255 }, 3);
+    try expectColorNear(pixelAt(sw_px, W, 96, 36), .{ 204, 204, 128, 255 }, 3);
+    try expectColorNear(pixelAt(sw_px, W, 74, 14), .{ 26, 153, 51, 255 }, 3);
+    try expectColorNear(pixelAt(sw_px, W, 156, 36), .{ 0, 102, 128, 128 }, 3);
+    try expectColorNear(pixelAt(sw_px, W, 134, 14), .{ 230, 128, 26, 255 }, 3);
+
+    try expectColorNear(pixelAt(sw_px, W, 266, 36), .{ 255, 0, 0, 255 }, 6);
+    try expectColorNear(pixelAt(sw_px, W, 248, 54), .{ 0, 255, 0, 255 }, 6);
+    try expectColorNear(pixelAt(sw_px, W, 230, 36), .{ 0, 0, 255, 255 }, 6);
+    try expectColorNear(pixelAt(sw_px, W, 248, 18), .{ 255, 255, 0, 255 }, 6);
+
+    try expectColorNear(pixelAt(sw_px, W, 31, 93), .{ 0, 0, 0, 0 }, 2);
+    try expectColorNear(pixelAt(sw_px, W, 81, 93), .{ 102, 64, 26, 128 }, 3);
+    try expectColorNear(pixelAt(sw_px, W, 131, 93), .{ 128, 115, 89, 191 }, 3);
+    try expectColorNear(pixelAt(sw_px, W, 181, 93), .{ 26, 51, 64, 64 }, 3);
+    try expectColorNear(pixelAt(sw_px, W, 231, 93), .{ 153, 166, 153, 255 }, 3);
+    try expectColorNear(pixelAt(sw_px, W, 281, 93), .{ 97, 108, 89, 191 }, 3);
+
+    try expectColorNear(pixelAt(sw_px, W, 53, 134), .{ 13, 15, 20, 255 }, 3);
+    try expectColorNear(pixelAt(sw_px, W, 53, 154), .{ 242, 217, 51, 255 }, 3);
+    try expectColorNear(pixelAt(sw_px, W, 53, 148), .{ 242, 217, 51, 255 }, 3);
+    try expectColorNear(pixelAt(sw_px, W, 53, 174), .{ 242, 217, 51, 255 }, 3);
+    try expectColorNear(pixelAt(sw_px, W, 54, 167), .{ 13, 15, 20, 255 }, 3);
+
+    try expectColorNear(pixelAt(sw_px, W, 92 + 14, 154 - 14), .{ 51, 230, 153, 255 }, 3);
+    try expectColorNear(pixelAt(sw_px, W, 144 + 14, 154 - 14), .{ 13, 15, 20, 255 }, 3);
+    try expectColorNear(pixelAt(sw_px, W, 144 + 10, 154 - 9), .{ 51, 230, 153, 255 }, 3);
+    try expectColorNear(pixelAt(sw_px, W, 196 + 10, 154 - 9), .{ 13, 15, 20, 255 }, 3);
+
+    try expectColorNear(pixelAt(sw_px, W, 230, 154), .{ 255, 102, 204, 255 }, 3);
+    try expectColorNear(pixelAt(sw_px, W, 242, 154), .{ 13, 15, 20, 255 }, 3);
+    try expectColorNear(pixelAt(sw_px, W, 256, 154), .{ 255, 102, 204, 255 }, 3);
+
+    try expectColorNear(pixelAt(sw_px, W, 27, 209), .{ 204, 102, 26, 255 }, 3);
+    try expectColorNear(pixelAt(sw_px, W, 69, 209), .{ 54, 54, 54, 255 }, 3);
+    try expectColorNear(pixelAt(sw_px, W, 114, 209), .{ 3, 105, 55, 255 }, 4);
+
+    const blur_uni_halo = pixelAt(sw_px, W, 155, 210);
+    try std.testing.expect(blur_uni_halo[0] > 45 and blur_uni_halo[0] < 160);
+    const blur_x_halo = pixelAt(sw_px, W, 244, 210);
+    try std.testing.expect(blur_x_halo[1] > 45 and blur_x_halo[2] > 45);
+    try expectColorNear(pixelAt(sw_px, W, 264, 194), .{ 13, 15, 20, 255 }, 3);
+
+    const Probe = struct { x: u32, y: u32, name: []const u8 };
+    const probes = [_]Probe{
+        .{ .x = 36, .y = 36, .name = "clip_path_src_over_in" },
+        .{ .x = 14, .y = 14, .name = "clip_path_src_over_out" },
+        .{ .x = 96, .y = 36, .name = "clip_path_plus_in" },
+        .{ .x = 74, .y = 14, .name = "clip_path_plus_out" },
+        .{ .x = 156, .y = 36, .name = "clip_path_source_in" },
+        .{ .x = 134, .y = 14, .name = "clip_path_source_out" },
+        .{ .x = 266, .y = 36, .name = "sweep_grad_0deg" },
+        .{ .x = 248, .y = 54, .name = "sweep_grad_90deg" },
+        .{ .x = 230, .y = 36, .name = "sweep_grad_180deg" },
+        .{ .x = 248, .y = 18, .name = "sweep_grad_270deg" },
+        .{ .x = 31, .y = 93, .name = "blend_clear" },
+        .{ .x = 81, .y = 93, .name = "blend_source" },
+        .{ .x = 131, .y = 93, .name = "blend_source_over" },
+        .{ .x = 181, .y = 93, .name = "blend_dst_out" },
+        .{ .x = 231, .y = 93, .name = "blend_plus" },
+        .{ .x = 281, .y = 93, .name = "blend_multiply" },
+        .{ .x = 53, .y = 134, .name = "cap_butt_outside" },
+        .{ .x = 53, .y = 154, .name = "cap_square_inside" },
+        .{ .x = 53, .y = 148, .name = "cap_square_corner" },
+        .{ .x = 53, .y = 174, .name = "cap_round_axis" },
+        .{ .x = 54, .y = 167, .name = "cap_round_corner_out" },
+        .{ .x = 106, .y = 140, .name = "join_miter_tip_in" },
+        .{ .x = 158, .y = 140, .name = "join_round_tip_out" },
+        .{ .x = 154, .y = 145, .name = "join_round_arc_in" },
+        .{ .x = 206, .y = 145, .name = "join_bevel_arc_out" },
+        .{ .x = 230, .y = 154, .name = "dash_on_1" },
+        .{ .x = 242, .y = 154, .name = "dash_off_1" },
+        .{ .x = 256, .y = 154, .name = "dash_on_2" },
+        .{ .x = 27, .y = 209, .name = "cf_invert_rect" },
+        .{ .x = 69, .y = 209, .name = "cf_grayscale_tex" },
+        .{ .x = 114, .y = 209, .name = "savelayer_cf_tint_mul" },
+        .{ .x = 174, .y = 210, .name = "imf_blur_uni_center" },
+        .{ .x = 155, .y = 210, .name = "imf_blur_uni_halo" },
+        .{ .x = 244, .y = 210, .name = "imf_blur_xy_xhalo" },
+        .{ .x = 264, .y = 194, .name = "imf_blur_xy_ysharp" },
+    };
+
+    const rb_buf = try gpa.alloc(u8, W * H * 4);
+    defer gpa.free(rb_buf);
+
+    if (metal_engine) |*me| {
+        try std.testing.expect(me.presentPlan(22, metal_out.presentTarget(), W, H, 1, &plan, &ext_reg));
+        try std.testing.expect(metal_out.readRgba(rb_buf));
+        for (probes) |p| {
+            try expectGoldenBackendParity("Apple Metal", "P4", p.name, p.x, p.y, pixelAt(sw_px, W, p.x, p.y), pixelAt(rb_buf, W, p.x, p.y), 4);
+        }
+    }
+    if (gles_engine) |*ge| {
+        try std.testing.expect(ge.presentPlan(23, .{ .gl_fbo = 0 }, W, H, 1, &plan, &ext_reg));
+        try angle_ctx.?.readTopDownRgba(rb_buf);
+        for (probes) |p| {
+            try expectGoldenBackendParity("GLES 3.0 (ANGLE)", "P4", p.name, p.x, p.y, pixelAt(sw_px, W, p.x, p.y), pixelAt(rb_buf, W, p.x, p.y), 4);
+        }
+    }
+    if (d3d_engine) |*de| {
+        const dt = &d3d_out.?;
+        try std.testing.expect(de.presentPlan(24, dt.presentTarget(), W, H, 1, &plan, &ext_reg));
+        try std.testing.expect(dt.readRgba(rb_buf));
+        for (probes) |p| {
+            try expectGoldenBackendParity("Direct3D 11 (WARP)", "P4", p.name, p.x, p.y, pixelAt(sw_px, W, p.x, p.y), pixelAt(rb_buf, W, p.x, p.y), 4);
+        }
+    }
+    if (vk_engine) |*ve| {
+        const vt = &vk_out.?;
+        try std.testing.expect(ve.presentPlan(25, vt.presentTarget(), W, H, 1, &plan, &ext_reg));
+        try std.testing.expect(vt.readRgba(rb_buf));
+        for (probes) |p| {
+            try expectGoldenBackendParity("Vulkan 1.1+", "P4", p.name, p.x, p.y, pixelAt(sw_px, W, p.x, p.y), pixelAt(rb_buf, W, p.x, p.y), 4);
+        }
+    }
+}

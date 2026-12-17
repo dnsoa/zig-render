@@ -539,30 +539,102 @@ fn boxShadowCovScalar(lp_x: f32, lp_y: f32, prim: *const n2d.GpuPrim) f32 {
     return (1.0 - raw) * mask;
 }
 
-inline fn blendPixel(dst: [*]u8, off: usize, src: Vec4f, dst_out: bool) void {
+fn applyColorFilterSw(pm: Vec4f, prim: *const n2d.GpuPrim) Vec4f {
+    const cf_kind = (prim.flags >> 2) & 3;
+    if (cf_kind == 0) return pm;
+    if (cf_kind == 1) {
+        const a = std.math.clamp(pm[3], 0.0, 1.0);
+        const ur: f32 = if (a > 1e-5) std.math.clamp(pm[0] / a, 0.0, 1.0) else 0.0;
+        const ug: f32 = if (a > 1e-5) std.math.clamp(pm[1] / a, 0.0, 1.0) else 0.0;
+        const ub: f32 = if (a > 1e-5) std.math.clamp(pm[2] / a, 0.0, 1.0) else 0.0;
+        const rgba = Vec4f{ ur, ug, ub, a };
+        const r0: Vec4f = prim.rect;
+        const r1: Vec4f = prim.radii;
+        const r2: Vec4f = prim.p0;
+        const r3: Vec4f = prim.p1;
+        const out_r = std.math.clamp(@reduce(.Add, r0 * rgba) + prim.aux_rect[0], 0.0, 1.0);
+        const out_g = std.math.clamp(@reduce(.Add, r1 * rgba) + prim.aux_rect[1], 0.0, 1.0);
+        const out_b = std.math.clamp(@reduce(.Add, r2 * rgba) + prim.aux_rect[2], 0.0, 1.0);
+        const out_a = std.math.clamp(@reduce(.Add, r3 * rgba) + prim.aux_rect[3], 0.0, 1.0);
+        return Vec4f{ out_r * out_a, out_g * out_a, out_b * out_a, out_a };
+    }
+    const bmode_raw: u8 = @intCast((prim.flags >> 4) & 7);
+    if (bmode_raw > 5) return pm;
+    const bmode: geom.BlendMode = @fromBackingInt(bmode_raw);
+    return geom.blendPremul(prim.aux_rect, @as([4]f32, pm), bmode);
+}
+
+fn blendPixel(dst: [*]u8, off: usize, src: Vec4f, cov: f32, blend_kind: n2d.BlendKind) void {
     const zero: Vec4f = @splat(0.0);
     const one: Vec4f = @splat(1.0);
     const s = @min(one, @max(zero, src));
     const sa = s[3];
+    const c = std.math.clamp(cov, 0.0, 1.0);
 
-    if (dst_out) {
-        if (sa <= (0.5 / 255.0)) return;
-        if (sa >= (254.5 / 255.0)) {
-            @memset(dst[off..][0..4], 0);
-            return;
-        }
-        const d = loadRgbaNorm(dst, off);
-        storeRgbaNorm(dst, off, d * @as(Vec4f, @splat(1.0 - sa)));
-        return;
+    switch (blend_kind) {
+        .src_over => {
+            if (sa <= 0.0 and !@reduce(.Or, s > zero)) return;
+            if (sa >= (254.5 / 255.0)) {
+                storeRgbaNorm(dst, off, s);
+                return;
+            }
+            const d = loadRgbaNorm(dst, off);
+            storeRgbaNorm(dst, off, @min(one, s + d * @as(Vec4f, @splat(1.0 - sa))));
+        },
+        .dst_out => {
+            if (sa <= (0.5 / 255.0)) return;
+            if (sa >= (254.5 / 255.0)) {
+                @memset(dst[off..][0..4], 0);
+                return;
+            }
+            const d = loadRgbaNorm(dst, off);
+            storeRgbaNorm(dst, off, d * @as(Vec4f, @splat(1.0 - sa)));
+        },
+        .clear => {
+            if (c <= (0.5 / 255.0)) return;
+            if (c >= (254.5 / 255.0)) {
+                @memset(dst[off..][0..4], 0);
+                return;
+            }
+            const d = loadRgbaNorm(dst, off);
+            storeRgbaNorm(dst, off, d * @as(Vec4f, @splat(1.0 - c)));
+        },
+        .source => {
+            if (c <= 0.0 and sa <= 0.0 and !@reduce(.Or, s > zero)) return;
+            if (c >= (254.5 / 255.0)) {
+                storeRgbaNorm(dst, off, s);
+                return;
+            }
+            const d = loadRgbaNorm(dst, off);
+            storeRgbaNorm(dst, off, @min(one, s + d * @as(Vec4f, @splat(1.0 - c))));
+        },
+        .plus => {
+            if (sa <= 0.0 and !@reduce(.Or, s > zero)) return;
+            const d = loadRgbaNorm(dst, off);
+            storeRgbaNorm(dst, off, @min(one, s + d));
+        },
+        .multiply => {
+            if (sa <= 0.0 and !@reduce(.Or, s > zero)) return;
+            const d = loadRgbaNorm(dst, off);
+            const da = d[3];
+            var out = s * @as(Vec4f, @splat(1.0 - da)) + d * @as(Vec4f, @splat(1.0 - sa)) + s * d;
+            out[3] = sa + da * (1.0 - sa);
+            storeRgbaNorm(dst, off, @min(one, @max(zero, out)));
+        },
+        .mask_over => {
+            if (c <= (0.5 / 255.0)) return;
+            if (c >= (254.5 / 255.0)) {
+                dst[off + 0] = 0;
+                dst[off + 1] = 0;
+                dst[off + 2] = 0;
+                dst[off + 3] = 255;
+                return;
+            }
+            const d = loadRgbaNorm(dst, off);
+            const inv_c = 1.0 - c;
+            storeRgbaNorm(dst, off, Vec4f{ d[0] * inv_c, d[1] * inv_c, d[2] * inv_c, c + d[3] * inv_c });
+        },
     }
-
-    if (sa <= 0.0 and !@reduce(.Or, s > zero)) return;
-    if (sa >= (254.5 / 255.0)) {
-        storeRgbaNorm(dst, off, s);
-        return;
-    }
-    const d = loadRgbaNorm(dst, off);
-    storeRgbaNorm(dst, off, s + d * @as(Vec4f, @splat(1.0 - sa)));
 }
 
 pub fn unpremulRowSimd(dst: []u8, src: []const u8, pixel_count: usize) void {
@@ -700,7 +772,7 @@ pub const NativeSoftware2D = struct {
                         tex,
                         .{ 1.0, 1.0 },
                         cmd.sampling_nearest != 0,
-                        cmd.blend == @backingInt(n2d.BlendKind.dst_out),
+                        @fromBackingInt(cmd.blend),
                     );
                 },
                 .push_layer => {
@@ -725,12 +797,39 @@ pub const NativeSoftware2D = struct {
                     depth -= 1;
                     const parent = stack[depth];
                     if (cmd.aux_prim_vert_count >= 6 and child.rt.w > 0 and child.rt.h > 0) {
+                        var comp_rt: *const SwRenderBuf = child.rt;
+                        const sig_x = if (std.math.isNan(cmd.params[0])) @as(f32, 0.0) else std.math.clamp(cmd.params[0], 0.0, 16.0);
+                        const sig_y = if (std.math.isNan(cmd.params[1])) @as(f32, 0.0) else std.math.clamp(cmd.params[1], 0.0, 16.0);
+                        if ((sig_x > 0.05 or sig_y > 0.05) and child.logic_w > 0 and child.logic_h > 0 and
+                            self.blur_ping.ensureGrowOnly(gpa, child.logic_w, child.logic_h) and
+                            self.blur_pong.ensureGrowOnly(gpa, child.logic_w, child.logic_h))
+                        {
+                            const rad_x: i32 = if (sig_x > 0.1) @intFromFloat(@ceil(sig_x * 3.0)) else 0;
+                            const rad_y: i32 = if (sig_y > 0.1) @intFromFloat(@ceil(sig_y * 3.0)) else 0;
+                            runGaussianBlurTwoPass(
+                                child.rt,
+                                child.logic_w,
+                                child.logic_h,
+                                0,
+                                0,
+                                child.logic_w,
+                                child.logic_h,
+                                sig_x,
+                                rad_x,
+                                sig_y,
+                                rad_y,
+                                &self.blur_ping,
+                                &self.blur_pong,
+                            );
+                            comp_rt = &self.blur_pong;
+                        }
+
                         if (clipScissor(cmd.scissor, parent.origin_x, parent.origin_y, parent.rt.w, parent.rt.h)) |sc| {
                             const child_tex = TexView{
-                                .ptr = child.rt.buf.ptr,
-                                .w = @intCast(child.rt.w),
-                                .h = @intCast(child.rt.h),
-                                .stride = @intCast(child.rt.w * 4),
+                                .ptr = comp_rt.buf.ptr,
+                                .w = @intCast(comp_rt.w),
+                                .h = @intCast(comp_rt.h),
+                                .stride = @intCast(comp_rt.w * 4),
                             };
                             rasterBatchTriangles(
                                 parent.rt,
@@ -744,11 +843,11 @@ pub const NativeSoftware2D = struct {
                                 clips,
                                 child_tex,
                                 .{
-                                    @as(f32, @floatFromInt(child.logic_w)) / @as(f32, @floatFromInt(child.rt.w)),
-                                    @as(f32, @floatFromInt(child.logic_h)) / @as(f32, @floatFromInt(child.rt.h)),
+                                    @as(f32, @floatFromInt(child.logic_w)) / @as(f32, @floatFromInt(comp_rt.w)),
+                                    @as(f32, @floatFromInt(child.logic_h)) / @as(f32, @floatFromInt(comp_rt.h)),
                                 },
                                 false,
-                                false,
+                                @fromBackingInt(cmd.blend),
                             );
                         }
                     }
@@ -769,7 +868,7 @@ pub const NativeSoftware2D = struct {
                     const sigma = if (std.math.isNan(cmd.params[1])) @as(f32, 0.0) else std.math.clamp(cmd.params[1], 0.0, 16.0);
                     const radius: i32 = if (sigma > 0.1) @intFromFloat(@ceil(sigma * 3.0)) else 0;
 
-                    runGaussianBlurTwoPass(cur.rt, cur.logic_w, cur.logic_h, sx, sy, sw, sh, sigma, radius, &self.blur_ping, &self.blur_pong);
+                    runGaussianBlurTwoPass(cur.rt, cur.logic_w, cur.logic_h, sx, sy, sw, sh, sigma, radius, sigma, radius, &self.blur_ping, &self.blur_pong);
 
                     if (cmd.aux_prim_vert_count >= 6) {
                         if (clipScissor(cmd.scissor, cur.origin_x, cur.origin_y, cur.rt.w, cur.rt.h)) |sc| {
@@ -792,7 +891,7 @@ pub const NativeSoftware2D = struct {
                                 blur_tex,
                                 .{ 1.0, 1.0 },
                                 false,
-                                false,
+                                .src_over,
                             );
                         }
                     }
@@ -866,8 +965,10 @@ fn runGaussianBlurTwoPass(
     sy: i32,
     sw: i32,
     sh: i32,
-    sigma: f32,
-    radius: i32,
+    sigma_x: f32,
+    radius_x: i32,
+    sigma_y: f32,
+    radius_y: i32,
     ping: *SwRenderBuf,
     pong: *SwRenderBuf,
 ) void {
@@ -878,60 +979,73 @@ fn runGaussianBlurTwoPass(
 
     const src_stride: usize = @intCast(src_rt.w * 4);
     const dst_stride: usize = @intCast(sw * 4);
-    const r: i32 = if (radius <= 0 or sigma <= 0.1) 0 else @min(radius, 48);
+    const rx: i32 = if (radius_x <= 0 or sigma_x <= 0.1) 0 else @min(radius_x, 48);
+    const ry: i32 = if (radius_y <= 0 or sigma_y <= 0.1) 0 else @min(radius_y, 48);
 
-    if (r == 0) {
+    if (rx == 0) {
         var dy: i32 = 0;
         while (dy < sh) : (dy += 1) {
             const cy: usize = @intCast(std.math.clamp(sy + dy, min_y, max_y));
             const s_row = src_rt.buf.ptr + cy * src_stride;
-            const d_row = pong.buf.ptr + @as(usize, @intCast(dy)) * dst_stride;
+            const d_row = (if (ry == 0) pong.buf.ptr else ping.buf.ptr) + @as(usize, @intCast(dy)) * dst_stride;
             var dx: i32 = 0;
             while (dx < sw) : (dx += 1) {
                 const cx: usize = @intCast(std.math.clamp(sx + dx, min_x, max_x));
                 @memcpy(d_row[@as(usize, @intCast(dx)) * 4 ..][0..4], s_row[cx * 4 ..][0..4]);
             }
         }
-        return;
-    }
-
-    var weights: [49]Vec4f = undefined;
-    const inv_2s2 = 0.5 / (sigma * sigma);
-    var w_sum: f32 = 1.0;
-    weights[0] = @splat(1.0);
-    var k: i32 = 1;
-    while (k <= r) : (k += 1) {
-        const fk: f32 = @floatFromInt(k);
-        const w = @exp(-fk * fk * inv_2s2);
-        weights[@intCast(k)] = @splat(w);
-        w_sum += 2.0 * w;
-    }
-    const inv_sum: Vec4f = @splat(1.0 / w_sum);
-
-    // Pass 1 (Horizontal): src_rt -> ping
-    var dy: i32 = 0;
-    while (dy < sh) : (dy += 1) {
-        const cy: usize = @intCast(std.math.clamp(sy + dy, min_y, max_y));
-        const s_row = src_rt.buf.ptr + cy * src_stride;
-        const p_row = ping.buf.ptr + @as(usize, @intCast(dy)) * dst_stride;
-        var dx: i32 = 0;
-        while (dx < sw) : (dx += 1) {
-            const bx = sx + dx;
-            const c0: usize = @intCast(std.math.clamp(bx, min_x, max_x));
-            var acc = loadRgbaNorm(s_row, c0 * 4);
-            var tap: i32 = 1;
-            while (tap <= r) : (tap += 1) {
-                const cp: usize = @intCast(std.math.clamp(bx + tap, min_x, max_x));
-                const cn: usize = @intCast(std.math.clamp(bx - tap, min_x, max_x));
-                acc += (loadRgbaNorm(s_row, cp * 4) + loadRgbaNorm(s_row, cn * 4)) * weights[@intCast(tap)];
-            }
-            storeRgbaNorm(p_row, @as(usize, @intCast(dx)) * 4, acc * inv_sum);
+        if (ry == 0) return;
+    } else {
+        var weights_x: [49]Vec4f = undefined;
+        const inv_2sx2 = 0.5 / (sigma_x * sigma_x);
+        var wx_sum: f32 = 1.0;
+        weights_x[0] = @splat(1.0);
+        var k: i32 = 1;
+        while (k <= rx) : (k += 1) {
+            const fk: f32 = @floatFromInt(k);
+            const w = @exp(-fk * fk * inv_2sx2);
+            weights_x[@intCast(k)] = @splat(w);
+            wx_sum += 2.0 * w;
         }
+        const inv_sum_x: Vec4f = @splat(1.0 / wx_sum);
+
+        var dy: i32 = 0;
+        while (dy < sh) : (dy += 1) {
+            const cy: usize = @intCast(std.math.clamp(sy + dy, min_y, max_y));
+            const s_row = src_rt.buf.ptr + cy * src_stride;
+            const p_row = (if (ry == 0) pong.buf.ptr else ping.buf.ptr) + @as(usize, @intCast(dy)) * dst_stride;
+            var dx: i32 = 0;
+            while (dx < sw) : (dx += 1) {
+                const bx = sx + dx;
+                const c0: usize = @intCast(std.math.clamp(bx, min_x, max_x));
+                var acc = loadRgbaNorm(s_row, c0 * 4);
+                var tap: i32 = 1;
+                while (tap <= rx) : (tap += 1) {
+                    const cp: usize = @intCast(std.math.clamp(bx + tap, min_x, max_x));
+                    const cn: usize = @intCast(std.math.clamp(bx - tap, min_x, max_x));
+                    acc += (loadRgbaNorm(s_row, cp * 4) + loadRgbaNorm(s_row, cn * 4)) * weights_x[@intCast(tap)];
+                }
+                storeRgbaNorm(p_row, @as(usize, @intCast(dx)) * 4, acc * inv_sum_x);
+            }
+        }
+        if (ry == 0) return;
     }
 
-    // Pass 2 (Vertical): ping -> pong
+    var weights_y: [49]Vec4f = undefined;
+    const inv_2sy2 = 0.5 / (sigma_y * sigma_y);
+    var wy_sum: f32 = 1.0;
+    weights_y[0] = @splat(1.0);
+    var ky: i32 = 1;
+    while (ky <= ry) : (ky += 1) {
+        const fk: f32 = @floatFromInt(ky);
+        const w = @exp(-fk * fk * inv_2sy2);
+        weights_y[@intCast(ky)] = @splat(w);
+        wy_sum += 2.0 * w;
+    }
+    const inv_sum_y: Vec4f = @splat(1.0 / wy_sum);
+
     const max_py = sh - 1;
-    dy = 0;
+    var dy: i32 = 0;
     while (dy < sh) : (dy += 1) {
         const out_row = pong.buf.ptr + @as(usize, @intCast(dy)) * dst_stride;
         const row0 = ping.buf.ptr + @as(usize, @intCast(dy)) * dst_stride;
@@ -940,14 +1054,14 @@ fn runGaussianBlurTwoPass(
             const x_off = @as(usize, @intCast(dx)) * 4;
             var acc = loadRgbaNorm(row0, x_off);
             var tap: i32 = 1;
-            while (tap <= r) : (tap += 1) {
+            while (tap <= ry) : (tap += 1) {
                 const yp: usize = @intCast(@min(max_py, dy + tap));
                 const yn: usize = @intCast(@max(0, dy - tap));
                 const rp = ping.buf.ptr + yp * dst_stride;
                 const rn = ping.buf.ptr + yn * dst_stride;
-                acc += (loadRgbaNorm(rp, x_off) + loadRgbaNorm(rn, x_off)) * weights[@intCast(tap)];
+                acc += (loadRgbaNorm(rp, x_off) + loadRgbaNorm(rn, x_off)) * weights_y[@intCast(tap)];
             }
-            storeRgbaNorm(out_row, x_off, acc * inv_sum);
+            storeRgbaNorm(out_row, x_off, acc * inv_sum_y);
         }
     }
 }
@@ -965,7 +1079,7 @@ fn rasterBatchTriangles(
     tex: TexView,
     tex_uv_scale: [2]f32,
     nearest: bool,
-    dst_out: bool,
+    blend_kind: n2d.BlendKind,
 ) void {
     const end_v = @min(verts.len, @as(usize, first_vertex) + @as(usize, vertex_count));
     const f_ox: f32 = @floatFromInt(origin_x);
@@ -1122,20 +1236,35 @@ fn rasterBatchTriangles(
 
                 switch (prim_kind) {
                     .solid_tri => {
-                        if (flat_color) {
+                        if (prim.flags == 1) {
+                            const pcol: Vec4f = prim.color0;
                             inline for (0..4) |lane| {
                                 if (inside[lane] and clip_cov[lane] > 0.0) {
-                                    const out_c = c0_vec * @as(Vec4f, @splat(clip_cov[lane]));
-                                    blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, out_c, dst_out);
+                                    const vc_a = if (flat_color)
+                                        c0_vec[3]
+                                    else
+                                        c0_vec[3] * w0_v[lane] + c1_vec[3] * w1_v[lane] + c2_vec[3] * w2_v[lane];
+                                    const cov = std.math.clamp(vc_a, 0.0, 1.0) * clip_cov[lane];
+                                    if (cov > 0.0) {
+                                        blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, pcol * @as(Vec4f, @splat(cov)), cov, blend_kind);
+                                    }
+                                }
+                            }
+                        } else if (flat_color) {
+                            inline for (0..4) |lane| {
+                                if (inside[lane] and clip_cov[lane] > 0.0) {
+                                    const cov = clip_cov[lane];
+                                    blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, c0_vec * @as(Vec4f, @splat(cov)), cov, blend_kind);
                                 }
                             }
                         } else {
                             inline for (0..4) |lane| {
                                 if (inside[lane] and clip_cov[lane] > 0.0) {
+                                    const cov = clip_cov[lane];
                                     const vc = c0_vec * @as(Vec4f, @splat(w0_v[lane])) +
                                         c1_vec * @as(Vec4f, @splat(w1_v[lane])) +
                                         c2_vec * @as(Vec4f, @splat(w2_v[lane]));
-                                    blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, vc * @as(Vec4f, @splat(clip_cov[lane])), dst_out);
+                                    blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, vc * @as(Vec4f, @splat(cov)), cov, blend_kind);
                                 }
                             }
                         }
@@ -1146,7 +1275,7 @@ fn rasterBatchTriangles(
                         const pcol: Vec4f = prim.color0;
                         inline for (0..4) |lane| {
                             if (inside[lane] and cov[lane] > 0.0) {
-                                blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, pcol * @as(Vec4f, @splat(cov[lane])), dst_out);
+                                blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, pcol * @as(Vec4f, @splat(cov[lane])), cov[lane], blend_kind);
                             }
                         }
                     },
@@ -1157,7 +1286,7 @@ fn rasterBatchTriangles(
                         const pcol: Vec4f = prim.color0;
                         inline for (0..4) |lane| {
                             if (inside[lane] and cov[lane] > 0.0) {
-                                blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, pcol * @as(Vec4f, @splat(cov[lane])), dst_out);
+                                blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, pcol * @as(Vec4f, @splat(cov[lane])), cov[lane], blend_kind);
                             }
                         }
                     },
@@ -1174,7 +1303,7 @@ fn rasterBatchTriangles(
                         inline for (0..4) |lane| {
                             if (inside[lane] and cov[lane] > 0.0) {
                                 const gcol = sampleTexRgba(tex, u_v[lane], prim.p1[1], false);
-                                blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, gcol * @as(Vec4f, @splat(prim.p1[0] * cov[lane])), dst_out);
+                                blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, gcol * @as(Vec4f, @splat(prim.p1[0] * cov[lane])), cov[lane], blend_kind);
                             }
                         }
                     },
@@ -1190,7 +1319,7 @@ fn rasterBatchTriangles(
                         inline for (0..4) |lane| {
                             if (inside[lane] and cov[lane] > 0.0) {
                                 const gcol = sampleTexRgba(tex, u_v[lane], prim.p1[1], false);
-                                blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, gcol * @as(Vec4f, @splat(prim.p1[0] * cov[lane])), dst_out);
+                                blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, gcol * @as(Vec4f, @splat(prim.p1[0] * cov[lane])), cov[lane], blend_kind);
                             }
                         }
                     },
@@ -1200,7 +1329,7 @@ fn rasterBatchTriangles(
                             if (inside[lane] and clip_cov[lane] > 0.0) {
                                 const cov = boxShadowCovScalar(uv_x[lane], uv_y[lane], prim) * clip_cov[lane];
                                 if (cov > 0.0) {
-                                    blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, pcol * @as(Vec4f, @splat(cov)), dst_out);
+                                    blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, pcol * @as(Vec4f, @splat(cov)), cov, blend_kind);
                                 }
                             }
                         }
@@ -1222,12 +1351,13 @@ fn rasterBatchTriangles(
                         const pcol: Vec4f = prim.color0;
                         inline for (0..4) |lane| {
                             if (inside[lane] and cov[lane] > 0.0) {
-                                blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, pcol * @as(Vec4f, @splat(cov[lane])), dst_out);
+                                blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, pcol * @as(Vec4f, @splat(cov[lane])), cov[lane], blend_kind);
                             }
                         }
                     },
                     .tex_rgba => {
-                        if (prim.flags == 2) {
+                        const base_mode = prim.flags & 3;
+                        if (base_mode == 2) {
                             const d = rrectSdf4(uv_x, uv_y, prim.rect, prim.radii);
                             const cov = @min(one_f, @max(zero_f, half_f - d * inv_sc_vec)) * clip_cov;
                             if (!@reduce(.Or, cov > zero_f)) continue;
@@ -1238,23 +1368,26 @@ fn rasterBatchTriangles(
                                     const nu = std.math.clamp((root_x_vec[lane] - prim.p0[0]) * prim.p0[2], htx, 1.0 - htx) * tex_uv_scale[0];
                                     const nv = std.math.clamp((root_y_vec[lane] - prim.p0[1]) * prim.p0[3], hty, 1.0 - hty) * tex_uv_scale[1];
                                     const c = sampleTexRgba(tex, nu, nv, nearest);
-                                    blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, c * @as(Vec4f, @splat(prim.color0[3] * cov[lane])), dst_out);
+                                    blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, c * @as(Vec4f, @splat(prim.color0[3] * cov[lane])), cov[lane], blend_kind);
                                 }
                             }
-                        } else if (prim.flags == 1) {
+                        } else if (base_mode == 1) {
                             inline for (0..4) |lane| {
                                 if (inside[lane] and clip_cov[lane] > 0.0) {
-                                    const c = sampleTexRgba(tex, uv_x[lane] * tex_uv_scale[0], uv_y[lane] * tex_uv_scale[1], nearest);
-                                    blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, c * @as(Vec4f, @splat(prim.color0[3] * clip_cov[lane])), dst_out);
+                                    const cov = clip_cov[lane];
+                                    var c = sampleTexRgba(tex, uv_x[lane] * tex_uv_scale[0], uv_y[lane] * tex_uv_scale[1], nearest);
+                                    c = applyColorFilterSw(c, prim);
+                                    blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, c * @as(Vec4f, @splat(prim.color0[3] * cov)), cov, blend_kind);
                                 }
                             }
                         } else {
                             inline for (0..4) |lane| {
                                 if (inside[lane] and clip_cov[lane] > 0.0) {
-                                    const c = sampleTexRgba(tex, uv_x[lane] * tex_uv_scale[0], uv_y[lane] * tex_uv_scale[1], nearest);
-                                    const a = c[3] * prim.color0[3];
-                                    const pm = Vec4f{ c[0] * a, c[1] * a, c[2] * a, a } * @as(Vec4f, @splat(clip_cov[lane]));
-                                    blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, pm, dst_out);
+                                    const cov = clip_cov[lane];
+                                    const raw = sampleTexRgba(tex, uv_x[lane] * tex_uv_scale[0], uv_y[lane] * tex_uv_scale[1], nearest);
+                                    var c = Vec4f{ raw[0] * raw[3], raw[1] * raw[3], raw[2] * raw[3], raw[3] };
+                                    c = applyColorFilterSw(c, prim);
+                                    blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, c * @as(Vec4f, @splat(prim.color0[3] * cov)), cov, blend_kind);
                                 }
                             }
                         }
@@ -1263,17 +1396,40 @@ fn rasterBatchTriangles(
                         inline for (0..4) |lane| {
                             if (inside[lane] and clip_cov[lane] > 0.0) {
                                 const s = sampleTexRgba(tex, uv_x[lane], uv_y[lane], nearest);
-                                const vc = if (flat_color)
-                                    c0_vec
+                                const cov = s[3] * clip_cov[lane];
+                                if (cov > 0.0) {
+                                    const vc = if (flat_color)
+                                        c0_vec
+                                    else
+                                        c0_vec * @as(Vec4f, @splat(w0_v[lane])) +
+                                            c1_vec * @as(Vec4f, @splat(w1_v[lane])) +
+                                            c2_vec * @as(Vec4f, @splat(w2_v[lane]));
+                                    const out_c = if ((prim.flags & 1) != 0)
+                                        applyColorFilterSw(s, prim) * @as(Vec4f, @splat(vc[3] * clip_cov[lane]))
+                                    else
+                                        vc * @as(Vec4f, @splat(cov));
+                                    blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, out_c, cov, blend_kind);
+                                }
+                            }
+                        }
+                    },
+                    .sweep_grad => {
+                        const d = rrectSdf4(uv_x, uv_y, prim.rect, prim.radii);
+                        const cov = @min(one_f, @max(zero_f, half_f - d * inv_sc_vec)) * clip_cov;
+                        if (!@reduce(.Or, cov > zero_f)) continue;
+                        inline for (0..4) |lane| {
+                            if (inside[lane] and cov[lane] > 0.0) {
+                                const rx = uv_x[lane] - prim.p0[0];
+                                const ry = uv_y[lane] - prim.p0[1];
+                                var turn: f32 = if (@abs(rx) + @abs(ry) > 1e-6)
+                                    std.math.atan2(ry, rx) * 0.159154943
                                 else
-                                    c0_vec * @as(Vec4f, @splat(w0_v[lane])) +
-                                        c1_vec * @as(Vec4f, @splat(w1_v[lane])) +
-                                        c2_vec * @as(Vec4f, @splat(w2_v[lane]));
-                                const out_c = if (prim.flags != 0)
-                                    s * @as(Vec4f, @splat(vc[3] * clip_cov[lane]))
-                                else
-                                    vc * @as(Vec4f, @splat(s[3] * clip_cov[lane]));
-                                blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, out_c, dst_out);
+                                    0.0;
+                                if (turn < 0.0) turn += 1.0;
+                                const t = std.math.clamp((turn - prim.p0[2]) * prim.p0[3], 0.0, 1.0);
+                                const u_coord = (t * 255.0 + 0.5) * (1.0 / 256.0);
+                                const gcol = sampleTexRgba(tex, u_coord, prim.p1[1], false);
+                                blendPixel(rt.buf.ptr, row_off + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))) * 4, gcol * @as(Vec4f, @splat(prim.p1[0] * cov[lane])), cov[lane], blend_kind);
                             }
                         }
                     },
@@ -1461,7 +1617,7 @@ fn compositeSoftwarePresent(
                 };
 
                 const pm_vid = sampleExternalQuadPremul(q, uv[0], uv[1], cov);
-                blendPixel(d_row_ptr, @as(usize, @intCast(ix)) * 4, pm_vid, false);
+                blendPixel(d_row_ptr, @as(usize, @intCast(ix)) * 4, pm_vid, pm_vid[3], .src_over);
             }
         }
 
@@ -1470,7 +1626,7 @@ fn compositeSoftwarePresent(
         while (ix < vx1) : (ix += 1) {
             const off = @as(usize, @intCast(ix)) * 4;
             const ui = loadRgbaNorm(b_row_ptr, off);
-            blendPixel(d_row_ptr, off, ui, false);
+            blendPixel(d_row_ptr, off, ui, ui[3], .src_over);
         }
         if (want_straight) {
             const span_slice = out.pixels[@as(usize, @intCast(iy)) * dst_stride + @as(usize, @intCast(vx0)) * 4 ..][0 .. span_w * 4];

@@ -38,6 +38,7 @@ pub const CanvasHooks = struct {
         cull_bounds: geom.Rect,
         ops: []const RecordedOp,
         grad_stops: []const geom.GradientStop,
+        dash_intervals: []const f32,
     ) ?*anyopaque = null,
     dl_release: ?NativeReleaseFn = null,
 };
@@ -286,6 +287,260 @@ pub fn refinePathBounds(ops: []const PathOp, io_bounds: *geom.Rect) void {
     }
 }
 
+fn ptSegDistSq(pt: geom.Point, a: geom.Point, b: geom.Point) f32 {
+    const vx = b.x - a.x;
+    const vy = b.y - a.y;
+    const len_sq = vx * vx + vy * vy;
+    if (len_sq < 1e-6) {
+        const dx = pt.x - a.x;
+        const dy = pt.y - a.y;
+        return dx * dx + dy * dy;
+    }
+    const cross = (pt.x - a.x) * vy - (pt.y - a.y) * vx;
+    return (cross * cross) / len_sq;
+}
+
+fn appendFlattenedQuad(
+    gpa: std.mem.Allocator,
+    pts: *std.ArrayListUnmanaged(geom.Point),
+    p0: geom.Point,
+    ctrl: geom.Point,
+    p2: geom.Point,
+    tol_sq: f32,
+    depth: u8,
+) !void {
+    const dx = p0.x - 2.0 * ctrl.x + p2.x;
+    const dy = p0.y - 2.0 * ctrl.y + p2.y;
+    if (depth >= 8 or (dx * dx + dy * dy) <= tol_sq * 16.0) {
+        try pts.append(gpa, p2);
+        return;
+    }
+    const m01 = geom.Point{ .x = (p0.x + ctrl.x) * 0.5, .y = (p0.y + ctrl.y) * 0.5 };
+    const m12 = geom.Point{ .x = (ctrl.x + p2.x) * 0.5, .y = (ctrl.y + p2.y) * 0.5 };
+    const mid = geom.Point{ .x = (m01.x + m12.x) * 0.5, .y = (m01.y + m12.y) * 0.5 };
+    try appendFlattenedQuad(gpa, pts, p0, m01, mid, tol_sq, depth + 1);
+    try appendFlattenedQuad(gpa, pts, mid, m12, p2, tol_sq, depth + 1);
+}
+
+fn appendFlattenedCubic(
+    gpa: std.mem.Allocator,
+    pts: *std.ArrayListUnmanaged(geom.Point),
+    p0: geom.Point,
+    c1: geom.Point,
+    c2: geom.Point,
+    p3: geom.Point,
+    tol_sq: f32,
+    depth: u8,
+) !void {
+    const d1 = ptSegDistSq(c1, p0, p3);
+    const d2 = ptSegDistSq(c2, p0, p3);
+    if (depth >= 8 or @max(d1, d2) <= tol_sq) {
+        try pts.append(gpa, p3);
+        return;
+    }
+    const m01 = geom.Point{ .x = (p0.x + c1.x) * 0.5, .y = (p0.y + c1.y) * 0.5 };
+    const m12 = geom.Point{ .x = (c1.x + c2.x) * 0.5, .y = (c1.y + c2.y) * 0.5 };
+    const m23 = geom.Point{ .x = (c2.x + p3.x) * 0.5, .y = (c2.y + p3.y) * 0.5 };
+    const q0 = geom.Point{ .x = (m01.x + m12.x) * 0.5, .y = (m01.y + m12.y) * 0.5 };
+    const q1 = geom.Point{ .x = (m12.x + m23.x) * 0.5, .y = (m12.y + m23.y) * 0.5 };
+    const mid = geom.Point{ .x = (q0.x + q1.x) * 0.5, .y = (q0.y + q1.y) * 0.5 };
+    try appendFlattenedCubic(gpa, pts, p0, m01, q0, mid, tol_sq, depth + 1);
+    try appendFlattenedCubic(gpa, pts, mid, q1, m23, p3, tol_sq, depth + 1);
+}
+
+pub const FlattenedSubpath = struct {
+    start: u32,
+    len: u32,
+    closed: bool,
+};
+
+pub fn flattenPathOps(
+    gpa: std.mem.Allocator,
+    ops: []const PathOp,
+    flatten_tol: f32,
+    out_pts: *std.ArrayListUnmanaged(geom.Point),
+    out_subpaths: *std.ArrayListUnmanaged(FlattenedSubpath),
+) !void {
+    out_pts.clearRetainingCapacity();
+    out_subpaths.clearRetainingCapacity();
+    const tol = @max(flatten_tol, 0.05);
+    const tol_sq = tol * tol;
+
+    var cur_start: u32 = 0;
+    var has_sub = false;
+    var last_pt = geom.Point{};
+
+    for (ops) |op| {
+        switch (op) {
+            .move_to => |pt| {
+                if (has_sub) {
+                    const len: u32 = @as(u32, @intCast(out_pts.items.len)) - cur_start;
+                    if (len >= 2) try out_subpaths.append(gpa, .{ .start = cur_start, .len = len, .closed = false });
+                }
+                cur_start = @intCast(out_pts.items.len);
+                try out_pts.append(gpa, pt);
+                last_pt = pt;
+                has_sub = true;
+            },
+            .line_to => |pt| {
+                if (!has_sub) {
+                    cur_start = @intCast(out_pts.items.len);
+                    has_sub = true;
+                }
+                try out_pts.append(gpa, pt);
+                last_pt = pt;
+            },
+            .quad_to => |q| {
+                if (!has_sub) {
+                    cur_start = @intCast(out_pts.items.len);
+                    try out_pts.append(gpa, last_pt);
+                    has_sub = true;
+                }
+                try appendFlattenedQuad(gpa, out_pts, last_pt, q.ctrl, q.to, tol_sq, 0);
+                last_pt = q.to;
+            },
+            .cubic_to => |c| {
+                if (!has_sub) {
+                    cur_start = @intCast(out_pts.items.len);
+                    try out_pts.append(gpa, last_pt);
+                    has_sub = true;
+                }
+                try appendFlattenedCubic(gpa, out_pts, last_pt, c.c1, c.c2, c.to, tol_sq, 0);
+                last_pt = c.to;
+            },
+            .close => {
+                if (has_sub) {
+                    const len: u32 = @as(u32, @intCast(out_pts.items.len)) - cur_start;
+                    if (len >= 2) try out_subpaths.append(gpa, .{ .start = cur_start, .len = len, .closed = true });
+                    last_pt = out_pts.items[cur_start];
+                    has_sub = false;
+                }
+            },
+        }
+    }
+    if (has_sub) {
+        const len: u32 = @as(u32, @intCast(out_pts.items.len)) - cur_start;
+        if (len >= 2) try out_subpaths.append(gpa, .{ .start = cur_start, .len = len, .closed = false });
+    }
+}
+
+/// Flatten `ops` in local coordinates and emit arc-length dashed `move_to`/`line_to` subpaths
+/// using an even-length, positive-period `dash` pattern.
+pub fn buildDashedPathOps(
+    gpa: std.mem.Allocator,
+    ops: []const PathOp,
+    dash: []const f32,
+    dash_offset: f32,
+    flatten_tol: f32,
+    out_ops: *std.ArrayListUnmanaged(PathOp),
+) !void {
+    out_ops.clearRetainingCapacity();
+    if (ops.len == 0 or dash.len < 2 or (dash.len % 2) != 0) return;
+
+    var period: f32 = 0;
+    for (dash) |d| {
+        if (!std.math.isFinite(d) or d < 0) return;
+        period += d;
+    }
+    if (period <= 1e-4) return;
+
+    var pts: std.ArrayListUnmanaged(geom.Point) = .empty;
+    defer pts.deinit(gpa);
+    var subs: std.ArrayListUnmanaged(FlattenedSubpath) = .empty;
+    defer subs.deinit(gpa);
+    try flattenPathOps(gpa, ops, flatten_tol, &pts, &subs);
+    if (subs.items.len == 0) return;
+
+    const clean_off = if (std.math.isFinite(dash_offset)) dash_offset else 0.0;
+    var phase = @mod(clean_off, period);
+    if (phase < 0) phase += period;
+
+    var init_idx: usize = 0;
+    var init_rem: f32 = dash[0];
+    var rem_phase = phase;
+    while (init_idx < dash.len) : (init_idx += 1) {
+        const d = dash[init_idx];
+        if (rem_phase < d or (rem_phase == 0 and d == 0)) {
+            init_rem = d - rem_phase;
+            break;
+        }
+        rem_phase -= d;
+    }
+    if (init_idx >= dash.len) {
+        init_idx = 0;
+        init_rem = dash[0];
+    }
+
+    for (subs.items) |sub| {
+        if (sub.len < 2) continue;
+        const sub_pts = pts.items[sub.start .. sub.start + sub.len];
+        const seg_count: usize = if (sub.closed) sub_pts.len else sub_pts.len - 1;
+
+        var pat_idx = init_idx;
+        var pat_rem = init_rem;
+        var pen_down = false;
+
+        var si: usize = 0;
+        while (si < seg_count) : (si += 1) {
+            const a = sub_pts[si];
+            const b = sub_pts[(si + 1) % sub_pts.len];
+            const dx = b.x - a.x;
+            const dy = b.y - a.y;
+            const seg_len = @sqrt(dx * dx + dy * dy);
+            if (seg_len <= 1e-6) continue;
+            const inv_len = 1.0 / seg_len;
+
+            var dist: f32 = 0.0;
+            var zero_guard: usize = 0;
+            while (true) {
+                if (pat_rem <= 1e-6) {
+                    const was_on = (pat_idx % 2) == 0;
+                    if (was_on and dash[pat_idx] <= 1e-6) {
+                        const t = dist * inv_len;
+                        const p0 = geom.Point{ .x = a.x + dx * t, .y = a.y + dy * t };
+                        // Emit a 1e-3 tangent micro-segment so square/round caps orient along the path.
+                        const p1 = geom.Point{
+                            .x = p0.x + dx * inv_len * 1e-3,
+                            .y = p0.y + dy * inv_len * 1e-3,
+                        };
+                        try out_ops.append(gpa, .{ .move_to = p0 });
+                        try out_ops.append(gpa, .{ .line_to = p1 });
+                        pen_down = false;
+                    }
+                    pat_idx = (pat_idx + 1) % dash.len;
+                    pat_rem = dash[pat_idx];
+                    if (was_on) pen_down = false;
+                    zero_guard += 1;
+                    if (zero_guard > dash.len * 2) break;
+                    continue;
+                }
+                zero_guard = 0;
+
+                const rem_seg = seg_len - dist;
+                if (rem_seg <= 1e-6) break;
+
+                const step = @min(rem_seg, pat_rem);
+                const t0 = dist * inv_len;
+                const t1 = (dist + step) * inv_len;
+                const p0 = geom.Point{ .x = a.x + dx * t0, .y = a.y + dy * t0 };
+                const p1 = geom.Point{ .x = a.x + dx * t1, .y = a.y + dy * t1 };
+
+                if ((pat_idx % 2) == 0) {
+                    if (!pen_down) {
+                        try out_ops.append(gpa, .{ .move_to = p0 });
+                        pen_down = true;
+                    }
+                    try out_ops.append(gpa, .{ .line_to = p1 });
+                } else {
+                    pen_down = false;
+                }
+                dist += step;
+                pat_rem -= step;
+            }
+        }
+    }
+}
+
 pub const Path = struct {
     inner: ?*Inner = null,
 
@@ -456,12 +711,17 @@ pub const Texture = struct {
 
 pub const RecordedOp = union(enum) {
     save,
+    save_layer: struct { bounds: geom.Rect, opts: geom.LayerOptions },
     restore,
     translate: geom.Point,
     scale: geom.Point,
     rotate_deg: f32,
     clip_rect: geom.Rect,
     clip_rrect: geom.RRect,
+    clip_path: struct { path: Path, bounds: geom.Rect },
+    set_blend_mode: geom.BlendMode,
+    set_color_filter: ?geom.ColorFilter,
+    set_image_filter: ?geom.ImageFilter,
     draw_paint: geom.Color,
     fill_rect: struct { rect: geom.Rect, color: geom.Color },
     fill_rrect: struct { rrect: geom.RRect, color: geom.Color },
@@ -481,11 +741,30 @@ pub const RecordedOp = union(enum) {
         stops_off: u32,
         stops_len: u32,
     },
+    fill_sweep_gradient: struct {
+        rrect: geom.RRect,
+        center: geom.Point,
+        start_deg: f32,
+        end_deg: f32,
+        stops_off: u32,
+        stops_len: u32,
+    },
     box_shadow: BoxShadow,
     backdrop_filter: geom.BackdropFilter,
     draw_line: struct { p0: geom.Point, p1: geom.Point, color: geom.Color, width: f32 },
     fill_path: struct { path: Path, bounds: geom.Rect, color: geom.Color },
-    stroke_path: struct { path: Path, bounds: geom.Rect, color: geom.Color, width: f32 },
+    stroke_path: struct {
+        path: Path,
+        bounds: geom.Rect,
+        color: geom.Color,
+        width: f32,
+        cap: geom.StrokeCap = .round,
+        join: geom.StrokeJoin = .round,
+        miter_limit: f32 = 4.0,
+        dash_off: u32 = 0,
+        dash_len: u32 = 0,
+        dash_offset: f32 = 0.0,
+    },
     draw_texture: struct {
         tex: Texture,
         src: geom.Rect,
@@ -501,6 +780,7 @@ pub const RecordedOp = union(enum) {
 
 fn releaseOpHandles(op: *RecordedOp) void {
     switch (op.*) {
+        .clip_path => |*cp| cp.path.release(),
         .fill_path => |*fp| fp.path.release(),
         .stroke_path => |*sp| sp.path.release(),
         .draw_texture => |*dt| dt.tex.release(),
@@ -520,6 +800,7 @@ pub const DisplayList = struct {
         cull_bounds: geom.Rect,
         ops: []RecordedOp,
         grad_stops: []geom.GradientStop,
+        dash_intervals: []f32 = &.{},
         native_dl: ?*anyopaque = null,
         native_release: ?NativeReleaseFn = null,
     };
@@ -538,6 +819,7 @@ pub const DisplayList = struct {
                 }
                 const gpa = d.gpa;
                 for (d.ops) |*op| releaseOpHandles(op);
+                if (d.dash_intervals.len > 0) gpa.free(d.dash_intervals);
                 if (d.grad_stops.len > 0) gpa.free(d.grad_stops);
                 gpa.free(d.ops);
                 gpa.destroy(d);
@@ -872,6 +1154,7 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
             save_depth: u32 = 0,
             ops: std.ArrayListUnmanaged(RecordedOp) = .empty,
             grad_stops: std.ArrayListUnmanaged(geom.GradientStop) = .empty,
+            dash_intervals: std.ArrayListUnmanaged(f32) = .empty,
             hooks: *const CanvasHooks = default_hooks,
 
             pub fn initWithHooks(gpa: std.mem.Allocator, cull_bounds: geom.Rect, hooks: *const CanvasHooks) Self {
@@ -884,6 +1167,7 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
 
             pub fn deinit(self: *Self) void {
                 for (self.ops.items) |*op| releaseOpHandles(op);
+                self.dash_intervals.deinit(self.gpa);
                 self.grad_stops.deinit(self.gpa);
                 self.ops.deinit(self.gpa);
             }
@@ -891,6 +1175,11 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
             pub fn save(self: *Self) !void {
                 self.save_depth += 1;
                 try self.ops.append(self.gpa, .save);
+            }
+
+            pub fn saveLayer(self: *Self, bounds: geom.Rect, opts: geom.LayerOptions) !void {
+                self.save_depth += 1;
+                try self.ops.append(self.gpa, .{ .save_layer = .{ .bounds = bounds, .opts = opts } });
             }
 
             pub fn restore(self: *Self) !void {
@@ -917,6 +1206,25 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
 
             pub fn clipRoundedRect(self: *Self, rect: geom.Rect, radii: geom.CornerRadii) !void {
                 try self.ops.append(self.gpa, .{ .clip_rrect = .{ .rect = rect, .radii = radii } });
+            }
+
+            pub fn clipPath(self: *Self, path: Path) !void {
+                if (path.inner == null) return;
+                var retained = path.retain();
+                errdefer retained.release();
+                try self.ops.append(self.gpa, .{ .clip_path = .{ .path = retained, .bounds = path.bounds() } });
+            }
+
+            pub fn setBlendMode(self: *Self, mode: geom.BlendMode) !void {
+                try self.ops.append(self.gpa, .{ .set_blend_mode = mode });
+            }
+
+            pub fn setColorFilter(self: *Self, filter: ?geom.ColorFilter) !void {
+                try self.ops.append(self.gpa, .{ .set_color_filter = filter });
+            }
+
+            pub fn setImageFilter(self: *Self, filter: ?geom.ImageFilter) !void {
+                try self.ops.append(self.gpa, .{ .set_image_filter = filter });
             }
 
             pub fn drawPaint(self: *Self, color: geom.Color) !void {
@@ -974,6 +1282,22 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                 } });
             }
 
+            pub fn fillSweepGradient(self: *Self, rect: geom.Rect, radii: geom.CornerRadii, grad: geom.SweepGradient) !void {
+                if (grad.stops.len < 2 or !std.math.isFinite(grad.start_deg) or !std.math.isFinite(grad.end_deg)) return;
+                if (@abs(grad.end_deg - grad.start_deg) <= 1e-4) return;
+                const off: u32 = @intCast(self.grad_stops.items.len);
+                const len: u32 = @intCast(grad.stops.len);
+                try self.grad_stops.appendSlice(self.gpa, grad.stops);
+                try self.ops.append(self.gpa, .{ .fill_sweep_gradient = .{
+                    .rrect = .{ .rect = rect, .radii = radii },
+                    .center = grad.center,
+                    .start_deg = grad.start_deg,
+                    .end_deg = grad.end_deg,
+                    .stops_off = off,
+                    .stops_len = len,
+                } });
+            }
+
             pub fn fillBoxShadow(self: *Self, shadow: BoxShadow) !void {
                 try self.ops.append(self.gpa, .{ .box_shadow = shadow });
             }
@@ -994,10 +1318,46 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
             }
 
             pub fn strokePath(self: *Self, path: Path, color: geom.Color, width: f32) !void {
+                return self.strokePathStyled(path, color, .{ .width = width });
+            }
+
+            pub fn strokePathStyled(self: *Self, path: Path, color: geom.Color, style: geom.StrokeStyle) !void {
                 if (path.inner == null) return;
+                var dash_off: u32 = 0;
+                var dash_len: u32 = 0;
+                if (style.dash.len > 0) {
+                    var valid = true;
+                    var sum: f32 = 0.0;
+                    for (style.dash) |d| {
+                        if (!std.math.isFinite(d) or d < 0) {
+                            valid = false;
+                            break;
+                        }
+                        sum += d;
+                    }
+                    if (valid and sum > 1e-4) {
+                        dash_off = @intCast(self.dash_intervals.items.len);
+                        try self.dash_intervals.appendSlice(self.gpa, style.dash);
+                        if ((style.dash.len % 2) != 0) {
+                            try self.dash_intervals.appendSlice(self.gpa, style.dash);
+                        }
+                        dash_len = @as(u32, @intCast(self.dash_intervals.items.len)) - dash_off;
+                    }
+                }
                 var retained = path.retain();
                 errdefer retained.release();
-                try self.ops.append(self.gpa, .{ .stroke_path = .{ .path = retained, .bounds = path.bounds(), .color = color, .width = width } });
+                try self.ops.append(self.gpa, .{ .stroke_path = .{
+                    .path = retained,
+                    .bounds = path.bounds(),
+                    .color = color,
+                    .width = style.width,
+                    .cap = style.cap,
+                    .join = style.join,
+                    .miter_limit = if (std.math.isFinite(style.miter_limit) and style.miter_limit >= 1.0) style.miter_limit else 1.0,
+                    .dash_off = dash_off,
+                    .dash_len = dash_len,
+                    .dash_offset = if (std.math.isFinite(style.dash_offset)) style.dash_offset else 0.0,
+                } });
             }
 
             pub fn drawTexture(self: *Self, dst: geom.Rect, tex: Texture) !void {
@@ -1063,9 +1423,15 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                     &.{};
                 errdefer if (owned_stops.len > 0) self.gpa.free(owned_stops);
 
+                const owned_dashes: []f32 = if (self.dash_intervals.items.len > 0)
+                    try self.gpa.dupe(f32, self.dash_intervals.items)
+                else
+                    &.{};
+                errdefer if (owned_dashes.len > 0) self.gpa.free(owned_dashes);
+
                 var native_dl: ?*anyopaque = null;
                 if (self.hooks.dl_try_build_static) |buildFn| {
-                    native_dl = buildFn(self.cull_bounds, owned_ops, owned_stops);
+                    native_dl = buildFn(self.cull_bounds, owned_ops, owned_stops, owned_dashes);
                 }
                 errdefer if (native_dl != null) {
                     if (self.hooks.dl_release) |relFn| relFn(native_dl);
@@ -1074,12 +1440,14 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                 const inner = try self.gpa.create(DisplayList.Inner);
                 self.ops.clearRetainingCapacity();
                 self.grad_stops.clearRetainingCapacity();
+                self.dash_intervals.clearRetainingCapacity();
 
                 inner.* = .{
                     .gpa = self.gpa,
                     .cull_bounds = self.cull_bounds,
                     .ops = owned_ops,
                     .grad_stops = owned_stops,
+                    .dash_intervals = owned_dashes,
                     .native_dl = native_dl,
                     .native_release = if (native_dl != null) self.hooks.dl_release else null,
                 };
@@ -1094,3 +1462,85 @@ pub const FontContext = DefaultBuilders.FontContext;
 pub const ParagraphBuilder = DefaultBuilders.ParagraphBuilder;
 pub const PathBuilder = DefaultBuilders.PathBuilder;
 pub const Recorder = DefaultBuilders.Recorder;
+
+test "Recorder P4 ops (clipPath, saveLayer, blend/filters, SweepGradient, strokePathStyled) & buildDashedPathOps" {
+    const gpa = std.testing.allocator;
+
+    var pb = PathBuilder.init(gpa);
+    defer pb.deinit();
+    try pb.moveTo(.{ .x = 0, .y = 0 });
+    try pb.lineTo(.{ .x = 30, .y = 0 });
+    try pb.lineTo(.{ .x = 30, .y = 20 });
+    try pb.close();
+    var path = try pb.build();
+    defer path.release();
+
+    var dashed_ops: std.ArrayListUnmanaged(PathOp) = .empty;
+    defer dashed_ops.deinit(gpa);
+    try buildDashedPathOps(gpa, path.inner.?.ops, &.{ 10.0, 5.0 }, 2.0, 0.25, &dashed_ops);
+    try std.testing.expect(dashed_ops.items.len >= 6);
+    try std.testing.expectEqual(geom.Point{ .x = 0, .y = 0 }, dashed_ops.items[0].move_to);
+    try std.testing.expectApproxEqAbs(@as(f32, 8.0), dashed_ops.items[1].line_to.x, 1e-4);
+
+    // Zero-length ON interval emits a 1e-3 tangent micro-segment for round/square cap dots.
+    const dot_src = [_]PathOp{
+        .{ .move_to = .{ .x = 10, .y = 20 } },
+        .{ .line_to = .{ .x = 30, .y = 20 } },
+    };
+    try buildDashedPathOps(gpa, &dot_src, &.{ 0.0, 10.0 }, 0.0, 0.25, &dashed_ops);
+    try std.testing.expect(dashed_ops.items.len >= 4);
+    try std.testing.expectApproxEqAbs(@as(f32, 10.0), dashed_ops.items[0].move_to.x, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 10.001), dashed_ops.items[1].line_to.x, 1e-5);
+
+    const vp = geom.Rect{ .x = 0, .y = 0, .w = 200, .h = 200 };
+    var rec = Recorder.init(gpa, vp);
+    defer rec.deinit();
+
+    try rec.saveLayer(vp, .{
+        .opacity = 0.75,
+        .blend_mode = .multiply,
+        .color_filter = geom.ColorFilter.grayscale(),
+        .image_filter = geom.ImageFilter.blurXY(3.0, 1.5),
+    });
+    try rec.clipPath(path);
+    try rec.setBlendMode(.plus);
+    try rec.setColorFilter(geom.ColorFilter.invert());
+    try rec.setImageFilter(geom.ImageFilter.blurUniform(2.0));
+    try rec.fillSweepGradient(vp, geom.CornerRadii.all(8), .{
+        .center = .{ .x = 100, .y = 100 },
+        .start_deg = 0,
+        .end_deg = 270,
+        .stops = &.{
+            .{ .offset = 0.0, .color = geom.Color.rgba(1, 0, 0, 1) },
+            .{ .offset = 1.0, .color = geom.Color.rgba(0, 0, 1, 1) },
+        },
+    });
+    // Degenerate zero-span sweep is ignored cleanly.
+    try rec.fillSweepGradient(vp, .{}, .{
+        .center = .{ .x = 10, .y = 10 },
+        .start_deg = 45,
+        .end_deg = 45,
+        .stops = &.{
+            .{ .offset = 0.0, .color = geom.Color.rgba(1, 0, 0, 1) },
+            .{ .offset = 1.0, .color = geom.Color.rgba(0, 1, 0, 1) },
+        },
+    });
+    // Odd-length dash array duplicates per SVG/Canvas2D spec ([8, 4, 2] -> 6 intervals).
+    try rec.strokePathStyled(path, geom.Color.rgba(1, 1, 1, 1), .{
+        .width = 4.0,
+        .cap = .round,
+        .join = .bevel,
+        .miter_limit = 0.2,
+        .dash = &.{ 8.0, 4.0, 2.0 },
+        .dash_offset = -3.0,
+    });
+    try std.testing.expectError(error.UnbalancedSaveStack, rec.finish());
+    try rec.restore();
+
+    var dl = try rec.finish();
+    defer dl.release();
+
+    try std.testing.expectEqual(@as(usize, 6), dl.inner.?.dash_intervals.len);
+    try std.testing.expectEqual(@as(usize, 2), dl.inner.?.grad_stops.len);
+    try std.testing.expectEqual(@as(u32, 3), path.inner.?.refs.load(.acquire));
+}

@@ -85,6 +85,7 @@ const kNative2DFsBody: [:0]const u8 =
     \\uniform vec2 u_target_origin;
     \\uniform vec2 u_target_size;
     \\uniform vec2 u_tex_uv_scale;
+    \\uniform float u_mask_only;
     \\uniform sampler2D u_tex0;
     \\uniform usampler2D u_prim_tex;
     \\uniform usampler2D u_clip_tex;
@@ -188,6 +189,37 @@ const kNative2DFsBody: [:0]const u8 =
     \\  return cov;
     \\}
     \\
+    \\vec4 zrApplyColorFilter(vec4 pm, int flags, vec4 r0, vec4 r1, vec4 r2, vec4 r3, vec4 aux) {
+    \\  int cf_kind = (flags >> 2) & 3;
+    \\  if (cf_kind == 0) return pm;
+    \\  if (cf_kind == 1) {
+    \\    float a = clamp(pm.a, 0.0, 1.0);
+    \\    vec3 u = (a > 1e-5) ? clamp(pm.rgb / a, vec3(0.0), vec3(1.0)) : vec3(0.0);
+    \\    vec4 rgba = vec4(u, a);
+    \\    vec4 out_u = clamp(vec4(
+    \\      dot(r0, rgba) + aux.x,
+    \\      dot(r1, rgba) + aux.y,
+    \\      dot(r2, rgba) + aux.z,
+    \\      dot(r3, rgba) + aux.w
+    \\    ), vec4(0.0), vec4(1.0));
+    \\    return vec4(out_u.rgb * out_u.a, out_u.a);
+    \\  }
+    \\  vec4 fg = clamp(aux, vec4(0.0), vec4(1.0));
+    \\  vec4 bg = clamp(pm, vec4(0.0), vec4(1.0));
+    \\  int bmode = (flags >> 4) & 7;
+    \\  if (bmode == 0) return vec4(0.0);
+    \\  if (bmode == 1) return fg;
+    \\  if (bmode == 2) return clamp(fg + bg * (1.0 - fg.a), vec4(0.0), vec4(1.0));
+    \\  if (bmode == 3) return bg * (1.0 - fg.a);
+    \\  if (bmode == 4) return min(vec4(1.0), fg + bg);
+    \\  if (bmode == 5) {
+    \\    vec3 rgb = fg.rgb * (1.0 - bg.a) + bg.rgb * (1.0 - fg.a) + fg.rgb * bg.rgb;
+    \\    float oa = fg.a + bg.a * (1.0 - fg.a);
+    \\    return clamp(vec4(rgb, oa), vec4(0.0), vec4(1.0));
+    \\  }
+    \\  return pm;
+    \\}
+    \\
     \\void main() {
     \\  int pidx = int(v_prim_idx);
     \\  int prow = pidx >> 8;
@@ -208,15 +240,24 @@ const kNative2DFsBody: [:0]const u8 =
     \\
     \\  float sc = max(prim_px_scale, 1e-4);
     \\  vec4 out_col = vec4(0.0);
+    \\  float geom_cov = 0.0;
     \\
     \\  if (prim_kind == 0) {
-    \\    out_col = v_color;
+    \\    if (prim_flags == 1) {
+    \\      vec4 prim_color0 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 3, prow), 0));
+    \\      geom_cov = clamp(v_color.a, 0.0, 1.0);
+    \\      out_col = prim_color0 * geom_cov;
+    \\    } else {
+    \\      geom_cov = 1.0;
+    \\      out_col = v_color;
+    \\    }
     \\  } else if (prim_kind == 1) {
     \\    vec4 prim_rect = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 1, prow), 0));
     \\    vec4 prim_radii = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 2, prow), 0));
     \\    vec4 prim_color0 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 3, prow), 0));
     \\    float d = zrRRectSdf(v_uv, prim_rect, prim_radii);
     \\    float cov = clamp(0.5 - d / sc, 0.0, 1.0);
+    \\    geom_cov = cov;
     \\    out_col = prim_color0 * cov;
     \\  } else if (prim_kind == 2) {
     \\    vec4 prim_rect = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 1, prow), 0));
@@ -226,12 +267,14 @@ const kNative2DFsBody: [:0]const u8 =
     \\    float hw = max(prim_p0.x * 0.5, 0.0);
     \\    float d = zrRRectSdf(v_uv, prim_rect, prim_radii);
     \\    float cov = clamp(0.5 - (abs(d) - hw) / sc, 0.0, 1.0);
+    \\    geom_cov = cov;
     \\    out_col = prim_color0 * cov;
     \\  } else if (prim_kind == 3) {
     \\    vec4 prim_rect = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 1, prow), 0));
     \\    vec4 prim_radii = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 2, prow), 0));
     \\    float d = zrRRectSdf(v_uv, prim_rect, prim_radii);
     \\    float cov = clamp(0.5 - d / sc, 0.0, 1.0);
+    \\    geom_cov = cov;
     \\    if (cov > 0.0) {
     \\      vec4 prim_p0 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 4, prow), 0));
     \\      vec4 prim_p1 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 5, prow), 0));
@@ -246,6 +289,7 @@ const kNative2DFsBody: [:0]const u8 =
     \\    vec4 prim_radii = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 2, prow), 0));
     \\    float d = zrRRectSdf(v_uv, prim_rect, prim_radii);
     \\    float cov = clamp(0.5 - d / sc, 0.0, 1.0);
+    \\    geom_cov = cov;
     \\    if (cov > 0.0) {
     \\      vec4 prim_p0 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 4, prow), 0));
     \\      vec4 prim_p1 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 5, prow), 0));
@@ -261,6 +305,7 @@ const kNative2DFsBody: [:0]const u8 =
     \\    vec4 prim_aux_rect = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 6, prow), 0));
     \\    vec4 prim_aux_radii = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 7, prow), 0));
     \\    float cov = zrBoxShadowCov(v_uv, prim_px_scale, prim_flags, prim_rect, prim_radii, prim_p0.x, prim_aux_rect, prim_aux_radii);
+    \\    geom_cov = cov;
     \\    out_col = prim_color0 * cov;
     \\  } else if (prim_kind == 6) {
     \\    vec4 prim_color0 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 3, prow), 0));
@@ -272,42 +317,87 @@ const kNative2DFsBody: [:0]const u8 =
     \\    float h = (denom > 1e-6) ? clamp(dot(pa, ba) / denom, 0.0, 1.0) : 0.0;
     \\    float dist = length(pa - ba * h) - prim_p1.x;
     \\    float cov = clamp(0.5 - dist / sc, 0.0, 1.0);
+    \\    geom_cov = cov;
     \\    out_col = prim_color0 * cov;
     \\  } else if (prim_kind == 7) {
     \\    vec4 prim_color0 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 3, prow), 0));
-    \\    if (prim_flags == 2) {
+    \\    int base_mode = prim_flags & 3;
+    \\    if (base_mode == 2) {
     \\      vec4 prim_rect = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 1, prow), 0));
     \\      vec4 prim_radii = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 2, prow), 0));
     \\      vec4 prim_p0 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 4, prow), 0));
     \\      float d = zrRRectSdf(v_uv, prim_rect, prim_radii);
     \\      float cov = clamp(0.5 - d / sc, 0.0, 1.0);
+    \\      geom_cov = cov;
     \\      if (cov > 0.0) {
     \\        vec2 half_texel = prim_p0.zw * 0.5;
     \\        vec2 norm_uv = clamp((root_px - prim_p0.xy) * prim_p0.zw, half_texel, 1.0 - half_texel);
-    \\        // FBO-rendered blurPong stores top-down y=0 at V=1.0.
     \\        vec2 tuv = vec2(norm_uv.x * u_tex_uv_scale.x, 1.0 - norm_uv.y * u_tex_uv_scale.y);
     \\        out_col = texture(u_tex0, tuv) * (prim_color0.a * cov);
     \\      }
-    \\    } else if (prim_flags == 1) {
-    \\      // FBO-rendered offscreen opacity/stroke layer stores top-down y=0 at V=1.0.
+    \\    } else if (base_mode == 1) {
+    \\      geom_cov = 1.0;
     \\      vec2 tuv = vec2(v_uv.x * u_tex_uv_scale.x, 1.0 - v_uv.y * u_tex_uv_scale.y);
     \\      vec4 c = texture(u_tex0, tuv);
+    \\      if (((prim_flags >> 2) & 3) != 0) {
+    \\        vec4 r0 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 1, prow), 0));
+    \\        vec4 r1 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 2, prow), 0));
+    \\        vec4 r2 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 4, prow), 0));
+    \\        vec4 r3 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 5, prow), 0));
+    \\        vec4 aux = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 6, prow), 0));
+    \\        c = zrApplyColorFilter(c, prim_flags, r0, r1, r2, r3, aux);
+    \\      }
     \\      out_col = c * prim_color0.a;
     \\    } else {
-    \\      vec4 c = texture(u_tex0, v_uv * u_tex_uv_scale);
-    \\      float a = c.a * prim_color0.a;
-    \\      out_col = vec4(c.rgb * a, a);
+    \\      geom_cov = 1.0;
+    \\      vec4 raw = texture(u_tex0, v_uv * u_tex_uv_scale);
+    \\      vec4 c = vec4(raw.rgb * raw.a, raw.a);
+    \\      if (((prim_flags >> 2) & 3) != 0) {
+    \\        vec4 r0 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 1, prow), 0));
+    \\        vec4 r1 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 2, prow), 0));
+    \\        vec4 r2 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 4, prow), 0));
+    \\        vec4 r3 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 5, prow), 0));
+    \\        vec4 aux = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 6, prow), 0));
+    \\        c = zrApplyColorFilter(c, prim_flags, r0, r1, r2, r3, aux);
+    \\      }
+    \\      out_col = c * prim_color0.a;
     \\    }
     \\  } else if (prim_kind == 8) {
     \\    vec4 s = texture(u_tex0, v_uv);
-    \\    if (prim_flags != 0) {
-    \\      out_col = s * v_color.a;
+    \\    geom_cov = s.a;
+    \\    if ((prim_flags & 1) != 0) {
+    \\      vec4 c = s;
+    \\      if (((prim_flags >> 2) & 3) != 0) {
+    \\        vec4 r0 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 1, prow), 0));
+    \\        vec4 r1 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 2, prow), 0));
+    \\        vec4 r2 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 4, prow), 0));
+    \\        vec4 r3 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 5, prow), 0));
+    \\        vec4 aux = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 6, prow), 0));
+    \\        c = zrApplyColorFilter(c, prim_flags, r0, r1, r2, r3, aux);
+    \\      }
+    \\      out_col = c * v_color.a;
     \\    } else {
     \\      out_col = v_color * s.a;
     \\    }
+    \\  } else if (prim_kind == 9) {
+    \\    vec4 prim_rect = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 1, prow), 0));
+    \\    vec4 prim_radii = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 2, prow), 0));
+    \\    float d = zrRRectSdf(v_uv, prim_rect, prim_radii);
+    \\    float cov = clamp(0.5 - d / sc, 0.0, 1.0);
+    \\    geom_cov = cov;
+    \\    if (cov > 0.0) {
+    \\      vec4 prim_p0 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 4, prow), 0));
+    \\      vec4 prim_p1 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 5, prow), 0));
+    \\      vec2 rel = v_uv - prim_p0.xy;
+    \\      float turn = (abs(rel.x) + abs(rel.y) > 1e-6) ? (atan(rel.y, rel.x) * 0.159154943) : 0.0;
+    \\      if (turn < 0.0) turn += 1.0;
+    \\      float t = clamp((turn - prim_p0.z) * prim_p0.w, 0.0, 1.0);
+    \\      float u_coord = (t * 255.0 + 0.5) / 256.0;
+    \\      out_col = texture(u_tex0, vec2(u_coord, prim_p1.y)) * (prim_p1.x * cov);
+    \\    }
     \\  }
     \\
-    \\  out_color = out_col * clip_cov;
+    \\  out_color = (u_mask_only > 0.5) ? vec4(0.0, 0.0, 0.0, geom_cov * clip_cov) : (out_col * clip_cov);
     \\}
 ;
 
@@ -528,6 +618,7 @@ const Prog2D = struct {
     u_target_origin: i32 = -1,
     u_target_size: i32 = -1,
     u_tex_uv_scale: i32 = -1,
+    u_mask_only: i32 = -1,
     u_tex0: i32 = -1,
     u_prim_tex: i32 = -1,
     u_clip_tex: i32 = -1,
@@ -711,6 +802,7 @@ pub const NativeGles2D = struct {
                 .u_target_origin = gl.getUniformLocation(prog, "u_target_origin"),
                 .u_target_size = gl.getUniformLocation(prog, "u_target_size"),
                 .u_tex_uv_scale = gl.getUniformLocation(prog, "u_tex_uv_scale"),
+                .u_mask_only = gl.getUniformLocation(prog, "u_mask_only"),
                 .u_tex0 = gl.getUniformLocation(prog, "u_tex0"),
                 .u_prim_tex = gl.getUniformLocation(prog, "u_prim_tex"),
                 .u_clip_tex = gl.getUniformLocation(prog, "u_clip_tex"),
@@ -1190,12 +1282,6 @@ pub const NativeGles2D = struct {
                         continue;
                     }
 
-                    if (cmd.blend == @backingInt(n2d.BlendKind.dst_out)) {
-                        gl.blendFuncSeparate(GlProcs.GL_ZERO, GlProcs.GL_ONE_MINUS_SRC_ALPHA, GlProcs.GL_ZERO, GlProcs.GL_ONE_MINUS_SRC_ALPHA);
-                    } else {
-                        gl.blendFuncSeparate(GlProcs.GL_ONE, GlProcs.GL_ONE_MINUS_SRC_ALPHA, GlProcs.GL_ONE, GlProcs.GL_ONE_MINUS_SRC_ALPHA);
-                    }
-
                     gl.uniform2f(p2d.u_target_origin, @floatFromInt(cur.origin_x), @floatFromInt(cur.origin_y));
                     gl.uniform2f(p2d.u_target_size, @floatFromInt(cur.tex_w), @floatFromInt(cur.tex_h));
                     gl.uniform2f(p2d.u_tex_uv_scale, 1.0, 1.0);
@@ -1220,7 +1306,7 @@ pub const NativeGles2D = struct {
                         },
                     }
                     self.bindTex0AndSampling(gl, bind_tex, cmd.sampling_nearest != 0);
-                    gl.drawArrays(GlProcs.GL_TRIANGLES, @intCast(cmd.first_vertex), @intCast(cmd.vertex_count));
+                    drawGles2DBatch(gl, p2d, @fromBackingInt(cmd.blend), @intCast(cmd.first_vertex), @intCast(cmd.vertex_count));
                 },
                 .push_layer => {
                     if (skipped_layers > 0 or sp >= MAX_LAYER_STACK) {
@@ -1261,21 +1347,80 @@ pub const NativeGles2D = struct {
                     const child = stack[sp];
                     sp -= 1;
                     const parent = stack[sp];
+
+                    var comp_tex = child.tex;
+                    var comp_tex_w = child.tex_w;
+                    var comp_tex_h = child.tex_h;
+                    const sig_x = if (std.math.isNan(cmd.params[0])) @as(f32, 0.0) else std.math.clamp(cmd.params[0], 0.0, 16.0);
+                    const sig_y = if (std.math.isNan(cmd.params[1])) @as(f32, 0.0) else std.math.clamp(cmd.params[1], 0.0, 16.0);
+                    if ((sig_x > 0.05 or sig_y > 0.05) and child.logic_w > 0 and child.logic_h > 0 and
+                        self.blur_ping.ensure(gl, child.logic_w, child.logic_h) and
+                        self.blur_pong.ensure(gl, child.logic_w, child.logic_h))
+                    {
+                        const lw = child.logic_w;
+                        const lh = child.logic_h;
+                        const f_lw: f32 = @floatFromInt(lw);
+                        const f_lh: f32 = @floatFromInt(lh);
+                        const rad_x: i32 = if (sig_x > 0.1) @intFromFloat(@ceil(sig_x * 3.0)) else 0;
+                        const rad_y: i32 = if (sig_y > 0.1) @intFromFloat(@ceil(sig_y * 3.0)) else 0;
+
+                        gl.disable(GlProcs.GL_BLEND);
+                        gl.disable(GlProcs.GL_SCISSOR_TEST);
+                        bva(self.empty_vao);
+                        gl.useProgram(pblur.prog);
+
+                        gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, self.blur_ping.fbo);
+                        gl.viewport(0, 0, self.blur_ping.w, self.blur_ping.h);
+                        gl.uniform2f(pblur.u_dst_size, f_lw, f_lh);
+                        gl.uniform2f(pblur.u_target_tex_size, @floatFromInt(self.blur_ping.w), @floatFromInt(self.blur_ping.h));
+                        gl.uniform2f(pblur.u_inv_src_size, 1.0 / @as(f32, @floatFromInt(child.tex_w)), 1.0 / @as(f32, @floatFromInt(child.tex_h)));
+                        gl.uniform2f(pblur.u_src_offset, 0.0, 0.0);
+                        gl.uniform2f(pblur.u_src_min, 0.5, 0.5);
+                        gl.uniform2f(pblur.u_src_max, f_lw - 0.5, f_lh - 0.5);
+                        gl.uniform2f(pblur.u_dir, 1.0, 0.0);
+                        u1f(pblur.u_sigma, sig_x);
+                        gl.uniform1i(pblur.u_radius, rad_x);
+                        self.bindTex0AndSampling(gl, child.tex, false);
+                        gl.drawArrays(GlProcs.GL_TRIANGLES, 0, 6);
+
+                        gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, self.blur_pong.fbo);
+                        gl.viewport(0, 0, self.blur_pong.w, self.blur_pong.h);
+                        gl.uniform2f(pblur.u_dst_size, f_lw, f_lh);
+                        gl.uniform2f(pblur.u_target_tex_size, @floatFromInt(self.blur_pong.w), @floatFromInt(self.blur_pong.h));
+                        gl.uniform2f(pblur.u_inv_src_size, 1.0 / @as(f32, @floatFromInt(self.blur_ping.w)), 1.0 / @as(f32, @floatFromInt(self.blur_ping.h)));
+                        gl.uniform2f(pblur.u_src_offset, 0.0, 0.0);
+                        gl.uniform2f(pblur.u_src_min, 0.5, 0.5);
+                        gl.uniform2f(pblur.u_src_max, f_lw - 0.5, f_lh - 0.5);
+                        gl.uniform2f(pblur.u_dir, 0.0, 1.0);
+                        u1f(pblur.u_sigma, sig_y);
+                        gl.uniform1i(pblur.u_radius, rad_y);
+                        self.bindTex0AndSampling(gl, self.blur_ping.tex, false);
+                        gl.drawArrays(GlProcs.GL_TRIANGLES, 0, 6);
+
+                        gl.enable(GlProcs.GL_SCISSOR_TEST);
+                        gl.enable(GlProcs.GL_BLEND);
+                        bva(self.vao);
+                        gl.useProgram(p2d.prog);
+
+                        comp_tex = self.blur_pong.tex;
+                        comp_tex_w = self.blur_pong.w;
+                        comp_tex_h = self.blur_pong.h;
+                    }
+
                     gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, parent.fbo);
                     gl.viewport(0, 0, parent.tex_w, parent.tex_h);
 
                     if (cmd.aux_prim_vert_count >= 6 and verts.len > 0) {
                         if (applyScissor(gl, cmd.scissor, parent.origin_x, parent.origin_y, parent.logic_w, parent.logic_h, parent.tex_h)) {
-                            gl.blendFuncSeparate(GlProcs.GL_ONE, GlProcs.GL_ONE_MINUS_SRC_ALPHA, GlProcs.GL_ONE, GlProcs.GL_ONE_MINUS_SRC_ALPHA);
                             gl.uniform2f(p2d.u_target_origin, @floatFromInt(parent.origin_x), @floatFromInt(parent.origin_y));
                             gl.uniform2f(p2d.u_target_size, @floatFromInt(parent.tex_w), @floatFromInt(parent.tex_h));
                             gl.uniform2f(
                                 p2d.u_tex_uv_scale,
-                                @as(f32, @floatFromInt(child.logic_w)) / @as(f32, @floatFromInt(child.tex_w)),
-                                @as(f32, @floatFromInt(child.logic_h)) / @as(f32, @floatFromInt(child.tex_h)),
+                                @as(f32, @floatFromInt(child.logic_w)) / @as(f32, @floatFromInt(comp_tex_w)),
+                                @as(f32, @floatFromInt(child.logic_h)) / @as(f32, @floatFromInt(comp_tex_h)),
                             );
-                            self.bindTex0AndSampling(gl, child.tex, false);
-                            gl.drawArrays(GlProcs.GL_TRIANGLES, @intCast(cmd.aux_prim_first_vert), 6);
+                            self.bindTex0AndSampling(gl, comp_tex, false);
+                            drawGles2DBatch(gl, p2d, @fromBackingInt(cmd.blend), @intCast(cmd.aux_prim_first_vert), 6);
                         }
                     }
                 },
@@ -1341,6 +1486,7 @@ pub const NativeGles2D = struct {
                     if (cmd.aux_prim_vert_count >= 6 and verts.len > 0) {
                         if (applyScissor(gl, cmd.scissor, cur.origin_x, cur.origin_y, cur.logic_w, cur.logic_h, cur.tex_h)) {
                             gl.blendFuncSeparate(GlProcs.GL_ONE, GlProcs.GL_ONE_MINUS_SRC_ALPHA, GlProcs.GL_ONE, GlProcs.GL_ONE_MINUS_SRC_ALPHA);
+                            if (p2d.u_mask_only >= 0) u1f(p2d.u_mask_only, 0.0);
                             gl.uniform2f(p2d.u_target_origin, @floatFromInt(cur.origin_x), @floatFromInt(cur.origin_y));
                             gl.uniform2f(p2d.u_target_size, @floatFromInt(cur.tex_w), @floatFromInt(cur.tex_h));
                             gl.uniform2f(
@@ -1392,3 +1538,49 @@ pub const NativeGles2D = struct {
         return backing.valid;
     }
 };
+
+fn drawGles2DBatch(
+    gl: GlProcs,
+    p2d: Prog2D,
+    bkind: n2d.BlendKind,
+    first_vert: i32,
+    vert_count: i32,
+) void {
+    switch (bkind) {
+        .source => {
+            if (p2d.u_mask_only >= 0) {
+                if (gl.uniform1f) |uf| uf(p2d.u_mask_only, 1.0);
+            }
+            gl.blendFuncSeparate(GlProcs.GL_ZERO, GlProcs.GL_ONE_MINUS_SRC_ALPHA, GlProcs.GL_ZERO, GlProcs.GL_ONE_MINUS_SRC_ALPHA);
+            gl.drawArrays(GlProcs.GL_TRIANGLES, first_vert, vert_count);
+
+            if (p2d.u_mask_only >= 0) {
+                if (gl.uniform1f) |uf| uf(p2d.u_mask_only, 0.0);
+            }
+            gl.blendFuncSeparate(GlProcs.GL_ONE, GlProcs.GL_ONE, GlProcs.GL_ONE, GlProcs.GL_ONE);
+            gl.drawArrays(GlProcs.GL_TRIANGLES, first_vert, vert_count);
+        },
+        .multiply => {
+            if (p2d.u_mask_only >= 0) {
+                if (gl.uniform1f) |uf| uf(p2d.u_mask_only, 0.0);
+            }
+            gl.blendFuncSeparate(GlProcs.GL_DST_COLOR, GlProcs.GL_ONE_MINUS_SRC_ALPHA, GlProcs.GL_ZERO, GlProcs.GL_ONE);
+            gl.drawArrays(GlProcs.GL_TRIANGLES, first_vert, vert_count);
+
+            gl.blendFuncSeparate(GlProcs.GL_ONE_MINUS_DST_ALPHA, GlProcs.GL_ONE, GlProcs.GL_ONE, GlProcs.GL_ONE_MINUS_SRC_ALPHA);
+            gl.drawArrays(GlProcs.GL_TRIANGLES, first_vert, vert_count);
+        },
+        else => {
+            const mask_val: f32 = if (bkind == .clear or bkind == .mask_over) 1.0 else 0.0;
+            if (p2d.u_mask_only >= 0) {
+                if (gl.uniform1f) |uf| uf(p2d.u_mask_only, mask_val);
+            }
+            switch (bkind) {
+                .dst_out, .clear => gl.blendFuncSeparate(GlProcs.GL_ZERO, GlProcs.GL_ONE_MINUS_SRC_ALPHA, GlProcs.GL_ZERO, GlProcs.GL_ONE_MINUS_SRC_ALPHA),
+                .plus => gl.blendFuncSeparate(GlProcs.GL_ONE, GlProcs.GL_ONE, GlProcs.GL_ONE, GlProcs.GL_ONE),
+                else => gl.blendFuncSeparate(GlProcs.GL_ONE, GlProcs.GL_ONE_MINUS_SRC_ALPHA, GlProcs.GL_ONE, GlProcs.GL_ONE_MINUS_SRC_ALPHA),
+            }
+            gl.drawArrays(GlProcs.GL_TRIANGLES, first_vert, vert_count);
+        },
+    }
+}

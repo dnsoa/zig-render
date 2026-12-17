@@ -104,6 +104,8 @@ const D3D11_COMPARISON_NEVER: u32 = 1;
 const D3D11_BLEND_ZERO: u32 = 1;
 const D3D11_BLEND_ONE: u32 = 2;
 const D3D11_BLEND_INV_SRC_ALPHA: u32 = 6;
+const D3D11_BLEND_INV_DEST_ALPHA: u32 = 8;
+const D3D11_BLEND_DEST_COLOR: u32 = 9;
 const D3D11_BLEND_OP_ADD: u32 = 1;
 const D3D11_COLOR_WRITE_ENABLE_ALL: u8 = 0xF;
 
@@ -852,6 +854,38 @@ pub const kD3d112dHlsl: []const u8 =
     \\  return cov;
     \\}
     \\
+    \\float4 zrApplyColorFilter(
+    \\    float4 pm, int flags, float4 r0, float4 r1, float4 r2, float4 r3, float4 aux) {
+    \\  int cf_kind = (flags >> 2) & 3;
+    \\  if (cf_kind == 0) return pm;
+    \\  if (cf_kind == 1) {
+    \\    float a = saturate(pm.a);
+    \\    float3 u = (a > 1e-5) ? saturate(pm.rgb / a) : float3(0.0, 0.0, 0.0);
+    \\    float4 rgba = float4(u, a);
+    \\    float4 out_u = saturate(float4(
+    \\      dot(r0, rgba) + aux.x,
+    \\      dot(r1, rgba) + aux.y,
+    \\      dot(r2, rgba) + aux.z,
+    \\      dot(r3, rgba) + aux.w
+    \\    ));
+    \\    return float4(out_u.rgb * out_u.a, out_u.a);
+    \\  }
+    \\  float4 fg = saturate(aux);
+    \\  float4 bg = saturate(pm);
+    \\  int bmode = (flags >> 4) & 7;
+    \\  if (bmode == 0) return float4(0.0, 0.0, 0.0, 0.0);
+    \\  if (bmode == 1) return fg;
+    \\  if (bmode == 2) return saturate(fg + bg * (1.0 - fg.a));
+    \\  if (bmode == 3) return bg * (1.0 - fg.a);
+    \\  if (bmode == 4) return min(float4(1.0, 1.0, 1.0, 1.0), fg + bg);
+    \\  if (bmode == 5) {
+    \\    float3 rgb = fg.rgb * (1.0 - bg.a) + bg.rgb * (1.0 - fg.a) + fg.rgb * bg.rgb;
+    \\    float oa = fg.a + bg.a * (1.0 - fg.a);
+    \\    return saturate(float4(rgb, oa));
+    \\  }
+    \\  return pm;
+    \\}
+    \\
     \\float4 ps_2d(PsIn inp) : SV_TARGET {
     \\  ZrGpuPrim prim = g_prims[inp.prim_idx];
     \\  float2 root_px = inp.sv_pos.xy + u_target_origin;
@@ -860,19 +894,29 @@ pub const kD3d112dHlsl: []const u8 =
     \\
     \\  float sc = max(prim.px_scale, 1e-4);
     \\  float4 out_col = float4(0.0, 0.0, 0.0, 0.0);
+    \\  float geom_cov = 0.0;
     \\
     \\  if (prim.kind == 0) {
-    \\    out_col = inp.color;
+    \\    if (prim.flags == 1) {
+    \\      geom_cov = saturate(inp.color.a);
+    \\      out_col = prim.color0 * geom_cov;
+    \\    } else {
+    \\      geom_cov = 1.0;
+    \\      out_col = inp.color;
+    \\    }
     \\  } else if (prim.kind == 1) {
     \\    float cov = saturate(0.5 - zrRRectSdf(inp.uv, prim.rect, prim.radii) / sc);
+    \\    geom_cov = cov;
     \\    out_col = prim.color0 * cov;
     \\  } else if (prim.kind == 2) {
     \\    float hw = max(prim.p0.x * 0.5, 0.0);
     \\    float d = zrRRectSdf(inp.uv, prim.rect, prim.radii);
     \\    float cov = saturate(0.5 - (abs(d) - hw) / sc);
+    \\    geom_cov = cov;
     \\    out_col = prim.color0 * cov;
     \\  } else if (prim.kind == 3) {
     \\    float cov = saturate(0.5 - zrRRectSdf(inp.uv, prim.rect, prim.radii) / sc);
+    \\    geom_cov = cov;
     \\    if (cov > 0.0) {
     \\      float2 ab = prim.p0.zw - prim.p0.xy;
     \\      float t = saturate(dot(inp.uv - prim.p0.xy, ab) / max(dot(ab, ab), 1e-6));
@@ -881,6 +925,7 @@ pub const kD3d112dHlsl: []const u8 =
     \\    }
     \\  } else if (prim.kind == 4) {
     \\    float cov = saturate(0.5 - zrRRectSdf(inp.uv, prim.rect, prim.radii) / sc);
+    \\    geom_cov = cov;
     \\    if (cov > 0.0) {
     \\      float t = saturate(length(inp.uv - prim.p0.xy) / max(prim.p0.z, 1e-6));
     \\      float u_coord = (t * 255.0 + 0.5) / 256.0;
@@ -888,6 +933,7 @@ pub const kD3d112dHlsl: []const u8 =
     \\    }
     \\  } else if (prim.kind == 5) {
     \\    float cov = zrBoxShadowCov(inp.uv, prim.px_scale, prim.flags, prim.rect, prim.radii, prim.p0.x, prim.aux_rect, prim.aux_radii);
+    \\    geom_cov = cov;
     \\    out_col = prim.color0 * cov;
     \\  } else if (prim.kind == 6) {
     \\    float2 pa = inp.uv - prim.p0.xy;
@@ -895,28 +941,54 @@ pub const kD3d112dHlsl: []const u8 =
     \\    float denom = dot(ba, ba);
     \\    float h = (denom > 1e-6) ? saturate(dot(pa, ba) / denom) : 0.0;
     \\    float dist = length(pa - ba * h) - prim.p1.x;
-    \\    out_col = prim.color0 * saturate(0.5 - dist / sc);
+    \\    float cov = saturate(0.5 - dist / sc);
+    \\    geom_cov = cov;
+    \\    out_col = prim.color0 * cov;
     \\  } else if (prim.kind == 7) {
-    \\    if (prim.flags == 2) {
+    \\    int base_mode = prim.flags & 3;
+    \\    if (base_mode == 2) {
     \\      float cov = saturate(0.5 - zrRRectSdf(inp.uv, prim.rect, prim.radii) / sc);
+    \\      geom_cov = cov;
     \\      if (cov > 0.0) {
     \\        float2 half_texel = prim.p0.zw * 0.5;
     \\        float2 norm_uv = clamp((root_px - prim.p0.xy) * prim.p0.zw, half_texel, 1.0 - half_texel);
     \\        out_col = g_tex0.SampleLevel(g_samp0, norm_uv * u_tex_uv_scale, 0.0) * (prim.color0.a * cov);
     \\      }
-    \\    } else if (prim.flags == 1) {
-    \\      out_col = g_tex0.SampleLevel(g_samp0, inp.uv * u_tex_uv_scale, 0.0) * prim.color0.a;
-    \\    } else {
+    \\    } else if (base_mode == 1) {
+    \\      geom_cov = 1.0;
     \\      float4 c = g_tex0.SampleLevel(g_samp0, inp.uv * u_tex_uv_scale, 0.0);
-    \\      float a = c.a * prim.color0.a;
-    \\      out_col = float4(c.rgb * a, a);
+    \\      c = zrApplyColorFilter(c, prim.flags, prim.rect, prim.radii, prim.p0, prim.p1, prim.aux_rect);
+    \\      out_col = c * prim.color0.a;
+    \\    } else {
+    \\      geom_cov = 1.0;
+    \\      float4 raw = g_tex0.SampleLevel(g_samp0, inp.uv * u_tex_uv_scale, 0.0);
+    \\      float4 c = float4(raw.rgb * raw.a, raw.a);
+    \\      c = zrApplyColorFilter(c, prim.flags, prim.rect, prim.radii, prim.p0, prim.p1, prim.aux_rect);
+    \\      out_col = c * prim.color0.a;
     \\    }
     \\  } else if (prim.kind == 8) {
     \\    float4 s = g_tex0.SampleLevel(g_samp0, inp.uv, 0.0);
-    \\    out_col = (prim.flags != 0) ? (s * inp.color.a) : (inp.color * s.a);
+    \\    geom_cov = s.a;
+    \\    if ((prim.flags & 1) != 0) {
+    \\      float4 c = zrApplyColorFilter(s, prim.flags, prim.rect, prim.radii, prim.p0, prim.p1, prim.aux_rect);
+    \\      out_col = c * inp.color.a;
+    \\    } else {
+    \\      out_col = inp.color * s.a;
+    \\    }
+    \\  } else if (prim.kind == 9) {
+    \\    float cov = saturate(0.5 - zrRRectSdf(inp.uv, prim.rect, prim.radii) / sc);
+    \\    geom_cov = cov;
+    \\    if (cov > 0.0) {
+    \\      float2 rel = inp.uv - prim.p0.xy;
+    \\      float turn = (abs(rel.x) + abs(rel.y) > 1e-6) ? (atan2(rel.y, rel.x) * 0.159154943) : 0.0;
+    \\      if (turn < 0.0) turn += 1.0;
+    \\      float t = saturate((turn - prim.p0.z) * prim.p0.w);
+    \\      float u_coord = (t * 255.0 + 0.5) / 256.0;
+    \\      out_col = g_tex0.SampleLevel(g_samp0, float2(u_coord, prim.p1.y), 0.0) * (prim.p1.x * cov);
+    \\    }
     \\  }
     \\
-    \\  return out_col * clip_cov;
+    \\  return (_pad0.x > 0.5) ? float4(0.0, 0.0, 0.0, geom_cov * clip_cov) : (out_col * clip_cov);
     \\}
 ;
 
@@ -1305,6 +1377,9 @@ pub const NativeD3d112D = struct {
     blend_opaque: ?*ComObj = null,
     blend_src_over: ?*ComObj = null,
     blend_dst_out: ?*ComObj = null,
+    blend_plus: ?*ComObj = null,
+    blend_mul_p1: ?*ComObj = null,
+    blend_mul_p2: ?*ComObj = null,
     rs_scissor_on: ?*ComObj = null,
     rs_scissor_off: ?*ComObj = null,
     samp_linear: ?*ComObj = null,
@@ -1426,6 +1501,9 @@ pub const NativeD3d112D = struct {
         comRelease(self.samp_linear);
         comRelease(self.rs_scissor_off);
         comRelease(self.rs_scissor_on);
+        comRelease(self.blend_mul_p2);
+        comRelease(self.blend_mul_p1);
+        comRelease(self.blend_plus);
         comRelease(self.blend_dst_out);
         comRelease(self.blend_src_over);
         comRelease(self.blend_opaque);
@@ -1569,6 +1647,36 @@ pub const NativeD3d112D = struct {
             .DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA,
         };
         self.blend_dst_out = devCreateBlendState(dev, &bd_do) orelse return false;
+
+        var bd_pl = D3D11_BLEND_DESC{};
+        bd_pl.RenderTarget[0] = .{
+            .BlendEnable = 1,
+            .SrcBlend = D3D11_BLEND_ONE,
+            .DestBlend = D3D11_BLEND_ONE,
+            .SrcBlendAlpha = D3D11_BLEND_ONE,
+            .DestBlendAlpha = D3D11_BLEND_ONE,
+        };
+        self.blend_plus = devCreateBlendState(dev, &bd_pl) orelse return false;
+
+        var bd_m1 = D3D11_BLEND_DESC{};
+        bd_m1.RenderTarget[0] = .{
+            .BlendEnable = 1,
+            .SrcBlend = D3D11_BLEND_DEST_COLOR,
+            .DestBlend = D3D11_BLEND_INV_SRC_ALPHA,
+            .SrcBlendAlpha = D3D11_BLEND_ZERO,
+            .DestBlendAlpha = D3D11_BLEND_ONE,
+        };
+        self.blend_mul_p1 = devCreateBlendState(dev, &bd_m1) orelse return false;
+
+        var bd_m2 = D3D11_BLEND_DESC{};
+        bd_m2.RenderTarget[0] = .{
+            .BlendEnable = 1,
+            .SrcBlend = D3D11_BLEND_INV_DEST_ALPHA,
+            .DestBlend = D3D11_BLEND_ONE,
+            .SrcBlendAlpha = D3D11_BLEND_ONE,
+            .DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA,
+        };
+        self.blend_mul_p2 = devCreateBlendState(dev, &bd_m2) orelse return false;
 
         var rs_on = D3D11_RASTERIZER_DESC{ .ScissorEnable = 1 };
         self.rs_scissor_on = devCreateRasterizerState(dev, &rs_on) orelse return false;
@@ -1924,16 +2032,6 @@ pub const NativeD3d112D = struct {
                     if (sc.right <= sc.left or sc.bottom <= sc.top) continue;
                     ctxRsSetScissor(ctx, &sc);
 
-                    const bs = if (cmd.blend == @backingInt(n2d.BlendKind.dst_out)) self.blend_dst_out else self.blend_src_over;
-                    ctxOmSetBlendState(ctx, bs, &blend_factor, 0xFFFFFFFF);
-
-                    const dc = DrawCbuf{
-                        .target_origin = .{ @floatFromInt(cur.origin_x), @floatFromInt(cur.origin_y) },
-                        .target_size = .{ @floatFromInt(cur.tex_w), @floatFromInt(cur.tex_h) },
-                        .tex_uv_scale = .{ 1.0, 1.0 },
-                    };
-                    _ = writeConstBuf(ctx, self.cb_draw.?, DrawCbuf, &dc);
-
                     const tex_kind: n2d.TexKind = @fromBackingInt(cmd.tex_kind);
                     const srv0: ?*ComObj = switch (tex_kind) {
                         .none => null,
@@ -1948,7 +2046,45 @@ pub const NativeD3d112D = struct {
                     const s0 = [1]?*ComObj{srv0};
                     ctxPsSetSrvs(ctx, 0, &s0);
                     ctxPsSetSampler(ctx, 0, if (cmd.sampling_nearest != 0) self.samp_nearest else self.samp_linear);
-                    ctxDraw(ctx, cmd.vertex_count, cmd.first_vertex);
+
+                    const bkind: n2d.BlendKind = @fromBackingInt(cmd.blend);
+                    var dc = DrawCbuf{
+                        .target_origin = .{ @floatFromInt(cur.origin_x), @floatFromInt(cur.origin_y) },
+                        .target_size = .{ @floatFromInt(cur.tex_w), @floatFromInt(cur.tex_h) },
+                        .tex_uv_scale = .{ 1.0, 1.0 },
+                    };
+                    switch (bkind) {
+                        .source => {
+                            dc._pad0[0] = 1.0;
+                            _ = writeConstBuf(ctx, self.cb_draw.?, DrawCbuf, &dc);
+                            ctxOmSetBlendState(ctx, self.blend_dst_out, &blend_factor, 0xFFFFFFFF);
+                            ctxDraw(ctx, cmd.vertex_count, cmd.first_vertex);
+
+                            dc._pad0[0] = 0.0;
+                            _ = writeConstBuf(ctx, self.cb_draw.?, DrawCbuf, &dc);
+                            ctxOmSetBlendState(ctx, self.blend_plus, &blend_factor, 0xFFFFFFFF);
+                            ctxDraw(ctx, cmd.vertex_count, cmd.first_vertex);
+                        },
+                        .multiply => {
+                            dc._pad0[0] = 0.0;
+                            _ = writeConstBuf(ctx, self.cb_draw.?, DrawCbuf, &dc);
+                            ctxOmSetBlendState(ctx, self.blend_mul_p1, &blend_factor, 0xFFFFFFFF);
+                            ctxDraw(ctx, cmd.vertex_count, cmd.first_vertex);
+                            ctxOmSetBlendState(ctx, self.blend_mul_p2, &blend_factor, 0xFFFFFFFF);
+                            ctxDraw(ctx, cmd.vertex_count, cmd.first_vertex);
+                        },
+                        else => {
+                            dc._pad0[0] = if (bkind == .clear or bkind == .mask_over) 1.0 else 0.0;
+                            _ = writeConstBuf(ctx, self.cb_draw.?, DrawCbuf, &dc);
+                            const bs = switch (bkind) {
+                                .dst_out, .clear => self.blend_dst_out,
+                                .plus => self.blend_plus,
+                                else => self.blend_src_over,
+                            };
+                            ctxOmSetBlendState(ctx, bs, &blend_factor, 0xFFFFFFFF);
+                            ctxDraw(ctx, cmd.vertex_count, cmd.first_vertex);
+                        },
+                    }
                 },
                 .push_layer => {
                     if (sp >= MAX_LAYER_STACK) continue;
@@ -1977,7 +2113,90 @@ pub const NativeD3d112D = struct {
                     const child = stack[sp];
                     sp -= 1;
                     const parent = stack[sp];
-                    // Bind `parent.rtv` first to unbind `child.rtv` from OM before binding `child.srv` to PS.
+
+                    var comp_srv = child.srv;
+                    var comp_tex_w = child.tex_w;
+                    var comp_tex_h = child.tex_h;
+                    const sig_x = if (std.math.isNan(cmd.params[0])) @as(f32, 0.0) else std.math.clamp(cmd.params[0], 0.0, 16.0);
+                    const sig_y = if (std.math.isNan(cmd.params[1])) @as(f32, 0.0) else std.math.clamp(cmd.params[1], 0.0, 16.0);
+                    if ((sig_x > 0.05 or sig_y > 0.05) and child.logic_w > 0 and child.logic_h > 0 and
+                        self.blur_ping.ensureGrowOnly(dev, child.logic_w, child.logic_h) and
+                        self.blur_pong.ensureGrowOnly(dev, child.logic_w, child.logic_h))
+                    {
+                        const lw = child.logic_w;
+                        const lh = child.logic_h;
+                        const f_lw: f32 = @floatFromInt(lw);
+                        const f_lh: f32 = @floatFromInt(lh);
+                        const rad_x: i32 = if (sig_x > 0.1) @intFromFloat(@ceil(sig_x * 3.0)) else 0;
+                        const rad_y: i32 = if (sig_y > 0.1) @intFromFloat(@ceil(sig_y * 3.0)) else 0;
+
+                        ctxOmSetBlendState(ctx, self.blend_opaque, &blend_factor, 0xFFFFFFFF);
+                        ctxRsSetState(ctx, self.rs_scissor_off);
+                        ctxIaSetInputLayout(ctx, null);
+                        ctxVsSetShader(ctx, self.vs_blur);
+                        ctxPsSetShader(ctx, self.ps_blur);
+                        ctxVsSetCbuf(ctx, 0, self.cb_blur);
+                        ctxPsSetCbuf(ctx, 0, self.cb_blur);
+                        ctxPsSetSampler(ctx, 0, self.samp_linear);
+
+                        ctxOmSetRenderTarget(ctx, self.blur_ping.rtv, null);
+                        const vp1 = D3D11_VIEWPORT{
+                            .TopLeftX = 0,
+                            .TopLeftY = 0,
+                            .Width = @floatFromInt(self.blur_ping.w),
+                            .Height = @floatFromInt(self.blur_ping.h),
+                        };
+                        ctxRsSetViewport(ctx, &vp1);
+                        const bc1 = BlurCbuf{
+                            .dst_size = .{ f_lw, f_lh },
+                            .target_tex_size = .{ @floatFromInt(self.blur_ping.w), @floatFromInt(self.blur_ping.h) },
+                            .inv_src_size = .{ 1.0 / @as(f32, @floatFromInt(child.tex_w)), 1.0 / @as(f32, @floatFromInt(child.tex_h)) },
+                            .src_offset = .{ 0.0, 0.0 },
+                            .src_min = .{ 0.5, 0.5 },
+                            .src_max = .{ f_lw - 0.5, f_lh - 0.5 },
+                            .dir = .{ 1.0, 0.0 },
+                            .sigma = sig_x,
+                            .radius = rad_x,
+                        };
+                        _ = writeConstBuf(ctx, self.cb_blur.?, BlurCbuf, &bc1);
+                        const s_child = [1]?*ComObj{child.srv};
+                        ctxPsSetSrvs(ctx, 0, &s_child);
+                        ctxDraw(ctx, 6, 0);
+
+                        const unbind_blur = [1]?*ComObj{null};
+                        ctxPsSetSrvs(ctx, 0, &unbind_blur);
+
+                        ctxOmSetRenderTarget(ctx, self.blur_pong.rtv, null);
+                        const vp2 = D3D11_VIEWPORT{
+                            .TopLeftX = 0,
+                            .TopLeftY = 0,
+                            .Width = @floatFromInt(self.blur_pong.w),
+                            .Height = @floatFromInt(self.blur_pong.h),
+                        };
+                        ctxRsSetViewport(ctx, &vp2);
+                        const bc2 = BlurCbuf{
+                            .dst_size = .{ f_lw, f_lh },
+                            .target_tex_size = .{ @floatFromInt(self.blur_pong.w), @floatFromInt(self.blur_pong.h) },
+                            .inv_src_size = .{ 1.0 / @as(f32, @floatFromInt(self.blur_ping.w)), 1.0 / @as(f32, @floatFromInt(self.blur_ping.h)) },
+                            .src_offset = .{ 0.0, 0.0 },
+                            .src_min = .{ 0.5, 0.5 },
+                            .src_max = .{ f_lw - 0.5, f_lh - 0.5 },
+                            .dir = .{ 0.0, 1.0 },
+                            .sigma = sig_y,
+                            .radius = rad_y,
+                        };
+                        _ = writeConstBuf(ctx, self.cb_blur.?, BlurCbuf, &bc2);
+                        const s_ping = [1]?*ComObj{self.blur_ping.srv};
+                        ctxPsSetSrvs(ctx, 0, &s_ping);
+                        ctxDraw(ctx, 6, 0);
+                        ctxPsSetSrvs(ctx, 0, &unbind_blur);
+
+                        comp_srv = self.blur_pong.srv.?;
+                        comp_tex_w = self.blur_pong.w;
+                        comp_tex_h = self.blur_pong.h;
+                    }
+
+                    // Bind `parent.rtv` first to unbind `child.rtv` / `blur_pong.rtv` from OM before binding to PS.
                     bind2dPass(self, ctx, parent);
 
                     if (cmd.aux_prim_vert_count >= 6) {
@@ -1991,20 +2210,51 @@ pub const NativeD3d112D = struct {
                         };
                         if (sc.right > sc.left and sc.bottom > sc.top) {
                             ctxRsSetScissor(ctx, &sc);
-                            ctxOmSetBlendState(ctx, self.blend_src_over, &blend_factor, 0xFFFFFFFF);
-                            const dc = DrawCbuf{
+                            const s0 = [1]?*ComObj{comp_srv};
+                            ctxPsSetSrvs(ctx, 0, &s0);
+                            ctxPsSetSampler(ctx, 0, self.samp_linear);
+
+                            const bkind: n2d.BlendKind = @fromBackingInt(cmd.blend);
+                            var dc = DrawCbuf{
                                 .target_origin = .{ @floatFromInt(parent.origin_x), @floatFromInt(parent.origin_y) },
                                 .target_size = .{ @floatFromInt(parent.tex_w), @floatFromInt(parent.tex_h) },
                                 .tex_uv_scale = .{
-                                    @as(f32, @floatFromInt(child.logic_w)) / @as(f32, @floatFromInt(child.tex_w)),
-                                    @as(f32, @floatFromInt(child.logic_h)) / @as(f32, @floatFromInt(child.tex_h)),
+                                    @as(f32, @floatFromInt(child.logic_w)) / @as(f32, @floatFromInt(comp_tex_w)),
+                                    @as(f32, @floatFromInt(child.logic_h)) / @as(f32, @floatFromInt(comp_tex_h)),
                                 },
                             };
-                            _ = writeConstBuf(ctx, self.cb_draw.?, DrawCbuf, &dc);
-                            const s0 = [1]?*ComObj{child.srv};
-                            ctxPsSetSrvs(ctx, 0, &s0);
-                            ctxPsSetSampler(ctx, 0, self.samp_linear);
-                            ctxDraw(ctx, 6, cmd.aux_prim_first_vert);
+                            switch (bkind) {
+                                .source => {
+                                    dc._pad0[0] = 1.0;
+                                    _ = writeConstBuf(ctx, self.cb_draw.?, DrawCbuf, &dc);
+                                    ctxOmSetBlendState(ctx, self.blend_dst_out, &blend_factor, 0xFFFFFFFF);
+                                    ctxDraw(ctx, 6, cmd.aux_prim_first_vert);
+
+                                    dc._pad0[0] = 0.0;
+                                    _ = writeConstBuf(ctx, self.cb_draw.?, DrawCbuf, &dc);
+                                    ctxOmSetBlendState(ctx, self.blend_plus, &blend_factor, 0xFFFFFFFF);
+                                    ctxDraw(ctx, 6, cmd.aux_prim_first_vert);
+                                },
+                                .multiply => {
+                                    dc._pad0[0] = 0.0;
+                                    _ = writeConstBuf(ctx, self.cb_draw.?, DrawCbuf, &dc);
+                                    ctxOmSetBlendState(ctx, self.blend_mul_p1, &blend_factor, 0xFFFFFFFF);
+                                    ctxDraw(ctx, 6, cmd.aux_prim_first_vert);
+                                    ctxOmSetBlendState(ctx, self.blend_mul_p2, &blend_factor, 0xFFFFFFFF);
+                                    ctxDraw(ctx, 6, cmd.aux_prim_first_vert);
+                                },
+                                else => {
+                                    dc._pad0[0] = if (bkind == .clear or bkind == .mask_over) 1.0 else 0.0;
+                                    _ = writeConstBuf(ctx, self.cb_draw.?, DrawCbuf, &dc);
+                                    const bs = switch (bkind) {
+                                        .dst_out, .clear => self.blend_dst_out,
+                                        .plus => self.blend_plus,
+                                        else => self.blend_src_over,
+                                    };
+                                    ctxOmSetBlendState(ctx, bs, &blend_factor, 0xFFFFFFFF);
+                                    ctxDraw(ctx, 6, cmd.aux_prim_first_vert);
+                                },
+                            }
                             const unbind0 = [1]?*ComObj{null};
                             ctxPsSetSrvs(ctx, 0, &unbind0);
                         }
