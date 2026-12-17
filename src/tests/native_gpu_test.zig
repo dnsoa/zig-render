@@ -640,7 +640,7 @@ test "Native Metal GPU: multi-rect PartialPlan.atlas updates two disjoint badges
     try expectColorNear(pixelAt(readback, 400, 70, 260), .{ 0, 255, 0, 255 }, 8);
 }
 
-test "R1-M2: GlyphAtlas 4096-row saturation evicts cleanly and renders post-overflow CJK glyphs on Metal GPU" {
+test "R1-M2: GlyphAtlas 4096-row saturation evicts LRU region cleanly and renders post-overflow CJK glyphs on Metal GPU" {
     if (comptime !is_apple_metal) return;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -648,9 +648,58 @@ test "R1-M2: GlyphAtlas 4096-row saturation evicts cleanly and renders post-over
     var engine = try Engine.init(gpa, io, .metal);
     defer engine.deinit();
 
-    // Simulate an atlas whose shelves have consumed 4088 of 4096 rows across a long CJK session.
-    engine.glyph_atlas.shelf_y = 4088;
-    engine.glyph_atlas.shelf_h = 8;
+    // Saturate all 16 atlas regions across frames 1..16 while pinning a hot glyph in region 0.
+    const filler = try gpa.alloc(u8, 980 * 240 * 4);
+    defer gpa.free(filler);
+    @memset(filler, 0xCC);
+    var grew: ?u32 = null;
+
+    const hot_key = nfont.GlyphKey{
+        .font_hash = 0xCAFE_BEEF,
+        .code_or_gid = 777,
+        .size_q4 = 32 * 16,
+        .scale_q6 = 64,
+    };
+    _ = try engine.glyph_atlas.insertBitmap(hot_key, filler[0 .. 32 * 24 * 4], 32, 24, 0, -20, false, &grew);
+    _ = try engine.glyph_atlas.insertBitmap(
+        .{ .font_hash = 0xDEAD_0000, .code_or_gid = 0xFFFF, .size_q4 = 384, .scale_q6 = 64 },
+        filler[0 .. 950 * 24 * 4],
+        950,
+        24,
+        0,
+        -20,
+        false,
+        &grew,
+    );
+    _ = try engine.glyph_atlas.insertBitmap(
+        .{ .font_hash = 0xDEAD_0000, .code_or_gid = 0, .size_q4 = 1600, .scale_q6 = 64 },
+        filler[0 .. 980 * 200 * 4],
+        980,
+        200,
+        0,
+        -180,
+        false,
+        &grew,
+    );
+    for (1..nfont.MAX_REGIONS) |ri| {
+        engine.glyph_atlas.beginFrame();
+        _ = try engine.glyph_atlas.insertBitmap(
+            .{ .font_hash = 0xDEAD_0000, .code_or_gid = @intCast(ri), .size_q4 = 1600, .scale_q6 = 64 },
+            filler,
+            980,
+            240,
+            0,
+            -220,
+            false,
+            &grew,
+        );
+    }
+    // Touch hot_key so region 0 stays warm and region 1 (frame 2) is evicted as LRU.
+    engine.glyph_atlas.beginFrame();
+    if (engine.glyph_atlas.entries.getPtr(hot_key)) |hp| {
+        hp.last_used_frame = engine.glyph_atlas.current_frame;
+        engine.glyph_atlas.regions[hp.region_idx].last_used_frame = engine.glyph_atlas.current_frame;
+    }
 
     var offscreen = try OffscreenTarget.initMetal(200, 100);
     defer offscreen.deinit();
@@ -686,7 +735,9 @@ test "R1-M2: GlyphAtlas 4096-row saturation evicts cleanly and renders post-over
 
     try std.testing.expect(engine.presentPlan(1, offscreen.presentTarget(), 200, 100, 1, &plan, null));
     try std.testing.expect(!engine.glyph_atlas.full_hit);
-    try std.testing.expect(engine.glyph_atlas.shelf_y < 200);
+    try std.testing.expectEqual(@as(u64, 0), engine.glyph_atlas.full_reset_count);
+    try std.testing.expect(engine.glyph_atlas.eviction_count >= 1);
+    try std.testing.expect(engine.glyph_atlas.entries.get(hot_key) != null);
 
     const readback = try gpa.alloc(u8, 200 * 100 * 4);
     defer gpa.free(readback);
@@ -2888,5 +2939,157 @@ test "Cross-Backend Hardware Golden Pixel Parity (<= +-4/255): Software SIMD vs 
         if (gles_engine) |*e| try std.testing.expectEqual(@as(u64, 1), e.video_only_frames);
         if (d3d_engine) |*e| try std.testing.expectEqual(@as(u64, 1), e.video_only_frames);
         if (vk_engine) |*e| try std.testing.expectEqual(@as(u64, 1), e.video_only_frames);
+    }
+}
+
+test "P1: Oversized glyph (>254px) transient fallback renders with Golden Pixel Parity across Software & active GPUs" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const W: u32 = 320;
+    const H: u32 = 360;
+
+    var sw_engine = try Engine.init(gpa, io, .software);
+    defer sw_engine.deinit();
+    var sw_out = try nsw.SwOffscreenTarget.init(gpa, W, H);
+    defer sw_out.deinit();
+
+    var metal_engine: ?Engine = null;
+    var metal_out: OffscreenTarget = .{};
+    defer {
+        metal_out.deinit();
+        if (metal_engine) |*e| e.deinit();
+    }
+    if (comptime is_apple_metal) {
+        metal_engine = try Engine.init(gpa, io, .metal);
+        metal_out = try OffscreenTarget.initMetal(W, H);
+    }
+
+    const angle_ctx: ?*AngleTestContext = try AngleTestContext.initPbuffer(gpa, W, H);
+    var gles_engine: ?Engine = null;
+    defer {
+        if (gles_engine) |*e| e.deinit();
+        if (angle_ctx) |a| a.deinit();
+    }
+    if (angle_ctx) |a| {
+        gles_engine = try Engine.init(gpa, io, a.backendDesc());
+    }
+
+    var d3d_engine: ?Engine = null;
+    var d3d_out: ?nd3d.D3d11OffscreenTarget = null;
+    defer {
+        if (d3d_out) |*o| o.deinit();
+        if (d3d_engine) |*e| e.deinit();
+    }
+    if (comptime is_windows_d3d11) {
+        d3d_engine = try Engine.init(gpa, io, .{ .d3d11 = .{ .prefer_warp = true } });
+        d3d_out = try nd3d.D3d11OffscreenTarget.init(d3d_engine.?.rawD3d11Device().?, W, H);
+    }
+
+    var vk_engine: ?Engine = if (comptime build_options.native_vulkan)
+        Engine.init(gpa, io, .{ .vulkan = .{} }) catch |err| switch (err) {
+            error.VulkanLoaderUnavailable, error.VulkanNoPhysicalDevice, error.VulkanInstanceCreateFailed => null,
+            else => return err,
+        }
+    else
+        null;
+    var vk_out: ?nvk.VkOffscreenTarget = null;
+    defer {
+        if (vk_out) |*o| o.deinit();
+        if (vk_engine) |*e| e.deinit();
+    }
+    if (vk_engine) |*ve| {
+        vk_out = try nvk.VkOffscreenTarget.init(ve.vulkanRenderer().?, W, H);
+    }
+
+    var fonts = canvas.FontContext.init(gpa);
+    defer fonts.deinit();
+    const ttf_bytes = try nfont.buildMinimalTestTtf(gpa);
+    defer gpa.free(ttf_bytes);
+    try fonts.registerMemoryFont(ttf_bytes, "OversizedTtf");
+
+    var pb = canvas.ParagraphBuilder.init(&fonts);
+    defer pb.deinit();
+    try pb.pushStyle(.{ .family = "OversizedTtf", .size = 380.0, .color = geom.Color.rgba(1, 1, 1, 1) });
+    try pb.addText("A");
+    pb.popStyle();
+    var para = try pb.build(300);
+    defer para.release();
+
+    const vp = geom.Rect{ .x = 0, .y = 0, .w = @floatFromInt(W), .h = @floatFromInt(H) };
+    var rec = canvas.Recorder.init(gpa, vp);
+    defer rec.deinit();
+    try rec.fillRect(vp, geom.Color.rgba(0, 0, 0, 1));
+    try rec.drawParagraph(para, .{ .x = 20, .y = 10 });
+    var dl = try rec.finish();
+    defer dl.release();
+
+    var tree: compositor.LayerTree = .{};
+    defer tree.deinit(gpa);
+    var tracker: compositor.DamageTracker = .{};
+    defer tracker.deinit(gpa);
+    const root = try tree.addRoot(gpa);
+    _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = dl, .local_bounds = vp, .dl_gen = 1 });
+    const dmg = try tracker.compute(gpa, &tree, vp);
+    var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
+    defer plan.deinit(gpa);
+
+    try std.testing.expect(sw_engine.presentPlan(1, sw_out.presentTarget(), W, H, 1, &plan, null));
+    try std.testing.expect(sw_engine.glyph_atlas.transient_fallback_count >= 1);
+
+    const sw_buf = sw_out.pixels();
+    var bright_px: usize = 0;
+    for (0..H) |yy| {
+        for (0..W) |xx| {
+            const px = pixelAt(sw_buf, W, @intCast(xx), @intCast(yy));
+            if (px[0] > 210 and px[1] > 210 and px[2] > 210) bright_px += 1;
+        }
+    }
+    try std.testing.expect(bright_px > 10000);
+    try expectColorNear(pixelAt(sw_buf, W, 10, 10), .{ 0, 0, 0, 255 }, 2);
+    try expectColorNear(pixelAt(sw_buf, W, 140, 220), .{ 255, 255, 255, 255 }, 2);
+
+    const rb_buf = try gpa.alloc(u8, W * H * 4);
+    defer gpa.free(rb_buf);
+
+    const Probe = struct { x: u32, y: u32, name: []const u8 };
+    const probes = [_]Probe{
+        .{ .x = 10, .y = 10, .name = "oversized_bg" },
+        .{ .x = 140, .y = 220, .name = "oversized_glyph_interior" },
+        .{ .x = 140, .y = 300, .name = "oversized_glyph_base" },
+    };
+
+    if (metal_engine) |*me| {
+        try std.testing.expect(me.presentPlan(2, metal_out.presentTarget(), W, H, 1, &plan, null));
+        try std.testing.expect(me.glyph_atlas.transient_fallback_count >= 1);
+        try std.testing.expect(metal_out.readRgba(rb_buf));
+        for (probes) |p| {
+            try expectGoldenBackendParity("Apple Metal", "OversizedGlyph", p.name, p.x, p.y, pixelAt(sw_buf, W, p.x, p.y), pixelAt(rb_buf, W, p.x, p.y), 4);
+        }
+    }
+    if (gles_engine) |*ge| {
+        try std.testing.expect(ge.presentPlan(3, .{ .gl_fbo = 0 }, W, H, 1, &plan, null));
+        try std.testing.expect(ge.glyph_atlas.transient_fallback_count >= 1);
+        try angle_ctx.?.readTopDownRgba(rb_buf);
+        for (probes) |p| {
+            try expectGoldenBackendParity("GLES 3.0 (ANGLE)", "OversizedGlyph", p.name, p.x, p.y, pixelAt(sw_buf, W, p.x, p.y), pixelAt(rb_buf, W, p.x, p.y), 4);
+        }
+    }
+    if (d3d_engine) |*de| {
+        const dt = &d3d_out.?;
+        try std.testing.expect(de.presentPlan(4, dt.presentTarget(), W, H, 1, &plan, null));
+        try std.testing.expect(de.glyph_atlas.transient_fallback_count >= 1);
+        try std.testing.expect(dt.readRgba(rb_buf));
+        for (probes) |p| {
+            try expectGoldenBackendParity("Direct3D 11 (WARP)", "OversizedGlyph", p.name, p.x, p.y, pixelAt(sw_buf, W, p.x, p.y), pixelAt(rb_buf, W, p.x, p.y), 4);
+        }
+    }
+    if (vk_engine) |*ve| {
+        const vt = &vk_out.?;
+        try std.testing.expect(ve.presentPlan(5, vt.presentTarget(), W, H, 1, &plan, null));
+        try std.testing.expect(ve.glyph_atlas.transient_fallback_count >= 1);
+        try std.testing.expect(vt.readRgba(rb_buf));
+        for (probes) |p| {
+            try expectGoldenBackendParity("Vulkan 1.1+", "OversizedGlyph", p.name, p.x, p.y, pixelAt(sw_buf, W, p.x, p.y), pixelAt(rb_buf, W, p.x, p.y), 4);
+        }
     }
 }

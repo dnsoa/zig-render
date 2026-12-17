@@ -616,7 +616,7 @@ pub const win_dwrite = struct {
                 if (get_b(analysis.?, DWRITE_TEXTURE_ALIASED_1x1, &b) >= 0 and b.right > b.left and b.bottom > b.top) {
                     const w: usize = @intCast(b.right - b.left);
                     const h: usize = @intCast(b.bottom - b.top);
-                    if (w <= 1020 and h <= 1020) {
+                    if (w <= 2044 and h <= 2044) {
                         const buf = try gpa.alloc(u8, w * h);
                         errdefer gpa.free(buf);
                         const create_tex: *const fn (*ComObj, u32, *const RECT, [*]u8, u32) callconv(win_cc) i32 = @ptrCast(@alignCast(analysis.?.vtbl[4]));
@@ -651,7 +651,7 @@ pub const win_dwrite = struct {
         if (get_b(analysis.?, DWRITE_TEXTURE_CLEARTYPE_3x1, &b) < 0 or b.right <= b.left or b.bottom <= b.top) return null;
         const w: usize = @intCast(b.right - b.left);
         const h: usize = @intCast(b.bottom - b.top);
-        if (w > 1020 or h > 1020) return null;
+        if (w > 2044 or h > 2044) return null;
 
         const rgb = try gpa.alloc(u8, w * h * 3);
         defer gpa.free(rgb);
@@ -676,7 +676,7 @@ pub const win_dwrite = struct {
         if (!ensureReady()) return null;
         if (glyph_id == 0 or !std.math.isFinite(em_size) or !std.math.isFinite(raster_scale)) return null;
         const px_em = em_size * raster_scale;
-        if (px_em <= 0.5 or px_em > 1020.0) return null;
+        if (px_em <= 0.5 or px_em > 2044.0) return null;
 
         const face: *ComObj = @ptrCast(@alignCast(raw_face));
         const gid_arr = [1]u16{glyph_id};
@@ -748,7 +748,7 @@ pub const win_dwrite = struct {
                 if (layers.items.len > 0 and max_r > min_l and max_b > min_t) {
                     const uw: u32 = @intCast(max_r - min_l);
                     const uh: u32 = @intCast(max_b - min_t);
-                    if (uw <= 1020 and uh <= 1020) {
+                    if (uw <= 2044 and uh <= 2044) {
                         const out = try gpa.alloc(u8, @as(usize, uw) * @as(usize, uh) * 4);
                         @memset(out, 0);
                         for (layers.items) |ly| {

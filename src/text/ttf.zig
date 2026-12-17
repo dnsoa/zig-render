@@ -603,7 +603,7 @@ pub const TtfFont = struct {
             !std.math.isFinite(fw) or !std.math.isFinite(fh) or
             @abs(min_x) > 1.0e7 or @abs(min_y) > 1.0e7 or
             @abs(max_x) > 1.0e7 or @abs(max_y) > 1.0e7 or
-            fw <= 0 or fh <= 0 or fw > 1020.0 or fh > 1020.0)
+            fw <= 0 or fh <= 0 or fw > 2044.0 or fh > 2044.0)
         {
             return null;
         }
@@ -614,7 +614,7 @@ pub const TtfFont = struct {
         const iy1: i32 = @as(i32, @intFromFloat(@ceil(max_y))) + 1;
         const w_i = ix1 - ix0;
         const h_i = iy1 - iy0;
-        if (w_i <= 0 or h_i <= 0 or w_i > 1024 or h_i > 1024) return null;
+        if (w_i <= 0 or h_i <= 0 or w_i > 2048 or h_i > 2048) return null;
 
         const w: u32 = @intCast(w_i);
         const h: u32 = @intCast(h_i);
@@ -703,7 +703,7 @@ pub fn rasterizeFallbackCodepoint(
     cp: u21,
     px_size: f32,
 ) !?TtfFont.RasterizedBitmap {
-    if (cp <= 0x20 or !std.math.isFinite(px_size) or px_size <= 0 or px_size > 1024.0) return null;
+    if (cp <= 0x20 or !std.math.isFinite(px_size) or px_size <= 0 or px_size > 2048.0) return null;
     const wide = (cp >= 0x1100 and cp <= 0x115F) or
         (cp >= 0x2E80 and cp <= 0xA4CF) or
         (cp >= 0xAC00 and cp <= 0xD7A3) or

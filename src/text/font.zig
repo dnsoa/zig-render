@@ -30,8 +30,16 @@ pub const buildMinimalTestTtf = ttf.buildMinimalTestTtf;
 pub const win_dwrite = dwrite.win_dwrite;
 
 pub const ATLAS_WIDTH = glyph_atlas.ATLAS_WIDTH;
+pub const INITIAL_ATLAS_HEIGHT = glyph_atlas.INITIAL_ATLAS_HEIGHT;
+pub const MAX_ATLAS_HEIGHT = glyph_atlas.MAX_ATLAS_HEIGHT;
+pub const REGION_HEIGHT = glyph_atlas.REGION_HEIGHT;
+pub const MAX_REGIONS = glyph_atlas.MAX_REGIONS;
+pub const MAX_ATLAS_GLYPH_W = glyph_atlas.MAX_ATLAS_GLYPH_W;
+pub const MAX_ATLAS_GLYPH_H = glyph_atlas.MAX_ATLAS_GLYPH_H;
 pub const GlyphKey = glyph_atlas.GlyphKey;
 pub const AtlasEntry = glyph_atlas.AtlasEntry;
+pub const TransientGlyph = glyph_atlas.TransientGlyph;
+pub const ResolvedGlyph = glyph_atlas.ResolvedGlyph;
 pub const GlyphAtlas = glyph_atlas.GlyphAtlas;
 
 fn releaseNativeParagraph(raw: ?*anyopaque) void {
@@ -1145,4 +1153,8 @@ test "DirectWrite COM memory font loader & stream vtable (DwMemLoader / DwMemStr
     try std.testing.expect(read_frag(st_com, &frag_ptr, fsize - 4, 8, &frag_ctx) < 0);
 
     win_dwrite.comRelease(raw_stream);
+}
+
+test {
+    _ = glyph_atlas;
 }

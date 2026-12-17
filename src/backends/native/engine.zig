@@ -1128,6 +1128,7 @@ pub const Engine = struct {
         if (self.glyph_atlas.full_hit) {
             self.glyph_atlas.reset();
         }
+        self.glyph_atlas.beginFrame();
 
         const partial: compositor.PartialPlan = if (!backing_valid or plan.full_repaint or !plan.damage.hasAny())
             .full
