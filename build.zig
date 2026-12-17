@@ -385,6 +385,15 @@ pub fn build(b: *std.Build) !void {
         configureImpellerModule(b, mod, impeller_inc, impeller_lib, impeller_dyn_lib, c_imp_mod, target, static_impeller);
         configureImpellerModule(b, test_mod, impeller_inc, impeller_lib, impeller_dyn_lib, c_imp_mod, target, static_impeller);
     } else if (backend == .native) {
+        if (with_angle) {
+            if (angleDepName(target.result)) |ang| {
+                if (b.dependencyLazy(ang.dep, .{})) |ad| {
+                    if (target.result.os.tag == .macos) macos_angle_dep = ad;
+                } else |_| {
+                    return error.LazyDependencyNeeded;
+                }
+            }
+        }
         configureNativeModule(b, mod, target);
         configureNativeModule(b, test_mod, target);
     }

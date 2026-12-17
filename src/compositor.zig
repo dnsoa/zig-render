@@ -264,6 +264,11 @@ pub const DamageList = struct {
     }
 };
 
+fn clampBackdropHalo(blur_sigma: f32, scale: f32) f32 {
+    if (std.math.isNan(blur_sigma) or blur_sigma <= 0.01 or !std.math.isFinite(scale) or scale <= 0) return 0;
+    return @min(@min(blur_sigma, 128.0) * 3.0 * scale, 512.0);
+}
+
 pub const LeafKindTag = enum(u8) {
     ui_leaf,
     external_texture,
@@ -517,11 +522,7 @@ pub const DamageTracker = struct {
             .backdrop_filter => |bf| {
                 const world = geom.Rect.intersect(mat.mapRect(bf.filter.rect), clip_world);
                 if (!world.isValid()) return;
-                // 3-sigma Gaussian support radius scaled into world space.
-                const halo: f32 = if (bf.filter.blur_sigma > 0.01)
-                    bf.filter.blur_sigma * 3.0 * mat.maxAxisScale()
-                else
-                    0;
+                const halo = clampBackdropHalo(bf.filter.blur_sigma, mat.maxAxisScale());
                 try self.curr_layers.append(gpa, .{
                     .id = node.id,
                     .kind_tag = .backdrop_filter,
@@ -719,10 +720,11 @@ pub const CompositePlan = struct {
         errdefer gpa.free(owned_dls);
         const owned_ops = try ops.toOwnedSlice(gpa);
 
-        const halo_px: i32 = if (dmg.backdrop_halo > 0 and paint_scale > 0)
-            @intFromFloat(@ceil(dmg.backdrop_halo * paint_scale))
+        const scaled_halo = if (std.math.isFinite(dmg.backdrop_halo) and dmg.backdrop_halo > 0 and std.math.isFinite(paint_scale) and paint_scale > 0)
+            @min(@ceil(dmg.backdrop_halo * paint_scale), 512.0)
         else
-            0;
+            0.0;
+        const halo_px: i32 = @intFromFloat(scaled_halo);
 
         return .{
             .viewport = viewport,
@@ -879,8 +881,8 @@ pub const CompositePlan = struct {
             .backdrop_filter => |bf| {
                 paint_order.* += 1;
                 if (!bf.filter.rect.isValid()) return .{};
-                if (bf.filter.blur_sigma > 0.01) {
-                    const halo = bf.filter.blur_sigma * 3.0 * mat.maxAxisScale();
+                const halo = clampBackdropHalo(bf.filter.blur_sigma, mat.maxAxisScale());
+                if (halo > 0) {
                     const world = geom.Rect.intersect(mat.mapRect(bf.filter.rect), clip_rr.rect).expand(halo);
                     if (world.isValid()) {
                         try backdrops.append(gpa, .{ .world_rect = world, .paint_order = paint_order.* });

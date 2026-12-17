@@ -1,0 +1,1359 @@
+//! Zero-Impeller Native OpenGL ES 3.0 / OpenGL 3.3 Core 2D Vector, Analytic SDF,
+//! Atlas, Layer, and Separable Gaussian `BackdropFilter` GPU Driver (`-Dbackend=native`).
+//!
+//! Replays `native_2d.FrameCompiler` buffers directly through header-free `GlProcs`,
+//! pairing persistent 1x `NativeGlBacking` + 64px dirty-tile FBOs with zero-copy
+//! `GlesVideoCompositor` across Linux (X11/Wayland DMABUF), Android (`AHardwareBuffer`),
+//! and Windows/macOS (ANGLE).
+
+const std = @import("std");
+const compositor = @import("compositor.zig");
+const gles_comp = @import("gles_compositor.zig");
+const n2d = @import("native_2d.zig");
+
+const GlProcs = gles_comp.GlProcs;
+
+const DATA_TEX_WIDTH: u32 = 2048;
+const PRIMS_PER_ROW: usize = DATA_TEX_WIDTH / 8; // 8 x uvec4 (128B) per GpuPrim = 256 prims/row
+const CLIPS_PER_ROW: usize = DATA_TEX_WIDTH / 4; // 4 x uvec4 (64B) per GpuClip = 512 clips/row
+const MAX_LAYER_STACK: usize = 8;
+
+comptime {
+    std.debug.assert(@sizeOf(n2d.GpuVertex) == 48);
+    std.debug.assert(@offsetOf(n2d.GpuVertex, "pos") == 0);
+    std.debug.assert(@offsetOf(n2d.GpuVertex, "uv") == 8);
+    std.debug.assert(@offsetOf(n2d.GpuVertex, "color") == 16);
+    std.debug.assert(@offsetOf(n2d.GpuVertex, "prim_idx") == 32);
+
+    std.debug.assert(@sizeOf(n2d.GpuClip) == 64);
+    std.debug.assert(@offsetOf(n2d.GpuClip, "rect") == 0);
+    std.debug.assert(@offsetOf(n2d.GpuClip, "radii") == 16);
+    std.debug.assert(@offsetOf(n2d.GpuClip, "inv_mat") == 32);
+    std.debug.assert(@offsetOf(n2d.GpuClip, "inv_trans") == 48);
+    std.debug.assert(@offsetOf(n2d.GpuClip, "px_scale") == 56);
+    std.debug.assert(@offsetOf(n2d.GpuClip, "parent_idx") == 60);
+
+    std.debug.assert(@sizeOf(n2d.GpuPrim) == 128);
+    std.debug.assert(@offsetOf(n2d.GpuPrim, "kind") == 0);
+    std.debug.assert(@offsetOf(n2d.GpuPrim, "clip_idx") == 4);
+    std.debug.assert(@offsetOf(n2d.GpuPrim, "px_scale") == 8);
+    std.debug.assert(@offsetOf(n2d.GpuPrim, "flags") == 12);
+    std.debug.assert(@offsetOf(n2d.GpuPrim, "rect") == 16);
+    std.debug.assert(@offsetOf(n2d.GpuPrim, "radii") == 32);
+    std.debug.assert(@offsetOf(n2d.GpuPrim, "color0") == 48);
+    std.debug.assert(@offsetOf(n2d.GpuPrim, "p0") == 64);
+    std.debug.assert(@offsetOf(n2d.GpuPrim, "p1") == 80);
+    std.debug.assert(@offsetOf(n2d.GpuPrim, "aux_rect") == 96);
+    std.debug.assert(@offsetOf(n2d.GpuPrim, "aux_radii") == 112);
+}
+
+// ---- ESSL 3.00 / GLSL 330 Core 2D Vector/SDF/Atlas & Blur Shaders -----------
+
+const kNative2DVsBody: [:0]const u8 =
+    \\layout(location = 0) in vec2 a_pos;
+    \\layout(location = 1) in vec2 a_uv;
+    \\layout(location = 2) in vec4 a_color;
+    \\layout(location = 3) in uint a_prim_idx;
+    \\
+    \\uniform vec2 u_target_origin;
+    \\uniform vec2 u_target_size;
+    \\
+    \\out vec2 v_uv;
+    \\out vec4 v_color;
+    \\flat out uint v_prim_idx;
+    \\
+    \\void main() {
+    \\  vec2 local_px = a_pos - u_target_origin;
+    \\  vec2 ndc = vec2(
+    \\    (local_px.x / u_target_size.x) * 2.0 - 1.0,
+    \\    1.0 - (local_px.y / u_target_size.y) * 2.0
+    \\  );
+    \\  gl_Position = vec4(ndc, 0.0, 1.0);
+    \\  v_uv = a_uv;
+    \\  v_color = a_color;
+    \\  v_prim_idx = a_prim_idx;
+    \\}
+;
+
+const kNative2DFsBody: [:0]const u8 =
+    \\in vec2 v_uv;
+    \\in vec4 v_color;
+    \\flat in uint v_prim_idx;
+    \\out vec4 out_color;
+    \\
+    \\uniform vec2 u_target_origin;
+    \\uniform vec2 u_target_size;
+    \\uniform vec2 u_tex_uv_scale;
+    \\uniform sampler2D u_tex0;
+    \\uniform usampler2D u_prim_tex;
+    \\uniform usampler2D u_clip_tex;
+    \\
+    \\float zrRRectSdf(vec2 p, vec4 rect, vec4 radii) {
+    \\  vec2 half_sz = max(rect.zw * 0.5, vec2(0.0));
+    \\  vec2 center = rect.xy + half_sz;
+    \\  vec2 q = p - center;
+    \\  float r = (q.y < 0.0)
+    \\              ? ((q.x < 0.0) ? radii.x : radii.y)
+    \\              : ((q.x >= 0.0) ? radii.z : radii.w);
+    \\  r = clamp(r, 0.0, min(half_sz.x, half_sz.y));
+    \\  vec2 d = abs(q) - half_sz + r;
+    \\  return min(max(d.x, d.y), 0.0) + length(max(d, 0.0)) - r;
+    \\}
+    \\
+    \\float zrErf(float x) {
+    \\  float s = sign(x);
+    \\  float a = abs(x);
+    \\  float t = 1.0 + (0.278393 + (0.230389 + (0.000972 + 0.078108 * a) * a) * a) * a;
+    \\  float t2 = t * t;
+    \\  return s * (1.0 - 1.0 / (t2 * t2));
+    \\}
+    \\
+    \\float zrBoxShadowCov(
+    \\    vec2 lp,
+    \\    float px_scale,
+    \\    int flags,
+    \\    vec4 rect,
+    \\    vec4 radii,
+    \\    float sigma,
+    \\    vec4 aux_rect,
+    \\    vec4 aux_radii) {
+    \\  float sc = max(px_scale, 1e-4);
+    \\  float raw = 0.0;
+    \\  if (sigma <= 0.1) {
+    \\    raw = clamp(0.5 - zrRRectSdf(lp, rect, radii) / sc, 0.0, 1.0);
+    \\  } else {
+    \\    vec2 half_sz = max(rect.zw * 0.5, vec2(0.0));
+    \\    vec2 q = lp - (rect.xy + half_sz);
+    \\    float y_lo = max(-half_sz.y, q.y - 3.0 * sigma);
+    \\    float y_hi = min(half_sz.y, q.y + 3.0 * sigma);
+    \\    if (y_hi > y_lo) {
+    \\      float inv_s2 = 1.0 / (1.41421356 * sigma);
+    \\      float min_h = min(half_sz.x, half_sz.y);
+    \\      float step_y = (y_hi - y_lo) / 7.0;
+    \\      float acc = 0.0;
+    \\      for (int k = 0; k < 7; ++k) {
+    \\        float yy = y_lo + (float(k) + 0.5) * step_y;
+    \\        float ay = abs(yy);
+    \\        float rL = clamp((yy < 0.0) ? radii.x : radii.w, 0.0, min_h);
+    \\        float xL = -half_sz.x;
+    \\        if (ay > half_sz.y - rL) {
+    \\          float dy = ay - (half_sz.y - rL);
+    \\          xL = -(half_sz.x - rL + sqrt(max(0.0, rL * rL - dy * dy)));
+    \\        }
+    \\        float rR = clamp((yy < 0.0) ? radii.y : radii.z, 0.0, min_h);
+    \\        float xR = half_sz.x;
+    \\        if (ay > half_sz.y - rR) {
+    \\          float dy = ay - (half_sz.y - rR);
+    \\          xR = (half_sz.x - rR + sqrt(max(0.0, rR * rR - dy * dy)));
+    \\        }
+    \\        float ix = 0.5 * (zrErf((xR - q.x) * inv_s2) - zrErf((xL - q.x) * inv_s2));
+    \\        float zn = (yy - q.y) / sigma;
+    \\        acc += ix * exp(-0.5 * zn * zn);
+    \\      }
+    \\      raw = clamp(acc * step_y / (2.50662827 * sigma), 0.0, 1.0);
+    \\    }
+    \\  }
+    \\  if (flags == 0) {
+    \\    float cut = clamp(0.5 + zrRRectSdf(lp, aux_rect, aux_radii) / sc, 0.0, 1.0);
+    \\    return raw * cut;
+    \\  } else {
+    \\    float mask = clamp(0.5 - zrRRectSdf(lp, aux_rect, aux_radii) / sc, 0.0, 1.0);
+    \\    return (1.0 - raw) * mask;
+    \\  }
+    \\}
+    \\
+    \\float zrEvalClips(vec2 root_px, int clip_idx) {
+    \\  float cov = 1.0;
+    \\  int ci = clip_idx;
+    \\  for (int i = 0; i < 32 && ci >= 0; ++i) {
+    \\    int crow = ci >> 9;
+    \\    int cbase = (ci & 511) << 2;
+    \\    vec4 c_rect = uintBitsToFloat(texelFetch(u_clip_tex, ivec2(cbase + 0, crow), 0));
+    \\    vec4 c_radii = uintBitsToFloat(texelFetch(u_clip_tex, ivec2(cbase + 1, crow), 0));
+    \\    vec4 c_inv_mat = uintBitsToFloat(texelFetch(u_clip_tex, ivec2(cbase + 2, crow), 0));
+    \\    uvec4 c_tail = texelFetch(u_clip_tex, ivec2(cbase + 3, crow), 0);
+    \\    vec2 c_inv_trans = uintBitsToFloat(c_tail.xy);
+    \\    float c_px_scale = uintBitsToFloat(c_tail.z);
+    \\    int c_parent = int(c_tail.w);
+    \\    vec2 lp = vec2(
+    \\      c_inv_mat.x * root_px.x + c_inv_mat.z * root_px.y + c_inv_trans.x,
+    \\      c_inv_mat.y * root_px.x + c_inv_mat.w * root_px.y + c_inv_trans.y
+    \\    );
+    \\    float d = zrRRectSdf(lp, c_rect, c_radii);
+    \\    cov *= clamp(0.5 - d / max(c_px_scale, 1e-4), 0.0, 1.0);
+    \\    if (cov <= 0.0) return 0.0;
+    \\    ci = c_parent;
+    \\  }
+    \\  return cov;
+    \\}
+    \\
+    \\void main() {
+    \\  int pidx = int(v_prim_idx);
+    \\  int prow = pidx >> 8;
+    \\  int pbase = (pidx & 255) << 3;
+    \\  uvec4 t0 = texelFetch(u_prim_tex, ivec2(pbase + 0, prow), 0);
+    \\  int prim_kind = int(t0.x);
+    \\  int prim_clip_idx = int(t0.y);
+    \\  float prim_px_scale = uintBitsToFloat(t0.z);
+    \\  int prim_flags = int(t0.w);
+    \\
+    \\  // Top-down pixel (0,0) maps to gl_FragCoord.y == u_target_size.y in every FBO.
+    \\  vec2 root_px = vec2(gl_FragCoord.x, u_target_size.y - gl_FragCoord.y) + u_target_origin;
+    \\  float clip_cov = zrEvalClips(root_px, prim_clip_idx);
+    \\  if (clip_cov <= 0.0) {
+    \\    out_color = vec4(0.0);
+    \\    return;
+    \\  }
+    \\
+    \\  float sc = max(prim_px_scale, 1e-4);
+    \\  vec4 out_col = vec4(0.0);
+    \\
+    \\  if (prim_kind == 0) {
+    \\    out_col = v_color;
+    \\  } else if (prim_kind == 1) {
+    \\    vec4 prim_rect = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 1, prow), 0));
+    \\    vec4 prim_radii = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 2, prow), 0));
+    \\    vec4 prim_color0 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 3, prow), 0));
+    \\    float d = zrRRectSdf(v_uv, prim_rect, prim_radii);
+    \\    float cov = clamp(0.5 - d / sc, 0.0, 1.0);
+    \\    out_col = prim_color0 * cov;
+    \\  } else if (prim_kind == 2) {
+    \\    vec4 prim_rect = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 1, prow), 0));
+    \\    vec4 prim_radii = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 2, prow), 0));
+    \\    vec4 prim_color0 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 3, prow), 0));
+    \\    vec4 prim_p0 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 4, prow), 0));
+    \\    float hw = max(prim_p0.x * 0.5, 0.0);
+    \\    float d = zrRRectSdf(v_uv, prim_rect, prim_radii);
+    \\    float cov = clamp(0.5 - (abs(d) - hw) / sc, 0.0, 1.0);
+    \\    out_col = prim_color0 * cov;
+    \\  } else if (prim_kind == 3) {
+    \\    vec4 prim_rect = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 1, prow), 0));
+    \\    vec4 prim_radii = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 2, prow), 0));
+    \\    float d = zrRRectSdf(v_uv, prim_rect, prim_radii);
+    \\    float cov = clamp(0.5 - d / sc, 0.0, 1.0);
+    \\    if (cov > 0.0) {
+    \\      vec4 prim_p0 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 4, prow), 0));
+    \\      vec4 prim_p1 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 5, prow), 0));
+    \\      vec2 ab = prim_p0.zw - prim_p0.xy;
+    \\      float denom = max(dot(ab, ab), 1e-6);
+    \\      float t = clamp(dot(v_uv - prim_p0.xy, ab) / denom, 0.0, 1.0);
+    \\      float u_coord = (t * 255.0 + 0.5) / 256.0;
+    \\      out_col = texture(u_tex0, vec2(u_coord, prim_p1.y)) * (prim_p1.x * cov);
+    \\    }
+    \\  } else if (prim_kind == 4) {
+    \\    vec4 prim_rect = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 1, prow), 0));
+    \\    vec4 prim_radii = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 2, prow), 0));
+    \\    float d = zrRRectSdf(v_uv, prim_rect, prim_radii);
+    \\    float cov = clamp(0.5 - d / sc, 0.0, 1.0);
+    \\    if (cov > 0.0) {
+    \\      vec4 prim_p0 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 4, prow), 0));
+    \\      vec4 prim_p1 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 5, prow), 0));
+    \\      float t = clamp(length(v_uv - prim_p0.xy) / max(prim_p0.z, 1e-6), 0.0, 1.0);
+    \\      float u_coord = (t * 255.0 + 0.5) / 256.0;
+    \\      out_col = texture(u_tex0, vec2(u_coord, prim_p1.y)) * (prim_p1.x * cov);
+    \\    }
+    \\  } else if (prim_kind == 5) {
+    \\    vec4 prim_rect = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 1, prow), 0));
+    \\    vec4 prim_radii = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 2, prow), 0));
+    \\    vec4 prim_color0 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 3, prow), 0));
+    \\    vec4 prim_p0 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 4, prow), 0));
+    \\    vec4 prim_aux_rect = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 6, prow), 0));
+    \\    vec4 prim_aux_radii = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 7, prow), 0));
+    \\    float cov = zrBoxShadowCov(v_uv, prim_px_scale, prim_flags, prim_rect, prim_radii, prim_p0.x, prim_aux_rect, prim_aux_radii);
+    \\    out_col = prim_color0 * cov;
+    \\  } else if (prim_kind == 6) {
+    \\    vec4 prim_color0 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 3, prow), 0));
+    \\    vec4 prim_p0 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 4, prow), 0));
+    \\    vec4 prim_p1 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 5, prow), 0));
+    \\    vec2 pa = v_uv - prim_p0.xy;
+    \\    vec2 ba = prim_p0.zw - prim_p0.xy;
+    \\    float denom = dot(ba, ba);
+    \\    float h = (denom > 1e-6) ? clamp(dot(pa, ba) / denom, 0.0, 1.0) : 0.0;
+    \\    float dist = length(pa - ba * h) - prim_p1.x;
+    \\    float cov = clamp(0.5 - dist / sc, 0.0, 1.0);
+    \\    out_col = prim_color0 * cov;
+    \\  } else if (prim_kind == 7) {
+    \\    vec4 prim_color0 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 3, prow), 0));
+    \\    if (prim_flags == 2) {
+    \\      vec4 prim_rect = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 1, prow), 0));
+    \\      vec4 prim_radii = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 2, prow), 0));
+    \\      vec4 prim_p0 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 4, prow), 0));
+    \\      float d = zrRRectSdf(v_uv, prim_rect, prim_radii);
+    \\      float cov = clamp(0.5 - d / sc, 0.0, 1.0);
+    \\      if (cov > 0.0) {
+    \\        vec2 half_texel = prim_p0.zw * 0.5;
+    \\        vec2 norm_uv = clamp((root_px - prim_p0.xy) * prim_p0.zw, half_texel, 1.0 - half_texel);
+    \\        // FBO-rendered blurPong stores top-down y=0 at V=1.0.
+    \\        vec2 tuv = vec2(norm_uv.x * u_tex_uv_scale.x, 1.0 - norm_uv.y * u_tex_uv_scale.y);
+    \\        out_col = texture(u_tex0, tuv) * (prim_color0.a * cov);
+    \\      }
+    \\    } else if (prim_flags == 1) {
+    \\      // FBO-rendered offscreen opacity/stroke layer stores top-down y=0 at V=1.0.
+    \\      vec2 tuv = vec2(v_uv.x * u_tex_uv_scale.x, 1.0 - v_uv.y * u_tex_uv_scale.y);
+    \\      vec4 c = texture(u_tex0, tuv);
+    \\      out_col = c * prim_color0.a;
+    \\    } else {
+    \\      vec4 c = texture(u_tex0, v_uv * u_tex_uv_scale);
+    \\      float a = c.a * prim_color0.a;
+    \\      out_col = vec4(c.rgb * a, a);
+    \\    }
+    \\  } else if (prim_kind == 8) {
+    \\    vec4 s = texture(u_tex0, v_uv);
+    \\    if (prim_flags != 0) {
+    \\      out_col = s * v_color.a;
+    \\    } else {
+    \\      out_col = v_color * s.a;
+    \\    }
+    \\  }
+    \\
+    \\  out_color = out_col * clip_cov;
+    \\}
+;
+
+const kBlurVsBody: [:0]const u8 =
+    \\uniform vec2 u_dst_size;
+    \\uniform vec2 u_target_tex_size;
+    \\
+    \\void main() {
+    \\  const vec2 corners[6] = vec2[6](
+    \\    vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0),
+    \\    vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 1.0)
+    \\  );
+    \\  vec2 c = corners[gl_VertexID];
+    \\  vec2 dst_px = c * u_dst_size;
+    \\  vec2 ndc = vec2(
+    \\    (dst_px.x / u_target_tex_size.x) * 2.0 - 1.0,
+    \\    1.0 - (dst_px.y / u_target_tex_size.y) * 2.0
+    \\  );
+    \\  gl_Position = vec4(ndc, 0.0, 1.0);
+    \\}
+;
+
+const kBlurFsBody: [:0]const u8 =
+    \\out vec4 out_color;
+    \\uniform vec2 u_target_tex_size;
+    \\uniform vec2 u_inv_src_size;
+    \\uniform vec2 u_src_offset;
+    \\uniform vec2 u_src_min;
+    \\uniform vec2 u_src_max;
+    \\uniform vec2 u_dir;
+    \\uniform float u_sigma;
+    \\uniform int u_radius;
+    \\uniform sampler2D u_src_tex;
+    \\
+    \\vec2 sampleTopDownUv(vec2 p) {
+    \\  return vec2(p.x * u_inv_src_size.x, 1.0 - p.y * u_inv_src_size.y);
+    \\}
+    \\
+    \\void main() {
+    \\  vec2 local_dst_px = vec2(gl_FragCoord.x, u_target_tex_size.y - gl_FragCoord.y);
+    \\  vec2 base_px = u_src_offset + local_dst_px;
+    \\  if (u_radius <= 0 || u_sigma <= 0.1) {
+    \\    out_color = texture(u_src_tex, sampleTopDownUv(clamp(base_px, u_src_min, u_src_max)));
+    \\    return;
+    \\  }
+    \\  float inv_2s2 = 0.5 / (u_sigma * u_sigma);
+    \\  vec4 acc = texture(u_src_tex, sampleTopDownUv(clamp(base_px, u_src_min, u_src_max)));
+    \\  float w_sum = 1.0;
+    \\  int r = min(u_radius, 48);
+    \\  for (int i = 1; i <= r; ++i) {
+    \\    float fi = float(i);
+    \\    float w = exp(-fi * fi * inv_2s2);
+    \\    vec2 p_pos = clamp(base_px + u_dir * fi, u_src_min, u_src_max);
+    \\    vec2 p_neg = clamp(base_px - u_dir * fi, u_src_min, u_src_max);
+    \\    acc += (texture(u_src_tex, sampleTopDownUv(p_pos)) +
+    \\            texture(u_src_tex, sampleTopDownUv(p_neg))) * w;
+    \\    w_sum += 2.0 * w;
+    \\  }
+    \\  out_color = acc / w_sum;
+    \\}
+;
+
+const kEsslHeader: [:0]const u8 =
+    "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp usampler2D;\n";
+const kGlsl330Header: [:0]const u8 = "#version 330 core\n";
+
+const kNative2DVsEssl: [:0]const u8 = kEsslHeader ++ kNative2DVsBody;
+const kNative2DFsEssl: [:0]const u8 = kEsslHeader ++ kNative2DFsBody;
+const kBlurVsEssl: [:0]const u8 = kEsslHeader ++ kBlurVsBody;
+const kBlurFsEssl: [:0]const u8 = kEsslHeader ++ kBlurFsBody;
+
+const kNative2DVsGlsl330: [:0]const u8 = kGlsl330Header ++ kNative2DVsBody;
+const kNative2DFsGlsl330: [:0]const u8 = kGlsl330Header ++ kNative2DFsBody;
+const kBlurVsGlsl330: [:0]const u8 = kGlsl330Header ++ kBlurVsBody;
+const kBlurFsGlsl330: [:0]const u8 = kGlsl330Header ++ kBlurFsBody;
+
+// ---- Per-Window Persistent 1x Backing + 64px Dirty-Tile Color FBOs ----------
+
+fn createColorTarget(gl: GlProcs, w: i32, h: i32) ?struct { fbo: u32, tex: u32 } {
+    if (w <= 0 or h <= 0) return null;
+    var tex: u32 = 0;
+    gl.genTextures(1, &tex);
+    if (tex == 0) return null;
+
+    gl.bindTexture(GlProcs.GL_TEXTURE_2D, tex);
+    gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_MIN_FILTER, GlProcs.GL_LINEAR);
+    gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_MAG_FILTER, GlProcs.GL_LINEAR);
+    gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_WRAP_S, GlProcs.GL_CLAMP_TO_EDGE);
+    gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_WRAP_T, GlProcs.GL_CLAMP_TO_EDGE);
+    gl.texImage2D(
+        GlProcs.GL_TEXTURE_2D,
+        0,
+        @intCast(GlProcs.GL_RGBA8),
+        w,
+        h,
+        0,
+        GlProcs.GL_RGBA,
+        GlProcs.GL_UNSIGNED_BYTE,
+        null,
+    );
+    gl.bindTexture(GlProcs.GL_TEXTURE_2D, 0);
+
+    var fbo: u32 = 0;
+    gl.genFramebuffers(1, &fbo);
+    if (fbo == 0) {
+        gl.deleteTextures(1, &tex);
+        return null;
+    }
+    gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(GlProcs.GL_FRAMEBUFFER, GlProcs.GL_COLOR_ATTACHMENT0, GlProcs.GL_TEXTURE_2D, tex, 0);
+    const complete = gl.checkFramebufferStatus(GlProcs.GL_FRAMEBUFFER) == GlProcs.GL_FRAMEBUFFER_COMPLETE;
+    gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, 0);
+    if (!complete) {
+        gl.deleteFramebuffers(1, &fbo);
+        gl.deleteTextures(1, &tex);
+        return null;
+    }
+    return .{ .fbo = fbo, .tex = tex };
+}
+
+pub const NativeGlBacking = struct {
+    backing_fbo: u32 = 0,
+    backing_tex: u32 = 0,
+    full_w: i32 = 0,
+    full_h: i32 = 0,
+    valid: bool = false,
+
+    tile_fbo: u32 = 0,
+    tile_tex: u32 = 0,
+    tile_w: i32 = 0,
+    tile_h: i32 = 0,
+    tile_shrink_streak: u8 = 0,
+
+    pub fn destroyBacking(self: *NativeGlBacking, gl_opt: ?GlProcs) void {
+        if (gl_opt) |gl| {
+            if (self.backing_fbo != 0) gl.deleteFramebuffers(1, &self.backing_fbo);
+            if (self.backing_tex != 0) gl.deleteTextures(1, &self.backing_tex);
+        }
+        self.backing_fbo = 0;
+        self.backing_tex = 0;
+        self.full_w = 0;
+        self.full_h = 0;
+        self.valid = false;
+    }
+
+    pub fn destroyTile(self: *NativeGlBacking, gl_opt: ?GlProcs) void {
+        if (gl_opt) |gl| {
+            if (self.tile_fbo != 0) gl.deleteFramebuffers(1, &self.tile_fbo);
+            if (self.tile_tex != 0) gl.deleteTextures(1, &self.tile_tex);
+        }
+        self.tile_fbo = 0;
+        self.tile_tex = 0;
+        self.tile_w = 0;
+        self.tile_h = 0;
+        self.tile_shrink_streak = 0;
+    }
+
+    pub fn destroyAll(self: *NativeGlBacking, gl_opt: ?GlProcs) void {
+        self.destroyTile(gl_opt);
+        self.destroyBacking(gl_opt);
+    }
+
+    pub fn isValidFor(self: *const NativeGlBacking, w: i32, h: i32) bool {
+        return self.valid and self.backing_fbo != 0 and self.backing_tex != 0 and
+            self.full_w == w and self.full_h == h;
+    }
+
+    pub fn ensureBacking(self: *NativeGlBacking, gl: GlProcs, w: i32, h: i32) bool {
+        if (self.backing_fbo != 0 and self.backing_tex != 0 and self.full_w == w and self.full_h == h) {
+            return true;
+        }
+        self.destroyBacking(gl);
+        const rt = createColorTarget(gl, w, h) orelse return false;
+        self.backing_fbo = rt.fbo;
+        self.backing_tex = rt.tex;
+        self.full_w = w;
+        self.full_h = h;
+        self.valid = false;
+        return true;
+    }
+
+    pub fn ensureTile(self: *NativeGlBacking, gl: GlProcs, w: i32, h: i32) bool {
+        if (w <= 0 or h <= 0) return false;
+        const want_w: i32 = (w + 63) & ~@as(i32, 63);
+        const want_h: i32 = (h + 63) & ~@as(i32, 63);
+        if (self.tile_fbo != 0 and self.tile_tex != 0 and self.tile_w >= want_w and self.tile_h >= want_h) {
+            const cur_area: i64 = @as(i64, self.tile_w) * @as(i64, self.tile_h);
+            const want_area: i64 = @as(i64, want_w) * @as(i64, want_h);
+            if (cur_area > want_area * 4 and cur_area > 512 * 512) {
+                self.tile_shrink_streak +|= 1;
+                if (self.tile_shrink_streak < 64) return true;
+            } else {
+                self.tile_shrink_streak = 0;
+                return true;
+            }
+        }
+        var alloc_w = want_w;
+        var alloc_h = want_h;
+        if (self.tile_fbo != 0 and self.tile_shrink_streak < 64) {
+            if (self.tile_w > alloc_w) alloc_w = self.tile_w;
+            if (self.tile_h > alloc_h) alloc_h = self.tile_h;
+        }
+        self.destroyTile(gl);
+        const rt = createColorTarget(gl, alloc_w, alloc_h) orelse return false;
+        self.tile_fbo = rt.fbo;
+        self.tile_tex = rt.tex;
+        self.tile_w = alloc_w;
+        self.tile_h = alloc_h;
+        self.tile_shrink_streak = 0;
+        return true;
+    }
+};
+
+// ---- Shared GLES 3.0 / GL 3.3 Native 2D Renderer ----------------------------
+
+const Prog2D = struct {
+    prog: u32 = 0,
+    u_target_origin: i32 = -1,
+    u_target_size: i32 = -1,
+    u_tex_uv_scale: i32 = -1,
+    u_tex0: i32 = -1,
+    u_prim_tex: i32 = -1,
+    u_clip_tex: i32 = -1,
+};
+
+const ProgBlur = struct {
+    prog: u32 = 0,
+    u_dst_size: i32 = -1,
+    u_target_tex_size: i32 = -1,
+    u_inv_src_size: i32 = -1,
+    u_src_offset: i32 = -1,
+    u_src_min: i32 = -1,
+    u_src_max: i32 = -1,
+    u_dir: i32 = -1,
+    u_sigma: i32 = -1,
+    u_radius: i32 = -1,
+    u_src_tex: i32 = -1,
+};
+
+const PooledTarget = struct {
+    fbo: u32 = 0,
+    tex: u32 = 0,
+    w: i32 = 0,
+    h: i32 = 0,
+
+    fn destroy(self: *PooledTarget, gl_opt: ?GlProcs) void {
+        if (gl_opt) |gl| {
+            if (self.fbo != 0) gl.deleteFramebuffers(1, &self.fbo);
+            if (self.tex != 0) gl.deleteTextures(1, &self.tex);
+        }
+        self.* = .{};
+    }
+
+    fn ensure(self: *PooledTarget, gl: GlProcs, min_w: i32, min_h: i32) bool {
+        if (min_w <= 0 or min_h <= 0) return false;
+        var alloc_w: i32 = (min_w + 63) & ~@as(i32, 63);
+        var alloc_h: i32 = (min_h + 63) & ~@as(i32, 63);
+        if (self.fbo != 0 and self.tex != 0 and self.w >= alloc_w and self.h >= alloc_h) {
+            return true;
+        }
+        if (self.fbo != 0) {
+            if (self.w > alloc_w) alloc_w = self.w;
+            if (self.h > alloc_h) alloc_h = self.h;
+        }
+        self.destroy(gl);
+        const rt = createColorTarget(gl, alloc_w, alloc_h) orelse return false;
+        self.fbo = rt.fbo;
+        self.tex = rt.tex;
+        self.w = alloc_w;
+        self.h = alloc_h;
+        return true;
+    }
+};
+
+pub const NativeGles2D = struct {
+    prog_2d: ?Prog2D = null,
+    prog_blur: ?ProgBlur = null,
+    vao: u32 = 0,
+    empty_vao: u32 = 0,
+    vbo: u32 = 0,
+    linear_sampler: u32 = 0,
+    nearest_sampler: u32 = 0,
+    white_tex: u32 = 0,
+    glyph_tex: u32 = 0,
+    glyph_w: u32 = 0,
+    glyph_h: u32 = 0,
+    grad_tex: u32 = 0,
+    grad_w: u32 = 0,
+    grad_h: u32 = 0,
+    prim_tex: u32 = 0,
+    prim_tex_rows: u32 = 0,
+    clip_tex: u32 = 0,
+    clip_tex_rows: u32 = 0,
+    layer_pool: [MAX_LAYER_STACK]PooledTarget = @splat(.{}),
+    blur_ping: PooledTarget = .{},
+    blur_pong: PooledTarget = .{},
+
+    pub fn destroy(self: *NativeGles2D, gl_opt: ?GlProcs) void {
+        for (&self.layer_pool) |*lp| lp.destroy(gl_opt);
+        self.blur_ping.destroy(gl_opt);
+        self.blur_pong.destroy(gl_opt);
+
+        if (gl_opt) |gl| {
+            if (self.prog_2d) |p| gl.deleteProgram(p.prog);
+            if (self.prog_blur) |p| gl.deleteProgram(p.prog);
+            if (self.vao != 0) {
+                if (gl.deleteVertexArrays) |dva| dva(1, &self.vao);
+            }
+            if (self.empty_vao != 0) {
+                if (gl.deleteVertexArrays) |dva| dva(1, &self.empty_vao);
+            }
+            if (self.vbo != 0) {
+                if (gl.deleteBuffers) |db| db(1, &self.vbo);
+            }
+            if (self.linear_sampler != 0) {
+                if (gl.deleteSamplers) |ds| ds(1, &self.linear_sampler);
+            }
+            if (self.nearest_sampler != 0) {
+                if (gl.deleteSamplers) |ds| ds(1, &self.nearest_sampler);
+            }
+            for ([_]u32{ self.white_tex, self.glyph_tex, self.grad_tex, self.prim_tex, self.clip_tex }) |tid| {
+                if (tid != 0) gl.deleteTextures(1, &tid);
+            }
+        }
+        self.* = .{};
+    }
+
+    pub fn uploadRgbaTexture(gl: GlProcs, rgba: [*]const u8, w: u32, h: u32) ?u32 {
+        if (w == 0 or h == 0) return null;
+        const guard = gles_comp.GlStateGuard.capture(gl);
+        defer guard.restore(gl);
+
+        var tex: u32 = 0;
+        gl.genTextures(1, &tex);
+        if (tex == 0) return null;
+
+        gl.activeTexture(GlProcs.GL_TEXTURE0);
+        gl.bindTexture(GlProcs.GL_TEXTURE_2D, tex);
+        gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_MIN_FILTER, GlProcs.GL_LINEAR);
+        gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_MAG_FILTER, GlProcs.GL_LINEAR);
+        gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_WRAP_S, GlProcs.GL_CLAMP_TO_EDGE);
+        gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_WRAP_T, GlProcs.GL_CLAMP_TO_EDGE);
+        gl.pixelStorei(GlProcs.GL_UNPACK_ALIGNMENT, 1);
+        gl.pixelStorei(GlProcs.GL_UNPACK_ROW_LENGTH, 0);
+        gl.texImage2D(
+            GlProcs.GL_TEXTURE_2D,
+            0,
+            @intCast(GlProcs.GL_RGBA8),
+            @intCast(w),
+            @intCast(h),
+            0,
+            GlProcs.GL_RGBA,
+            GlProcs.GL_UNSIGNED_BYTE,
+            rgba,
+        );
+        return tex;
+    }
+
+    fn ensurePipelines(self: *NativeGles2D, gl: GlProcs) bool {
+        if (self.prog_2d != null and self.prog_blur != null and self.vao != 0 and
+            self.empty_vao != 0 and self.vbo != 0 and self.white_tex != 0)
+        {
+            return true;
+        }
+
+        const gva = gl.genVertexArrays orelse return false;
+        const bva = gl.bindVertexArray orelse return false;
+        const gb = gl.genBuffers orelse return false;
+        const bb = gl.bindBuffer orelse return false;
+        const evaa = gl.enableVertexAttribArray orelse return false;
+        const vap = gl.vertexAttribPointer orelse return false;
+        const vaip = gl.vertexAttribIPointer orelse return false;
+        if (gl.bufferData == null or gl.uniform1f == null) return false;
+
+        if (self.prog_2d == null) {
+            const p2d = if (gl.isGlesContext())
+                (gles_comp.linkGlProgram(gl, kNative2DVsEssl, kNative2DFsEssl) orelse
+                    gles_comp.linkGlProgram(gl, kNative2DVsGlsl330, kNative2DFsGlsl330))
+            else
+                (gles_comp.linkGlProgram(gl, kNative2DVsGlsl330, kNative2DFsGlsl330) orelse
+                    gles_comp.linkGlProgram(gl, kNative2DVsEssl, kNative2DFsEssl));
+            const prog = p2d orelse return false;
+            const info = Prog2D{
+                .prog = prog,
+                .u_target_origin = gl.getUniformLocation(prog, "u_target_origin"),
+                .u_target_size = gl.getUniformLocation(prog, "u_target_size"),
+                .u_tex_uv_scale = gl.getUniformLocation(prog, "u_tex_uv_scale"),
+                .u_tex0 = gl.getUniformLocation(prog, "u_tex0"),
+                .u_prim_tex = gl.getUniformLocation(prog, "u_prim_tex"),
+                .u_clip_tex = gl.getUniformLocation(prog, "u_clip_tex"),
+            };
+            gl.useProgram(prog);
+            if (info.u_tex0 >= 0) gl.uniform1i(info.u_tex0, 0);
+            if (info.u_prim_tex >= 0) gl.uniform1i(info.u_prim_tex, 1);
+            if (info.u_clip_tex >= 0) gl.uniform1i(info.u_clip_tex, 2);
+            self.prog_2d = info;
+        }
+
+        if (self.prog_blur == null) {
+            const pb = if (gl.isGlesContext())
+                (gles_comp.linkGlProgram(gl, kBlurVsEssl, kBlurFsEssl) orelse
+                    gles_comp.linkGlProgram(gl, kBlurVsGlsl330, kBlurFsGlsl330))
+            else
+                (gles_comp.linkGlProgram(gl, kBlurVsGlsl330, kBlurFsGlsl330) orelse
+                    gles_comp.linkGlProgram(gl, kBlurVsEssl, kBlurFsEssl));
+            const prog = pb orelse return false;
+            const info = ProgBlur{
+                .prog = prog,
+                .u_dst_size = gl.getUniformLocation(prog, "u_dst_size"),
+                .u_target_tex_size = gl.getUniformLocation(prog, "u_target_tex_size"),
+                .u_inv_src_size = gl.getUniformLocation(prog, "u_inv_src_size"),
+                .u_src_offset = gl.getUniformLocation(prog, "u_src_offset"),
+                .u_src_min = gl.getUniformLocation(prog, "u_src_min"),
+                .u_src_max = gl.getUniformLocation(prog, "u_src_max"),
+                .u_dir = gl.getUniformLocation(prog, "u_dir"),
+                .u_sigma = gl.getUniformLocation(prog, "u_sigma"),
+                .u_radius = gl.getUniformLocation(prog, "u_radius"),
+                .u_src_tex = gl.getUniformLocation(prog, "u_src_tex"),
+            };
+            gl.useProgram(prog);
+            if (info.u_src_tex >= 0) gl.uniform1i(info.u_src_tex, 0);
+            self.prog_blur = info;
+        }
+
+        if (self.vao == 0) {
+            gva(1, &self.vao);
+            if (self.vao == 0) return false;
+            if (self.vbo == 0) gb(1, &self.vbo);
+            if (self.vbo == 0) return false;
+
+            bva(self.vao);
+            bb(GlProcs.GL_ARRAY_BUFFER, self.vbo);
+            evaa(0);
+            vap(0, 2, GlProcs.GL_FLOAT, GlProcs.GL_FALSE, @sizeOf(n2d.GpuVertex), null);
+            evaa(1);
+            vap(1, 2, GlProcs.GL_FLOAT, GlProcs.GL_FALSE, @sizeOf(n2d.GpuVertex), @ptrFromInt(8));
+            evaa(2);
+            vap(2, 4, GlProcs.GL_FLOAT, GlProcs.GL_FALSE, @sizeOf(n2d.GpuVertex), @ptrFromInt(16));
+            evaa(3);
+            vaip(3, 1, GlProcs.GL_UNSIGNED_INT, @sizeOf(n2d.GpuVertex), @ptrFromInt(32));
+            bva(0);
+        }
+
+        if (self.empty_vao == 0) {
+            gva(1, &self.empty_vao);
+            if (self.empty_vao == 0) return false;
+        }
+
+        if (self.linear_sampler == 0 and gl.genSamplers != null and gl.samplerParameteri != null and gl.bindSampler != null) {
+            const gs = gl.genSamplers.?;
+            const sp = gl.samplerParameteri.?;
+            gs(1, &self.linear_sampler);
+            gs(1, &self.nearest_sampler);
+            if (self.linear_sampler != 0) {
+                sp(self.linear_sampler, GlProcs.GL_TEXTURE_MIN_FILTER, GlProcs.GL_LINEAR);
+                sp(self.linear_sampler, GlProcs.GL_TEXTURE_MAG_FILTER, GlProcs.GL_LINEAR);
+                sp(self.linear_sampler, GlProcs.GL_TEXTURE_WRAP_S, GlProcs.GL_CLAMP_TO_EDGE);
+                sp(self.linear_sampler, GlProcs.GL_TEXTURE_WRAP_T, GlProcs.GL_CLAMP_TO_EDGE);
+            }
+            if (self.nearest_sampler != 0) {
+                sp(self.nearest_sampler, GlProcs.GL_TEXTURE_MIN_FILTER, GlProcs.GL_NEAREST);
+                sp(self.nearest_sampler, GlProcs.GL_TEXTURE_MAG_FILTER, GlProcs.GL_NEAREST);
+                sp(self.nearest_sampler, GlProcs.GL_TEXTURE_WRAP_S, GlProcs.GL_CLAMP_TO_EDGE);
+                sp(self.nearest_sampler, GlProcs.GL_TEXTURE_WRAP_T, GlProcs.GL_CLAMP_TO_EDGE);
+            }
+        }
+
+        if (self.white_tex == 0) {
+            gl.genTextures(1, &self.white_tex);
+            if (self.white_tex == 0) return false;
+            const white_px = [4]u8{ 255, 255, 255, 255 };
+            gl.activeTexture(GlProcs.GL_TEXTURE0);
+            gl.bindTexture(GlProcs.GL_TEXTURE_2D, self.white_tex);
+            gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_MIN_FILTER, GlProcs.GL_LINEAR);
+            gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_MAG_FILTER, GlProcs.GL_LINEAR);
+            gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_WRAP_S, GlProcs.GL_CLAMP_TO_EDGE);
+            gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_WRAP_T, GlProcs.GL_CLAMP_TO_EDGE);
+            gl.pixelStorei(GlProcs.GL_UNPACK_ALIGNMENT, 1);
+            gl.pixelStorei(GlProcs.GL_UNPACK_ROW_LENGTH, 0);
+            gl.texImage2D(GlProcs.GL_TEXTURE_2D, 0, @intCast(GlProcs.GL_RGBA8), 1, 1, 0, GlProcs.GL_RGBA, GlProcs.GL_UNSIGNED_BYTE, &white_px);
+        }
+
+        return true;
+    }
+
+    fn syncAtlasTexture(
+        gl: GlProcs,
+        io_tex: *u32,
+        io_w: *u32,
+        io_h: *u32,
+        rgba: []const u8,
+        w: u32,
+        h: u32,
+        dirty_y0: u32,
+        dirty_y1: u32,
+    ) void {
+        if (rgba.len == 0 or w == 0 or h == 0) return;
+        const row_bytes = @as(usize, w) * 4;
+        if (rgba.len < row_bytes * @as(usize, h)) return;
+
+        gl.activeTexture(GlProcs.GL_TEXTURE0);
+        gl.pixelStorei(GlProcs.GL_UNPACK_ALIGNMENT, 1);
+        gl.pixelStorei(GlProcs.GL_UNPACK_ROW_LENGTH, 0);
+
+        if (io_tex.* == 0 or io_w.* != w or io_h.* != h) {
+            if (io_tex.* == 0) gl.genTextures(1, io_tex);
+            if (io_tex.* == 0) return;
+            io_w.* = w;
+            io_h.* = h;
+            gl.bindTexture(GlProcs.GL_TEXTURE_2D, io_tex.*);
+            gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_MIN_FILTER, GlProcs.GL_LINEAR);
+            gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_MAG_FILTER, GlProcs.GL_LINEAR);
+            gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_WRAP_S, GlProcs.GL_CLAMP_TO_EDGE);
+            gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_WRAP_T, GlProcs.GL_CLAMP_TO_EDGE);
+            gl.texImage2D(
+                GlProcs.GL_TEXTURE_2D,
+                0,
+                @intCast(GlProcs.GL_RGBA8),
+                @intCast(w),
+                @intCast(h),
+                0,
+                GlProcs.GL_RGBA,
+                GlProcs.GL_UNSIGNED_BYTE,
+                rgba.ptr,
+            );
+            return;
+        }
+
+        const y0 = dirty_y0;
+        const y1 = @min(dirty_y1, h);
+        if (y1 > y0) {
+            gl.bindTexture(GlProcs.GL_TEXTURE_2D, io_tex.*);
+            gl.texSubImage2D(
+                GlProcs.GL_TEXTURE_2D,
+                0,
+                0,
+                @intCast(y0),
+                @intCast(w),
+                @intCast(y1 - y0),
+                GlProcs.GL_RGBA,
+                GlProcs.GL_UNSIGNED_BYTE,
+                rgba.ptr + @as(usize, y0) * row_bytes,
+            );
+        }
+    }
+
+    fn uploadUintDataTex(
+        gl: GlProcs,
+        tex_unit: u32,
+        io_tex: *u32,
+        io_rows: *u32,
+        items_per_row: usize,
+        texels_per_item: usize,
+        raw_bytes: []const u8,
+        item_count: usize,
+    ) bool {
+        if (item_count == 0) return false;
+        const needed_rows: u32 = @intCast((item_count + items_per_row - 1) / items_per_row);
+        gl.activeTexture(tex_unit);
+        gl.pixelStorei(GlProcs.GL_UNPACK_ALIGNMENT, 4);
+        gl.pixelStorei(GlProcs.GL_UNPACK_ROW_LENGTH, 0);
+
+        if (io_tex.* == 0 or io_rows.* < needed_rows) {
+            if (io_tex.* == 0) gl.genTextures(1, io_tex);
+            if (io_tex.* == 0) return false;
+            var cap: u32 = @max(@as(u32, 4), io_rows.*);
+            while (cap < needed_rows) cap *= 2;
+            io_rows.* = cap;
+
+            gl.bindTexture(GlProcs.GL_TEXTURE_2D, io_tex.*);
+            // GLES 3.0 §3.8.13: integer textures require GL_NEAREST filters for completeness.
+            gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_MIN_FILTER, GlProcs.GL_NEAREST);
+            gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_MAG_FILTER, GlProcs.GL_NEAREST);
+            gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_WRAP_S, GlProcs.GL_CLAMP_TO_EDGE);
+            gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_WRAP_T, GlProcs.GL_CLAMP_TO_EDGE);
+            gl.texImage2D(
+                GlProcs.GL_TEXTURE_2D,
+                0,
+                @intCast(GlProcs.GL_RGBA32UI),
+                @intCast(DATA_TEX_WIDTH),
+                @intCast(cap),
+                0,
+                GlProcs.GL_RGBA_INTEGER,
+                GlProcs.GL_UNSIGNED_INT,
+                null,
+            );
+        } else {
+            gl.bindTexture(GlProcs.GL_TEXTURE_2D, io_tex.*);
+        }
+
+        const full_rows = item_count / items_per_row;
+        const rem_items = item_count % items_per_row;
+        const row_byte_stride = @as(usize, DATA_TEX_WIDTH) * 16;
+
+        if (full_rows > 0) {
+            gl.texSubImage2D(
+                GlProcs.GL_TEXTURE_2D,
+                0,
+                0,
+                0,
+                @intCast(DATA_TEX_WIDTH),
+                @intCast(full_rows),
+                GlProcs.GL_RGBA_INTEGER,
+                GlProcs.GL_UNSIGNED_INT,
+                raw_bytes.ptr,
+            );
+        }
+        if (rem_items > 0) {
+            gl.texSubImage2D(
+                GlProcs.GL_TEXTURE_2D,
+                0,
+                0,
+                @intCast(full_rows),
+                @intCast(rem_items * texels_per_item),
+                1,
+                GlProcs.GL_RGBA_INTEGER,
+                GlProcs.GL_UNSIGNED_INT,
+                raw_bytes.ptr + full_rows * row_byte_stride,
+            );
+        }
+        return true;
+    }
+
+    fn bindTex0AndSampling(self: *const NativeGles2D, gl: GlProcs, tex_id: u32, want_nearest: bool) void {
+        gl.activeTexture(GlProcs.GL_TEXTURE0);
+        gl.bindTexture(GlProcs.GL_TEXTURE_2D, if (tex_id != 0) tex_id else self.white_tex);
+        if (gl.bindSampler) |bs| {
+            const sid = if (want_nearest) self.nearest_sampler else self.linear_sampler;
+            if (sid != 0) {
+                bs(0, sid);
+                return;
+            }
+        }
+        const flt: i32 = if (want_nearest) GlProcs.GL_NEAREST else GlProcs.GL_LINEAR;
+        gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_MIN_FILTER, flt);
+        gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_MAG_FILTER, flt);
+    }
+
+    fn applyScissor(
+        gl: GlProcs,
+        sc: [4]i32,
+        origin_x: i32,
+        origin_y: i32,
+        logic_w: i32,
+        logic_h: i32,
+        tex_h: i32,
+    ) bool {
+        const x0 = @max(@as(i32, 0), sc[0] - origin_x);
+        const y0 = @max(@as(i32, 0), sc[1] - origin_y);
+        const x1 = @min(logic_w, sc[0] - origin_x + sc[2]);
+        const y1 = @min(logic_h, sc[1] - origin_y + sc[3]);
+        if (x1 <= x0 or y1 <= y0) return false;
+        gl.scissor(x0, tex_h - y1, x1 - x0, y1 - y0);
+        return true;
+    }
+
+    pub fn render(
+        self: *NativeGles2D,
+        gpa: std.mem.Allocator,
+        gl: GlProcs,
+        backing: *NativeGlBacking,
+        is_tile: bool,
+        full_w: i32,
+        full_h: i32,
+        tile_w: i32,
+        tile_h: i32,
+        tiles: []const compositor.TileRects,
+        verts: []const n2d.GpuVertex,
+        prims: []const n2d.GpuPrim,
+        clips: []const n2d.GpuClip,
+        cmds: []const n2d.GpuCmdC,
+        glyph_rgba: []const u8,
+        glyph_w: u32,
+        glyph_h: u32,
+        glyph_dirty_y0: u32,
+        glyph_dirty_y1: u32,
+        grad_rgba: []const u8,
+        grad_w: u32,
+        grad_h: u32,
+        grad_dirty_rows: u32,
+        transients: []const n2d.TransientTexDesc,
+    ) bool {
+        if (full_w <= 0 or full_h <= 0) return false;
+
+        const guard = gles_comp.GlStateGuard.capture(gl);
+        defer guard.restore(gl);
+
+        if (is_tile) {
+            if (!backing.isValidFor(full_w, full_h)) {
+                backing.valid = false;
+                return false;
+            }
+            if (tile_w <= 0 or tile_h <= 0 or tiles.len == 0) return false;
+            if (!backing.ensureTile(gl, tile_w, tile_h)) return false;
+        } else {
+            if (!backing.ensureBacking(gl, full_w, full_h)) return false;
+        }
+
+        if (!self.ensurePipelines(gl)) return false;
+        const p2d = self.prog_2d.?;
+        const pblur = self.prog_blur.?;
+        const bva = gl.bindVertexArray.?;
+        const bb = gl.bindBuffer.?;
+        const bdata = gl.bufferData.?;
+        const u1f = gl.uniform1f.?;
+
+        syncAtlasTexture(gl, &self.glyph_tex, &self.glyph_w, &self.glyph_h, glyph_rgba, glyph_w, glyph_h, glyph_dirty_y0, glyph_dirty_y1);
+        syncAtlasTexture(gl, &self.grad_tex, &self.grad_w, &self.grad_h, grad_rgba, grad_w, grad_h, 0, grad_dirty_rows);
+
+        var stack_trans: [32]u32 = @splat(0);
+        var heap_trans: ?[]u32 = null;
+        var trans_slice: []u32 = &.{};
+        if (transients.len > 0) {
+            if (transients.len <= stack_trans.len) {
+                trans_slice = stack_trans[0..transients.len];
+            } else {
+                const ht = gpa.alloc(u32, transients.len) catch return false;
+                @memset(ht, 0);
+                heap_trans = ht;
+                trans_slice = ht;
+            }
+        }
+        defer {
+            for (trans_slice) |tid| {
+                if (tid != 0) gl.deleteTextures(1, &tid);
+            }
+            if (heap_trans) |ht| gpa.free(ht);
+        }
+
+        if (transients.len > 0) {
+            gl.activeTexture(GlProcs.GL_TEXTURE0);
+            gl.pixelStorei(GlProcs.GL_UNPACK_ALIGNMENT, 1);
+            for (transients, 0..) |td, i| {
+                const ptr = td.rgba_ptr orelse continue;
+                if (td.width == 0 or td.height == 0) continue;
+                var tid: u32 = 0;
+                gl.genTextures(1, &tid);
+                if (tid == 0) continue;
+                trans_slice[i] = tid;
+                gl.bindTexture(GlProcs.GL_TEXTURE_2D, tid);
+                gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_MIN_FILTER, GlProcs.GL_LINEAR);
+                gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_MAG_FILTER, GlProcs.GL_LINEAR);
+                gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_WRAP_S, GlProcs.GL_CLAMP_TO_EDGE);
+                gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_WRAP_T, GlProcs.GL_CLAMP_TO_EDGE);
+                const row_len: i32 = if (td.stride > td.width * 4 and td.stride % 4 == 0)
+                    @intCast(td.stride / 4)
+                else
+                    0;
+                gl.pixelStorei(GlProcs.GL_UNPACK_ROW_LENGTH, row_len);
+                gl.texImage2D(
+                    GlProcs.GL_TEXTURE_2D,
+                    0,
+                    @intCast(GlProcs.GL_RGBA8),
+                    @intCast(td.width),
+                    @intCast(td.height),
+                    0,
+                    GlProcs.GL_RGBA,
+                    GlProcs.GL_UNSIGNED_BYTE,
+                    ptr,
+                );
+            }
+            gl.pixelStorei(GlProcs.GL_UNPACK_ROW_LENGTH, 0);
+        }
+
+        if (verts.len > 0) {
+            bb(GlProcs.GL_ARRAY_BUFFER, self.vbo);
+            bdata(GlProcs.GL_ARRAY_BUFFER, @intCast(verts.len * @sizeOf(n2d.GpuVertex)), verts.ptr, GlProcs.GL_STREAM_DRAW);
+        }
+
+        const dummy_prim = [1]n2d.GpuPrim{.{ .kind = 0, .clip_idx = -1, .px_scale = 1.0 }};
+        const prim_slice = if (prims.len > 0) prims else &dummy_prim;
+        if (!uploadUintDataTex(gl, GlProcs.GL_TEXTURE1, &self.prim_tex, &self.prim_tex_rows, PRIMS_PER_ROW, 8, std.mem.sliceAsBytes(prim_slice), prim_slice.len)) {
+            return false;
+        }
+
+        const dummy_clip = [1]n2d.GpuClip{.{
+            .rect = @splat(0),
+            .radii = @splat(0),
+            .inv_mat = @splat(0),
+            .inv_trans = @splat(0),
+            .px_scale = 1.0,
+            .parent_idx = -1,
+        }};
+        const clip_slice = if (clips.len > 0) clips else &dummy_clip;
+        if (!uploadUintDataTex(gl, GlProcs.GL_TEXTURE2, &self.clip_tex, &self.clip_tex_rows, CLIPS_PER_ROW, 4, std.mem.sliceAsBytes(clip_slice), clip_slice.len)) {
+            return false;
+        }
+
+        const TargetStackEntry = struct {
+            fbo: u32,
+            tex: u32,
+            tex_w: i32,
+            tex_h: i32,
+            origin_x: i32,
+            origin_y: i32,
+            logic_w: i32,
+            logic_h: i32,
+        };
+
+        const root_entry: TargetStackEntry = if (is_tile) .{
+            .fbo = backing.tile_fbo,
+            .tex = backing.tile_tex,
+            .tex_w = backing.tile_w,
+            .tex_h = backing.tile_h,
+            .origin_x = 0,
+            .origin_y = 0,
+            .logic_w = backing.tile_w,
+            .logic_h = backing.tile_h,
+        } else .{
+            .fbo = backing.backing_fbo,
+            .tex = backing.backing_tex,
+            .tex_w = full_w,
+            .tex_h = full_h,
+            .origin_x = 0,
+            .origin_y = 0,
+            .logic_w = full_w,
+            .logic_h = full_h,
+        };
+
+        var stack: [MAX_LAYER_STACK + 1]TargetStackEntry = undefined;
+        stack[0] = root_entry;
+        var sp: usize = 0;
+        var skipped_layers: usize = 0;
+
+        gl.colorMask(1, 1, 1, 1);
+        gl.disable(GlProcs.GL_DEPTH_TEST);
+        gl.disable(GlProcs.GL_STENCIL_TEST);
+        gl.disable(GlProcs.GL_CULL_FACE);
+
+        gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, root_entry.fbo);
+        gl.disable(GlProcs.GL_SCISSOR_TEST);
+        gl.viewport(0, 0, root_entry.tex_w, root_entry.tex_h);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(GlProcs.GL_COLOR_BUFFER_BIT);
+
+        gl.enable(GlProcs.GL_SCISSOR_TEST);
+        gl.enable(GlProcs.GL_BLEND);
+        gl.blendEquation(GlProcs.GL_FUNC_ADD);
+        bva(self.vao);
+        gl.useProgram(p2d.prog);
+
+        for (cmds) |cmd| {
+            const kind: n2d.CmdKind = @fromBackingInt(cmd.kind);
+            switch (kind) {
+                .draw_batch => {
+                    if (cmd.vertex_count == 0 or verts.len == 0) continue;
+                    const cur = stack[sp];
+                    gl.viewport(0, 0, cur.tex_w, cur.tex_h);
+                    if (!applyScissor(gl, cmd.scissor, cur.origin_x, cur.origin_y, cur.logic_w, cur.logic_h, cur.tex_h)) {
+                        continue;
+                    }
+
+                    if (cmd.blend == @backingInt(n2d.BlendKind.dst_out)) {
+                        gl.blendFuncSeparate(GlProcs.GL_ZERO, GlProcs.GL_ONE_MINUS_SRC_ALPHA, GlProcs.GL_ZERO, GlProcs.GL_ONE_MINUS_SRC_ALPHA);
+                    } else {
+                        gl.blendFuncSeparate(GlProcs.GL_ONE, GlProcs.GL_ONE_MINUS_SRC_ALPHA, GlProcs.GL_ONE, GlProcs.GL_ONE_MINUS_SRC_ALPHA);
+                    }
+
+                    gl.uniform2f(p2d.u_target_origin, @floatFromInt(cur.origin_x), @floatFromInt(cur.origin_y));
+                    gl.uniform2f(p2d.u_target_size, @floatFromInt(cur.tex_w), @floatFromInt(cur.tex_h));
+                    gl.uniform2f(p2d.u_tex_uv_scale, 1.0, 1.0);
+
+                    const tk: n2d.TexKind = @fromBackingInt(cmd.tex_kind);
+                    var bind_tex: u32 = self.white_tex;
+                    switch (tk) {
+                        .none => bind_tex = self.white_tex,
+                        .glyph_atlas => if (self.glyph_tex != 0) {
+                            bind_tex = self.glyph_tex;
+                        },
+                        .grad_atlas => if (self.grad_tex != 0) {
+                            bind_tex = self.grad_tex;
+                        },
+                        .external_gpu => if (cmd.gpu_tex) |p| {
+                            const gid: u32 = @truncate(@intFromPtr(p));
+                            if (gid != 0) bind_tex = gid;
+                        },
+                        .transient => if (cmd.transient_idx >= 0 and @as(usize, @intCast(cmd.transient_idx)) < trans_slice.len) {
+                            const tid = trans_slice[@intCast(cmd.transient_idx)];
+                            if (tid != 0) bind_tex = tid;
+                        },
+                    }
+                    self.bindTex0AndSampling(gl, bind_tex, cmd.sampling_nearest != 0);
+                    gl.drawArrays(GlProcs.GL_TRIANGLES, @intCast(cmd.first_vertex), @intCast(cmd.vertex_count));
+                },
+                .push_layer => {
+                    if (skipped_layers > 0 or sp >= MAX_LAYER_STACK) {
+                        skipped_layers += 1;
+                        continue;
+                    }
+                    const lw = cmd.rect_px[2];
+                    const lh = cmd.rect_px[3];
+                    if (lw <= 0 or lh <= 0 or !self.layer_pool[sp].ensure(gl, lw, lh)) {
+                        skipped_layers += 1;
+                        continue;
+                    }
+                    const lp = self.layer_pool[sp];
+                    sp += 1;
+                    stack[sp] = .{
+                        .fbo = lp.fbo,
+                        .tex = lp.tex,
+                        .tex_w = lp.w,
+                        .tex_h = lp.h,
+                        .origin_x = cmd.rect_px[0],
+                        .origin_y = cmd.rect_px[1],
+                        .logic_w = lw,
+                        .logic_h = lh,
+                    };
+                    gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, lp.fbo);
+                    gl.disable(GlProcs.GL_SCISSOR_TEST);
+                    gl.viewport(0, 0, lp.w, lp.h);
+                    gl.clearColor(0, 0, 0, 0);
+                    gl.clear(GlProcs.GL_COLOR_BUFFER_BIT);
+                    gl.enable(GlProcs.GL_SCISSOR_TEST);
+                },
+                .pop_layer => {
+                    if (skipped_layers > 0) {
+                        skipped_layers -= 1;
+                        continue;
+                    }
+                    if (sp == 0) continue;
+                    const child = stack[sp];
+                    sp -= 1;
+                    const parent = stack[sp];
+                    gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, parent.fbo);
+                    gl.viewport(0, 0, parent.tex_w, parent.tex_h);
+
+                    if (cmd.aux_prim_vert_count >= 6 and verts.len > 0) {
+                        if (applyScissor(gl, cmd.scissor, parent.origin_x, parent.origin_y, parent.logic_w, parent.logic_h, parent.tex_h)) {
+                            gl.blendFuncSeparate(GlProcs.GL_ONE, GlProcs.GL_ONE_MINUS_SRC_ALPHA, GlProcs.GL_ONE, GlProcs.GL_ONE_MINUS_SRC_ALPHA);
+                            gl.uniform2f(p2d.u_target_origin, @floatFromInt(parent.origin_x), @floatFromInt(parent.origin_y));
+                            gl.uniform2f(p2d.u_target_size, @floatFromInt(parent.tex_w), @floatFromInt(parent.tex_h));
+                            gl.uniform2f(
+                                p2d.u_tex_uv_scale,
+                                @as(f32, @floatFromInt(child.logic_w)) / @as(f32, @floatFromInt(child.tex_w)),
+                                @as(f32, @floatFromInt(child.logic_h)) / @as(f32, @floatFromInt(child.tex_h)),
+                            );
+                            self.bindTex0AndSampling(gl, child.tex, false);
+                            gl.drawArrays(GlProcs.GL_TRIANGLES, @intCast(cmd.aux_prim_first_vert), 6);
+                        }
+                    }
+                },
+                .backdrop_blur => {
+                    const cur = stack[sp];
+                    const sx = cmd.rect_px[0] - cur.origin_x;
+                    const sy = cmd.rect_px[1] - cur.origin_y;
+                    const sw = cmd.rect_px[2];
+                    const sh = cmd.rect_px[3];
+                    if (sw <= 0 or sh <= 0) continue;
+                    if (!self.blur_ping.ensure(gl, sw, sh) or !self.blur_pong.ensure(gl, sw, sh)) continue;
+
+                    const sigma = if (std.math.isNan(cmd.params[1])) @as(f32, 0.0) else std.math.clamp(cmd.params[1], 0.0, 16.0);
+                    const radius: i32 = if (sigma > 0.1) @intFromFloat(@ceil(sigma * 3.0)) else 0;
+                    const f_sw: f32 = @floatFromInt(sw);
+                    const f_sh: f32 = @floatFromInt(sh);
+                    const f_sx: f32 = @floatFromInt(sx);
+                    const f_sy: f32 = @floatFromInt(sy);
+
+                    gl.disable(GlProcs.GL_BLEND);
+                    gl.disable(GlProcs.GL_SCISSOR_TEST);
+                    bva(self.empty_vao);
+                    gl.useProgram(pblur.prog);
+
+                    // Pass 1: Horizontal Gaussian blur from cur.tex[sx..sx+sw, sy..sy+sh] -> blur_ping[0..sw, 0..sh]
+                    gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, self.blur_ping.fbo);
+                    gl.viewport(0, 0, self.blur_ping.w, self.blur_ping.h);
+                    gl.uniform2f(pblur.u_dst_size, f_sw, f_sh);
+                    gl.uniform2f(pblur.u_target_tex_size, @floatFromInt(self.blur_ping.w), @floatFromInt(self.blur_ping.h));
+                    gl.uniform2f(pblur.u_inv_src_size, 1.0 / @as(f32, @floatFromInt(cur.tex_w)), 1.0 / @as(f32, @floatFromInt(cur.tex_h)));
+                    gl.uniform2f(pblur.u_src_offset, f_sx, f_sy);
+                    gl.uniform2f(pblur.u_src_min, f_sx + 0.5, f_sy + 0.5);
+                    gl.uniform2f(pblur.u_src_max, f_sx + f_sw - 0.5, f_sy + f_sh - 0.5);
+                    gl.uniform2f(pblur.u_dir, 1.0, 0.0);
+                    u1f(pblur.u_sigma, sigma);
+                    gl.uniform1i(pblur.u_radius, radius);
+                    self.bindTex0AndSampling(gl, cur.tex, false);
+                    gl.drawArrays(GlProcs.GL_TRIANGLES, 0, 6);
+
+                    // Pass 2: Vertical Gaussian blur from blur_ping[0..sw, 0..sh] -> blur_pong[0..sw, 0..sh]
+                    gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, self.blur_pong.fbo);
+                    gl.viewport(0, 0, self.blur_pong.w, self.blur_pong.h);
+                    gl.uniform2f(pblur.u_dst_size, f_sw, f_sh);
+                    gl.uniform2f(pblur.u_target_tex_size, @floatFromInt(self.blur_pong.w), @floatFromInt(self.blur_pong.h));
+                    gl.uniform2f(pblur.u_inv_src_size, 1.0 / @as(f32, @floatFromInt(self.blur_ping.w)), 1.0 / @as(f32, @floatFromInt(self.blur_ping.h)));
+                    gl.uniform2f(pblur.u_src_offset, 0.0, 0.0);
+                    gl.uniform2f(pblur.u_src_min, 0.5, 0.5);
+                    gl.uniform2f(pblur.u_src_max, f_sw - 0.5, f_sh - 0.5);
+                    gl.uniform2f(pblur.u_dir, 0.0, 1.0);
+                    u1f(pblur.u_sigma, sigma);
+                    gl.uniform1i(pblur.u_radius, radius);
+                    self.bindTex0AndSampling(gl, self.blur_ping.tex, false);
+                    gl.drawArrays(GlProcs.GL_TRIANGLES, 0, 6);
+
+                    // Re-open cur.fbo and composite rounded-clipped blurred backdrop (+ optional tint).
+                    gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, cur.fbo);
+                    gl.viewport(0, 0, cur.tex_w, cur.tex_h);
+                    gl.enable(GlProcs.GL_SCISSOR_TEST);
+                    gl.enable(GlProcs.GL_BLEND);
+                    bva(self.vao);
+                    gl.useProgram(p2d.prog);
+
+                    if (cmd.aux_prim_vert_count >= 6 and verts.len > 0) {
+                        if (applyScissor(gl, cmd.scissor, cur.origin_x, cur.origin_y, cur.logic_w, cur.logic_h, cur.tex_h)) {
+                            gl.blendFuncSeparate(GlProcs.GL_ONE, GlProcs.GL_ONE_MINUS_SRC_ALPHA, GlProcs.GL_ONE, GlProcs.GL_ONE_MINUS_SRC_ALPHA);
+                            gl.uniform2f(p2d.u_target_origin, @floatFromInt(cur.origin_x), @floatFromInt(cur.origin_y));
+                            gl.uniform2f(p2d.u_target_size, @floatFromInt(cur.tex_w), @floatFromInt(cur.tex_h));
+                            gl.uniform2f(
+                                p2d.u_tex_uv_scale,
+                                f_sw / @as(f32, @floatFromInt(self.blur_pong.w)),
+                                f_sh / @as(f32, @floatFromInt(self.blur_pong.h)),
+                            );
+                            self.bindTex0AndSampling(gl, self.blur_pong.tex, false);
+                            gl.drawArrays(GlProcs.GL_TRIANGLES, @intCast(cmd.aux_prim_first_vert), 6);
+
+                            if (cmd.aux_prim_vert_count >= 12) {
+                                gl.uniform2f(p2d.u_tex_uv_scale, 1.0, 1.0);
+                                self.bindTex0AndSampling(gl, self.white_tex, false);
+                                gl.drawArrays(GlProcs.GL_TRIANGLES, @intCast(cmd.aux_prim_first_vert + 6), 6);
+                            }
+                        }
+                    }
+                },
+            }
+        }
+
+        if (is_tile) {
+            gl.disable(GlProcs.GL_SCISSOR_TEST);
+            gl.bindFramebuffer(GlProcs.GL_READ_FRAMEBUFFER, backing.tile_fbo);
+            gl.bindFramebuffer(GlProcs.GL_DRAW_FRAMEBUFFER, backing.backing_fbo);
+            for (tiles) |tile| {
+                const bc = gles_comp.computeGlBlitCoords(full_h, backing.tile_h, tile);
+                gl.blitFramebuffer(
+                    bc.src_x0,
+                    bc.src_y0,
+                    bc.src_x1,
+                    bc.src_y1,
+                    bc.dst_x0,
+                    bc.dst_y0,
+                    bc.dst_x1,
+                    bc.dst_y1,
+                    GlProcs.GL_COLOR_BUFFER_BIT,
+                    @intCast(GlProcs.GL_NEAREST),
+                );
+            }
+        } else {
+            backing.valid = true;
+        }
+
+        return backing.valid;
+    }
+};

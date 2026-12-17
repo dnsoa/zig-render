@@ -15,16 +15,22 @@ const ProcAddressFn = @import("scheduler.zig").ProcAddressFn;
 pub const GlProcs = struct {
     pub const GL_FALSE: u8 = 0;
     pub const GL_TRUE: u8 = 1;
-    pub const GL_TRIANGLES: u32 = 0x0004;
+    pub const GL_ZERO: u32 = 0;
     pub const GL_ONE: u32 = 1;
+    pub const GL_TRIANGLES: u32 = 0x0004;
     pub const GL_ONE_MINUS_SRC_ALPHA: u32 = 0x0303;
     pub const GL_FUNC_ADD: u32 = 0x8006;
     pub const GL_BLEND: u32 = 0x0BE2;
+    pub const GL_SCISSOR_BOX: u32 = 0x0C10;
     pub const GL_SCISSOR_TEST: u32 = 0x0C11;
     pub const GL_DEPTH_TEST: u32 = 0x0B71;
     pub const GL_STENCIL_TEST: u32 = 0x0B90;
     pub const GL_CULL_FACE: u32 = 0x0B44;
     pub const GL_VIEWPORT: u32 = 0x0BA2;
+    pub const GL_BLEND_SRC_RGB: u32 = 0x80C9;
+    pub const GL_BLEND_DST_RGB: u32 = 0x80CA;
+    pub const GL_BLEND_SRC_ALPHA: u32 = 0x80CB;
+    pub const GL_BLEND_DST_ALPHA: u32 = 0x80CC;
     pub const GL_UNPACK_ALIGNMENT: u32 = 0x0CF5;
     pub const GL_UNPACK_ROW_LENGTH: u32 = 0x0CF2;
     pub const GL_TEXTURE_2D: u32 = 0x0DE1;
@@ -32,6 +38,7 @@ pub const GlProcs = struct {
     pub const GL_TEXTURE_BINDING_2D: u32 = 0x8069;
     pub const GL_TEXTURE0: u32 = 0x84C0;
     pub const GL_TEXTURE1: u32 = 0x84C1;
+    pub const GL_TEXTURE2: u32 = 0x84C2;
     pub const GL_ACTIVE_TEXTURE: u32 = 0x84E0;
     pub const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
     pub const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
@@ -47,8 +54,13 @@ pub const GlProcs = struct {
     pub const GL_RGBA: u32 = 0x1908;
     pub const GL_BGRA_EXT: u32 = 0x80E1;
     pub const GL_RGBA8: u32 = 0x8058;
+    pub const GL_RGBA32UI: u32 = 0x8D70;
+    pub const GL_RGBA_INTEGER: u32 = 0x8D99;
     pub const GL_UNSIGNED_BYTE: u32 = 0x1401;
+    pub const GL_UNSIGNED_INT: u32 = 0x1405;
+    pub const GL_FLOAT: u32 = 0x1406;
     pub const GL_COLOR_BUFFER_BIT: u32 = 0x00004000;
+    pub const GL_VERSION: u32 = 0x1F02;
     pub const GL_EXTENSIONS: u32 = 0x1F03;
     pub const GL_NUM_EXTENSIONS: u32 = 0x821D;
     pub const GL_FRAGMENT_SHADER: u32 = 0x8B30;
@@ -57,10 +69,15 @@ pub const GlProcs = struct {
     pub const GL_LINK_STATUS: u32 = 0x8B82;
     pub const GL_CURRENT_PROGRAM: u32 = 0x8B8D;
     pub const GL_VERTEX_ARRAY_BINDING: u32 = 0x85B5;
+    pub const GL_ARRAY_BUFFER: u32 = 0x8892;
+    pub const GL_ARRAY_BUFFER_BINDING: u32 = 0x8894;
+    pub const GL_STREAM_DRAW: u32 = 0x88E0;
     pub const GL_FRAMEBUFFER: u32 = 0x8D40;
     pub const GL_READ_FRAMEBUFFER: u32 = 0x8CA8;
     pub const GL_DRAW_FRAMEBUFFER: u32 = 0x8CA9;
     pub const GL_FRAMEBUFFER_BINDING: u32 = 0x8CA6;
+    pub const GL_DRAW_FRAMEBUFFER_BINDING: u32 = 0x8CA6;
+    pub const GL_READ_FRAMEBUFFER_BINDING: u32 = 0x8CAA;
     pub const GL_RENDERBUFFER: u32 = 0x8D41;
     pub const GL_MAX_SAMPLES: u32 = 0x8D57;
     pub const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
@@ -82,6 +99,7 @@ pub const GlProcs = struct {
     enable: *const fn (u32) callconv(.c) void,
     disable: *const fn (u32) callconv(.c) void,
     viewport: *const fn (i32, i32, i32, i32) callconv(.c) void,
+    scissor: *const fn (i32, i32, i32, i32) callconv(.c) void,
     clearColor: *const fn (f32, f32, f32, f32) callconv(.c) void,
     clear: *const fn (u32) callconv(.c) void,
     colorMask: *const fn (u8, u8, u8, u8) callconv(.c) void,
@@ -89,13 +107,20 @@ pub const GlProcs = struct {
     blendFuncSeparate: *const fn (u32, u32, u32, u32) callconv(.c) void,
     blendEquation: *const fn (u32) callconv(.c) void,
     pixelStorei: *const fn (u32, i32) callconv(.c) void,
+    genBuffers: ?*const fn (i32, *u32) callconv(.c) void,
+    deleteBuffers: ?*const fn (i32, *const u32) callconv(.c) void,
     bindBuffer: ?*const fn (u32, u32) callconv(.c) void,
+    bufferData: ?*const fn (u32, isize, ?*const anyopaque, u32) callconv(.c) void,
+    genSamplers: ?*const fn (i32, *u32) callconv(.c) void,
+    deleteSamplers: ?*const fn (i32, *const u32) callconv(.c) void,
+    samplerParameteri: ?*const fn (u32, u32, i32) callconv(.c) void,
     bindSampler: ?*const fn (u32, u32) callconv(.c) void,
     activeTexture: *const fn (u32) callconv(.c) void,
     genTextures: *const fn (i32, *u32) callconv(.c) void,
     bindTexture: *const fn (u32, u32) callconv(.c) void,
     deleteTextures: *const fn (i32, *const u32) callconv(.c) void,
     texImage2D: *const fn (u32, i32, i32, i32, i32, i32, u32, u32, ?*const anyopaque) callconv(.c) void,
+    texSubImage2D: *const fn (u32, i32, i32, i32, i32, i32, u32, u32, ?*const anyopaque) callconv(.c) void,
     texParameteri: *const fn (u32, u32, i32) callconv(.c) void,
     genFramebuffers: *const fn (i32, *u32) callconv(.c) void,
     bindFramebuffer: *const fn (u32, u32) callconv(.c) void,
@@ -122,11 +147,15 @@ pub const GlProcs = struct {
     useProgram: *const fn (u32) callconv(.c) void,
     getUniformLocation: *const fn (u32, [*:0]const u8) callconv(.c) i32,
     uniform1i: *const fn (i32, i32) callconv(.c) void,
+    uniform1f: ?*const fn (i32, f32) callconv(.c) void,
     uniform2f: *const fn (i32, f32, f32) callconv(.c) void,
     uniform4f: *const fn (i32, f32, f32, f32, f32) callconv(.c) void,
     genVertexArrays: ?*const fn (i32, *u32) callconv(.c) void,
     bindVertexArray: ?*const fn (u32) callconv(.c) void,
     deleteVertexArrays: ?*const fn (i32, *const u32) callconv(.c) void,
+    enableVertexAttribArray: ?*const fn (u32) callconv(.c) void,
+    vertexAttribPointer: ?*const fn (u32, i32, u32, u8, i32, ?*const anyopaque) callconv(.c) void,
+    vertexAttribIPointer: ?*const fn (u32, i32, u32, i32, ?*const anyopaque) callconv(.c) void,
     drawArrays: *const fn (u32, i32, i32) callconv(.c) void,
     eglImageTargetTexture2DOES: ?*const fn (u32, *anyopaque) callconv(.c) void,
 
@@ -145,6 +174,7 @@ pub const GlProcs = struct {
             .enable = loadFn(*const fn (u32) callconv(.c) void, loader, ctx, "glEnable") orelse return null,
             .disable = loadFn(*const fn (u32) callconv(.c) void, loader, ctx, "glDisable") orelse return null,
             .viewport = loadFn(*const fn (i32, i32, i32, i32) callconv(.c) void, loader, ctx, "glViewport") orelse return null,
+            .scissor = loadFn(*const fn (i32, i32, i32, i32) callconv(.c) void, loader, ctx, "glScissor") orelse return null,
             .clearColor = loadFn(*const fn (f32, f32, f32, f32) callconv(.c) void, loader, ctx, "glClearColor") orelse return null,
             .clear = loadFn(*const fn (u32) callconv(.c) void, loader, ctx, "glClear") orelse return null,
             .colorMask = loadFn(*const fn (u8, u8, u8, u8) callconv(.c) void, loader, ctx, "glColorMask") orelse return null,
@@ -152,13 +182,20 @@ pub const GlProcs = struct {
             .blendFuncSeparate = loadFn(*const fn (u32, u32, u32, u32) callconv(.c) void, loader, ctx, "glBlendFuncSeparate") orelse return null,
             .blendEquation = loadFn(*const fn (u32) callconv(.c) void, loader, ctx, "glBlendEquation") orelse return null,
             .pixelStorei = loadFn(*const fn (u32, i32) callconv(.c) void, loader, ctx, "glPixelStorei") orelse return null,
+            .genBuffers = loadFn(*const fn (i32, *u32) callconv(.c) void, loader, ctx, "glGenBuffers"),
+            .deleteBuffers = loadFn(*const fn (i32, *const u32) callconv(.c) void, loader, ctx, "glDeleteBuffers"),
             .bindBuffer = loadFn(*const fn (u32, u32) callconv(.c) void, loader, ctx, "glBindBuffer"),
+            .bufferData = loadFn(*const fn (u32, isize, ?*const anyopaque, u32) callconv(.c) void, loader, ctx, "glBufferData"),
+            .genSamplers = loadFn(*const fn (i32, *u32) callconv(.c) void, loader, ctx, "glGenSamplers"),
+            .deleteSamplers = loadFn(*const fn (i32, *const u32) callconv(.c) void, loader, ctx, "glDeleteSamplers"),
+            .samplerParameteri = loadFn(*const fn (u32, u32, i32) callconv(.c) void, loader, ctx, "glSamplerParameteri"),
             .bindSampler = loadFn(*const fn (u32, u32) callconv(.c) void, loader, ctx, "glBindSampler"),
             .activeTexture = loadFn(*const fn (u32) callconv(.c) void, loader, ctx, "glActiveTexture") orelse return null,
             .genTextures = loadFn(*const fn (i32, *u32) callconv(.c) void, loader, ctx, "glGenTextures") orelse return null,
             .bindTexture = loadFn(*const fn (u32, u32) callconv(.c) void, loader, ctx, "glBindTexture") orelse return null,
             .deleteTextures = loadFn(*const fn (i32, *const u32) callconv(.c) void, loader, ctx, "glDeleteTextures") orelse return null,
             .texImage2D = loadFn(*const fn (u32, i32, i32, i32, i32, i32, u32, u32, ?*const anyopaque) callconv(.c) void, loader, ctx, "glTexImage2D") orelse return null,
+            .texSubImage2D = loadFn(*const fn (u32, i32, i32, i32, i32, i32, u32, u32, ?*const anyopaque) callconv(.c) void, loader, ctx, "glTexSubImage2D") orelse return null,
             .texParameteri = loadFn(*const fn (u32, u32, i32) callconv(.c) void, loader, ctx, "glTexParameteri") orelse return null,
             .genFramebuffers = loadFn(*const fn (i32, *u32) callconv(.c) void, loader, ctx, "glGenFramebuffers") orelse return null,
             .bindFramebuffer = loadFn(*const fn (u32, u32) callconv(.c) void, loader, ctx, "glBindFramebuffer") orelse return null,
@@ -185,14 +222,25 @@ pub const GlProcs = struct {
             .useProgram = loadFn(*const fn (u32) callconv(.c) void, loader, ctx, "glUseProgram") orelse return null,
             .getUniformLocation = loadFn(*const fn (u32, [*:0]const u8) callconv(.c) i32, loader, ctx, "glGetUniformLocation") orelse return null,
             .uniform1i = loadFn(*const fn (i32, i32) callconv(.c) void, loader, ctx, "glUniform1i") orelse return null,
+            .uniform1f = loadFn(*const fn (i32, f32) callconv(.c) void, loader, ctx, "glUniform1f"),
             .uniform2f = loadFn(*const fn (i32, f32, f32) callconv(.c) void, loader, ctx, "glUniform2f") orelse return null,
             .uniform4f = loadFn(*const fn (i32, f32, f32, f32, f32) callconv(.c) void, loader, ctx, "glUniform4f") orelse return null,
             .genVertexArrays = loadFn(*const fn (i32, *u32) callconv(.c) void, loader, ctx, "glGenVertexArrays"),
             .bindVertexArray = loadFn(*const fn (u32) callconv(.c) void, loader, ctx, "glBindVertexArray"),
             .deleteVertexArrays = loadFn(*const fn (i32, *const u32) callconv(.c) void, loader, ctx, "glDeleteVertexArrays"),
+            .enableVertexAttribArray = loadFn(*const fn (u32) callconv(.c) void, loader, ctx, "glEnableVertexAttribArray"),
+            .vertexAttribPointer = loadFn(*const fn (u32, i32, u32, u8, i32, ?*const anyopaque) callconv(.c) void, loader, ctx, "glVertexAttribPointer"),
+            .vertexAttribIPointer = loadFn(*const fn (u32, i32, u32, i32, ?*const anyopaque) callconv(.c) void, loader, ctx, "glVertexAttribIPointer"),
             .drawArrays = loadFn(*const fn (u32, i32, i32) callconv(.c) void, loader, ctx, "glDrawArrays") orelse return null,
             .eglImageTargetTexture2DOES = loadFn(*const fn (u32, *anyopaque) callconv(.c) void, loader, ctx, "glEGLImageTargetTexture2DOES"),
         };
+    }
+
+    pub fn isGlesContext(self: GlProcs) bool {
+        if (self.getString(GL_VERSION)) |ver_cstr| {
+            return std.mem.find(u8, std.mem.span(ver_cstr), "OpenGL ES") != null;
+        }
+        return true;
     }
 
     pub fn hasExtension(self: GlProcs, needle: []const u8) bool {
@@ -534,9 +582,7 @@ const win_d3d11 = struct {
 
 // ---- ESSL 3.00 / 1.00 Shaders for Video & UI Backing Compositing ------------
 
-const kQuadVertexEssl300: [:0]const u8 =
-    \\#version 300 es
-    \\precision highp float;
+const kQuadVertexBody: [:0]const u8 =
     \\uniform vec2 u_viewport;
     \\uniform vec4 u_dst_rect;
     \\out vec2 v_uv;
@@ -553,9 +599,7 @@ const kQuadVertexEssl300: [:0]const u8 =
     \\}
 ;
 
-const kPlanarFragmentEssl300: [:0]const u8 =
-    \\#version 300 es
-    \\precision highp float;
+const kPlanarFragmentBody: [:0]const u8 =
     \\in vec2 v_uv;
     \\out vec4 out_color;
     \\uniform vec2 u_viewport;
@@ -617,6 +661,11 @@ const kPlanarFragmentEssl300: [:0]const u8 =
     \\}
 ;
 
+const kQuadVertexEssl300: [:0]const u8 = "#version 300 es\nprecision highp float;\n" ++ kQuadVertexBody;
+const kPlanarFragmentEssl300: [:0]const u8 = "#version 300 es\nprecision highp float;\n" ++ kPlanarFragmentBody;
+const kQuadVertexGlsl330: [:0]const u8 = "#version 330 core\n" ++ kQuadVertexBody;
+const kPlanarFragmentGlsl330: [:0]const u8 = "#version 330 core\n" ++ kPlanarFragmentBody;
+
 const kExternalOesFragmentEssl300: [:0]const u8 =
     \\#version 300 es
     \\#extension GL_OES_EGL_image_external_essl3 : require
@@ -676,7 +725,7 @@ const ProgramUniforms = struct {
     u_tex1: i32 = -1,
 };
 
-fn compileProgram(gl: GlProcs, vs_src: [:0]const u8, fs_src: [:0]const u8) ?ProgramUniforms {
+pub fn linkGlProgram(gl: GlProcs, vs_src: [:0]const u8, fs_src: [:0]const u8) ?u32 {
     const vs = gl.createShader(GlProcs.GL_VERTEX_SHADER);
     if (vs == 0) return null;
     defer gl.deleteShader(vs);
@@ -708,7 +757,11 @@ fn compileProgram(gl: GlProcs, vs_src: [:0]const u8, fs_src: [:0]const u8) ?Prog
         gl.deleteProgram(prog);
         return null;
     }
+    return prog;
+}
 
+fn compileProgram(gl: GlProcs, vs_src: [:0]const u8, fs_src: [:0]const u8) ?ProgramUniforms {
+    const prog = linkGlProgram(gl, vs_src, fs_src) orelse return null;
     return .{
         .prog = prog,
         .u_viewport = gl.getUniformLocation(prog, "u_viewport"),
@@ -728,47 +781,61 @@ fn compileProgram(gl: GlProcs, vs_src: [:0]const u8, fs_src: [:0]const u8) ?Prog
     };
 }
 
-const GlStateGuard = struct {
+pub const GlStateGuard = struct {
     prev_prog: i32 = 0,
     prev_vao: i32 = 0,
-    prev_fbo: i32 = 0,
+    prev_draw_fbo: i32 = 0,
+    prev_read_fbo: i32 = 0,
     prev_active_tex: i32 = 0,
-    prev_tex2d: i32 = 0,
+    prev_tex2d: [3]i32 = .{ 0, 0, 0 },
+    prev_array_buf: i32 = 0,
     prev_unpack_buf: i32 = 0,
-    prev_sampler0: i32 = 0,
-    prev_sampler1: i32 = 0,
+    prev_sampler: [3]i32 = .{ 0, 0, 0 },
     prev_color_mask: [4]i32 = .{ 1, 1, 1, 1 },
     prev_viewport: [4]i32 = .{ 0, 0, 0, 0 },
+    prev_scissor_box: [4]i32 = .{ 0, 0, 0, 0 },
+    prev_blend_src_rgb: i32 = @intCast(GlProcs.GL_ONE),
+    prev_blend_dst_rgb: i32 = @intCast(GlProcs.GL_ZERO),
+    prev_blend_src_a: i32 = @intCast(GlProcs.GL_ONE),
+    prev_blend_dst_a: i32 = @intCast(GlProcs.GL_ZERO),
     blend_was_on: bool = false,
     scissor_was_on: bool = false,
     depth_was_on: bool = false,
     stencil_was_on: bool = false,
     cull_was_on: bool = false,
 
-    fn capture(gl: GlProcs) GlStateGuard {
+    pub fn capture(gl: GlProcs) GlStateGuard {
         var g: GlStateGuard = .{};
         gl.getIntegerv(GlProcs.GL_CURRENT_PROGRAM, @ptrCast(&g.prev_prog));
         if (gl.bindVertexArray != null) {
             gl.getIntegerv(GlProcs.GL_VERTEX_ARRAY_BINDING, @ptrCast(&g.prev_vao));
         }
-        gl.getIntegerv(GlProcs.GL_FRAMEBUFFER_BINDING, @ptrCast(&g.prev_fbo));
+        gl.getIntegerv(GlProcs.GL_DRAW_FRAMEBUFFER_BINDING, @ptrCast(&g.prev_draw_fbo));
+        gl.getIntegerv(GlProcs.GL_READ_FRAMEBUFFER_BINDING, @ptrCast(&g.prev_read_fbo));
         gl.getIntegerv(GlProcs.GL_ACTIVE_TEXTURE, @ptrCast(&g.prev_active_tex));
-        gl.getIntegerv(GlProcs.GL_TEXTURE_BINDING_2D, @ptrCast(&g.prev_tex2d));
+        inline for (0..3) |u| {
+            gl.activeTexture(GlProcs.GL_TEXTURE0 + @as(u32, @intCast(u)));
+            gl.getIntegerv(GlProcs.GL_TEXTURE_BINDING_2D, @ptrCast(&g.prev_tex2d[u]));
+            if (gl.bindSampler) |bs| {
+                gl.getIntegerv(GlProcs.GL_SAMPLER_BINDING, @ptrCast(&g.prev_sampler[u]));
+                bs(@intCast(u), 0);
+            }
+        }
+        if (g.prev_active_tex != 0) {
+            gl.activeTexture(@intCast(g.prev_active_tex));
+        }
         gl.getIntegerv(GlProcs.GL_COLOR_WRITEMASK, &g.prev_color_mask);
         if (gl.bindBuffer) |bb| {
+            gl.getIntegerv(GlProcs.GL_ARRAY_BUFFER_BINDING, @ptrCast(&g.prev_array_buf));
             gl.getIntegerv(GlProcs.GL_PIXEL_UNPACK_BUFFER_BINDING, @ptrCast(&g.prev_unpack_buf));
             bb(GlProcs.GL_PIXEL_UNPACK_BUFFER, 0);
         }
-        if (gl.bindSampler) |bs| {
-            gl.activeTexture(GlProcs.GL_TEXTURE0);
-            gl.getIntegerv(GlProcs.GL_SAMPLER_BINDING, @ptrCast(&g.prev_sampler0));
-            gl.activeTexture(GlProcs.GL_TEXTURE1);
-            gl.getIntegerv(GlProcs.GL_SAMPLER_BINDING, @ptrCast(&g.prev_sampler1));
-            bs(0, 0);
-            bs(1, 0);
-            gl.activeTexture(@intCast(g.prev_active_tex));
-        }
         gl.getIntegerv(GlProcs.GL_VIEWPORT, &g.prev_viewport);
+        gl.getIntegerv(GlProcs.GL_SCISSOR_BOX, &g.prev_scissor_box);
+        gl.getIntegerv(GlProcs.GL_BLEND_SRC_RGB, @ptrCast(&g.prev_blend_src_rgb));
+        gl.getIntegerv(GlProcs.GL_BLEND_DST_RGB, @ptrCast(&g.prev_blend_dst_rgb));
+        gl.getIntegerv(GlProcs.GL_BLEND_SRC_ALPHA, @ptrCast(&g.prev_blend_src_a));
+        gl.getIntegerv(GlProcs.GL_BLEND_DST_ALPHA, @ptrCast(&g.prev_blend_dst_a));
         g.blend_was_on = gl.isEnabled(GlProcs.GL_BLEND) != 0;
         g.scissor_was_on = gl.isEnabled(GlProcs.GL_SCISSOR_TEST) != 0;
         g.depth_was_on = gl.isEnabled(GlProcs.GL_DEPTH_TEST) != 0;
@@ -777,12 +844,21 @@ const GlStateGuard = struct {
         return g;
     }
 
-    fn restore(self: GlStateGuard, gl: GlProcs) void {
+    pub fn restore(self: GlStateGuard, gl: GlProcs) void {
         if (self.blend_was_on) gl.enable(GlProcs.GL_BLEND) else gl.disable(GlProcs.GL_BLEND);
         if (self.scissor_was_on) gl.enable(GlProcs.GL_SCISSOR_TEST) else gl.disable(GlProcs.GL_SCISSOR_TEST);
         if (self.depth_was_on) gl.enable(GlProcs.GL_DEPTH_TEST) else gl.disable(GlProcs.GL_DEPTH_TEST);
         if (self.stencil_was_on) gl.enable(GlProcs.GL_STENCIL_TEST) else gl.disable(GlProcs.GL_STENCIL_TEST);
         if (self.cull_was_on) gl.enable(GlProcs.GL_CULL_FACE) else gl.disable(GlProcs.GL_CULL_FACE);
+
+        if (self.prev_blend_src_rgb > 0 and self.prev_blend_src_a > 0) {
+            gl.blendFuncSeparate(
+                @intCast(self.prev_blend_src_rgb),
+                @intCast(self.prev_blend_dst_rgb),
+                @intCast(self.prev_blend_src_a),
+                @intCast(self.prev_blend_dst_a),
+            );
+        }
 
         gl.colorMask(
             if (self.prev_color_mask[0] != 0) 1 else 0,
@@ -791,22 +867,26 @@ const GlStateGuard = struct {
             if (self.prev_color_mask[3] != 0) 1 else 0,
         );
         if (gl.bindBuffer) |bb| {
+            bb(GlProcs.GL_ARRAY_BUFFER, @intCast(self.prev_array_buf));
             bb(GlProcs.GL_PIXEL_UNPACK_BUFFER, @intCast(self.prev_unpack_buf));
         }
-        if (gl.bindSampler) |bs| {
-            bs(0, @intCast(self.prev_sampler0));
-            bs(1, @intCast(self.prev_sampler1));
+        inline for (0..3) |u| {
+            if (gl.bindSampler) |bs| {
+                bs(@intCast(u), @intCast(self.prev_sampler[u]));
+            }
+            gl.activeTexture(GlProcs.GL_TEXTURE0 + @as(u32, @intCast(u)));
+            gl.bindTexture(GlProcs.GL_TEXTURE_2D, @intCast(self.prev_tex2d[u]));
         }
-
-        gl.activeTexture(GlProcs.GL_TEXTURE1);
-        gl.bindTexture(GlProcs.GL_TEXTURE_2D, 0);
-        gl.activeTexture(@intCast(self.prev_active_tex));
-        gl.bindTexture(GlProcs.GL_TEXTURE_2D, @intCast(self.prev_tex2d));
+        if (self.prev_active_tex != 0) {
+            gl.activeTexture(@intCast(self.prev_active_tex));
+        }
 
         if (gl.bindVertexArray) |bva| bva(@intCast(self.prev_vao));
         gl.useProgram(@intCast(self.prev_prog));
-        gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, @intCast(self.prev_fbo));
+        gl.bindFramebuffer(GlProcs.GL_DRAW_FRAMEBUFFER, @intCast(self.prev_draw_fbo));
+        gl.bindFramebuffer(GlProcs.GL_READ_FRAMEBUFFER, @intCast(self.prev_read_fbo));
         gl.viewport(self.prev_viewport[0], self.prev_viewport[1], self.prev_viewport[2], self.prev_viewport[3]);
+        gl.scissor(self.prev_scissor_box[0], self.prev_scissor_box[1], self.prev_scissor_box[2], self.prev_scissor_box[3]);
     }
 };
 
@@ -829,7 +909,13 @@ pub const GlesVideoCompositor = struct {
 
     fn ensureReady(self: *GlesVideoCompositor, gl: GlProcs) bool {
         if (self.planar == null) {
-            self.planar = compileProgram(gl, kQuadVertexEssl300, kPlanarFragmentEssl300) orelse return false;
+            self.planar = if (gl.isGlesContext())
+                (compileProgram(gl, kQuadVertexEssl300, kPlanarFragmentEssl300) orelse
+                    compileProgram(gl, kQuadVertexGlsl330, kPlanarFragmentGlsl330))
+            else
+                (compileProgram(gl, kQuadVertexGlsl330, kPlanarFragmentGlsl330) orelse
+                    compileProgram(gl, kQuadVertexEssl300, kPlanarFragmentEssl300));
+            if (self.planar == null) return false;
         }
         if (self.empty_vao == 0) {
             if (gl.genVertexArrays) |gva| gva(1, &self.empty_vao);
@@ -845,6 +931,48 @@ pub const GlesVideoCompositor = struct {
             }
         }
         return self.external_oes;
+    }
+
+    /// Copy persistent 1x UI `backing_gl_tex` directly onto `target_fbo` (works on both
+    /// single-sampled and multisampled default framebuffers without `glBlitFramebuffer` restrictions).
+    pub fn presentBackingOnly(
+        self: *GlesVideoCompositor,
+        gl: GlProcs,
+        backing_gl_tex: u32,
+        target_fbo: u32,
+        full_w: i32,
+        full_h: i32,
+    ) bool {
+        if (backing_gl_tex == 0 or full_w <= 0 or full_h <= 0) return false;
+        if (!self.ensureReady(gl)) return false;
+
+        const guard = GlStateGuard.capture(gl);
+        defer guard.restore(gl);
+
+        gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, target_fbo);
+        gl.viewport(0, 0, full_w, full_h);
+        gl.colorMask(1, 1, 1, 1);
+        gl.disable(GlProcs.GL_SCISSOR_TEST);
+        gl.disable(GlProcs.GL_DEPTH_TEST);
+        gl.disable(GlProcs.GL_STENCIL_TEST);
+        gl.disable(GlProcs.GL_CULL_FACE);
+        gl.disable(GlProcs.GL_BLEND);
+        if (gl.bindVertexArray) |bva| bva(self.empty_vao);
+
+        const fw: f32 = @floatFromInt(full_w);
+        const fh: f32 = @floatFromInt(full_h);
+        const p = self.planar.?;
+        gl.useProgram(p.prog);
+        gl.uniform2f(p.u_viewport, fw, fh);
+        gl.uniform4f(p.u_dst_rect, 0, 0, fw, fh);
+        gl.uniform1i(p.u_mode, 2);
+        gl.uniform1i(p.u_tex0, 0);
+        if (p.u_tex1 >= 0) gl.uniform1i(p.u_tex1, 0);
+        gl.activeTexture(GlProcs.GL_TEXTURE0);
+        gl.bindTexture(GlProcs.GL_TEXTURE_2D, backing_gl_tex);
+        gl.drawArrays(GlProcs.GL_TRIANGLES, 0, 6);
+
+        return true;
     }
 
     /// Composite all `.present_underlay` external streams + persistent 1x UI `backing_gl_tex`

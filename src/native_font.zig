@@ -10,6 +10,8 @@ const canvas = @import("canvas.zig");
 
 pub const is_apple_ct = (builtin.target.os.tag == .macos or builtin.target.os.tag == .ios) and
     build_options.backend == .native;
+const is_posix_fs = builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi;
+const use_linux_android_sys_fonts = !is_apple_ct and builtin.target.os.tag == .linux;
 
 pub const ZrCtShapedGlyph = extern struct {
     run_ct_font: ?*anyopaque = null,
@@ -114,13 +116,48 @@ pub const TtfFont = struct {
         return std.mem.readInt(u32, buf[off..][0..4], .big);
     }
 
+    pub fn looksLikeTrueTypeHeader(hdr: []const u8) bool {
+        if (hdr.len < 12) return false;
+        const top = readU32(hdr, 0) orelse return false;
+        if (top == 0x00010000 or top == 0x74727565) return true;
+        if (top == 0x74746366) { // 'ttcf' TrueType Collection
+            if (hdr.len < 16) return false;
+            const num_fonts = readU32(hdr, 8) orelse return false;
+            if (num_fonts == 0) return false;
+            const dir_off = readU32(hdr, 12) orelse return false;
+            if (@as(u64, dir_off) + 4 <= hdr.len) {
+                const sub_ver = readU32(hdr, dir_off) orelse return false;
+                return sub_ver == 0x00010000 or sub_ver == 0x74727565;
+            }
+            return true;
+        }
+        return false;
+    }
+
     pub fn parse(data: []const u8) !TtfFont {
+        return parseFace(data, 0);
+    }
+
+    pub fn parseFace(data: []const u8, face_idx: u32) !TtfFont {
         if (data.len < 12) return error.InvalidFontData;
-        const sfnt_ver = readU32(data, 0) orelse return error.InvalidFontData;
-        // TrueType (`0x00010000` / `'true'`); CFF `'OTTO'` is handled by CoreText on Apple.
+        var dir_off: usize = 0;
+        const top_tag = readU32(data, 0) orelse return error.InvalidFontData;
+        if (top_tag == 0x74746366) { // 'ttcf' TrueType Collection
+            if (data.len < 16) return error.InvalidFontData;
+            const num_fonts = readU32(data, 8) orelse return error.InvalidFontData;
+            if (face_idx >= num_fonts) return error.InvalidFontData;
+            const off_pos = 12 + @as(usize, face_idx) * 4;
+            dir_off = readU32(data, off_pos) orelse return error.InvalidFontData;
+            if (dir_off > data.len - 12) return error.InvalidFontData;
+        } else if (face_idx != 0) {
+            return error.InvalidFontData;
+        }
+
+        const sfnt_ver = readU32(data, dir_off) orelse return error.InvalidFontData;
+        // TrueType (`0x00010000` / `'true'`); CFF `'OTTO'` is handled by CoreText on Apple or skipped on TTF scan.
         if (sfnt_ver != 0x00010000 and sfnt_ver != 0x74727565) return error.InvalidFontData;
-        const num_tables = readU16(data, 4) orelse return error.InvalidFontData;
-        if (data.len < 12 + @as(usize, num_tables) * 16) return error.InvalidFontData;
+        const num_tables = readU16(data, dir_off + 4) orelse return error.InvalidFontData;
+        if (@as(u64, dir_off) + 12 + @as(u64, num_tables) * 16 > data.len) return error.InvalidFontData;
 
         var head_off: ?u32 = null;
         var head_len: u32 = 0;
@@ -139,7 +176,7 @@ pub const TtfFont = struct {
 
         var ti: usize = 0;
         while (ti < num_tables) : (ti += 1) {
-            const rec = 12 + ti * 16;
+            const rec = dir_off + 12 + ti * 16;
             const tag = data[rec .. rec + 4];
             const off = readU32(data, rec + 8) orelse return error.InvalidFontData;
             const len = readU32(data, rec + 12) orelse return error.InvalidFontData;
@@ -184,6 +221,16 @@ pub const TtfFont = struct {
         const ng = readU16(data, mo + 4) orelse return error.InvalidFontData;
         if (nhm == 0 or ng == 0) return error.InvalidFontData;
 
+        const dir_end = dir_off + 12 + @as(usize, num_tables) * 16;
+        var hasher = std.hash.Wyhash.init(0x5A52_5454_46 ^ @as(u64, face_idx));
+        hasher.update(data[0..@min(data.len, 65536)]);
+        hasher.update(data[dir_off..dir_end]);
+        if (data.len > 65536) {
+            hasher.update(data[data.len - 4096 ..]);
+        }
+        const len_le = std.mem.toBytes(@as(u64, data.len));
+        hasher.update(&len_le);
+
         return .{
             .data = data,
             .units_per_em = upem,
@@ -201,7 +248,7 @@ pub const TtfFont = struct {
             .loca_len = loca_len,
             .glyf_off = glyf_off orelse return error.InvalidFontData,
             .glyf_len = glyf_len,
-            .font_hash = std.hash.Wyhash.hash(0x5A52_5454_46, data),
+            .font_hash = hasher.final(),
         };
     }
 
@@ -766,16 +813,234 @@ fn rasterizeFallbackCodepoint(
 
 // ---- Typography Context & Paragraph Layout ----------------------------------
 
+pub const SharedFontBlob = struct {
+    gpa: std.mem.Allocator,
+    refs: std.atomic.Value(u32) = .init(1),
+    bytes: []u8,
+    ttf: TtfFont,
+
+    pub fn createOwned(gpa: std.mem.Allocator, owned_bytes: []u8) !*SharedFontBlob {
+        const parsed = try TtfFont.parse(owned_bytes);
+        const node = try gpa.create(SharedFontBlob);
+        var tf = parsed;
+        tf.data = owned_bytes;
+        node.* = .{
+            .gpa = gpa,
+            .bytes = owned_bytes,
+            .ttf = tf,
+        };
+        return node;
+    }
+
+    pub fn retain(self: *SharedFontBlob) *SharedFontBlob {
+        _ = self.refs.fetchAdd(1, .monotonic);
+        return self;
+    }
+
+    pub fn release(self: *SharedFontBlob) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            const gpa = self.gpa;
+            gpa.free(self.bytes);
+            gpa.destroy(self);
+        }
+    }
+};
+
+const MAX_SYS_FONT_BYTES: usize = 32 * 1024 * 1024;
+
+pub fn loadPosixTtfBlob(gpa: std.mem.Allocator, path: []const u8) ?*SharedFontBlob {
+    if (comptime !is_posix_fs) return null;
+    const fd = std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch return null;
+    defer std.Io.Threaded.closeFd(fd);
+
+    // Peek 64-byte header first so pure CFF ('OTTO') files close immediately with zero heap allocation.
+    var hdr: [64]u8 = undefined;
+    var hdr_len: usize = 0;
+    while (hdr_len < hdr.len) {
+        const n = std.posix.read(fd, hdr[hdr_len..]) catch return null;
+        if (n == 0) break;
+        hdr_len += n;
+    }
+    if (!TtfFont.looksLikeTrueTypeHeader(hdr[0..hdr_len])) return null;
+
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    buf.appendSlice(gpa, hdr[0..hdr_len]) catch {
+        buf.deinit(gpa);
+        return null;
+    };
+
+    var chunk: [32768]u8 = undefined;
+    while (true) {
+        const n = std.posix.read(fd, &chunk) catch {
+            buf.deinit(gpa);
+            return null;
+        };
+        if (n == 0) break;
+        if (buf.items.len + n > MAX_SYS_FONT_BYTES) {
+            buf.deinit(gpa);
+            return null;
+        }
+        buf.appendSlice(gpa, chunk[0..n]) catch {
+            buf.deinit(gpa);
+            return null;
+        };
+    }
+
+    const owned = buf.toOwnedSlice(gpa) catch {
+        buf.deinit(gpa);
+        return null;
+    };
+    return SharedFontBlob.createOwned(gpa, owned) catch {
+        gpa.free(owned);
+        return null;
+    };
+}
+
+fn loadFirstSystemFont(gpa: std.mem.Allocator, candidates: []const []const u8, home_rel_names: []const []const u8) ?*SharedFontBlob {
+    if (comptime !is_posix_fs) return null;
+    for (candidates) |p| {
+        if (loadPosixTtfBlob(gpa, p)) |blob| return blob;
+    }
+    if (comptime builtin.link_libc) {
+        if (std.c.getenv("HOME")) |home_z| {
+            const home = std.mem.span(home_z);
+            if (home.len > 0 and home.len < 384) {
+                var path_buf: [512]u8 = undefined;
+                for (home_rel_names) |rel| {
+                    const full = std.mem.print(&path_buf, "{s}/.local/share/fonts/{s}", .{ home, rel }) catch continue;
+                    if (loadPosixTtfBlob(gpa, full)) |blob| return blob;
+                }
+            }
+        }
+    }
+    return null;
+}
+
+const kLinuxAndroidSansPaths = [_][]const u8{
+    "/system/fonts/Roboto-Regular.ttf",
+    "/system/fonts/NotoSans-Regular.ttf",
+    "/system/fonts/DroidSans.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+    "/usr/share/fonts/gnu-free/FreeSans.ttf",
+};
+
+const kLinuxHomeSansNames = [_][]const u8{
+    "Inter-Regular.ttf",
+    "NotoSans-Regular.ttf",
+    "Roboto-Regular.ttf",
+    "DejaVuSans.ttf",
+};
+
+const kLinuxAndroidMonoPaths = [_][]const u8{
+    "/system/fonts/DroidSansMono.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+    "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+    "/usr/share/fonts/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+    "/usr/share/fonts/liberation-mono/LiberationMono-Regular.ttf",
+};
+
+const kLinuxHomeMonoNames = [_][]const u8{
+    "JetBrainsMono-Regular.ttf",
+    "NotoSansMono-Regular.ttf",
+    "DejaVuSansMono.ttf",
+};
+
+const kLinuxAndroidSerifPaths = [_][]const u8{
+    "/system/fonts/NotoSerif-Regular.ttf",
+    "/system/fonts/DroidSerif-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSerif-Regular.ttf",
+    "/usr/share/fonts/noto/NotoSerif-Regular.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+    "/usr/share/fonts/TTF/DejaVuSerif.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
+};
+
+const kLinuxAndroidCjkPaths = [_][]const u8{
+    "/system/fonts/DroidSansFallback.ttf",
+    "/system/fonts/NotoSansSC-Regular.ttf",
+    "/system/fonts/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+    "/usr/share/fonts/droid/DroidSansFallbackFull.ttf",
+    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+    "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
+    "/usr/share/fonts/wqy-microhei/wqy-microhei.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/wenquanyi/wqy-zenhei/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansSC-Regular.ttf",
+    "/usr/share/fonts/noto/NotoSansSC-Regular.ttf",
+    "/usr/share/fonts/truetype/arphic/uming.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+};
+
+const kLinuxHomeCjkNames = [_][]const u8{
+    "NotoSansSC-Regular.ttf",
+    "DroidSansFallbackFull.ttf",
+    "wqy-microhei.ttc",
+    "wqy-zenhei.ttc",
+};
+
 pub const MemoryFontEntry = struct {
     alias: []u8,
-    bytes: []u8,
-    ttf: ?TtfFont = null,
+    shared_ttf: ?*SharedFontBlob = null,
+    cg_owned_bytes: ?[]u8 = null,
     apple_cgfont: ?*anyopaque = null,
 };
 
 pub const TypoContext = struct {
+    const SysFontSlot = struct {
+        state: std.atomic.Value(usize) = .init(0),
+
+        fn resolve(
+            self: *SysFontSlot,
+            gpa: std.mem.Allocator,
+            paths: []const []const u8,
+            home_names: []const []const u8,
+        ) ?*SharedFontBlob {
+            const cur = self.state.load(.acquire);
+            if (cur == 1) return null;
+            if (cur != 0) return @ptrFromInt(cur);
+
+            const loaded: ?*SharedFontBlob = if (comptime use_linux_android_sys_fonts)
+                loadFirstSystemFont(gpa, paths, home_names)
+            else
+                null;
+            const next: usize = if (loaded) |b| @intFromPtr(b) else 1;
+            if (self.state.cmpxchgStrong(0, next, .acq_rel, .acquire)) |winner| {
+                if (loaded) |b| b.release();
+                return if (winner == 1) null else @ptrFromInt(winner);
+            }
+            return loaded;
+        }
+
+        fn deinit(self: *SysFontSlot) void {
+            const v = self.state.load(.acquire);
+            if (v > 1) @as(*SharedFontBlob, @ptrFromInt(v)).release();
+        }
+    };
+
     gpa: std.mem.Allocator,
     fonts: std.ArrayListUnmanaged(MemoryFontEntry) = .empty,
+    sys_sans: SysFontSlot = .{},
+    sys_mono: SysFontSlot = .{},
+    sys_serif: SysFontSlot = .{},
+    sys_cjk: SysFontSlot = .{},
 
     pub fn create(gpa: std.mem.Allocator) ?*TypoContext {
         const ctx = gpa.create(TypoContext) catch return null;
@@ -789,25 +1054,38 @@ pub const TypoContext = struct {
             if (comptime is_apple_ct) {
                 if (entry.apple_cgfont) |cg| zrCtReleaseRef(cg);
             }
+            if (entry.shared_ttf) |st| st.release();
+            if (entry.cg_owned_bytes) |cb| gpa.free(cb);
             gpa.free(entry.alias);
-            gpa.free(entry.bytes);
         }
         self.fonts.deinit(gpa);
+        self.sys_sans.deinit();
+        self.sys_mono.deinit();
+        self.sys_serif.deinit();
+        self.sys_cjk.deinit();
         gpa.destroy(self);
     }
 
     pub fn registerFont(self: *TypoContext, font_bytes: []const u8, family_alias: []const u8) !void {
         const owned_bytes = try self.gpa.dupe(u8, font_bytes);
-        errdefer self.gpa.free(owned_bytes);
+        var bytes_moved_to_shared = false;
+        errdefer if (!bytes_moved_to_shared) self.gpa.free(owned_bytes);
 
-        const parsed_ttf: ?TtfFont = TtfFont.parse(owned_bytes) catch null;
+        var shared_ttf: ?*SharedFontBlob = null;
+        if (SharedFontBlob.createOwned(self.gpa, owned_bytes)) |sb| {
+            shared_ttf = sb;
+            bytes_moved_to_shared = true;
+        } else |_| {}
+        errdefer if (shared_ttf) |sb| sb.release();
+
         var cg_font: ?*anyopaque = null;
         if (comptime is_apple_ct) {
-            cg_font = zrCtRegisterFontBytes(owned_bytes.ptr, owned_bytes.len);
+            const src_slice = if (shared_ttf) |sb| sb.bytes else owned_bytes;
+            cg_font = zrCtRegisterFontBytes(src_slice.ptr, src_slice.len);
         }
         errdefer if (comptime is_apple_ct) if (cg_font) |cg| zrCtReleaseRef(cg);
 
-        if (parsed_ttf == null and cg_font == null) {
+        if (shared_ttf == null and cg_font == null) {
             return error.InvalidFontData;
         }
 
@@ -816,8 +1094,8 @@ pub const TypoContext = struct {
 
         try self.fonts.append(self.gpa, .{
             .alias = owned_alias,
-            .bytes = owned_bytes,
-            .ttf = parsed_ttf,
+            .shared_ttf = shared_ttf,
+            .cg_owned_bytes = if (bytes_moved_to_shared) null else owned_bytes,
             .apple_cgfont = cg_font,
         });
     }
@@ -831,6 +1109,19 @@ pub const TypoContext = struct {
             }
         }
         return null;
+    }
+
+    fn resolvePrimarySystemFont(self: *TypoContext, family: []const u8) ?*SharedFontBlob {
+        if (std.ascii.eqlIgnoreCase(family, "monospace") or std.ascii.eqlIgnoreCase(family, "ui-monospace")) {
+            if (self.sys_mono.resolve(self.gpa, &kLinuxAndroidMonoPaths, &kLinuxHomeMonoNames)) |m| return m;
+        } else if (std.ascii.eqlIgnoreCase(family, "serif")) {
+            if (self.sys_serif.resolve(self.gpa, &kLinuxAndroidSerifPaths, &.{})) |s| return s;
+        }
+        return self.sys_sans.resolve(self.gpa, &kLinuxAndroidSansPaths, &kLinuxHomeSansNames);
+    }
+
+    fn resolveCjkSystemFont(self: *TypoContext) ?*SharedFontBlob {
+        return self.sys_cjk.resolve(self.gpa, &kLinuxAndroidCjkPaths, &kLinuxHomeCjkNames);
     }
 };
 
@@ -866,15 +1157,15 @@ pub const NativeParagraph = struct {
     glyphs: []PositionedGlyph,
     line_lefts: []f32,
     retained_ct_fonts: []*anyopaque,
-    retained_ttf_blobs: [][]u8,
+    retained_shared_ttfs: []*SharedFontBlob,
 
     pub fn destroy(self: *NativeParagraph) void {
         const gpa = self.gpa;
         if (comptime is_apple_ct) {
             for (self.retained_ct_fonts) |f| zrCtReleaseRef(f);
         }
-        for (self.retained_ttf_blobs) |b| gpa.free(b);
-        if (self.retained_ttf_blobs.len > 0) gpa.free(self.retained_ttf_blobs);
+        for (self.retained_shared_ttfs) |sb| sb.release();
+        if (self.retained_shared_ttfs.len > 0) gpa.free(self.retained_shared_ttfs);
         if (self.retained_ct_fonts.len > 0) gpa.free(self.retained_ct_fonts);
         if (self.line_lefts.len > 0) gpa.free(self.line_lefts);
         if (self.glyphs.len > 0) gpa.free(self.glyphs);
@@ -909,6 +1200,14 @@ fn retainUniqueCtFont(list: *std.ArrayListUnmanaged(*anyopaque), gpa: std.mem.Al
     try list.append(gpa, ptr);
 }
 
+fn retainUniqueSharedTtf(list: *std.ArrayListUnmanaged(*SharedFontBlob), gpa: std.mem.Allocator, blob: *SharedFontBlob) !void {
+    for (list.items) |existing| {
+        if (existing == blob) return;
+    }
+    try list.append(gpa, blob);
+    _ = blob.retain();
+}
+
 const ShapedAtom = struct {
     source: GlyphSource,
     glyph_id: u16,
@@ -935,7 +1234,7 @@ pub fn paragraphBuild(
     full_text: []const u8,
     max_width: f32,
 ) !canvas.Paragraph {
-    const typo: *const TypoContext = @ptrCast(@alignCast(raw_typo));
+    const typo: *TypoContext = @ptrCast(@alignCast(raw_typo));
     const wrap_limit = if (std.math.isFinite(max_width) and max_width > 0) max_width else std.math.inf(f32);
 
     var ct_fonts: std.ArrayListUnmanaged(*anyopaque) = .empty;
@@ -946,10 +1245,10 @@ pub fn paragraphBuild(
         ct_fonts.deinit(gpa);
     }
 
-    var ttf_blobs: std.ArrayListUnmanaged([]u8) = .empty;
+    var shared_ttfs: std.ArrayListUnmanaged(*SharedFontBlob) = .empty;
     errdefer {
-        for (ttf_blobs.items) |b| gpa.free(b);
-        ttf_blobs.deinit(gpa);
+        for (shared_ttfs.items) |sb| sb.release();
+        shared_ttfs.deinit(gpa);
     }
 
     var style_stack: std.ArrayListUnmanaged(canvas.TextStyle) = .empty;
@@ -987,7 +1286,7 @@ pub fn paragraphBuild(
                     sl.start,
                     @intCast(end_b),
                     &ct_fonts,
-                    &ttf_blobs,
+                    &shared_ttfs,
                     &atoms,
                 );
             },
@@ -1177,7 +1476,7 @@ pub fn paragraphBuild(
     }
 
     // Allocate wrapper structs before `toOwnedSlice` so list-level `errdefer`s on `ct_fonts`
-    // and `ttf_blobs` still release retained `CTFontRef`s and heap blobs on OOM.
+    // and `shared_ttfs` still release retained `CTFontRef`s and ref-counted font blobs on OOM.
     const np = try gpa.create(NativeParagraph);
     errdefer gpa.destroy(np);
     const inner = try gpa.create(canvas.Paragraph.Inner);
@@ -1196,14 +1495,14 @@ pub fn paragraphBuild(
         }
         gpa.free(owned_ct_fonts);
     }
-    const owned_ttf_blobs = try ttf_blobs.toOwnedSlice(gpa);
+    const owned_shared_ttfs = try shared_ttfs.toOwnedSlice(gpa);
 
     np.* = .{
         .gpa = gpa,
         .glyphs = owned_glyphs,
         .line_lefts = owned_lefts,
         .retained_ct_fonts = owned_ct_fonts,
-        .retained_ttf_blobs = owned_ttf_blobs,
+        .retained_shared_ttfs = owned_shared_ttfs,
     };
 
     inner.* = .{
@@ -1226,13 +1525,13 @@ pub fn paragraphBuild(
 
 fn shapeSpanIntoAtoms(
     gpa: std.mem.Allocator,
-    typo: *const TypoContext,
+    typo: *TypoContext,
     st: canvas.TextStyle,
     full_text: []const u8,
     span_start: u32,
     span_end: u32,
     ct_fonts: *std.ArrayListUnmanaged(*anyopaque),
-    ttf_blobs: *std.ArrayListUnmanaged([]u8),
+    shared_ttfs: *std.ArrayListUnmanaged(*SharedFontBlob),
     atoms: *std.ArrayListUnmanaged(ShapedAtom),
 ) !void {
     const safe_size = @max(1.0, st.size);
@@ -1250,6 +1549,7 @@ fn shapeSpanIntoAtoms(
         if (cursor > seg_start) {
             try shapeLineSegment(
                 gpa,
+                typo,
                 mem_entry,
                 st,
                 safe_size,
@@ -1258,7 +1558,7 @@ fn shapeSpanIntoAtoms(
                 @intCast(seg_start),
                 @intCast(cursor),
                 ct_fonts,
-                ttf_blobs,
+                shared_ttfs,
                 atoms,
             );
         }
@@ -1288,6 +1588,7 @@ fn shapeSpanIntoAtoms(
 
 fn shapeLineSegment(
     gpa: std.mem.Allocator,
+    typo: *TypoContext,
     mem_entry: ?*const MemoryFontEntry,
     st: canvas.TextStyle,
     safe_size: f32,
@@ -1296,7 +1597,7 @@ fn shapeLineSegment(
     seg_start: u32,
     seg_end: u32,
     ct_fonts: *std.ArrayListUnmanaged(*anyopaque),
-    ttf_blobs: *std.ArrayListUnmanaged([]u8),
+    shared_ttfs: *std.ArrayListUnmanaged(*SharedFontBlob),
     atoms: *std.ArrayListUnmanaged(ShapedAtom),
 ) !void {
     const slice = full_text[seg_start..seg_end];
@@ -1382,40 +1683,18 @@ fn shapeLineSegment(
         }
     }
 
-    // Pure-Zig TTF or procedural fallback shaping (Linux / Windows / Android / unit tests).
-    var retained_ttf: ?TtfFont = null;
-    var retained_bytes: []const u8 = &.{};
-    if (mem_entry) |me| {
-        if (me.ttf) |tf| {
-            // Keep an owned copy of the TTF slice on `NativeParagraph` so `Paragraph` remains valid
-            // even if `FontContext` is deinitialized first.
-            var found_existing: ?[]u8 = null;
-            for (ttf_blobs.items) |b| {
-                if (std.mem.eql(u8, b, me.bytes)) {
-                    found_existing = b;
-                    break;
-                }
-            }
-            const blob = found_existing orelse blk: {
-                const duped = try gpa.dupe(u8, me.bytes);
-                errdefer gpa.free(duped);
-                try ttf_blobs.append(gpa, duped);
-                break :blk duped;
-            };
-            retained_bytes = blob;
-            var tf_copy = tf;
-            tf_copy.data = blob;
-            retained_ttf = tf_copy;
-        }
-    }
+    // Pure-Zig TTF cascade (memory font -> Linux/Android system sans/mono/serif -> CJK -> procedural fallback).
+    const mem_blob: ?*SharedFontBlob = if (mem_entry) |me| me.shared_ttf else null;
+    const sys_primary_blob: ?*SharedFontBlob = if (mem_blob == null) typo.resolvePrimarySystemFont(st.family) else null;
+    const metric_blob: ?*SharedFontBlob = mem_blob orelse sys_primary_blob;
 
     const oblique: f32 = if (st.style == .italic) 0.21 else 0.0;
-    const asc: f32 = if (retained_ttf) |tf|
-        @max(1.0, @as(f32, @floatFromInt(tf.ascent)) * safe_size / @as(f32, @floatFromInt(tf.units_per_em)))
+    const asc: f32 = if (metric_blob) |mb|
+        @max(1.0, @as(f32, @floatFromInt(mb.ttf.ascent)) * safe_size / @as(f32, @floatFromInt(mb.ttf.units_per_em)))
     else
         @ceil(safe_size * 0.82);
-    const desc: f32 = if (retained_ttf) |tf|
-        @max(0.0, @as(f32, @floatFromInt(-tf.descent)) * safe_size / @as(f32, @floatFromInt(tf.units_per_em)))
+    const desc: f32 = if (metric_blob) |mb|
+        @max(0.0, @as(f32, @floatFromInt(-mb.ttf.descent)) * safe_size / @as(f32, @floatFromInt(mb.ttf.units_per_em)))
     else
         @ceil(safe_size * 0.20);
     const lh = @ceil(@max(asc + desc, safe_size * line_mult));
@@ -1432,33 +1711,61 @@ fn shapeLineSegment(
         prev_was_space = is_sp;
         first_cp = false;
 
-        if (retained_ttf) |tf| {
-            const gid = tf.glyphIndex(cp);
+        var chosen_blob: ?*SharedFontBlob = null;
+        var chosen_gid: u16 = 0;
+
+        if (mem_blob) |mb| {
+            const gid = mb.ttf.glyphIndex(cp);
             if (gid != 0 or is_sp) {
-                const hm = tf.hMetrics(gid);
-                const base_adv = @as(f32, @floatFromInt(hm.advance)) * safe_size / @as(f32, @floatFromInt(tf.units_per_em));
-                const adv = if (cp == '\t') base_adv * 4.0 else base_adv;
-                try atoms.append(gpa, .{
-                    .source = .{ .ttf = .{ .bytes = retained_bytes, .font = tf, .oblique = oblique } },
-                    .glyph_id = gid,
-                    .is_color = false,
-                    .utf8_start = seg_start + @as(u32, @intCast(i)),
-                    .utf8_end = seg_start + @as(u32, @intCast(next_i)),
-                    .advance = adv,
-                    .y_offset = 0,
-                    .ascent = asc,
-                    .descent = desc,
-                    .line_height = lh,
-                    .font_size = safe_size,
-                    .color = st.color,
-                    .text_align = st.text_align,
-                    .is_newline = false,
-                    .is_space = is_sp,
-                    .can_break_before = can_brk,
-                });
-                i = next_i;
-                continue;
+                chosen_blob = mb;
+                chosen_gid = gid;
             }
+        }
+        if (chosen_blob == null) {
+            const sys_b = sys_primary_blob orelse typo.resolvePrimarySystemFont(st.family);
+            if (sys_b) |sb| {
+                const gid = sb.ttf.glyphIndex(cp);
+                if (gid != 0 or is_sp) {
+                    chosen_blob = sb;
+                    chosen_gid = gid;
+                }
+            }
+        }
+        if (chosen_blob == null and cp > 0x7F) {
+            if (typo.resolveCjkSystemFont()) |cjk_b| {
+                const gid = cjk_b.ttf.glyphIndex(cp);
+                if (gid != 0) {
+                    chosen_blob = cjk_b;
+                    chosen_gid = gid;
+                }
+            }
+        }
+
+        if (chosen_blob) |cb| {
+            try retainUniqueSharedTtf(shared_ttfs, gpa, cb);
+            const hm = cb.ttf.hMetrics(chosen_gid);
+            const base_adv = @as(f32, @floatFromInt(hm.advance)) * safe_size / @as(f32, @floatFromInt(cb.ttf.units_per_em));
+            const adv = if (cp == '\t') base_adv * 4.0 else base_adv;
+            try atoms.append(gpa, .{
+                .source = .{ .ttf = .{ .bytes = cb.bytes, .font = cb.ttf, .oblique = oblique } },
+                .glyph_id = chosen_gid,
+                .is_color = false,
+                .utf8_start = seg_start + @as(u32, @intCast(i)),
+                .utf8_end = seg_start + @as(u32, @intCast(next_i)),
+                .advance = adv,
+                .y_offset = 0,
+                .ascent = asc,
+                .descent = desc,
+                .line_height = lh,
+                .font_size = safe_size,
+                .color = st.color,
+                .text_align = st.text_align,
+                .is_newline = false,
+                .is_space = is_sp,
+                .can_break_before = can_brk,
+            });
+            i = next_i;
+            continue;
         }
 
         const narrow = safe_size * 0.55;
@@ -2022,4 +2329,63 @@ test "R1-M3 & R1-M4: paragraphBuild OOM FailingAllocator sweep (0 leaks) and Ttf
         }
     }
     try std.testing.expect(saw_success);
+}
+
+test "TrueType Collection (.ttc) parser, CFF OTTO fast skip, and SharedFontBlob outliving TypoContext" {
+    const gpa = std.testing.allocator;
+
+    // Pure CFF ('OTTO') header must be rejected in 12 bytes without full-file parsing.
+    const otto_hdr = "OTTO\x00\x01\x00\x10\x00\x00\x00\x00\x00\x00\x00\x00";
+    try std.testing.expect(!TtfFont.looksLikeTrueTypeHeader(otto_hdr));
+
+    // Wrap `buildMinimalTestTtf` inside a valid 1-face TrueType Collection ('ttcf') container
+    // with 16-byte TTC header shifting all SFNT table offsets by +16.
+    const ttf_bytes = try buildMinimalTestTtf(gpa);
+    defer gpa.free(ttf_bytes);
+
+    const ttc_bytes = try gpa.alloc(u8, 16 + ttf_bytes.len);
+    defer gpa.free(ttc_bytes);
+    @memcpy(ttc_bytes[0..4], "ttcf");
+    std.mem.writeInt(u16, ttc_bytes[4..6], 1, .big);
+    std.mem.writeInt(u16, ttc_bytes[6..8], 0, .big);
+    std.mem.writeInt(u32, ttc_bytes[8..12], 1, .big); // numFonts = 1
+    std.mem.writeInt(u32, ttc_bytes[12..16], 16, .big); // face[0] OffsetTable @ 16
+    @memcpy(ttc_bytes[16..], ttf_bytes);
+
+    const num_tables = std.mem.readInt(u16, ttc_bytes[16 + 4 ..][0..2], .big);
+    for (0..num_tables) |ti| {
+        const off_pos = 16 + 12 + ti * 16 + 8;
+        const orig_off = std.mem.readInt(u32, ttc_bytes[off_pos..][0..4], .big);
+        std.mem.writeInt(u32, ttc_bytes[off_pos..][0..4], orig_off + 16, .big);
+    }
+
+    try std.testing.expect(TtfFont.looksLikeTrueTypeHeader(ttc_bytes[0..32]));
+    const ttc_font = try TtfFont.parse(ttc_bytes);
+    try std.testing.expectEqual(@as(u16, 1), ttc_font.glyphIndex('A'));
+    try std.testing.expectEqual(@as(u16, 640), ttc_font.hMetrics(1).advance);
+
+    // Verify `SharedFontBlob` ref-counting keeps `Paragraph` valid even when `TypoContext` is destroyed first.
+    const ctx = TypoContext.create(gpa).?;
+    var ctx_destroyed = false;
+    errdefer if (!ctx_destroyed) ctx.destroy();
+    try ctx.registerFont(ttc_bytes, "TtcTri");
+
+    const spans = [_]canvas.SpanOp{
+        .{ .push = .{ .family = "TtcTri", .size = 20 } },
+        .{ .text = .{ .start = 0, .len = 2 } },
+        .pop,
+    };
+    var para = try paragraphBuild(gpa, ctx, &spans, "AA", 100.0);
+    ctx.destroy();
+    ctx_destroyed = true;
+
+    try std.testing.expect(para.metrics().width > 10.0);
+    if (para.inner) |pi| {
+        if (pi.native_para) |raw_np| {
+            const np: *NativeParagraph = @ptrCast(@alignCast(raw_np));
+            np.destroy();
+            pi.native_para = null;
+        }
+    }
+    para.release();
 }

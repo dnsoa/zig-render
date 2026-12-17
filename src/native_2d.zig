@@ -1141,9 +1141,10 @@ pub const FrameCompiler = struct {
         if (cur.scissor[2] <= 0 or cur.scissor[3] <= 0 or !bf.rect.isValid()) return;
         const op = std.math.clamp(bf.opacity * cur.opacity, 0.0, 1.0);
         if (op <= 0.001) return;
-        if (bf.blur_sigma <= 0.01 and bf.tint.a <= 0.001) return;
+        const raw_sigma = if (std.math.isNan(bf.blur_sigma)) @as(f32, 0.0) else bf.blur_sigma;
+        if (raw_sigma <= 0.01 and bf.tint.a <= 0.001) return;
 
-        if (bf.blur_sigma <= 0.01) {
+        if (raw_sigma <= 0.01) {
             return self.emitRRectFill(
                 .{ .rect = bf.rect, .radii = bf.radii },
                 .{ .r = bf.tint.r, .g = bf.tint.g, .b = bf.tint.b, .a = bf.tint.a * bf.opacity },
@@ -1151,8 +1152,9 @@ pub const FrameCompiler = struct {
             );
         }
 
-        const scale = cur.ctm.maxAxisScale();
-        const sigma_px = @max(0.0, bf.blur_sigma) * scale;
+        const raw_scale = cur.ctm.maxAxisScale();
+        const scale = if (std.math.isFinite(raw_scale) and raw_scale > 0) raw_scale else 1.0;
+        const sigma_px = std.math.clamp(std.math.clamp(raw_sigma, 0.0, 16.0) * @min(scale, 4.0), 0.0, 16.0);
         const halo_px = @ceil(sigma_px * 3.0) + 2.0;
 
         const screen_dst = cur.ctm.mapRect(bf.rect);
