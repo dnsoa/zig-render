@@ -1251,6 +1251,8 @@ pub const win_dwrite = struct {
         }
     };
 
+    // Key contract: `key` encodes a live `*DwMemBlob` address; `createMemoryFontFace` holds a ref
+    // during `CreateFontFace`, and each spawned `DwMemStream` retains its own ref until `Release`.
     pub const DwMemLoader = extern struct {
         vtbl: [*]const *const anyopaque = &loader_vtbl,
 

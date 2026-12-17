@@ -2179,51 +2179,52 @@ pub const NativeD3d112D = struct {
         var sc_obj: ?*ComObj = null;
         var owned_rtv = false;
         const target_rtv = resolveTargetRtv(target, dev, &sc_obj, &owned_rtv) orelse return false;
-        defer if (owned_rtv) comRelease(target_rtv);
+        {
+            defer if (owned_rtv) comRelease(target_rtv);
+            const guard = D3d11StateGuard.capture(ctx);
+            defer guard.restore(ctx);
 
-        const guard = D3d11StateGuard.capture(ctx);
-        defer guard.restore(ctx);
+            ctxOmSetRenderTarget(ctx, target_rtv, null);
+            const vp = D3D11_VIEWPORT{
+                .TopLeftX = 0,
+                .TopLeftY = 0,
+                .Width = @floatFromInt(full_w),
+                .Height = @floatFromInt(full_h),
+            };
+            ctxRsSetViewport(ctx, &vp);
+            ctxRsSetState(ctx, self.rs_scissor_off);
+            const bf = [4]f32{ 1, 1, 1, 1 };
+            ctxOmSetBlendState(ctx, self.blend_opaque, &bf, 0xFFFFFFFF);
+            ctxOmSetDepthStencilState(ctx, null, 0);
+            ctxIaSetInputLayout(ctx, null);
+            ctxIaSetTopology(ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctxVsSetShader(ctx, self.vs_vid);
+            ctxPsSetShader(ctx, self.ps_vid);
+            ctxVsSetCbuf(ctx, 0, self.cb_vid);
+            ctxPsSetCbuf(ctx, 0, self.cb_vid);
+            ctxPsSetSampler(ctx, 0, self.samp_linear);
 
-        ctxOmSetRenderTarget(ctx, target_rtv, null);
-        const vp = D3D11_VIEWPORT{
-            .TopLeftX = 0,
-            .TopLeftY = 0,
-            .Width = @floatFromInt(full_w),
-            .Height = @floatFromInt(full_h),
-        };
-        ctxRsSetViewport(ctx, &vp);
-        ctxRsSetState(ctx, self.rs_scissor_off);
-        const bf = [4]f32{ 1, 1, 1, 1 };
-        ctxOmSetBlendState(ctx, self.blend_opaque, &bf, 0xFFFFFFFF);
-        ctxOmSetDepthStencilState(ctx, null, 0);
-        ctxIaSetInputLayout(ctx, null);
-        ctxIaSetTopology(ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        ctxVsSetShader(ctx, self.vs_vid);
-        ctxPsSetShader(ctx, self.ps_vid);
-        ctxVsSetCbuf(ctx, 0, self.cb_vid);
-        ctxPsSetCbuf(ctx, 0, self.cb_vid);
-        ctxPsSetSampler(ctx, 0, self.samp_linear);
-
-        const fw: f32 = @floatFromInt(full_w);
-        const fh: f32 = @floatFromInt(full_h);
-        const vc = VideoCbuf{
-            .viewport = .{ fw, fh },
-            .mode = 2,
-            .color_matrix = 0,
-            .dst_rect = .{ 0, 0, fw, fh },
-            .clip_rect = .{ 0, 0, fw, fh },
-            .radii = .{ 0, 0, 0, 0 },
-            .full_range = 1,
-            .rotation = 0,
-            .mirror_x = 0,
-        };
-        _ = writeConstBuf(ctx, self.cb_vid.?, VideoCbuf, &vc);
-        const srvs = [2]?*ComObj{ backing_srv, null };
-        ctxPsSetSrvs(ctx, 0, &srvs);
-        ctxDraw(ctx, 6, 0);
-        const unbind = [2]?*ComObj{ null, null };
-        ctxPsSetSrvs(ctx, 0, &unbind);
-
+            const fw: f32 = @floatFromInt(full_w);
+            const fh: f32 = @floatFromInt(full_h);
+            const vc = VideoCbuf{
+                .viewport = .{ fw, fh },
+                .mode = 2,
+                .color_matrix = 0,
+                .dst_rect = .{ 0, 0, fw, fh },
+                .clip_rect = .{ 0, 0, fw, fh },
+                .radii = .{ 0, 0, 0, 0 },
+                .full_range = 1,
+                .rotation = 0,
+                .mirror_x = 0,
+            };
+            _ = writeConstBuf(ctx, self.cb_vid.?, VideoCbuf, &vc);
+            const srvs = [2]?*ComObj{ backing_srv, null };
+            ctxPsSetSrvs(ctx, 0, &srvs);
+            ctxDraw(ctx, 6, 0);
+            const unbind = [2]?*ComObj{ null, null };
+            ctxPsSetSrvs(ctx, 0, &unbind);
+            ctxOmSetRenderTarget(ctx, null, null);
+        }
         return presentSwapchainIfNeeded(sc_obj, swap_interval);
     }
 
@@ -2248,63 +2249,64 @@ pub const NativeD3d112D = struct {
         var sc_obj: ?*ComObj = null;
         var owned_rtv = false;
         const target_rtv = resolveTargetRtv(target, dev, &sc_obj, &owned_rtv) orelse return false;
-        defer if (owned_rtv) comRelease(target_rtv);
+        {
+            defer if (owned_rtv) comRelease(target_rtv);
+            const guard = D3d11StateGuard.capture(ctx);
+            defer guard.restore(ctx);
 
-        const guard = D3d11StateGuard.capture(ctx);
-        defer guard.restore(ctx);
+            ctxOmSetRenderTarget(ctx, target_rtv, null);
+            const clear_zero = [4]f32{ 0, 0, 0, 0 };
+            ctxClearRtv(ctx, target_rtv, &clear_zero);
 
-        ctxOmSetRenderTarget(ctx, target_rtv, null);
-        const clear_zero = [4]f32{ 0, 0, 0, 0 };
-        ctxClearRtv(ctx, target_rtv, &clear_zero);
+            const vp = D3D11_VIEWPORT{
+                .TopLeftX = 0,
+                .TopLeftY = 0,
+                .Width = @floatFromInt(full_w),
+                .Height = @floatFromInt(full_h),
+            };
+            ctxRsSetViewport(ctx, &vp);
+            ctxRsSetState(ctx, self.rs_scissor_off);
+            const bf = [4]f32{ 1, 1, 1, 1 };
+            ctxOmSetBlendState(ctx, self.blend_src_over, &bf, 0xFFFFFFFF);
+            ctxOmSetDepthStencilState(ctx, null, 0);
+            ctxIaSetInputLayout(ctx, null);
+            ctxIaSetTopology(ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctxVsSetShader(ctx, self.vs_vid);
+            ctxPsSetShader(ctx, self.ps_vid);
+            ctxVsSetCbuf(ctx, 0, self.cb_vid);
+            ctxPsSetCbuf(ctx, 0, self.cb_vid);
 
-        const vp = D3D11_VIEWPORT{
-            .TopLeftX = 0,
-            .TopLeftY = 0,
-            .Width = @floatFromInt(full_w),
-            .Height = @floatFromInt(full_h),
-        };
-        ctxRsSetViewport(ctx, &vp);
-        ctxRsSetState(ctx, self.rs_scissor_off);
-        const bf = [4]f32{ 1, 1, 1, 1 };
-        ctxOmSetBlendState(ctx, self.blend_src_over, &bf, 0xFFFFFFFF);
-        ctxOmSetDepthStencilState(ctx, null, 0);
-        ctxIaSetInputLayout(ctx, null);
-        ctxIaSetTopology(ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        ctxVsSetShader(ctx, self.vs_vid);
-        ctxPsSetShader(ctx, self.ps_vid);
-        ctxVsSetCbuf(ctx, 0, self.cb_vid);
-        ctxPsSetCbuf(ctx, 0, self.cb_vid);
+            const fw: f32 = @floatFromInt(full_w);
+            const fh: f32 = @floatFromInt(full_h);
+            const scale = if (std.math.isFinite(paint_scale) and paint_scale > 0) paint_scale else 1.0;
 
-        const fw: f32 = @floatFromInt(full_w);
-        const fh: f32 = @floatFromInt(full_h);
-        const scale = if (std.math.isFinite(paint_scale) and paint_scale > 0) paint_scale else 1.0;
+            for (slots) |slot| {
+                if (slot.mode != .present_underlay) continue;
+                const acq = reg.acquireForPresent(slot.cmd.stream, window_id, present_seq) orelse continue;
+                self.drawExternalQuad(dev, ctx, acq.frame, slot, scale, fw, fh);
+            }
 
-        for (slots) |slot| {
-            if (slot.mode != .present_underlay) continue;
-            const acq = reg.acquireForPresent(slot.cmd.stream, window_id, present_seq) orelse continue;
-            self.drawExternalQuad(dev, ctx, acq.frame, slot, scale, fw, fh);
+            // Overlay persistent 1x UI backing (`mode = 2`) with premultiplied SrcOver.
+            const vc = VideoCbuf{
+                .viewport = .{ fw, fh },
+                .mode = 2,
+                .color_matrix = 0,
+                .dst_rect = .{ 0, 0, fw, fh },
+                .clip_rect = .{ 0, 0, fw, fh },
+                .radii = .{ 0, 0, 0, 0 },
+                .full_range = 1,
+                .rotation = 0,
+                .mirror_x = 0,
+            };
+            _ = writeConstBuf(ctx, self.cb_vid.?, VideoCbuf, &vc);
+            ctxPsSetSampler(ctx, 0, self.samp_linear);
+            const srvs = [2]?*ComObj{ backing_srv, null };
+            ctxPsSetSrvs(ctx, 0, &srvs);
+            ctxDraw(ctx, 6, 0);
+            const unbind = [2]?*ComObj{ null, null };
+            ctxPsSetSrvs(ctx, 0, &unbind);
+            ctxOmSetRenderTarget(ctx, null, null);
         }
-
-        // Overlay persistent 1x UI backing (`mode = 2`) with premultiplied SrcOver.
-        const vc = VideoCbuf{
-            .viewport = .{ fw, fh },
-            .mode = 2,
-            .color_matrix = 0,
-            .dst_rect = .{ 0, 0, fw, fh },
-            .clip_rect = .{ 0, 0, fw, fh },
-            .radii = .{ 0, 0, 0, 0 },
-            .full_range = 1,
-            .rotation = 0,
-            .mirror_x = 0,
-        };
-        _ = writeConstBuf(ctx, self.cb_vid.?, VideoCbuf, &vc);
-        ctxPsSetSampler(ctx, 0, self.samp_linear);
-        const srvs = [2]?*ComObj{ backing_srv, null };
-        ctxPsSetSrvs(ctx, 0, &srvs);
-        ctxDraw(ctx, 6, 0);
-        const unbind = [2]?*ComObj{ null, null };
-        ctxPsSetSrvs(ctx, 0, &unbind);
-
         return presentSwapchainIfNeeded(sc_obj, swap_interval);
     }
 
