@@ -342,6 +342,7 @@ pub const FrameCompiler = struct {
     clips: std.ArrayListUnmanaged(GpuClip) = .empty,
     cmds: std.ArrayListUnmanaged(GpuCmdC) = .empty,
     transients: std.ArrayListUnmanaged(TransientTexDesc) = .empty,
+    owned_transient_bufs: std.ArrayListUnmanaged([]u8) = .empty,
     states: std.ArrayListUnmanaged(State) = .empty,
 
     // Reusable scratch buffers for path flattening & scanband tessellation (0 steady-state allocs).
@@ -359,6 +360,8 @@ pub const FrameCompiler = struct {
     }
 
     pub fn deinit(self: *FrameCompiler) void {
+        for (self.owned_transient_bufs.items) |buf| self.gpa.free(buf);
+        self.owned_transient_bufs.deinit(self.gpa);
         self.verts.deinit(self.gpa);
         self.prims.deinit(self.gpa);
         self.clips.deinit(self.gpa);
@@ -373,6 +376,8 @@ pub const FrameCompiler = struct {
     }
 
     pub fn reset(self: *FrameCompiler) void {
+        for (self.owned_transient_bufs.items) |buf| self.gpa.free(buf);
+        self.owned_transient_bufs.clearRetainingCapacity();
         self.verts.clearRetainingCapacity();
         self.prims.clearRetainingCapacity();
         self.clips.clearRetainingCapacity();
@@ -1852,12 +1857,33 @@ pub const FrameCompiler = struct {
         if (old_h == 0 or new_h == 0 or old_h == new_h) return;
         const ratio = @as(f32, @floatFromInt(old_h)) / @as(f32, @floatFromInt(new_h));
         for (self.verts.items) |*v| {
-            if (v.prim_idx < self.prims.items.len and
-                self.prims.items[v.prim_idx].kind == @backingInt(PrimKind.glyph_mask))
-            {
-                v.uv[1] *= ratio;
+            if (v.prim_idx < self.prims.items.len) {
+                const prim = self.prims.items[v.prim_idx];
+                if (prim.kind == @backingInt(PrimKind.glyph_mask) and prim.p0[0] == 0.0) {
+                    v.uv[1] *= ratio;
+                }
             }
         }
+    }
+
+    fn ensureGlyphPrim(
+        self: *FrameCompiler,
+        slot: *?u32,
+        clip_idx: i32,
+        is_color: bool,
+        is_transient: bool,
+    ) !u32 {
+        if (slot.*) |existing| return existing;
+        const idx: u32 = @intCast(self.prims.items.len);
+        try self.prims.append(self.gpa, .{
+            .kind = @backingInt(PrimKind.glyph_mask),
+            .clip_idx = clip_idx,
+            .px_scale = 1.0,
+            .flags = if (is_color) 1 else 0,
+            .p0 = .{ if (is_transient) 1.0 else 0.0, 0, 0, 0 },
+        });
+        slot.* = idx;
+        return idx;
     }
 
     fn emitDrawParagraph(
@@ -1879,66 +1905,109 @@ pub const FrameCompiler = struct {
 
         var mono_prim_opt: ?u32 = null;
         var color_prim_opt: ?u32 = null;
-        const first_v: u32 = @intCast(self.verts.items.len);
+        var trans_mono_prim_opt: ?u32 = null;
+        var trans_color_prim_opt: ?u32 = null;
+        var batch_first_v: u32 = @intCast(self.verts.items.len);
 
         for (np.glyphs) |g| {
             var grew_old_h: ?u32 = null;
-            const entry = glyph_atlas.resolveGlyph(g, raster_sc, &grew_old_h) catch continue;
+            const resolved = glyph_atlas.resolveGlyphOrTransient(g, raster_sc, &grew_old_h) catch continue;
             if (grew_old_h) |oh| self.rescaleGlyphVertsOnGrow(oh, glyph_atlas.height);
-            if (!entry.has_ink or entry.px_w == 0 or entry.px_h == 0 or glyph_atlas.height == 0) continue;
 
-            const prim_idx: u32 = if (entry.is_color) blk: {
-                if (color_prim_opt) |existing| break :blk existing;
-                const idx: u32 = @intCast(self.prims.items.len);
-                try self.prims.append(self.gpa, .{
-                    .kind = @backingInt(PrimKind.glyph_mask),
-                    .clip_idx = cur.clip_idx,
-                    .px_scale = 1.0,
-                    .flags = 1,
-                });
-                color_prim_opt = idx;
-                break :blk idx;
-            } else blk: {
-                if (mono_prim_opt) |existing| break :blk existing;
-                const idx: u32 = @intCast(self.prims.items.len);
-                try self.prims.append(self.gpa, .{
-                    .kind = @backingInt(PrimKind.glyph_mask),
-                    .clip_idx = cur.clip_idx,
-                    .px_scale = 1.0,
-                    .flags = 0,
-                });
-                mono_prim_opt = idx;
-                break :blk idx;
-            };
+            switch (resolved) {
+                .empty => continue,
+                .atlas => |entry| {
+                    if (!entry.has_ink or entry.px_w == 0 or entry.px_h == 0 or glyph_atlas.height == 0) continue;
 
-            const gx = origin.x + g.x + @as(f32, @floatFromInt(entry.bearing_x)) * inv_sc;
-            const gy = origin.y + g.baseline_y + @as(f32, @floatFromInt(entry.bearing_y)) * inv_sc;
-            const gw = @as(f32, @floatFromInt(entry.px_w)) * inv_sc;
-            const gh = @as(f32, @floatFromInt(entry.px_h)) * inv_sc;
+                    const prim_idx = try self.ensureGlyphPrim(
+                        if (entry.is_color) &color_prim_opt else &mono_prim_opt,
+                        cur.clip_idx,
+                        entry.is_color,
+                        false,
+                    );
 
-            const p0 = cur.ctm.mapPoint(gx, gy);
-            const p1 = cur.ctm.mapPoint(gx + gw, gy);
-            const p2 = cur.ctm.mapPoint(gx + gw, gy + gh);
-            const p3 = cur.ctm.mapPoint(gx, gy + gh);
+                    const gx = origin.x + g.x + @as(f32, @floatFromInt(entry.bearing_x)) * inv_sc;
+                    const gy = origin.y + g.baseline_y + @as(f32, @floatFromInt(entry.bearing_y)) * inv_sc;
+                    const gw = @as(f32, @floatFromInt(entry.px_w)) * inv_sc;
+                    const gh = @as(f32, @floatFromInt(entry.px_h)) * inv_sc;
 
-            const inv_aw = 1.0 / @as(f32, @floatFromInt(nfont.ATLAS_WIDTH));
-            const inv_ah = 1.0 / @as(f32, @floatFromInt(glyph_atlas.height));
-            const u_min = @as(f32, @floatFromInt(entry.px_x)) * inv_aw;
-            const v_min = @as(f32, @floatFromInt(entry.px_y)) * inv_ah;
-            const u_max = @as(f32, @floatFromInt(@as(u32, entry.px_x) + @as(u32, entry.px_w))) * inv_aw;
-            const v_max = @as(f32, @floatFromInt(@as(u32, entry.px_y) + @as(u32, entry.px_h))) * inv_ah;
+                    const p0 = cur.ctm.mapPoint(gx, gy);
+                    const p1 = cur.ctm.mapPoint(gx + gw, gy);
+                    const p2 = cur.ctm.mapPoint(gx + gw, gy + gh);
+                    const p3 = cur.ctm.mapPoint(gx, gy + gh);
 
-            const vcol = if (entry.is_color)
-                [4]f32{ 1, 1, 1, std.math.clamp(g.color.a * cur.opacity, 0.0, 1.0) }
-            else
-                premulColor(g.color, cur.opacity);
+                    const inv_aw = 1.0 / @as(f32, @floatFromInt(nfont.ATLAS_WIDTH));
+                    const inv_ah = 1.0 / @as(f32, @floatFromInt(glyph_atlas.height));
+                    const u_min = @as(f32, @floatFromInt(entry.px_x)) * inv_aw;
+                    const v_min = @as(f32, @floatFromInt(entry.px_y)) * inv_ah;
+                    const u_max = @as(f32, @floatFromInt(@as(u32, entry.px_x) + @as(u32, entry.px_w))) * inv_aw;
+                    const v_max = @as(f32, @floatFromInt(@as(u32, entry.px_y) + @as(u32, entry.px_h))) * inv_ah;
 
-            try self.emitQuadScreenVerts(p0, p1, p2, p3, .{ u_min, v_min }, .{ u_max, v_min }, .{ u_max, v_max }, .{ u_min, v_max }, vcol, prim_idx);
+                    const vcol = if (entry.is_color)
+                        [4]f32{ 1, 1, 1, std.math.clamp(g.color.a * cur.opacity, 0.0, 1.0) }
+                    else
+                        premulColor(g.color, cur.opacity);
+
+                    try self.emitQuadScreenVerts(p0, p1, p2, p3, .{ u_min, v_min }, .{ u_max, v_min }, .{ u_max, v_max }, .{ u_min, v_max }, vcol, prim_idx);
+                },
+                .transient => |tg| {
+                    var tg_owned = true;
+                    errdefer if (tg_owned) self.gpa.free(tg.rgba);
+                    if (tg.width == 0 or tg.height == 0) {
+                        self.gpa.free(tg.rgba);
+                        tg_owned = false;
+                        continue;
+                    }
+
+                    const cur_v: u32 = @intCast(self.verts.items.len);
+                    if (cur_v > batch_first_v) {
+                        try self.appendBatchVerts(.src_over, .glyph_atlas, null, 0, .linear, cur.scissor, batch_first_v, cur_v - batch_first_v);
+                    }
+
+                    try self.owned_transient_bufs.append(self.gpa, tg.rgba);
+                    tg_owned = false;
+
+                    const trans_idx: i32 = @intCast(self.transients.items.len);
+                    try self.transients.append(self.gpa, .{
+                        .rgba_ptr = tg.rgba.ptr,
+                        .width = tg.width,
+                        .height = tg.height,
+                        .stride = tg.width * 4,
+                    });
+
+                    const prim_idx = try self.ensureGlyphPrim(
+                        if (tg.is_color) &trans_color_prim_opt else &trans_mono_prim_opt,
+                        cur.clip_idx,
+                        tg.is_color,
+                        true,
+                    );
+
+                    const gx = origin.x + g.x + @as(f32, @floatFromInt(tg.bearing_x)) * inv_sc;
+                    const gy = origin.y + g.baseline_y + @as(f32, @floatFromInt(tg.bearing_y)) * inv_sc;
+                    const gw = @as(f32, @floatFromInt(tg.width)) * inv_sc;
+                    const gh = @as(f32, @floatFromInt(tg.height)) * inv_sc;
+
+                    const p0 = cur.ctm.mapPoint(gx, gy);
+                    const p1 = cur.ctm.mapPoint(gx + gw, gy);
+                    const p2 = cur.ctm.mapPoint(gx + gw, gy + gh);
+                    const p3 = cur.ctm.mapPoint(gx, gy + gh);
+
+                    const vcol = if (tg.is_color)
+                        [4]f32{ 1, 1, 1, std.math.clamp(g.color.a * cur.opacity, 0.0, 1.0) }
+                    else
+                        premulColor(g.color, cur.opacity);
+
+                    const ov_first_v: u32 = @intCast(self.verts.items.len);
+                    try self.emitQuadScreenVerts(p0, p1, p2, p3, .{ 0, 0 }, .{ 1, 0 }, .{ 1, 1 }, .{ 0, 1 }, vcol, prim_idx);
+                    try self.appendBatchVerts(.src_over, .transient, null, trans_idx, .linear, cur.scissor, ov_first_v, 6);
+                    batch_first_v = @intCast(self.verts.items.len);
+                },
+            }
         }
 
-        const emitted: u32 = @as(u32, @intCast(self.verts.items.len)) - first_v;
+        const emitted: u32 = @as(u32, @intCast(self.verts.items.len)) - batch_first_v;
         if (emitted > 0) {
-            try self.appendBatchVerts(.src_over, .glyph_atlas, null, 0, .linear, cur.scissor, first_v, emitted);
+            try self.appendBatchVerts(.src_over, .glyph_atlas, null, 0, .linear, cur.scissor, batch_first_v, emitted);
         }
     }
 };

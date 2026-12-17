@@ -1595,7 +1595,7 @@ int zrCtRasterizeGlyph(void* ct_font_ptr,
   int max_y = (int)ceil(CGRectGetMaxY(bbox)) + 1;
   int w = max_x - min_x;
   int h = max_y - min_y;
-  if (w <= 0 || h <= 0 || w > 1024 || h > 1024) {
+  if (w <= 0 || h <= 0 || w > 2048 || h > 2048) {
     if (scaledOwned != NULL) CFRelease(scaledOwned);
     return 1;
   }
