@@ -5,6 +5,7 @@
 //! with zero platform SDK headers or C types.
 
 const std = @import("std");
+const build_options = @import("build_options");
 const geom = @import("geom.zig");
 const canvas = @import("canvas.zig");
 const ext = @import("external_texture.zig");
@@ -1745,10 +1746,10 @@ pub const FrameCompiler = struct {
         var trans_idx: i32 = 0;
 
         if (gpu_ptr == null) {
-            const rgba = ti.cpu_rgba orelse return;
+            const rgba_ptr: [*]const u8 = if (ti.cpu_rgba) |s| s.ptr else (ti.owned_rgba orelse return);
             trans_idx = @intCast(self.transients.items.len);
             try self.transients.append(self.gpa, .{
-                .rgba_ptr = rgba.ptr,
+                .rgba_ptr = rgba_ptr,
                 .width = tex_w,
                 .height = tex_h,
                 .stride = tex_w * 4,
@@ -1856,6 +1857,7 @@ pub const FrameCompiler = struct {
         origin: geom.Point,
         glyph_atlas: *nfont.GlyphAtlas,
     ) !void {
+        if (comptime build_options.backend == .impeller) return;
         const cur = self.curState().*;
         if (cur.scissor[2] <= 0 or cur.scissor[3] <= 0 or cur.opacity <= 0.001) return;
         const pi = para.inner orelse return;

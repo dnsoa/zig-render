@@ -30,8 +30,10 @@ pub const native_2d = @import("native_2d.zig");
 pub const native_gles = @import("native_gles.zig");
 pub const native_d3d11 = @import("native_d3d11.zig");
 pub const native_vulkan = @import("native_vulkan.zig");
+pub const native_sw = @import("native_sw.zig");
 pub const D3d11OffscreenTarget = native_d3d11.D3d11OffscreenTarget;
 pub const VkOffscreenTarget = native_vulkan.VkOffscreenTarget;
+pub const SwOffscreenTarget = native_sw.SwOffscreenTarget;
 pub const impeller_backend = if (build_options.backend == .impeller) @import("impeller_backend.zig") else struct {};
 pub const native_backend = if (build_options.backend == .native) @import("native_backend.zig") else struct {};
 
@@ -104,6 +106,8 @@ pub const ProcAddressFn = scheduler.ProcAddressFn;
 pub const BackendDesc = scheduler.BackendDesc;
 pub const VulkanImageTarget = scheduler.VulkanImageTarget;
 pub const VulkanSwapchainTarget = scheduler.VulkanSwapchainTarget;
+pub const CpuRgbaFormat = scheduler.CpuRgbaFormat;
+pub const CpuRgbaTarget = scheduler.CpuRgbaTarget;
 pub const PresentTarget = scheduler.PresentTarget;
 pub const PresentTelemetry = scheduler.PresentTelemetry;
 pub const FramePacket = scheduler.FramePacket;
@@ -114,21 +118,33 @@ pub const RasterThread = scheduler.RasterThread;
 pub const HeadlessEngine = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
+    sw: ?native_sw.SwPresenter = null,
     seed_frames: u64 = 0,
     partial_tile_frames: u64 = 0,
     video_only_frames: u64 = 0,
 
-    pub fn init(gpa: std.mem.Allocator, io: std.Io, _: BackendDesc) !HeadlessEngine {
-        return .{ .gpa = gpa, .io = io };
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, desc: BackendDesc) !HeadlessEngine {
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .sw = if (desc == .software) native_sw.SwPresenter.init(gpa, io) else null,
+        };
     }
 
-    pub fn deinit(_: *HeadlessEngine) void {}
-
-    pub fn importCaps(_: *const HeadlessEngine) ImportCaps {
-        return .headless;
+    pub fn deinit(self: *HeadlessEngine) void {
+        if (self.sw) |*sw| {
+            sw.deinit();
+            self.sw = null;
+        }
     }
 
-    pub fn destroyWindow(_: *HeadlessEngine, _: u32) void {}
+    pub fn importCaps(self: *const HeadlessEngine) ImportCaps {
+        return if (self.sw != null) .{ .nv12 = true } else .headless;
+    }
+
+    pub fn destroyWindow(self: *HeadlessEngine, window_id: u32) void {
+        if (self.sw) |*sw| sw.destroyWindow(window_id);
+    }
 
     pub fn createTextureRgba(self: *HeadlessEngine, rgba: []const u8, w: u32, h: u32) ?Texture {
         return Texture.createFromRgba(self.gpa, rgba, w, h);
@@ -136,14 +152,16 @@ pub const HeadlessEngine = struct {
 
     pub fn createTextureRgbaOwned(
         self: *HeadlessEngine,
-        _: [*]const u8,
+        rgba_ptr: [*]const u8,
         len: usize,
         w: u32,
         h: u32,
         on_release: external_texture.ReleaseFn,
         release_ctx: ?*anyopaque,
     ) ?Texture {
-        return Texture.createFromRgbaOwned(self.gpa, len, w, h, on_release, release_ctx);
+        var tex = Texture.createFromRgbaOwned(self.gpa, len, w, h, on_release, release_ctx) orelse return null;
+        if (self.sw != null) tex.inner.?.owned_rgba = rgba_ptr;
+        return tex;
     }
 
     pub fn createTextureGl(_: *HeadlessEngine, _: u32, _: u32, _: u32) ?Texture {
@@ -189,7 +207,7 @@ pub const HeadlessEngine = struct {
     pub fn presentPlan(
         self: *HeadlessEngine,
         window_id: u32,
-        _: PresentTarget,
+        target: PresentTarget,
         phys_w: i32,
         phys_h: i32,
         frame_seq: u64,
@@ -197,6 +215,13 @@ pub const HeadlessEngine = struct {
         ext_reg: ?*ExternalTextureRegistry,
     ) bool {
         if (phys_w <= 0 or phys_h <= 0) return false;
+        if (self.sw) |*sw| {
+            const ok = sw.presentPlan(window_id, target, phys_w, phys_h, frame_seq, plan, ext_reg);
+            self.seed_frames = sw.seed_frames;
+            self.partial_tile_frames = sw.partial_tile_frames;
+            self.video_only_frames = sw.video_only_frames;
+            return ok;
+        }
         if (ext_reg) |reg| {
             for (plan.external_slots) |slot| {
                 _ = reg.acquireForPresent(slot.cmd.stream, window_id, frame_seq);
@@ -361,6 +386,7 @@ test {
     _ = native_gles;
     _ = native_d3d11;
     _ = native_vulkan;
+    _ = native_sw;
     if (build_options.backend == .impeller) {
         _ = impeller_backend;
     } else if (build_options.backend == .native) {

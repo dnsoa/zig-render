@@ -21,6 +21,7 @@ else if (use_native)
     @import("native_backend.zig")
 else
     struct {};
+const headless_nfont = if (!use_gpu_bridge) @import("native_font.zig") else struct {};
 
 pub const ExternalTextureCommand = struct {
     stream: ext.ExternalStreamId,
@@ -119,8 +120,11 @@ pub const FontContext = struct {
     pub fn deinit(self: *FontContext) void {
         if (comptime use_gpu_bridge) {
             gpu_bridge.typoRelease(self.native_typo);
-            self.native_typo = null;
+        } else if (self.native_typo) |raw| {
+            const ctx: *headless_nfont.TypoContext = @ptrCast(@alignCast(raw));
+            ctx.destroy();
         }
+        self.native_typo = null;
         for (self.registered_families.items) |name| {
             self.gpa.free(name);
         }
@@ -132,6 +136,16 @@ pub const FontContext = struct {
         if (font_bytes.len == 0 or family_alias.len == 0) return error.InvalidFontData;
         if (comptime use_gpu_bridge) {
             try gpu_bridge.typoRegisterFont(self.native_typo, font_bytes, family_alias);
+        } else {
+            if (self.native_typo == null) {
+                if (headless_nfont.TypoContext.create(self.gpa)) |ctx| {
+                    self.native_typo = @ptrCast(ctx);
+                } else {
+                    return error.OutOfMemory;
+                }
+            }
+            const ctx: *headless_nfont.TypoContext = @ptrCast(@alignCast(self.native_typo.?));
+            try ctx.registerFont(font_bytes, family_alias);
         }
         const owned = try self.gpa.dupe(u8, family_alias);
         errdefer self.gpa.free(owned);
@@ -169,6 +183,9 @@ pub const Paragraph = struct {
             if (p.refs.fetchSub(1, .acq_rel) == 1) {
                 if (comptime use_gpu_bridge) {
                     gpu_bridge.paragraphRelease(p.native_para);
+                } else if (p.native_para) |raw| {
+                    const np: *headless_nfont.NativeParagraph = @ptrCast(@alignCast(raw));
+                    np.destroy();
                 }
                 const gpa = p.gpa;
                 gpa.free(p.text);
@@ -207,6 +224,8 @@ pub const Paragraph = struct {
             if (p.native_para) |np| {
                 return gpu_bridge.paragraphHitTestByteOnLine(np, p.text, p.lines, line_idx, local_x);
             }
+        } else if (p.native_para) |np| {
+            return headless_nfont.paragraphHitTestByteOnLine(np, p.lines, line_idx, local_x);
         }
         const clamped_idx = @min(line_idx, p.lines.len - 1);
         const lm = p.lines[clamped_idx];
@@ -299,6 +318,14 @@ pub const ParagraphBuilder = struct {
                     max_width,
                 );
             }
+        } else if (self.fonts.native_typo) |nt| {
+            return headless_nfont.paragraphBuild(
+                self.gpa,
+                nt,
+                self.span_ops.items,
+                self.text_buf.items,
+                max_width,
+            );
         }
         return self.buildHeadless(max_width);
     }
@@ -542,13 +569,10 @@ pub const Texture = struct {
         const expected = std.math.mul(usize, px_count, 4) catch return null;
         if (rgba.len != expected) return null;
 
-        var cpu_copy: ?[]u8 = null;
-        if (comptime use_gpu_bridge) {
-            cpu_copy = gpa.dupe(u8, rgba) catch return null;
-        }
+        const cpu_copy = gpa.dupe(u8, rgba) catch return null;
 
         const inner = gpa.create(Inner) catch {
-            if (cpu_copy) |buf| gpa.free(buf);
+            gpa.free(cpu_copy);
             return null;
         };
         inner.* = .{
