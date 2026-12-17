@@ -114,6 +114,27 @@ pub const PresentTarget = union(enum) {
     headless,
 };
 
+/// Structured failure reasons for presentation & swapchain lifecycle recovery.
+pub const PresentError = error{
+    InvalidDimensions,
+    TargetMismatch,
+    UnsupportedBackend,
+    SwapchainOutOfDate,
+    DeviceLost,
+    ShaderCompileFailed,
+    CompilationFailed,
+    OutOfMemory,
+    PresentFailed,
+};
+
+/// Path executed by a successful `Engine.presentPlanDetailed` call.
+pub const PresentOutcome = enum(u8) {
+    seed,
+    partial_tile,
+    video_only,
+    noop,
+};
+
 pub const PresentTelemetry = struct {
     window_id: u32,
     frame_seq: u64,
@@ -122,6 +143,7 @@ pub const PresentTelemetry = struct {
     present_done_ns: u64 = 0,
     skipped_ui_raster: bool = false,
     ok: bool = true,
+    err: ?PresentError = null,
 };
 
 pub const FramePacket = struct {
@@ -197,6 +219,7 @@ pub const RasterThread = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     hooks: RasterHooks,
+    pacer: ?*VsyncPacer = null,
 
     mu: std.Io.Mutex = .init,
     work_cv: std.Io.Condition = .init,
@@ -221,6 +244,17 @@ pub const RasterThread = struct {
             .io = io,
             .hooks = hooks,
         };
+    }
+
+    pub fn attachPacer(self: *RasterThread, pacer: ?*VsyncPacer) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.pacer = pacer;
+    }
+
+    fn monotonicNowNs(io: std.Io) u64 {
+        const raw = std.Io.Clock.awake.now(io).nanoseconds;
+        return if (raw > 0) @intCast(@min(raw, std.math.maxInt(u64))) else 0;
     }
 
     pub fn deinit(self: *RasterThread) void {
@@ -252,6 +286,7 @@ pub const RasterThread = struct {
     /// On error, `packet.plan` is freed before returning.
     pub fn submit(self: *RasterThread, packet: FramePacket) !void {
         var incoming = packet;
+        if (incoming.submit_ns == 0) incoming.submit_ns = monotonicNowNs(self.io);
         var evicted_plan: ?compositor.CompositePlan = null;
         defer if (evicted_plan) |*old| old.deinit(self.gpa);
 
@@ -401,9 +436,18 @@ pub const RasterThread = struct {
             if (skipped_ui) _ = self.ui_raster_skipped.fetchAdd(1, .monotonic);
 
             const ok = self.hooks.presentPlan(self.hooks.ctx, &pkt);
+            const swap_ns = monotonicNowNs(self.io);
             if (ok) {
                 if (self.hooks.swapBuffers) |sb| sb(self.hooks.ctx, pkt.window_id);
                 _ = self.frames_presented.fetchAdd(1, .monotonic);
+            }
+            const present_done_ns = monotonicNowNs(self.io);
+
+            if (ok) {
+                self.mu.lockUncancelable(self.io);
+                const pacer = self.pacer;
+                self.mu.unlock(self.io);
+                if (pacer) |p| p.recordPresent(present_done_ns);
             }
 
             pkt.plan.deinit(self.gpa);
@@ -412,8 +456,12 @@ pub const RasterThread = struct {
                 cb(self.hooks.ctx, .{
                     .window_id = pkt.window_id,
                     .frame_seq = pkt.frame_seq,
+                    .submit_ns = pkt.submit_ns,
+                    .swap_ns = swap_ns,
+                    .present_done_ns = present_done_ns,
                     .skipped_ui_raster = skipped_ui,
                     .ok = ok,
+                    .err = if (ok) null else PresentError.PresentFailed,
                 });
             }
 

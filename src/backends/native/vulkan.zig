@@ -17,10 +17,10 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const geom = @import("geom.zig");
-const ext = @import("external_texture.zig");
-const compositor = @import("compositor.zig");
-const scheduler = @import("scheduler.zig");
+const geom = @import("../../core/geom.zig");
+const ext = @import("../../core/external_texture.zig");
+const compositor = @import("../../core/compositor.zig");
+const scheduler = @import("../../core/scheduler.zig");
 const n2d = @import("native_2d.zig");
 
 const is_windows = builtin.target.os.tag == .windows;
@@ -39,7 +39,11 @@ pub const VkCommandBuffer = *opaque {};
 
 pub const VK_SUCCESS: i32 = 0;
 pub const VK_INCOMPLETE: i32 = 5;
+pub const VK_ERROR_OUT_OF_HOST_MEMORY: i32 = -1;
+pub const VK_ERROR_OUT_OF_DEVICE_MEMORY: i32 = -2;
+pub const VK_ERROR_DEVICE_LOST: i32 = -4;
 pub const VK_SUBOPTIMAL_KHR: i32 = 1000001003;
+pub const VK_ERROR_OUT_OF_DATE_KHR: i32 = -1000001004;
 pub const VK_ERROR_OUT_OF_POOL_MEMORY: i32 = -1000069000;
 pub const VK_TRUE: u32 = 1;
 pub const VK_FALSE: u32 = 0;
@@ -731,6 +735,8 @@ pub const DeviceFns = struct {
 };
 
 // ---- Precompiled & Khronos SPV_ENV_VULKAN_1_1-Validated SPIR-V Shaders ------
+// Canonical GLSL 450 sources live in `shaders/vk_*.{vert,frag}`; regenerate &
+// validate with `shaders/compile_spirv.sh` (requires Vulkan SDK).
 
 pub const kSpv_2d_vert = [_]u32{ 0x07230203, 0x00010000, 0x0008000b, 0x0000003d, 0x00000000, 0x00020011, 0x00000001, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x000d000f, 0x00000000, 0x00000004, 0x6e69616d, 0x00000000, 0x0000000b, 0x00000027, 0x00000030, 0x00000031, 0x00000033, 0x00000035, 0x00000038, 0x0000003a, 0x00040047, 0x0000000b, 0x0000001e, 0x00000000, 0x00030047, 0x0000000d, 0x00000002, 0x00050048, 0x0000000d, 0x00000000, 0x00000023, 0x00000000, 0x00050048, 0x0000000d, 0x00000001, 0x00000023, 0x00000008, 0x00030047, 0x00000025, 0x00000002, 0x00050048, 0x00000025, 0x00000000, 0x0000000b, 0x00000000, 0x00050048, 0x00000025, 0x00000001, 0x0000000b, 0x00000001, 0x00050048, 0x00000025, 0x00000002, 0x0000000b, 0x00000003, 0x00050048, 0x00000025, 0x00000003, 0x0000000b, 0x00000004, 0x00040047, 0x00000030, 0x0000001e, 0x00000000, 0x00040047, 0x00000031, 0x0000001e, 0x00000001, 0x00040047, 0x00000033, 0x0000001e, 0x00000001, 0x00040047, 0x00000035, 0x0000001e, 0x00000002, 0x00030047, 0x00000038, 0x0000000e, 0x00040047, 0x00000038, 0x0000001e, 0x00000002, 0x00040047, 0x0000003a, 0x0000001e, 0x00000003, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00030016, 0x00000006, 0x00000020, 0x00040017, 0x00000007, 0x00000006, 0x00000002, 0x00040020, 0x0000000a, 0x00000001, 0x00000007, 0x0004003b, 0x0000000a, 0x0000000b, 0x00000001, 0x0004001e, 0x0000000d, 0x00000007, 0x00000007, 0x00040020, 0x0000000e, 0x00000009, 0x0000000d, 0x0004003b, 0x0000000e, 0x0000000f, 0x00000009, 0x00040015, 0x00000010, 0x00000020, 0x00000001, 0x0004002b, 0x00000010, 0x00000011, 0x00000000, 0x00040020, 0x00000012, 0x00000009, 0x00000007, 0x0004002b, 0x00000010, 0x00000018, 0x00000001, 0x0004002b, 0x00000006, 0x0000001c, 0x40000000, 0x0004002b, 0x00000006, 0x0000001e, 0x3f800000, 0x00040017, 0x00000021, 0x00000006, 0x00000004, 0x00040015, 0x00000022, 0x00000020, 0x00000000, 0x0004002b, 0x00000022, 0x00000023, 0x00000001, 0x0004001c, 0x00000024, 0x00000006, 0x00000023, 0x0006001e, 0x00000025, 0x00000021, 0x00000006, 0x00000024, 0x00000024, 0x00040020, 0x00000026, 0x00000003, 0x00000025, 0x0004003b, 0x00000026, 0x00000027, 0x00000003, 0x0004002b, 0x00000006, 0x00000029, 0x00000000, 0x00040020, 0x0000002d, 0x00000003, 0x00000021, 0x00040020, 0x0000002f, 0x00000003, 0x00000007, 0x0004003b, 0x0000002f, 0x00000030, 0x00000003, 0x0004003b, 0x0000000a, 0x00000031, 0x00000001, 0x0004003b, 0x0000002d, 0x00000033, 0x00000003, 0x00040020, 0x00000034, 0x00000001, 0x00000021, 0x0004003b, 0x00000034, 0x00000035, 0x00000001, 0x00040020, 0x00000037, 0x00000003, 0x00000022, 0x0004003b, 0x00000037, 0x00000038, 0x00000003, 0x00040020, 0x00000039, 0x00000001, 0x00000022, 0x0004003b, 0x00000039, 0x0000003a, 0x00000001, 0x0005002c, 0x00000007, 0x0000003c, 0x0000001e, 0x0000001e, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x0004003d, 0x00000007, 0x0000000c, 0x0000000b, 0x00050041, 0x00000012, 0x00000013, 0x0000000f, 0x00000011, 0x0004003d, 0x00000007, 0x00000014, 0x00000013, 0x00050083, 0x00000007, 0x00000015, 0x0000000c, 0x00000014, 0x00050041, 0x00000012, 0x00000019, 0x0000000f, 0x00000018, 0x0004003d, 0x00000007, 0x0000001a, 0x00000019, 0x00050088, 0x00000007, 0x0000001b, 0x00000015, 0x0000001a, 0x0005008e, 0x00000007, 0x0000001d, 0x0000001b, 0x0000001c, 0x00050083, 0x00000007, 0x00000020, 0x0000001d, 0x0000003c, 0x00050051, 0x00000006, 0x0000002a, 0x00000020, 0x00000000, 0x00050051, 0x00000006, 0x0000002b, 0x00000020, 0x00000001, 0x00070050, 0x00000021, 0x0000002c, 0x0000002a, 0x0000002b, 0x00000029, 0x0000001e, 0x00050041, 0x0000002d, 0x0000002e, 0x00000027, 0x00000011, 0x0003003e, 0x0000002e, 0x0000002c, 0x0004003d, 0x00000007, 0x00000032, 0x00000031, 0x0003003e, 0x00000030, 0x00000032, 0x0004003d, 0x00000021, 0x00000036, 0x00000035, 0x0003003e, 0x00000033, 0x00000036, 0x0004003d, 0x00000022, 0x0000003b, 0x0000003a, 0x0003003e, 0x00000038, 0x0000003b, 0x000100fd, 0x00010038 };
 
@@ -1090,6 +1096,9 @@ pub const NativeVulkan2D = struct {
     aux_fence: u64 = 0,
     acq_sem: u64 = 0,
     done_sem: u64 = 0,
+    frames: [FRAMES_IN_FLIGHT]FrameSlot = @splat(.{}),
+    frame_cursor: usize = 0,
+    last_vk_result: i32 = VK_SUCCESS,
 
     // Pipeline & descriptor infrastructure
     ready: bool = false,
@@ -1137,6 +1146,18 @@ pub const NativeVulkan2D = struct {
     layer_pool: [MAX_LAYER_STACK]VkRenderTex = @splat(.{}),
     blur_ping: VkRenderTex = .{},
     blur_pong: VkRenderTex = .{},
+
+    pub const FRAMES_IN_FLIGHT: usize = 2;
+
+    pub const FrameSlot = struct {
+        cb: ?VkCommandBuffer = null,
+        fence: u64 = 0,
+        acq_sem: u64 = 0,
+        done_sem: u64 = 0,
+        present_desc_pool: u64 = 0,
+        pending_fb: u64 = 0,
+        in_flight: bool = false,
+    };
 
     pub const SWAPCHAIN_ACQUIRE_TIMEOUT_NS: u64 = 1_000_000_000;
 
@@ -1391,6 +1412,17 @@ pub const NativeVulkan2D = struct {
         _ = self.dfns.createSemaphore(self.dev.?, &sem_ci, null, &self.acq_sem);
         _ = self.dfns.createSemaphore(self.dev.?, &sem_ci, null, &self.done_sem);
 
+        for (&self.frames) |*slot| {
+            if (self.dfns.allocateCommandBuffers(self.dev.?, &cb_ci, &slot.cb) != VK_SUCCESS or slot.cb == null) {
+                return error.VulkanCommandBufferFailed;
+            }
+            if (self.dfns.createFence(self.dev.?, &fence_ci, null, &slot.fence) != VK_SUCCESS) {
+                return error.VulkanFenceFailed;
+            }
+            _ = self.dfns.createSemaphore(self.dev.?, &sem_ci, null, &slot.acq_sem);
+            _ = self.dfns.createSemaphore(self.dev.?, &sem_ci, null, &slot.done_sem);
+        }
+
         return self;
     }
 
@@ -1418,8 +1450,67 @@ pub const NativeVulkan2D = struct {
         return if (self.queue) |p| @ptrCast(p) else null;
     }
 
+    fn waitSlotIdle(self: *NativeVulkan2D, slot_idx: usize) void {
+        const dev = self.dev orelse return;
+        const slot = &self.frames[slot_idx % FRAMES_IN_FLIGHT];
+        if (slot.in_flight and slot.fence != 0) {
+            _ = self.dfns.waitForFences(dev, 1, @ptrCast(&slot.fence), VK_TRUE, ~@as(u64, 0));
+            slot.in_flight = false;
+        }
+        if (slot.pending_fb != 0) {
+            self.dfns.destroyFramebuffer(dev, slot.pending_fb, null);
+            slot.pending_fb = 0;
+        }
+    }
+
+    /// Wait only for in-flight frame fences (cheaper and finer-grained than `vkDeviceWaitIdle`).
+    pub fn waitAllFramesIdle(self: *NativeVulkan2D) void {
+        for (0..FRAMES_IN_FLIGHT) |i| {
+            self.waitSlotIdle(i);
+        }
+    }
+
+    /// Maps the last recorded Vulkan failure code to a structured `PresentError`.
+    pub fn lastPresentError(self: *const NativeVulkan2D) scheduler.PresentError {
+        return switch (self.last_vk_result) {
+            VK_ERROR_OUT_OF_DATE_KHR => error.SwapchainOutOfDate,
+            VK_ERROR_DEVICE_LOST => error.DeviceLost,
+            VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY => error.OutOfMemory,
+            else => error.PresentFailed,
+        };
+    }
+
+    fn allocSlotPresentDescSet(self: *NativeVulkan2D, slot: *FrameSlot, layout: u64) ?u64 {
+        const dev = self.dev orelse return null;
+        if (slot.present_desc_pool == 0) {
+            const sizes = [1]VkDescriptorPoolSize{
+                .{ .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = 32 },
+            };
+            const dp_ci = VkDescriptorPoolCreateInfo{
+                .maxSets = 16,
+                .poolSizeCount = 1,
+                .pPoolSizes = &sizes,
+            };
+            if (self.dfns.createDescriptorPool(dev, &dp_ci, null, &slot.present_desc_pool) != VK_SUCCESS or
+                slot.present_desc_pool == 0)
+            {
+                return null;
+            }
+        } else {
+            _ = self.dfns.resetDescriptorPool(dev, slot.present_desc_pool, 0);
+        }
+        const ai = VkDescriptorSetAllocateInfo{
+            .descriptorPool = slot.present_desc_pool,
+            .pSetLayouts = @ptrCast(&layout),
+        };
+        var ds: u64 = 0;
+        if (self.dfns.allocateDescriptorSets(dev, &ai, @ptrCast(&ds)) != VK_SUCCESS or ds == 0) return null;
+        return ds;
+    }
+
     pub fn destroy(self: *NativeVulkan2D, gpa: std.mem.Allocator) void {
         if (self.dev) |dev| {
+            self.waitAllFramesIdle();
             _ = self.dfns.deviceWaitIdle(dev);
 
             for (&self.layer_pool) |*l| l.destroy(dev, &self.dfns);
@@ -1475,6 +1566,14 @@ pub const NativeVulkan2D = struct {
             if (self.sm_2d_frag != 0) self.dfns.destroyShaderModule(dev, self.sm_2d_frag, null);
             if (self.sm_2d_vert != 0) self.dfns.destroyShaderModule(dev, self.sm_2d_vert, null);
 
+            for (&self.frames) |*slot| {
+                if (slot.pending_fb != 0) self.dfns.destroyFramebuffer(dev, slot.pending_fb, null);
+                if (slot.present_desc_pool != 0) self.dfns.destroyDescriptorPool(dev, slot.present_desc_pool, null);
+                if (slot.done_sem != 0) self.dfns.destroySemaphore(dev, slot.done_sem, null);
+                if (slot.acq_sem != 0) self.dfns.destroySemaphore(dev, slot.acq_sem, null);
+                if (slot.fence != 0) self.dfns.destroyFence(dev, slot.fence, null);
+                slot.* = .{};
+            }
             if (self.done_sem != 0) self.dfns.destroySemaphore(dev, self.done_sem, null);
             if (self.acq_sem != 0) self.dfns.destroySemaphore(dev, self.acq_sem, null);
             if (self.aux_fence != 0) self.dfns.destroyFence(dev, self.aux_fence, null);
@@ -1941,6 +2040,7 @@ pub const NativeVulkan2D = struct {
 
         const alloc_w: u32 = @intCast(if (grow_only) @max(w, rt.w) else w);
         const alloc_h: u32 = @intCast(if (grow_only) @max(h, rt.h) else h);
+        if (rt.fb != 0) self.waitAllFramesIdle();
         rt.destroy(dev, &self.dfns);
 
         const img_ci = VkImageCreateInfo{
@@ -2587,7 +2687,7 @@ pub const NativeVulkan2D = struct {
         };
     }
 
-    fn abortAcquiredSwapchain(self: *NativeVulkan2D, swapchain: u64, image: u64, sc_index: u32) void {
+    fn abortAcquiredSwapchain(self: *NativeVulkan2D, swapchain: u64, image: u64, sc_index: u32, acq_sem: u64, done_sem: u64) void {
         const dev = self.dev orelse return;
         const queue = self.queue orelse return;
         const presentFn = self.dfns.queuePresentKHR orelse return;
@@ -2606,17 +2706,17 @@ pub const NativeVulkan2D = struct {
         const wait_stage: u32 = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
         const submit = VkSubmitInfo{
             .waitSemaphoreCount = 1,
-            .pWaitSemaphores = @ptrCast(&self.acq_sem),
+            .pWaitSemaphores = @ptrCast(&acq_sem),
             .pWaitDstStageMask = @ptrCast(&wait_stage),
             .commandBufferCount = if (has_cb) 1 else 0,
             .pCommandBuffers = if (has_cb) &cb else null,
             .signalSemaphoreCount = 1,
-            .pSignalSemaphores = @ptrCast(&self.done_sem),
+            .pSignalSemaphores = @ptrCast(&done_sem),
         };
         if (self.dfns.queueSubmit(queue, 1, @ptrCast(&submit), fence) == VK_SUCCESS) {
             const pi = VkPresentInfoKHR{
                 .waitSemaphoreCount = 1,
-                .pWaitSemaphores = @ptrCast(&self.done_sem),
+                .pWaitSemaphores = @ptrCast(&done_sem),
                 .pSwapchains = &swapchain,
                 .pImageIndices = &sc_index,
             };
@@ -2625,7 +2725,7 @@ pub const NativeVulkan2D = struct {
         }
     }
 
-    fn resolveTarget(self: *NativeVulkan2D, target: scheduler.PresentTarget) ?ResolvedTarget {
+    fn resolveTarget(self: *NativeVulkan2D, target: scheduler.PresentTarget, acq_sem: u64, done_sem: u64) ?ResolvedTarget {
         const dev = self.dev orelse return null;
         return switch (target) {
             .vk_offscreen => |raw| blk: {
@@ -2653,12 +2753,15 @@ pub const NativeVulkan2D = struct {
             },
             .vk_swapchain => |sc| blk: {
                 const acq = self.dfns.acquireNextImageKHR orelse break :blk null;
-                if (self.dfns.queuePresentKHR == null or sc.swapchain == 0 or sc.images.len == 0 or sc.views.len < sc.images.len or self.acq_sem == 0 or self.done_sem == 0) break :blk null;
+                if (self.dfns.queuePresentKHR == null or sc.swapchain == 0 or sc.images.len == 0 or sc.views.len < sc.images.len or acq_sem == 0 or done_sem == 0) break :blk null;
                 var idx: u32 = 0;
-                const rc = acq(dev, sc.swapchain, SWAPCHAIN_ACQUIRE_TIMEOUT_NS, self.acq_sem, 0, &idx);
-                if (rc != VK_SUCCESS and rc != VK_SUBOPTIMAL_KHR) break :blk null;
+                const rc = acq(dev, sc.swapchain, SWAPCHAIN_ACQUIRE_TIMEOUT_NS, acq_sem, 0, &idx);
+                if (rc != VK_SUCCESS and rc != VK_SUBOPTIMAL_KHR) {
+                    self.last_vk_result = rc;
+                    break :blk null;
+                }
                 if (idx >= sc.images.len or idx >= sc.views.len or sc.images[idx] == 0 or sc.views[idx] == 0) {
-                    self.abortAcquiredSwapchain(sc.swapchain, 0, idx);
+                    self.abortAcquiredSwapchain(sc.swapchain, 0, idx, acq_sem, done_sem);
                     break :blk null;
                 }
                 break :blk .{
@@ -2666,8 +2769,8 @@ pub const NativeVulkan2D = struct {
                     .view = sc.views[idx],
                     .format = sc.format,
                     .final_layout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                    .wait_sem = self.acq_sem,
-                    .sig_sem = self.done_sem,
+                    .wait_sem = acq_sem,
+                    .sig_sem = done_sem,
                     .swapchain = sc.swapchain,
                     .sc_index = idx,
                 };
@@ -2717,11 +2820,19 @@ pub const NativeVulkan2D = struct {
         full_h: i32,
         backing_only: bool,
     ) bool {
+        self.last_vk_result = VK_SUCCESS;
         if (full_w <= 0 or full_h <= 0 or backing_view == 0) return false;
         if (!self.ensurePipelineReady(gpa)) return false;
         const dev = self.dev.?;
         const queue = self.queue.?;
-        const cb = self.main_cb.?;
+
+        const slot_idx = self.frame_cursor % FRAMES_IN_FLIGHT;
+        self.waitSlotIdle(slot_idx);
+        const fslot = &self.frames[slot_idx];
+        const use_slot = fslot.cb != null and fslot.fence != 0;
+        const cb = if (use_slot) fslot.cb.? else self.main_cb.?;
+        const slot_acq_sem = if (use_slot and fslot.acq_sem != 0) fslot.acq_sem else self.acq_sem;
+        const slot_done_sem = if (use_slot and fslot.done_sem != 0) fslot.done_sem else self.done_sem;
 
         const tgt_fmt = self.peekTargetFormat(target) orelse return false;
         const pslot = self.getOrCreatePresentFormatSlot(tgt_fmt) orelse return false;
@@ -2742,7 +2853,10 @@ pub const NativeVulkan2D = struct {
             vid_staging_blobs.deinit(gpa);
         }
 
-        self.resetDescriptorPoolsForPass();
+        const has_external_slots = !backing_only and reg_opt != null and slots.len > 0;
+        if (has_external_slots or !use_slot) {
+            self.resetDescriptorPoolsForPass();
+        }
         _ = self.dfns.resetCommandBuffer(cb, 0);
         const begin_ci = VkCommandBufferBeginInfo{};
         if (self.dfns.beginCommandBuffer(cb, &begin_ci) != VK_SUCCESS) return false;
@@ -2798,13 +2912,13 @@ pub const NativeVulkan2D = struct {
             }
         }
 
-        const rt = self.resolveTarget(target) orelse {
+        const rt = self.resolveTarget(target, slot_acq_sem, slot_done_sem) orelse {
             _ = self.dfns.endCommandBuffer(cb);
             return false;
         };
         var sc_submitted = false;
         defer if (rt.swapchain != 0 and !sc_submitted) {
-            self.abortAcquiredSwapchain(rt.swapchain, rt.image, rt.sc_index);
+            self.abortAcquiredSwapchain(rt.swapchain, rt.image, rt.sc_index, slot_acq_sem, slot_done_sem);
         };
 
         const fb_ci = VkFramebufferCreateInfo{
@@ -2818,7 +2932,7 @@ pub const NativeVulkan2D = struct {
             _ = self.dfns.endCommandBuffer(cb);
             return false;
         }
-        defer self.dfns.destroyFramebuffer(dev, target_fb, null);
+        defer if (target_fb != 0) self.dfns.destroyFramebuffer(dev, target_fb, null);
 
         const clear_val = VkClearValue{};
         const rp_bi = VkRenderPassBeginInfo{
@@ -2879,7 +2993,13 @@ pub const NativeVulkan2D = struct {
         }
 
         // Overlay persistent 1x UI backing (`mode = 2`)
-        if (self.allocDescSet(gpa, self.dsl_vid)) |ds_ui| {
+        const can_pipeline = use_slot and quad_n == 0 and imports.items.len == 0 and
+            vid_staging_blobs.items.len == 0 and rt.offscreen_ptr == null and rt.sig_fence == 0;
+        const ui_ds_opt = if (can_pipeline)
+            self.allocSlotPresentDescSet(fslot, self.dsl_vid)
+        else
+            self.allocDescSet(gpa, self.dsl_vid);
+        if (ui_ds_opt) |ds_ui| {
             const ii0 = VkDescriptorImageInfo{ .sampler = self.samp_linear, .imageView = backing_view };
             const ii1 = VkDescriptorImageInfo{ .sampler = self.samp_linear, .imageView = self.dummy_tex.view };
             const wrs = [2]VkWriteDescriptorSet{
@@ -2933,8 +3053,9 @@ pub const NativeVulkan2D = struct {
             .pReleaseSyncs = &keyed_mems,
             .pReleaseKeys = &keyed_keys,
         };
-        const submit_fence = if (rt.sig_fence != 0) rt.sig_fence else self.main_fence;
-        if (rt.sig_fence == 0) _ = self.dfns.resetFences(dev, 1, @ptrCast(&self.main_fence));
+        const fallback_fence = if (use_slot) fslot.fence else self.main_fence;
+        const submit_fence = if (rt.sig_fence != 0) rt.sig_fence else fallback_fence;
+        if (rt.sig_fence == 0) _ = self.dfns.resetFences(dev, 1, @ptrCast(&submit_fence));
 
         const submit = VkSubmitInfo{
             .pNext = if (keyed_count > 0) &km_info else null,
@@ -2945,7 +3066,11 @@ pub const NativeVulkan2D = struct {
             .signalSemaphoreCount = if (rt.sig_sem != 0) 1 else 0,
             .pSignalSemaphores = if (rt.sig_sem != 0) @ptrCast(&rt.sig_sem) else null,
         };
-        if (self.dfns.queueSubmit(queue, 1, @ptrCast(&submit), submit_fence) != VK_SUCCESS) return false;
+        const sub_rc = self.dfns.queueSubmit(queue, 1, @ptrCast(&submit), submit_fence);
+        if (sub_rc != VK_SUCCESS) {
+            self.last_vk_result = sub_rc;
+            return false;
+        }
         sc_submitted = true;
 
         if (rt.swapchain != 0) {
@@ -2957,13 +3082,36 @@ pub const NativeVulkan2D = struct {
                     .pImageIndices = &rt.sc_index,
                 };
                 const prc = presentFn(queue, &pi);
+                if (can_pipeline and (prc == VK_SUCCESS or prc == VK_SUBOPTIMAL_KHR)) {
+                    fslot.pending_fb = target_fb;
+                    target_fb = 0;
+                    fslot.in_flight = true;
+                    self.frame_cursor = (self.frame_cursor + 1) % FRAMES_IN_FLIGHT;
+                    return true;
+                }
                 _ = self.dfns.waitForFences(dev, 1, @ptrCast(&submit_fence), VK_TRUE, ~@as(u64, 0));
-                return prc == VK_SUCCESS or prc == VK_SUBOPTIMAL_KHR;
+                if (prc != VK_SUCCESS and prc != VK_SUBOPTIMAL_KHR) {
+                    self.last_vk_result = prc;
+                    return false;
+                }
+                return true;
             }
             return false;
         }
 
-        if (self.dfns.waitForFences(dev, 1, @ptrCast(&submit_fence), VK_TRUE, ~@as(u64, 0)) != VK_SUCCESS) return false;
+        if (can_pipeline) {
+            fslot.pending_fb = target_fb;
+            target_fb = 0;
+            fslot.in_flight = true;
+            self.frame_cursor = (self.frame_cursor + 1) % FRAMES_IN_FLIGHT;
+            return true;
+        }
+
+        const wait_rc = self.dfns.waitForFences(dev, 1, @ptrCast(&submit_fence), VK_TRUE, ~@as(u64, 0));
+        if (wait_rc != VK_SUCCESS) {
+            self.last_vk_result = wait_rc;
+            return false;
+        }
         return true;
     }
 
@@ -4256,6 +4404,40 @@ test "Vulkan R1-M2 & R1-H1: pipeline_failed latch, PresentFormatSlot rollback, f
         try std.testing.expectEqual(@as(u32, 12), mock.acquire_calls);
         try std.testing.expectEqual(@as(u32, 11), mock.present_calls);
         try std.testing.expect(!mock.sc_in_flight[0] and !mock.sc_in_flight[1]);
+
+        // Pipelined multi-frame-in-flight path + structured PresentError mapping.
+        for (&vk.frames, 0..) |*slot, i| {
+            slot.* = .{
+                .cb = @ptrCast(&mock),
+                .fence = 200 + i,
+                .acq_sem = 300 + i,
+                .done_sem = 400 + i,
+            };
+        }
+        try std.testing.expect(vk.presentBackingOnly(gpa, 999, sc_target, 128, 128));
+        try std.testing.expect(vk.frames[0].in_flight);
+        try std.testing.expect(!vk.frames[1].in_flight);
+        try std.testing.expect(vk.frames[0].pending_fb != 0);
+
+        try std.testing.expect(vk.presentBackingOnly(gpa, 999, sc_target, 128, 128));
+        try std.testing.expect(vk.frames[0].in_flight);
+        try std.testing.expect(vk.frames[1].in_flight);
+
+        // Wrapping onto slot 0 waits for slot 0 and recycles its framebuffer cleanly.
+        try std.testing.expect(vk.presentBackingOnly(gpa, 999, sc_target, 128, 128));
+        vk.waitAllFramesIdle();
+        try std.testing.expect(!vk.frames[0].in_flight and !vk.frames[1].in_flight);
+        try std.testing.expectEqual(@as(u64, 0), vk.frames[0].pending_fb);
+        try std.testing.expectEqual(@as(u64, 0), vk.frames[1].pending_fb);
+
+        // Swapchain out-of-date & device-lost map cleanly to typed PresentError.
+        mock.force_acquire_rc = VK_ERROR_OUT_OF_DATE_KHR;
+        try std.testing.expect(!vk.presentBackingOnly(gpa, 999, sc_target, 128, 128));
+        try std.testing.expectEqual(scheduler.PresentError.SwapchainOutOfDate, vk.lastPresentError());
+
+        mock.force_acquire_rc = VK_ERROR_DEVICE_LOST;
+        try std.testing.expect(!vk.presentBackingOnly(gpa, 999, sc_target, 128, 128));
+        try std.testing.expectEqual(scheduler.PresentError.DeviceLost, vk.lastPresentError());
     }
 }
 

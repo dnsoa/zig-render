@@ -42,13 +42,24 @@ pub fn main(init: std.process.Init) !void {
     const y_plane: [16]u8 = @splat(16);
     const uv_plane: [8]u8 = @splat(128);
 
+    var engine = try zr.Engine.init(gpa, io, .headless);
+    defer engine.deinit();
+
     const Host = struct {
+        engine: *zr.Engine,
         reg: *zr.ExternalTextureRegistry,
         fn present(raw: *anyopaque, pkt: *const zr.FramePacket) bool {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            for (pkt.plan.external_slots) |slot| {
-                _ = self.reg.acquireForPresent(slot.cmd.stream, pkt.window_id, pkt.frame_seq);
-            }
+            _ = self.engine.presentPlanDetailed(
+                pkt.window_id,
+                pkt.target,
+                pkt.phys_w,
+                pkt.phys_h,
+                pkt.frame_seq,
+                &pkt.plan,
+                self.reg,
+                pkt.swap_interval,
+            ) catch return false;
             return true;
         }
         fn onDone(raw: *anyopaque, tel: zr.PresentTelemetry) void {
@@ -56,7 +67,7 @@ pub fn main(init: std.process.Init) !void {
             if (tel.ok) self.reg.onFramePresented(tel.window_id, tel.frame_seq);
         }
     };
-    var host = Host{ .reg = &ext_reg };
+    var host = Host{ .engine = &engine, .reg = &ext_reg };
     var raster = zr.RasterThread.init(gpa, io, .{
         .ctx = &host,
         .presentPlan = Host.present,

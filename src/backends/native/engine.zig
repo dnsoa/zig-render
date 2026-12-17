@@ -1,0 +1,1625 @@
+//! Unified Native Rendering Engine (`-Dbackend=native`).
+//!
+//! Architecture:
+//! - Tagged-union `DriverState` & `WindowBacking` eliminate flat 5-backend struct bloat.
+//! - Single unified `presentDriverLocked` frame orchestrator replaces 5 duplicated
+//!   `present*Locked` pipelines (backing validation -> `video_only` fast path ->
+//!   `PartialPlan.atlas` dirty-tile merge -> `.full` seed fallback).
+//! - Generic `DeferredDestroyQueue` (`std.Io.Mutex`, no spinlock heap allocs) replaces
+//!   duplicated `GlTexGraveyard` / `VkTexGraveyard`.
+//! - Shared `util/metal_ffi.zig` and `core/color.zig` eliminate Impeller/Native/SW copies.
+//! - Structured `presentPlanDetailed` (`PresentError!PresentOutcome`) alongside
+//!   backward-compatible `presentPlan` / `presentPacket` (`bool`).
+//! - Fine-grained compile-time driver gating via `build_options.native_*`.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const build_options = @import("build_options");
+const geom = @import("../../core/geom.zig");
+const canvas = @import("../../core/ir.zig");
+const ext = @import("../../core/external_texture.zig");
+const compositor = @import("../../core/compositor.zig");
+const scheduler = @import("../../core/scheduler.zig");
+const color_conv = @import("../../core/color.zig");
+const deferred = @import("../../util/deferred_queue.zig");
+const metal_ffi = @import("../../util/metal_ffi.zig");
+const gles_comp = @import("../gles_compositor.zig");
+const nfont = @import("../../text/font.zig");
+const n2d = @import("native_2d.zig");
+const ngles = @import("gles.zig");
+const nd3d = @import("d3d11.zig");
+const nvk = @import("vulkan.zig");
+const nsw = @import("sw.zig");
+
+const enable_metal = (@hasDecl(build_options, "native_metal") and build_options.native_metal or !@hasDecl(build_options, "native_metal")) and
+    metal_ffi.is_apple_metal;
+const enable_gles = !@hasDecl(build_options, "native_gles") or build_options.native_gles;
+const enable_d3d11 = (!@hasDecl(build_options, "native_d3d11") or build_options.native_d3d11) and
+    builtin.target.os.tag == .windows;
+const enable_vulkan = !@hasDecl(build_options, "native_vulkan") or build_options.native_vulkan;
+const enable_sw = !@hasDecl(build_options, "native_sw") or build_options.native_sw;
+
+pub const ZrMetalCopyRegion = metal_ffi.ZrMetalCopyRegion;
+pub const ZrMetalVideoQuad = metal_ffi.ZrMetalVideoQuad;
+pub const formatToMetalCode = metal_ffi.formatToMetalCode;
+pub const convertNv12ToRgbaCpu = color_conv.convertNv12ToRgbaCpu;
+pub const OffscreenTarget = metal_ffi.OffscreenTarget;
+pub const TestIosurface = metal_ffi.TestIosurface;
+pub const metal = metal_ffi;
+
+extern fn zrMetalNative2DCreate() ?*anyopaque;
+extern fn zrMetalNative2DDestroy(renderer: ?*anyopaque) void;
+extern fn zrMetalNative2DPinTargetDevice(
+    renderer: ?*anyopaque,
+    layer: ?*anyopaque,
+    test_dest: ?*anyopaque,
+    full_w: c_int,
+    full_h: c_int,
+) void;
+extern fn zrMetalNative2DUploadRgba(
+    renderer: ?*anyopaque,
+    rgba: [*]const u8,
+    width: u32,
+    height: u32,
+) ?*anyopaque;
+extern fn zrMetalTexMatchesRendererDevice(renderer: ?*anyopaque, tex: ?*anyopaque) c_int;
+extern fn zrMetalTexRelease(tex: ?*anyopaque) void;
+extern fn zrMetalNative2DRender(
+    renderer: ?*anyopaque,
+    backing: ?*anyopaque,
+    layer: ?*anyopaque,
+    test_dest: ?*anyopaque,
+    full_w: c_int,
+    full_h: c_int,
+    is_tile: c_int,
+    tile_w: c_int,
+    tile_h: c_int,
+    regions: ?[*]const ZrMetalCopyRegion,
+    region_count: c_int,
+    quads: ?[*]const ZrMetalVideoQuad,
+    quad_count: c_int,
+    verts: ?[*]const n2d.GpuVertex,
+    vert_count: u32,
+    prims: ?[*]const n2d.GpuPrim,
+    prim_count: u32,
+    clips: ?[*]const n2d.GpuClip,
+    clip_count: u32,
+    cmds: ?[*]const n2d.GpuCmdC,
+    cmd_count: u32,
+    glyph_rgba: ?[*]const u8,
+    glyph_w: u32,
+    glyph_h: u32,
+    glyph_dirty_y0: u32,
+    glyph_dirty_y1: u32,
+    grad_rgba: ?[*]const u8,
+    grad_w: u32,
+    grad_h: u32,
+    grad_dirty_rows: u32,
+    transients: ?[*]const n2d.TransientTexDesc,
+    transient_count: u32,
+) c_int;
+
+// ---- Deferred Cross-Thread GPU Texture Destruction Queues -------------------
+
+fn glTexKey(id: u32) u32 {
+    return id;
+}
+
+fn vkTexKey(t: nvk.VkOwnedTex) u64 {
+    return t.view;
+}
+
+pub const GlTexGraveyard = deferred.DeferredDestroyQueue(u32, u32, glTexKey);
+pub const VkTexGraveyard = deferred.DeferredDestroyQueue(nvk.VkOwnedTex, u64, vkTexKey);
+
+fn destroyGlTexItem(gl_opt: ?gles_comp.GlProcs, item: *u32) void {
+    if (gl_opt) |gl| {
+        if (item.* != 0) gl.deleteTextures(1, item);
+    }
+}
+
+const VkDestroyCtx = struct {
+    dev: ?nvk.VkDevice,
+    fns: ?*const nvk.DeviceFns,
+};
+
+fn destroyVkTexItem(ctx: VkDestroyCtx, item: *nvk.VkOwnedTex) void {
+    if (ctx.dev != null and ctx.fns != null) {
+        item.destroy(ctx.dev.?, ctx.fns.?);
+    }
+}
+
+pub const NativeTexHandle = struct {
+    gpa: std.mem.Allocator,
+    vk_view_cache: u64 = 0,
+    kind: union(enum) {
+        metal: *anyopaque,
+        gl_borrowed: u32,
+        gl_owned: struct {
+            tex_id: u32,
+            graveyard: *GlTexGraveyard,
+        },
+        d3d11_srv: *nd3d.ComObj,
+        vk_borrowed: u64,
+        vk_owned: struct {
+            view: u64,
+            graveyard: *VkTexGraveyard,
+        },
+    },
+
+    pub fn createMetal(gpa: std.mem.Allocator, mtl_tex: *anyopaque) ?*NativeTexHandle {
+        const h = gpa.create(NativeTexHandle) catch return null;
+        h.* = .{ .gpa = gpa, .kind = .{ .metal = mtl_tex } };
+        return h;
+    }
+
+    pub fn createGlBorrowed(gpa: std.mem.Allocator, tex_id: u32) ?*NativeTexHandle {
+        const h = gpa.create(NativeTexHandle) catch return null;
+        h.* = .{ .gpa = gpa, .kind = .{ .gl_borrowed = tex_id } };
+        return h;
+    }
+
+    pub fn createGlOwned(gpa: std.mem.Allocator, tex_id: u32, graveyard: *GlTexGraveyard) ?*NativeTexHandle {
+        const h = gpa.create(NativeTexHandle) catch return null;
+        if (!graveyard.trackOwned(tex_id)) {
+            gpa.destroy(h);
+            return null;
+        }
+        h.* = .{
+            .gpa = gpa,
+            .kind = .{ .gl_owned = .{ .tex_id = tex_id, .graveyard = graveyard.retain() } },
+        };
+        return h;
+    }
+
+    pub fn createD3d11Srv(gpa: std.mem.Allocator, srv: *nd3d.ComObj, add_ref: bool) ?*NativeTexHandle {
+        const h = gpa.create(NativeTexHandle) catch return null;
+        if (add_ref) nd3d.comAddRef(srv);
+        h.* = .{ .gpa = gpa, .kind = .{ .d3d11_srv = srv } };
+        return h;
+    }
+
+    pub fn createVkBorrowed(gpa: std.mem.Allocator, view: u64) ?*NativeTexHandle {
+        const h = gpa.create(NativeTexHandle) catch return null;
+        h.* = .{
+            .gpa = gpa,
+            .vk_view_cache = view,
+            .kind = .{ .vk_borrowed = view },
+        };
+        return h;
+    }
+
+    pub fn createVkOwned(gpa: std.mem.Allocator, tex: nvk.VkOwnedTex, graveyard: *VkTexGraveyard) ?*NativeTexHandle {
+        const h = gpa.create(NativeTexHandle) catch return null;
+        if (!graveyard.trackOwned(tex)) {
+            gpa.destroy(h);
+            return null;
+        }
+        h.* = .{
+            .gpa = gpa,
+            .vk_view_cache = tex.view,
+            .kind = .{ .vk_owned = .{ .view = tex.view, .graveyard = graveyard.retain() } },
+        };
+        return h;
+    }
+
+    pub fn destroy(self: *NativeTexHandle) void {
+        const gpa = self.gpa;
+        switch (self.kind) {
+            .metal => |m| {
+                if (comptime enable_metal) zrMetalTexRelease(m);
+            },
+            .gl_borrowed => {},
+            .gl_owned => |g| {
+                g.graveyard.retireOwned(g.tex_id);
+                g.graveyard.dropRef();
+            },
+            .d3d11_srv => |srv| nd3d.comRelease(srv),
+            .vk_borrowed => {},
+            .vk_owned => |v| {
+                v.graveyard.retireOwned(v.view);
+                v.graveyard.dropRef();
+            },
+        }
+        gpa.destroy(self);
+    }
+};
+
+pub fn textureRelease(raw: ?*anyopaque) void {
+    if (raw) |p| {
+        const h: *NativeTexHandle = @ptrCast(@alignCast(p));
+        h.destroy();
+    }
+}
+
+// ---- Tagged-Union Driver State & Per-Window Backing -------------------------
+
+const DriverState = union(enum) {
+    headless,
+    metal: *anyopaque,
+    gles: struct {
+        gl_procs: gles_comp.GlProcs,
+        egl_procs: gles_comp.EglProcs,
+        egl_display: ?*anyopaque,
+        renderer: ngles.NativeGles2D = .{},
+        video: gles_comp.GlesVideoCompositor = .{},
+        graveyard: *GlTexGraveyard,
+    },
+    d3d11: nd3d.NativeD3d112D,
+    vulkan: struct {
+        renderer: nvk.NativeVulkan2D,
+        graveyard: *VkTexGraveyard,
+    },
+    software: nsw.NativeSoftware2D,
+};
+
+const WindowBacking = union(enum) {
+    none,
+    metal: *anyopaque,
+    gles: ngles.NativeGlBacking,
+    d3d11: nd3d.NativeD3d11Backing,
+    vulkan: nvk.NativeVkBacking,
+    software: nsw.SwWindowBacking,
+
+    fn destroy(self: *WindowBacking, gpa: std.mem.Allocator, driver: *DriverState) void {
+        switch (self.*) {
+            .none => {},
+            .metal => |mb| {
+                if (comptime enable_metal) metal_ffi.zrMetalBackingDestroy(mb);
+            },
+            .gles => |*glb| {
+                const gl_opt: ?gles_comp.GlProcs = if (driver.* == .gles) driver.gles.gl_procs else null;
+                glb.destroyAll(gl_opt);
+            },
+            .d3d11 => |*d3b| d3b.destroyAll(),
+            .vulkan => |*vkb| {
+                if (driver.* == .vulkan) {
+                    vkb.destroyAll(driver.vulkan.renderer.dev, if (driver.vulkan.renderer.dev != null) &driver.vulkan.renderer.dfns else null);
+                } else {
+                    vkb.destroyAll(null, null);
+                }
+            },
+            .software => |*swb| swb.destroyAll(gpa),
+        }
+        self.* = .none;
+    }
+};
+
+const WindowSlot = struct {
+    window_id: u32,
+    backing: WindowBacking = .none,
+};
+
+fn hasUnderlaySlots(plan: *const compositor.CompositePlan) bool {
+    for (plan.external_slots) |es| {
+        if (es.mode == .present_underlay) return true;
+    }
+    return false;
+}
+
+// ---- Unified Native Engine --------------------------------------------------
+
+pub const Engine = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    driver: DriverState,
+    caps: ext.ImportCaps = .headless,
+
+    glyph_atlas: nfont.GlyphAtlas,
+    grad_atlas: n2d.GradientAtlas,
+    compiler: n2d.FrameCompiler,
+    staged_blobs: std.ArrayListUnmanaged([]u8) = .empty,
+
+    mu: std.Io.Mutex = .init,
+    slots: std.ArrayListUnmanaged(WindowSlot) = .empty,
+
+    seed_frames: u64 = 0,
+    partial_tile_frames: u64 = 0,
+    video_only_frames: u64 = 0,
+
+    pub const collectMetalQuads = metal_ffi.collectMetalQuads;
+
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, desc: scheduler.BackendDesc) !Engine {
+        var driver: DriverState = .headless;
+        var caps: ext.ImportCaps = .headless;
+
+        switch (desc) {
+            .headless => {},
+            .software => {
+                if (comptime !enable_sw) return error.UnsupportedBackend;
+                driver = .{ .software = .{} };
+                caps = .{ .nv12 = true };
+            },
+            .metal => {
+                if (comptime !enable_metal) return error.UnsupportedBackend;
+                const mr = zrMetalNative2DCreate() orelse return error.MetalRendererInitFailed;
+                driver = .{ .metal = mr };
+                caps = .{ .iosurface = true, .nv12 = true };
+            },
+            .gles => |g| {
+                if (comptime !enable_gles) return error.UnsupportedBackend;
+                const gl = gles_comp.GlProcs.load(g.get_proc_address, g.proc_ctx) orelse return error.GlProcLoadFailed;
+                if (gl.genVertexArrays == null or gl.bindVertexArray == null or
+                    gl.genBuffers == null or gl.bindBuffer == null or gl.bufferData == null or
+                    gl.enableVertexAttribArray == null or gl.vertexAttribPointer == null or
+                    gl.vertexAttribIPointer == null or gl.uniform1f == null)
+                {
+                    return error.Gles3Unavailable;
+                }
+                const egl_loader = g.egl_get_proc_address orelse g.get_proc_address;
+                const egl_ctx = if (g.egl_get_proc_address != null) g.egl_proc_ctx else g.proc_ctx;
+                const egl = gles_comp.EglProcs.load(egl_loader, egl_ctx);
+                const graveyard = try GlTexGraveyard.create(gpa, io);
+                caps = gles_comp.detectImportCaps(gl, egl, g.egl_display);
+                driver = .{ .gles = .{
+                    .gl_procs = gl,
+                    .egl_procs = egl,
+                    .egl_display = g.egl_display,
+                    .graveyard = graveyard,
+                } };
+            },
+            .d3d11 => |d| {
+                if (comptime !enable_d3d11) return error.UnsupportedBackend;
+                const dr = try nd3d.NativeD3d112D.initDevice(d.device, d.prefer_warp);
+                driver = .{ .d3d11 = dr };
+                caps = .{ .dxgi_shared = true, .nv12 = true };
+            },
+            .vulkan => |v| {
+                if (comptime !enable_vulkan) return error.UnsupportedBackend;
+                var vr = try nvk.NativeVulkan2D.initDevice(gpa, v);
+                errdefer vr.destroy(gpa);
+                const graveyard = try VkTexGraveyard.create(gpa, io);
+                caps = vr.caps;
+                driver = .{ .vulkan = .{
+                    .renderer = vr,
+                    .graveyard = graveyard,
+                } };
+            },
+        }
+
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .driver = driver,
+            .caps = caps,
+            .glyph_atlas = nfont.GlyphAtlas.init(gpa),
+            .grad_atlas = n2d.GradientAtlas.init(gpa),
+            .compiler = n2d.FrameCompiler.init(gpa),
+        };
+    }
+
+    /// Release all per-window GPU resources and engine state.
+    /// Under `.gles`, call on the thread where the EGL/GL context is current.
+    pub fn deinit(self: *Engine) void {
+        self.mu.lockUncancelable(self.io);
+        if (self.driver == .vulkan) {
+            if (self.driver.vulkan.renderer.dev) |vdev| {
+                _ = self.driver.vulkan.renderer.dfns.deviceWaitIdle(vdev);
+            }
+        }
+        for (self.slots.items) |*s| s.backing.destroy(self.gpa, &self.driver);
+        self.slots.deinit(self.gpa);
+        self.slots = .empty;
+
+        switch (self.driver) {
+            .headless => {},
+            .metal => |mr| {
+                if (comptime enable_metal) zrMetalNative2DDestroy(mr);
+            },
+            .gles => |*g| {
+                g.renderer.destroy(g.gl_procs);
+                g.video.destroy(g.gl_procs);
+                g.graveyard.shutdownAndDestroyAll(@as(?gles_comp.GlProcs, g.gl_procs), destroyGlTexItem);
+            },
+            .d3d11 => |*d| d.destroy(),
+            .vulkan => |*v| {
+                const ctx = VkDestroyCtx{
+                    .dev = v.renderer.dev,
+                    .fns = if (v.renderer.dev != null) &v.renderer.dfns else null,
+                };
+                v.graveyard.shutdownAndDestroyAll(ctx, destroyVkTexItem);
+                v.renderer.destroy(self.gpa);
+            },
+            .software => |*s| s.destroy(self.gpa),
+        }
+        self.driver = .headless;
+
+        self.clearStagedBlobsLocked();
+        self.staged_blobs.deinit(self.gpa);
+        self.compiler.deinit();
+        self.grad_atlas.deinit();
+        self.glyph_atlas.deinit();
+        self.mu.unlock(self.io);
+    }
+
+    fn clearStagedBlobsLocked(self: *Engine) void {
+        for (self.staged_blobs.items) |b| self.gpa.free(b);
+        self.staged_blobs.clearRetainingCapacity();
+    }
+
+    pub fn importCaps(self: *const Engine) ext.ImportCaps {
+        return self.caps;
+    }
+
+    /// Destroy cached backing/tile surfaces for `window_id`.
+    /// Under `.gles`, call on the thread where the EGL/GL context is current.
+    pub fn destroyWindow(self: *Engine, window_id: u32) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        for (self.slots.items, 0..) |*s, i| {
+            if (s.window_id == window_id) {
+                if (self.driver == .vulkan) {
+                    self.driver.vulkan.renderer.waitAllFramesIdle();
+                }
+                s.backing.destroy(self.gpa, &self.driver);
+                _ = self.slots.swapRemove(i);
+                return;
+            }
+        }
+    }
+
+    pub fn createTextureRgba(self: *Engine, rgba: []const u8, w: u32, h: u32) ?canvas.Texture {
+        if (self.driver == .headless) {
+            return canvas.Texture.createFromRgba(self.gpa, rgba, w, h);
+        }
+        if (w == 0 or h == 0) return null;
+        const px = std.math.mul(usize, w, h) catch return null;
+        const expected = std.math.mul(usize, px, 4) catch return null;
+        if (rgba.len != expected) return null;
+
+        switch (self.driver) {
+            .metal => |mr| {
+                if (comptime enable_metal) {
+                    const cpu_copy = self.gpa.dupe(u8, rgba) catch return null;
+                    self.mu.lockUncancelable(self.io);
+                    const mtl_tex = zrMetalNative2DUploadRgba(mr, rgba.ptr, w, h);
+                    self.mu.unlock(self.io);
+                    const valid_tex = mtl_tex orelse {
+                        self.gpa.free(cpu_copy);
+                        return null;
+                    };
+                    const handle = NativeTexHandle.createMetal(self.gpa, valid_tex) orelse {
+                        zrMetalTexRelease(valid_tex);
+                        self.gpa.free(cpu_copy);
+                        return null;
+                    };
+                    const inner = self.gpa.create(canvas.Texture.Inner) catch {
+                        handle.destroy();
+                        self.gpa.free(cpu_copy);
+                        return null;
+                    };
+                    inner.* = .{
+                        .gpa = self.gpa,
+                        .byte_len = expected,
+                        .cpu_rgba = cpu_copy,
+                        .native_tex_atomic = .init(@ptrCast(handle)),
+                        .native_release_atomic = .init(textureRelease),
+                    };
+                    return .{ .inner = inner, .w = w, .h = h };
+                }
+            },
+            .d3d11 => |*dr| {
+                self.mu.lockUncancelable(self.io);
+                const srv_opt = dr.uploadRgbaSrv(rgba.ptr, w, h);
+                self.mu.unlock(self.io);
+                const srv = srv_opt orelse return null;
+                const handle = NativeTexHandle.createD3d11Srv(self.gpa, srv, false) orelse {
+                    nd3d.comRelease(srv);
+                    return null;
+                };
+                const inner = self.gpa.create(canvas.Texture.Inner) catch {
+                    handle.destroy();
+                    return null;
+                };
+                inner.* = .{
+                    .gpa = self.gpa,
+                    .byte_len = expected,
+                    .native_tex_atomic = .init(@ptrCast(handle)),
+                    .native_release_atomic = .init(textureRelease),
+                };
+                return .{ .inner = inner, .w = w, .h = h };
+            },
+            else => {},
+        }
+
+        return canvas.Texture.createFromRgba(self.gpa, rgba, w, h);
+    }
+
+    pub fn createTextureRgbaOwned(
+        self: *Engine,
+        rgba_ptr: [*]const u8,
+        len: usize,
+        w: u32,
+        h: u32,
+        on_release: ext.ReleaseFn,
+        release_ctx: ?*anyopaque,
+    ) ?canvas.Texture {
+        if (self.driver == .headless) {
+            return canvas.Texture.createFromRgbaOwned(self.gpa, len, w, h, on_release, release_ctx);
+        }
+        if (w == 0 or h == 0) {
+            on_release(release_ctx);
+            return null;
+        }
+        const px = std.math.mul(usize, w, h) catch {
+            on_release(release_ctx);
+            return null;
+        };
+        const expected = std.math.mul(usize, px, 4) catch {
+            on_release(release_ctx);
+            return null;
+        };
+        if (len != expected) {
+            on_release(release_ctx);
+            return null;
+        }
+
+        switch (self.driver) {
+            .metal => |mr| {
+                if (comptime enable_metal) {
+                    self.mu.lockUncancelable(self.io);
+                    const mtl_tex = zrMetalNative2DUploadRgba(mr, rgba_ptr, w, h);
+                    self.mu.unlock(self.io);
+                    on_release(release_ctx);
+                    const valid_tex = mtl_tex orelse return null;
+                    const handle = NativeTexHandle.createMetal(self.gpa, valid_tex) orelse {
+                        zrMetalTexRelease(valid_tex);
+                        return null;
+                    };
+                    const inner = self.gpa.create(canvas.Texture.Inner) catch {
+                        handle.destroy();
+                        return null;
+                    };
+                    inner.* = .{
+                        .gpa = self.gpa,
+                        .byte_len = expected,
+                        .native_tex_atomic = .init(@ptrCast(handle)),
+                        .native_release_atomic = .init(textureRelease),
+                    };
+                    return .{ .inner = inner, .w = w, .h = h };
+                }
+            },
+            .d3d11 => |*dr| {
+                self.mu.lockUncancelable(self.io);
+                const srv_opt = dr.uploadRgbaSrv(rgba_ptr, w, h);
+                self.mu.unlock(self.io);
+                on_release(release_ctx);
+                const srv = srv_opt orelse return null;
+                const handle = NativeTexHandle.createD3d11Srv(self.gpa, srv, false) orelse {
+                    nd3d.comRelease(srv);
+                    return null;
+                };
+                const inner = self.gpa.create(canvas.Texture.Inner) catch {
+                    handle.destroy();
+                    return null;
+                };
+                inner.* = .{
+                    .gpa = self.gpa,
+                    .byte_len = expected,
+                    .native_tex_atomic = .init(@ptrCast(handle)),
+                    .native_release_atomic = .init(textureRelease),
+                };
+                return .{ .inner = inner, .w = w, .h = h };
+            },
+            .gles, .vulkan, .software => {
+                var tex = canvas.Texture.createFromRgbaOwned(self.gpa, len, w, h, on_release, release_ctx) orelse return null;
+                tex.inner.?.owned_rgba = rgba_ptr;
+                return tex;
+            },
+            .headless => {},
+        }
+
+        return canvas.Texture.createFromRgbaOwned(self.gpa, len, w, h, on_release, release_ctx);
+    }
+
+    pub fn createTextureGl(self: *Engine, gl_tex_id: u32, w: u32, h: u32) ?canvas.Texture {
+        if (self.driver != .gles or gl_tex_id == 0 or w == 0 or h == 0) return null;
+        const px = std.math.mul(usize, w, h) catch return null;
+        const expected = std.math.mul(usize, px, 4) catch return null;
+
+        const handle = NativeTexHandle.createGlBorrowed(self.gpa, gl_tex_id) orelse return null;
+        const inner = self.gpa.create(canvas.Texture.Inner) catch {
+            handle.destroy();
+            return null;
+        };
+        inner.* = .{
+            .gpa = self.gpa,
+            .byte_len = expected,
+            .native_tex_atomic = .init(@ptrCast(handle)),
+            .native_release_atomic = .init(textureRelease),
+        };
+        return .{ .inner = inner, .w = w, .h = h };
+    }
+
+    pub fn createTextureD3d11Srv(self: *Engine, raw_srv: *anyopaque, w: u32, h: u32) ?canvas.Texture {
+        if (self.driver != .d3d11 or w == 0 or h == 0) return null;
+        const px = std.math.mul(usize, w, h) catch return null;
+        const expected = std.math.mul(usize, px, 4) catch return null;
+
+        const srv: *nd3d.ComObj = @ptrCast(@alignCast(raw_srv));
+        const handle = NativeTexHandle.createD3d11Srv(self.gpa, srv, true) orelse return null;
+        const inner = self.gpa.create(canvas.Texture.Inner) catch {
+            handle.destroy();
+            return null;
+        };
+        inner.* = .{
+            .gpa = self.gpa,
+            .byte_len = expected,
+            .native_tex_atomic = .init(@ptrCast(handle)),
+            .native_release_atomic = .init(textureRelease),
+        };
+        return .{ .inner = inner, .w = w, .h = h };
+    }
+
+    pub fn rawD3d11Device(self: *const Engine) ?*anyopaque {
+        return if (self.driver == .d3d11) self.driver.d3d11.rawDevice() else null;
+    }
+
+    pub fn createTextureVkImageView(self: *Engine, raw_view: u64, w: u32, h: u32) ?canvas.Texture {
+        if (self.driver != .vulkan or raw_view == 0 or w == 0 or h == 0) return null;
+        const px = std.math.mul(usize, w, h) catch return null;
+        const expected = std.math.mul(usize, px, 4) catch return null;
+
+        const handle = NativeTexHandle.createVkBorrowed(self.gpa, raw_view) orelse return null;
+        const inner = self.gpa.create(canvas.Texture.Inner) catch {
+            handle.destroy();
+            return null;
+        };
+        inner.* = .{
+            .gpa = self.gpa,
+            .byte_len = expected,
+            .native_tex_atomic = .init(@ptrCast(handle)),
+            .native_release_atomic = .init(textureRelease),
+        };
+        return .{ .inner = inner, .w = w, .h = h };
+    }
+
+    pub fn rawVkInstance(self: *const Engine) ?*anyopaque {
+        return if (self.driver == .vulkan) self.driver.vulkan.renderer.rawInstance() else null;
+    }
+
+    pub fn rawVkPhysicalDevice(self: *const Engine) ?*anyopaque {
+        return if (self.driver == .vulkan) self.driver.vulkan.renderer.rawPhysicalDevice() else null;
+    }
+
+    pub fn rawVkDevice(self: *const Engine) ?*anyopaque {
+        return if (self.driver == .vulkan) self.driver.vulkan.renderer.rawDevice() else null;
+    }
+
+    pub fn rawVkQueue(self: *const Engine) ?*anyopaque {
+        return if (self.driver == .vulkan) self.driver.vulkan.renderer.rawQueue() else null;
+    }
+
+    pub fn vkQueueFamilyIndex(self: *const Engine) u32 {
+        return if (self.driver == .vulkan) self.driver.vulkan.renderer.queue_family else 0;
+    }
+
+    pub fn vulkanRenderer(self: *Engine) ?*nvk.NativeVulkan2D {
+        return if (self.driver == .vulkan) &self.driver.vulkan.renderer else null;
+    }
+
+    pub fn glProcs(self: *const Engine) ?gles_comp.GlProcs {
+        return if (self.driver == .gles) self.driver.gles.gl_procs else null;
+    }
+
+    pub fn presentPacket(
+        self: *Engine,
+        pkt: *const scheduler.FramePacket,
+        ext_reg: ?*ext.ExternalTextureRegistry,
+    ) bool {
+        _ = self.presentPlanDetailed(
+            pkt.window_id,
+            pkt.target,
+            pkt.phys_w,
+            pkt.phys_h,
+            pkt.frame_seq,
+            &pkt.plan,
+            ext_reg,
+            pkt.swap_interval,
+        ) catch return false;
+        return true;
+    }
+
+    pub fn presentPlan(
+        self: *Engine,
+        window_id: u32,
+        target: scheduler.PresentTarget,
+        phys_w: i32,
+        phys_h: i32,
+        frame_seq: u64,
+        plan: *const compositor.CompositePlan,
+        ext_reg: ?*ext.ExternalTextureRegistry,
+    ) bool {
+        _ = self.presentPlanDetailed(window_id, target, phys_w, phys_h, frame_seq, plan, ext_reg, 1) catch return false;
+        return true;
+    }
+
+    /// Structured presentation entry point returning exact `PresentOutcome` or typed `PresentError`.
+    pub fn presentPlanDetailed(
+        self: *Engine,
+        window_id: u32,
+        target: scheduler.PresentTarget,
+        phys_w: i32,
+        phys_h: i32,
+        frame_seq: u64,
+        plan: *const compositor.CompositePlan,
+        ext_reg: ?*ext.ExternalTextureRegistry,
+        swap_interval: i32,
+    ) scheduler.PresentError!scheduler.PresentOutcome {
+        if (phys_w <= 0 or phys_h <= 0) return error.InvalidDimensions;
+        if (self.driver == .headless or target == .headless) {
+            if (ext_reg) |reg| {
+                for (plan.external_slots) |slot| {
+                    _ = reg.acquireForPresent(slot.cmd.stream, window_id, frame_seq);
+                }
+            }
+            if (plan.canSkipUiRaster()) {
+                self.video_only_frames +|= 1;
+                return .video_only;
+            } else if (!plan.full_repaint and plan.damage.hasAny() and
+                compositor.computePartialPlan(phys_w, phys_h, plan.paint_scale, plan.damage.slice(), plan.backdrop_halo_px) == .atlas)
+            {
+                self.partial_tile_frames +|= 1;
+                return .partial_tile;
+            } else {
+                self.seed_frames +|= 1;
+                return .seed;
+            }
+        }
+
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        const slot = self.getOrCreateSlotLocked(window_id) orelse return error.OutOfMemory;
+        return self.presentDriverLocked(slot, target, phys_w, phys_h, frame_seq, swap_interval, plan, ext_reg);
+    }
+
+    fn getOrCreateSlotLocked(self: *Engine, window_id: u32) ?*WindowSlot {
+        for (self.slots.items) |*s| {
+            if (s.window_id == window_id) return s;
+        }
+        self.slots.append(self.gpa, .{ .window_id = window_id }) catch return null;
+        return &self.slots.items[self.slots.items.len - 1];
+    }
+
+    // ---- Race-Free Lazy Texture Upload & `.inline_dl` Staging Hooks ---------
+
+    fn extractBackendTexPtr(self: *Engine, ti: *canvas.Texture.Inner, tex: canvas.Texture, handle: *NativeTexHandle) ?*anyopaque {
+        switch (self.driver) {
+            .metal => |mr| {
+                if (comptime enable_metal) {
+                    if (handle.kind == .metal) {
+                        const mtl_tex = handle.kind.metal;
+                        if (zrMetalTexMatchesRendererDevice(mr, mtl_tex) == 0) {
+                            if (ti.cpu_rgba) |rgba| {
+                                if (zrMetalNative2DUploadRgba(mr, rgba.ptr, tex.w, tex.h)) |rebound| {
+                                    zrMetalTexRelease(mtl_tex);
+                                    handle.kind = .{ .metal = rebound };
+                                    return rebound;
+                                }
+                            }
+                            return null;
+                        }
+                        return mtl_tex;
+                    }
+                }
+                return null;
+            },
+            .gles => return switch (handle.kind) {
+                .gl_borrowed => |gid| if (gid != 0) @ptrFromInt(@as(usize, gid)) else null,
+                .gl_owned => |g| if (g.tex_id != 0) @ptrFromInt(@as(usize, g.tex_id)) else null,
+                else => null,
+            },
+            .d3d11 => return switch (handle.kind) {
+                .d3d11_srv => |srv| @ptrCast(srv),
+                else => null,
+            },
+            .vulkan => return switch (handle.kind) {
+                .vk_borrowed, .vk_owned => if (handle.vk_view_cache != 0) @ptrCast(&handle.vk_view_cache) else null,
+                else => null,
+            },
+            .headless, .software => return null,
+        }
+    }
+
+    fn ensureTextureHook(raw: *anyopaque, tex: canvas.Texture) ?*anyopaque {
+        const self: *Engine = @ptrCast(@alignCast(raw));
+        const ti = tex.inner orelse return null;
+        if (ti.getNativeTex()) |nt| {
+            const handle: *NativeTexHandle = @ptrCast(@alignCast(nt));
+            return self.extractBackendTexPtr(ti, tex, handle);
+        }
+
+        const src_ptr: [*]const u8 = if (ti.cpu_rgba) |s| s.ptr else (ti.owned_rgba orelse return null);
+        switch (self.driver) {
+            .metal => |mr| {
+                if (comptime enable_metal) {
+                    const mtl_tex = zrMetalNative2DUploadRgba(mr, src_ptr, tex.w, tex.h) orelse return null;
+                    const h = NativeTexHandle.createMetal(ti.gpa, mtl_tex) orelse {
+                        zrMetalTexRelease(mtl_tex);
+                        return null;
+                    };
+                    if (!ti.publishLazyNativeTex(@ptrCast(h), textureRelease)) {
+                        h.destroy();
+                        if (ti.getNativeTex()) |existing| {
+                            return self.extractBackendTexPtr(ti, tex, @ptrCast(@alignCast(existing)));
+                        }
+                        return null;
+                    }
+                    ti.releaseOwnedCpuOnce();
+                    return mtl_tex;
+                }
+            },
+            .gles => |*g| {
+                const gid = ngles.NativeGles2D.uploadRgbaTexture(g.gl_procs, src_ptr, tex.w, tex.h) orelse return null;
+                const h = NativeTexHandle.createGlOwned(ti.gpa, gid, g.graveyard) orelse {
+                    g.gl_procs.deleteTextures(1, &gid);
+                    return null;
+                };
+                if (!ti.publishLazyNativeTex(@ptrCast(h), textureRelease)) {
+                    h.destroy();
+                    if (ti.getNativeTex()) |existing| {
+                        return self.extractBackendTexPtr(ti, tex, @ptrCast(@alignCast(existing)));
+                    }
+                    return null;
+                }
+                ti.releaseOwnedCpuOnce();
+                return @ptrFromInt(@as(usize, gid));
+            },
+            .d3d11 => |*dr| {
+                const srv = dr.uploadRgbaSrv(src_ptr, tex.w, tex.h) orelse return null;
+                const h = NativeTexHandle.createD3d11Srv(ti.gpa, srv, false) orelse {
+                    nd3d.comRelease(srv);
+                    return null;
+                };
+                if (!ti.publishLazyNativeTex(@ptrCast(h), textureRelease)) {
+                    h.destroy();
+                    if (ti.getNativeTex()) |existing| {
+                        return self.extractBackendTexPtr(ti, tex, @ptrCast(@alignCast(existing)));
+                    }
+                    return null;
+                }
+                ti.releaseOwnedCpuOnce();
+                return @ptrCast(srv);
+            },
+            .vulkan => |*v| {
+                const vdev = v.renderer.dev orelse return null;
+                var vtex = v.renderer.uploadRgbaTexture(src_ptr, tex.w, tex.h) orelse return null;
+                const h = NativeTexHandle.createVkOwned(ti.gpa, vtex, v.graveyard) orelse {
+                    vtex.destroy(vdev, &v.renderer.dfns);
+                    return null;
+                };
+                if (!ti.publishLazyNativeTex(@ptrCast(h), textureRelease)) {
+                    h.destroy();
+                    if (ti.getNativeTex()) |existing| {
+                        return self.extractBackendTexPtr(ti, tex, @ptrCast(@alignCast(existing)));
+                    }
+                    return null;
+                }
+                ti.releaseOwnedCpuOnce();
+                return @ptrCast(&h.vk_view_cache);
+            },
+            .headless, .software => {},
+        }
+        return null;
+    }
+
+    fn stageExternalHook(raw: *anyopaque, frame: ext.ExternalFrame) ?[]const u8 {
+        const self: *Engine = @ptrCast(@alignCast(raw));
+        if (frame.width == 0 or frame.height == 0) return null;
+        const px = std.math.mul(usize, frame.width, frame.height) catch return null;
+        const byte_len = std.math.mul(usize, px, 4) catch return null;
+        const dst = self.gpa.alloc(u8, byte_len) catch return null;
+
+        var ok = false;
+        switch (frame.buffer) {
+            .iosurface => |ios| {
+                if (comptime enable_metal) {
+                    ok = metal_ffi.zrMetalStageIosurfaceToRgba(
+                        ios.surface,
+                        formatToMetalCode(ios.format),
+                        if (frame.color_space.matrix == .bt601) 1 else 0,
+                        if (frame.color_space.range == .full) 1 else 0,
+                        dst.ptr,
+                        frame.width,
+                        frame.height,
+                    ) != 0;
+                }
+            },
+            .dxgi_shared => |dx| {
+                if (self.driver == .d3d11) {
+                    if (comptime enable_d3d11) {
+                        ok = self.driver.d3d11.stageDxgiSharedToRgba(
+                            dx,
+                            frame.color_space,
+                            frame.width,
+                            frame.height,
+                            dst,
+                            color_conv.convertNv12ToRgbaCpu,
+                        );
+                    }
+                } else if (self.driver == .gles) {
+                    ok = self.driver.gles.video.stageExternalToRgba(
+                        self.driver.gles.gl_procs,
+                        self.driver.gles.egl_procs,
+                        self.driver.gles.egl_display,
+                        frame,
+                        dst,
+                    );
+                }
+            },
+            .dmabuf, .ahardware_buffer => {
+                if (self.driver == .gles) {
+                    ok = self.driver.gles.video.stageExternalToRgba(
+                        self.driver.gles.gl_procs,
+                        self.driver.gles.egl_procs,
+                        self.driver.gles.egl_display,
+                        frame,
+                        dst,
+                    );
+                }
+            },
+            .cpu => |cpu| {
+                ok = color_conv.stageCpuPlanesToRgba(cpu, frame.color_space, frame.width, frame.height, dst);
+            },
+        }
+
+        if (!ok) {
+            self.gpa.free(dst);
+            return null;
+        }
+        self.staged_blobs.append(self.gpa, dst) catch {
+            self.gpa.free(dst);
+            return null;
+        };
+        return dst;
+    }
+
+    // ---- Unified Multi-Driver Frame Presentation Pipeline -------------------
+
+    fn validateTargetForDriver(self: *const Engine, target: scheduler.PresentTarget) scheduler.PresentError!void {
+        switch (self.driver) {
+            .metal => switch (target) {
+                .metal_layer, .metal_offscreen => {},
+                else => return error.TargetMismatch,
+            },
+            .gles => switch (target) {
+                .gl_fbo => {},
+                else => return error.TargetMismatch,
+            },
+            .d3d11 => switch (target) {
+                .dxgi_swapchain, .d3d11_rtv, .d3d11_offscreen => {},
+                else => return error.TargetMismatch,
+            },
+            .vulkan => switch (target) {
+                .vk_image, .vk_swapchain, .vk_offscreen => {},
+                else => return error.TargetMismatch,
+            },
+            .software => switch (target) {
+                .cpu_rgba => {},
+                else => return error.TargetMismatch,
+            },
+            .headless => return error.UnsupportedBackend,
+        }
+    }
+
+    fn prepareBackingLocked(
+        self: *Engine,
+        slot: *WindowSlot,
+        target: scheduler.PresentTarget,
+        phys_w: i32,
+        phys_h: i32,
+    ) scheduler.PresentError!bool {
+        switch (self.driver) {
+            .metal => |mr| {
+                if (comptime !enable_metal) return error.UnsupportedBackend;
+                const layer_ptr: ?*anyopaque = if (target == .metal_layer) target.metal_layer else null;
+                const test_ptr: ?*anyopaque = if (target == .metal_offscreen) target.metal_offscreen else null;
+                zrMetalNative2DPinTargetDevice(mr, layer_ptr, test_ptr, phys_w, phys_h);
+                if (slot.backing == .none) {
+                    const mb = metal_ffi.zrMetalBackingCreate() orelse return error.OutOfMemory;
+                    slot.backing = .{ .metal = mb };
+                }
+                return metal_ffi.zrMetalBackingIsValid(slot.backing.metal, phys_w, phys_h) != 0;
+            },
+            .gles => |*g| {
+                g.graveyard.drainDead(@as(?gles_comp.GlProcs, g.gl_procs), destroyGlTexItem);
+                if (slot.backing == .none) slot.backing = .{ .gles = .{} };
+                return slot.backing.gles.isValidFor(phys_w, phys_h);
+            },
+            .d3d11 => {
+                if (slot.backing == .none) slot.backing = .{ .d3d11 = .{} };
+                return slot.backing.d3d11.isValidFor(phys_w, phys_h);
+            },
+            .vulkan => |*v| {
+                const vdev = v.renderer.dev orelse return error.DeviceLost;
+                v.graveyard.drainDead(VkDestroyCtx{ .dev = vdev, .fns = &v.renderer.dfns }, destroyVkTexItem);
+                if (slot.backing == .none) slot.backing = .{ .vulkan = .{} };
+                return slot.backing.vulkan.isValidFor(phys_w, phys_h);
+            },
+            .software => {
+                if (slot.backing == .none) slot.backing = .{ .software = .{} };
+                return slot.backing.software.isValidFor(phys_w, phys_h);
+            },
+            .headless => return error.UnsupportedBackend,
+        }
+    }
+
+    fn invalidateBackingLocked(self: *Engine, slot: *WindowSlot, phys_w: i32, phys_h: i32) void {
+        _ = self;
+        switch (slot.backing) {
+            .none => {},
+            .metal => |mb| {
+                if (comptime enable_metal) metal_ffi.zrMetalBackingInvalidate(mb, phys_w, phys_h);
+            },
+            .gles => |*glb| glb.valid = false,
+            .d3d11 => |*d3b| d3b.valid = false,
+            .vulkan => |*vkb| vkb.valid = false,
+            .software => |*swb| swb.valid = false,
+        }
+    }
+
+    fn presentDriverLocked(
+        self: *Engine,
+        slot: *WindowSlot,
+        target: scheduler.PresentTarget,
+        phys_w: i32,
+        phys_h: i32,
+        frame_seq: u64,
+        swap_interval: i32,
+        plan: *const compositor.CompositePlan,
+        ext_reg: ?*ext.ExternalTextureRegistry,
+    ) scheduler.PresentError!scheduler.PresentOutcome {
+        try self.validateTargetForDriver(target);
+
+        const pool: ?*anyopaque = if (comptime enable_metal)
+            (if (self.driver == .metal) metal_ffi.zrMetalPoolPush() else null)
+        else
+            null;
+        defer if (comptime enable_metal) {
+            if (pool) |p| metal_ffi.zrMetalPoolPop(p);
+        };
+        defer self.clearStagedBlobsLocked();
+
+        const backing_valid = try self.prepareBackingLocked(slot, target, phys_w, phys_h);
+
+        // Metal collects underlay quads once up front (shared between video_only and render+present).
+        var metal_quads: [compositor.MAX_PRESENT_UNDERLAY_SLOTS]ZrMetalVideoQuad = undefined;
+        var metal_quad_count: usize = 0;
+        if (self.driver == .metal) {
+            metal_quad_count = metal_ffi.collectMetalQuads(
+                plan.external_slots,
+                plan.paint_scale,
+                slot.window_id,
+                frame_seq,
+                ext_reg,
+                &metal_quads,
+            );
+        }
+
+        // 1. Zero-2D-raster fast path: static UI + new external video frame.
+        if (plan.canSkipUiRaster() and backing_valid) {
+            if (self.tryPresentVideoOnlyLocked(
+                slot,
+                target,
+                phys_w,
+                phys_h,
+                frame_seq,
+                swap_interval,
+                plan,
+                ext_reg,
+                &metal_quads,
+                metal_quad_count,
+            )) {
+                self.video_only_frames +|= 1;
+                return .video_only;
+            }
+            if (self.driver == .vulkan and target == .vk_swapchain) {
+                return self.lastVulkanError();
+            }
+        }
+
+        const hooks = n2d.BackendHooks{
+            .ctx = self,
+            .ensureTexture = Engine.ensureTextureHook,
+            .stageExternalRgba = Engine.stageExternalHook,
+        };
+
+        if (self.glyph_atlas.full_hit) {
+            self.glyph_atlas.reset();
+        }
+
+        const partial: compositor.PartialPlan = if (!backing_valid or plan.full_repaint or !plan.damage.hasAny())
+            .full
+        else
+            compositor.computePartialPlan(phys_w, phys_h, plan.paint_scale, plan.damage.slice(), plan.backdrop_halo_px);
+
+        // 2. Localized 64px dirty-tile atlas pass.
+        switch (partial) {
+            .atlas => |*atlas| {
+                if (self.compileTilesWithEvictionRetryLocked(
+                    plan,
+                    atlas.slice(),
+                    slot.window_id,
+                    frame_seq,
+                    ext_reg,
+                    hooks,
+                )) {
+                    if (self.submitAndPresentCompiledLocked(
+                        slot,
+                        target,
+                        true,
+                        phys_w,
+                        phys_h,
+                        atlas.atlas_w,
+                        atlas.atlas_h,
+                        atlas.slice(),
+                        frame_seq,
+                        swap_interval,
+                        plan,
+                        ext_reg,
+                        &metal_quads,
+                        metal_quad_count,
+                    )) {
+                        self.partial_tile_frames +|= 1;
+                        return .partial_tile;
+                    }
+                    if (self.driver == .vulkan and target == .vk_swapchain) {
+                        self.invalidateBackingLocked(slot, phys_w, phys_h);
+                        return self.lastVulkanError();
+                    }
+                }
+                self.invalidateBackingLocked(slot, phys_w, phys_h);
+                self.clearStagedBlobsLocked();
+            },
+            .full => {},
+        }
+
+        // 3. Full-frame seed pass.
+        const full_tile = [_]compositor.TileRects{.{
+            .render_x = 0,
+            .render_y = 0,
+            .render_w = phys_w,
+            .render_h = phys_h,
+            .copy_x = 0,
+            .copy_y = 0,
+            .copy_w = phys_w,
+            .copy_h = phys_h,
+            .atlas_x = 0,
+            .atlas_y = 0,
+        }};
+        if (!self.compileTilesWithEvictionRetryLocked(
+            plan,
+            &full_tile,
+            slot.window_id,
+            frame_seq,
+            ext_reg,
+            hooks,
+        )) {
+            self.invalidateBackingLocked(slot, phys_w, phys_h);
+            return error.CompilationFailed;
+        }
+
+        if (self.submitAndPresentCompiledLocked(
+            slot,
+            target,
+            false,
+            phys_w,
+            phys_h,
+            phys_w,
+            phys_h,
+            &full_tile,
+            frame_seq,
+            swap_interval,
+            plan,
+            ext_reg,
+            &metal_quads,
+            metal_quad_count,
+        )) {
+            self.seed_frames +|= 1;
+            return .seed;
+        }
+
+        self.invalidateBackingLocked(slot, phys_w, phys_h);
+        if (self.driver == .vulkan) return self.lastVulkanError();
+        return error.PresentFailed;
+    }
+
+    fn lastVulkanError(self: *const Engine) scheduler.PresentError {
+        if (self.driver == .vulkan) {
+            return self.driver.vulkan.renderer.lastPresentError();
+        }
+        return error.PresentFailed;
+    }
+
+    fn tryPresentVideoOnlyLocked(
+        self: *Engine,
+        slot: *WindowSlot,
+        target: scheduler.PresentTarget,
+        phys_w: i32,
+        phys_h: i32,
+        frame_seq: u64,
+        swap_interval: i32,
+        plan: *const compositor.CompositePlan,
+        ext_reg: ?*ext.ExternalTextureRegistry,
+        metal_quads: *const [compositor.MAX_PRESENT_UNDERLAY_SLOTS]ZrMetalVideoQuad,
+        metal_quad_count: usize,
+    ) bool {
+        switch (self.driver) {
+            .metal => {
+                if (comptime !enable_metal) return false;
+                if (metal_quad_count == 0) return false;
+                const layer_ptr: ?*anyopaque = if (target == .metal_layer) target.metal_layer else null;
+                const test_ptr: ?*anyopaque = if (target == .metal_offscreen) target.metal_offscreen else null;
+                return metal_ffi.zrMetalPresentVideoOnly(
+                    slot.backing.metal,
+                    layer_ptr,
+                    test_ptr,
+                    phys_w,
+                    phys_h,
+                    metal_quads,
+                    @intCast(metal_quad_count),
+                ) != 0;
+            },
+            .gles => |*g| {
+                const reg = ext_reg orelse return false;
+                if (!hasUnderlaySlots(plan)) return false;
+                return g.video.compositePresent(
+                    g.gl_procs,
+                    g.egl_procs,
+                    g.egl_display,
+                    reg,
+                    slot.window_id,
+                    frame_seq,
+                    plan.external_slots,
+                    plan.paint_scale,
+                    slot.backing.gles.backing_tex,
+                    target.gl_fbo,
+                    phys_w,
+                    phys_h,
+                );
+            },
+            .d3d11 => |*dr| {
+                const reg = ext_reg orelse return false;
+                if (!hasUnderlaySlots(plan)) return false;
+                const bsrv = slot.backing.d3d11.backing.srv orelse return false;
+                return dr.compositePresent(
+                    reg,
+                    slot.window_id,
+                    frame_seq,
+                    plan.external_slots,
+                    plan.paint_scale,
+                    bsrv,
+                    target,
+                    phys_w,
+                    phys_h,
+                    swap_interval,
+                );
+            },
+            .vulkan => |*v| {
+                const reg = ext_reg orelse return false;
+                if (!hasUnderlaySlots(plan)) return false;
+                return v.renderer.compositePresent(
+                    self.gpa,
+                    reg,
+                    slot.window_id,
+                    frame_seq,
+                    plan.external_slots,
+                    plan.paint_scale,
+                    slot.backing.vulkan.backing.view,
+                    target,
+                    phys_w,
+                    phys_h,
+                );
+            },
+            .software => |*sw| {
+                const reg = ext_reg orelse return false;
+                if (!hasUnderlaySlots(plan)) return false;
+                return sw.compositePresent(
+                    reg,
+                    slot.window_id,
+                    frame_seq,
+                    plan.external_slots,
+                    plan.paint_scale,
+                    &slot.backing.software,
+                    target,
+                    phys_w,
+                    phys_h,
+                );
+            },
+            .headless => return false,
+        }
+    }
+
+    fn submitAndPresentCompiledLocked(
+        self: *Engine,
+        slot: *WindowSlot,
+        target: scheduler.PresentTarget,
+        is_tile: bool,
+        phys_w: i32,
+        phys_h: i32,
+        tile_w: i32,
+        tile_h: i32,
+        tiles: []const compositor.TileRects,
+        frame_seq: u64,
+        swap_interval: i32,
+        plan: *const compositor.CompositePlan,
+        ext_reg: ?*ext.ExternalTextureRegistry,
+        metal_quads: *const [compositor.MAX_PRESENT_UNDERLAY_SLOTS]ZrMetalVideoQuad,
+        metal_quad_count: usize,
+    ) bool {
+        const g_dirty_y0 = if (self.glyph_atlas.hasDirty()) self.glyph_atlas.dirty_y0 else 0;
+        const g_dirty_y1 = if (self.glyph_atlas.hasDirty()) self.glyph_atlas.dirty_y1 else 0;
+        const grad_pixels: []const u8 = if (self.grad_atlas.row_count > 0) self.grad_atlas.pixels else &.{};
+
+        switch (self.driver) {
+            .metal => |mr| {
+                if (comptime !enable_metal) return false;
+                const layer_ptr: ?*anyopaque = if (target == .metal_layer) target.metal_layer else null;
+                const test_ptr: ?*anyopaque = if (target == .metal_offscreen) target.metal_offscreen else null;
+                var regions: [compositor.MAX_DAMAGE_RECTS]ZrMetalCopyRegion = undefined;
+                if (is_tile) {
+                    for (tiles, 0..) |tile, i| {
+                        regions[i] = .{
+                            .src_x = tile.srcX(),
+                            .src_y = tile.srcY(),
+                            .dst_x = tile.copy_x,
+                            .dst_y = tile.copy_y,
+                            .copy_w = tile.copy_w,
+                            .copy_h = tile.copy_h,
+                        };
+                    }
+                }
+                const quads_ptr: ?[*]const ZrMetalVideoQuad = if (metal_quad_count > 0) metal_quads else null;
+                const rc = zrMetalNative2DRender(
+                    mr,
+                    slot.backing.metal,
+                    layer_ptr,
+                    test_ptr,
+                    phys_w,
+                    phys_h,
+                    if (is_tile) 1 else 0,
+                    tile_w,
+                    tile_h,
+                    if (is_tile) &regions else null,
+                    if (is_tile) @intCast(tiles.len) else 0,
+                    quads_ptr,
+                    @intCast(metal_quad_count),
+                    if (self.compiler.verts.items.len > 0) self.compiler.verts.items.ptr else null,
+                    @intCast(self.compiler.verts.items.len),
+                    if (self.compiler.prims.items.len > 0) self.compiler.prims.items.ptr else null,
+                    @intCast(self.compiler.prims.items.len),
+                    if (self.compiler.clips.items.len > 0) self.compiler.clips.items.ptr else null,
+                    @intCast(self.compiler.clips.items.len),
+                    if (self.compiler.cmds.items.len > 0) self.compiler.cmds.items.ptr else null,
+                    @intCast(self.compiler.cmds.items.len),
+                    if (self.glyph_atlas.pixels.len > 0) self.glyph_atlas.pixels.ptr else null,
+                    self.glyph_atlas.width,
+                    self.glyph_atlas.height,
+                    g_dirty_y0,
+                    g_dirty_y1,
+                    if (grad_pixels.len > 0) grad_pixels.ptr else null,
+                    n2d.GRAD_RAMP_WIDTH,
+                    self.grad_atlas.height,
+                    self.grad_atlas.row_count,
+                    if (self.compiler.transients.items.len > 0) self.compiler.transients.items.ptr else null,
+                    @intCast(self.compiler.transients.items.len),
+                );
+                if (rc == 0) return false;
+                self.glyph_atlas.clearDirty();
+                return true;
+            },
+            .gles => |*g| {
+                const glb = &slot.backing.gles;
+                if (!g.renderer.render(
+                    self.gpa,
+                    g.gl_procs,
+                    glb,
+                    is_tile,
+                    phys_w,
+                    phys_h,
+                    tile_w,
+                    tile_h,
+                    tiles,
+                    self.compiler.verts.items,
+                    self.compiler.prims.items,
+                    self.compiler.clips.items,
+                    self.compiler.cmds.items,
+                    self.glyph_atlas.pixels,
+                    self.glyph_atlas.width,
+                    self.glyph_atlas.height,
+                    g_dirty_y0,
+                    g_dirty_y1,
+                    grad_pixels,
+                    n2d.GRAD_RAMP_WIDTH,
+                    self.grad_atlas.height,
+                    self.grad_atlas.row_count,
+                    self.compiler.transients.items,
+                )) return false;
+                self.glyph_atlas.clearDirty();
+
+                if (ext_reg != null and hasUnderlaySlots(plan)) {
+                    return g.video.compositePresent(
+                        g.gl_procs,
+                        g.egl_procs,
+                        g.egl_display,
+                        ext_reg.?,
+                        slot.window_id,
+                        frame_seq,
+                        plan.external_slots,
+                        plan.paint_scale,
+                        glb.backing_tex,
+                        target.gl_fbo,
+                        phys_w,
+                        phys_h,
+                    );
+                }
+                return g.video.presentBackingOnly(g.gl_procs, glb.backing_tex, target.gl_fbo, phys_w, phys_h);
+            },
+            .d3d11 => |*dr| {
+                const d3b = &slot.backing.d3d11;
+                if (!dr.render(
+                    self.gpa,
+                    d3b,
+                    is_tile,
+                    phys_w,
+                    phys_h,
+                    tile_w,
+                    tile_h,
+                    tiles,
+                    self.compiler.verts.items,
+                    self.compiler.prims.items,
+                    self.compiler.clips.items,
+                    self.compiler.cmds.items,
+                    self.glyph_atlas.pixels,
+                    self.glyph_atlas.width,
+                    self.glyph_atlas.height,
+                    g_dirty_y0,
+                    g_dirty_y1,
+                    grad_pixels,
+                    n2d.GRAD_RAMP_WIDTH,
+                    self.grad_atlas.height,
+                    self.grad_atlas.row_count,
+                    self.compiler.transients.items,
+                )) return false;
+                self.glyph_atlas.clearDirty();
+
+                const backing_srv = d3b.backing.srv orelse return false;
+                if (ext_reg != null and hasUnderlaySlots(plan)) {
+                    return dr.compositePresent(
+                        ext_reg.?,
+                        slot.window_id,
+                        frame_seq,
+                        plan.external_slots,
+                        plan.paint_scale,
+                        backing_srv,
+                        target,
+                        phys_w,
+                        phys_h,
+                        swap_interval,
+                    );
+                }
+                return dr.presentBackingOnly(backing_srv, target, phys_w, phys_h, swap_interval);
+            },
+            .vulkan => |*v| {
+                const vkb = &slot.backing.vulkan;
+                if (!v.renderer.render(
+                    self.gpa,
+                    vkb,
+                    is_tile,
+                    phys_w,
+                    phys_h,
+                    tile_w,
+                    tile_h,
+                    tiles,
+                    self.compiler.verts.items,
+                    self.compiler.prims.items,
+                    self.compiler.clips.items,
+                    self.compiler.cmds.items,
+                    self.glyph_atlas.pixels,
+                    self.glyph_atlas.width,
+                    self.glyph_atlas.height,
+                    g_dirty_y0,
+                    g_dirty_y1,
+                    grad_pixels,
+                    n2d.GRAD_RAMP_WIDTH,
+                    self.grad_atlas.height,
+                    self.grad_atlas.row_count,
+                    self.compiler.transients.items,
+                )) return false;
+                self.glyph_atlas.clearDirty();
+
+                const bview = vkb.backing.view;
+                if (bview == 0) return false;
+                if (ext_reg != null and hasUnderlaySlots(plan)) {
+                    return v.renderer.compositePresent(
+                        self.gpa,
+                        ext_reg.?,
+                        slot.window_id,
+                        frame_seq,
+                        plan.external_slots,
+                        plan.paint_scale,
+                        bview,
+                        target,
+                        phys_w,
+                        phys_h,
+                    );
+                }
+                return v.renderer.presentBackingOnly(self.gpa, bview, target, phys_w, phys_h);
+            },
+            .software => |*sw| {
+                const swb = &slot.backing.software;
+                if (!sw.render(
+                    self.gpa,
+                    swb,
+                    is_tile,
+                    phys_w,
+                    phys_h,
+                    tile_w,
+                    tile_h,
+                    tiles,
+                    self.compiler.verts.items,
+                    self.compiler.prims.items,
+                    self.compiler.clips.items,
+                    self.compiler.cmds.items,
+                    self.glyph_atlas.pixels,
+                    self.glyph_atlas.width,
+                    self.glyph_atlas.height,
+                    grad_pixels,
+                    n2d.GRAD_RAMP_WIDTH,
+                    self.grad_atlas.height,
+                    self.compiler.transients.items,
+                )) return false;
+                self.glyph_atlas.clearDirty();
+
+                if (ext_reg != null and hasUnderlaySlots(plan)) {
+                    return sw.compositePresent(
+                        ext_reg.?,
+                        slot.window_id,
+                        frame_seq,
+                        plan.external_slots,
+                        plan.paint_scale,
+                        swb,
+                        target,
+                        phys_w,
+                        phys_h,
+                    );
+                }
+                return sw.presentBackingOnly(swb, target, phys_w, phys_h);
+            },
+            .headless => return false,
+        }
+    }
+
+    fn compileTilesWithEvictionRetryLocked(
+        self: *Engine,
+        plan: *const compositor.CompositePlan,
+        tiles: []const compositor.TileRects,
+        window_id: u32,
+        frame_seq: u64,
+        ext_reg: ?*ext.ExternalTextureRegistry,
+        hooks: n2d.BackendHooks,
+    ) bool {
+        var attempt: u8 = 0;
+        while (attempt < 2) : (attempt += 1) {
+            self.compiler.reset();
+            self.grad_atlas.resetForFrame();
+            for (tiles) |tile| {
+                self.compiler.compileTile(
+                    plan,
+                    tile,
+                    window_id,
+                    frame_seq,
+                    ext_reg,
+                    &self.glyph_atlas,
+                    &self.grad_atlas,
+                    hooks,
+                ) catch return false;
+            }
+            if (!self.glyph_atlas.full_hit or attempt == 1) return true;
+            self.glyph_atlas.reset();
+            self.clearStagedBlobsLocked();
+        }
+        return true;
+    }
+};

@@ -11,7 +11,7 @@
 
 const std = @import("std");
 const geom = @import("geom.zig");
-const canvas = @import("canvas.zig");
+const canvas = @import("ir.zig");
 const ext = @import("external_texture.zig");
 
 pub const LayerId = u64;
@@ -307,6 +307,8 @@ pub const DamageResult = struct {
 pub const DamageTracker = struct {
     prev_layers: std.ArrayListUnmanaged(LayerSnapshot) = .empty,
     curr_layers: std.ArrayListUnmanaged(LayerSnapshot) = .empty,
+    prev_index_map: std.AutoHashMapUnmanaged(LayerId, usize) = .empty,
+    curr_index_map: std.AutoHashMapUnmanaged(LayerId, usize) = .empty,
     backdrop_halos: std.ArrayListUnmanaged(BackdropHalo) = .empty,
     prev_viewport: geom.Rect = .{},
     has_baseline: bool = false,
@@ -314,6 +316,8 @@ pub const DamageTracker = struct {
     pub fn deinit(self: *DamageTracker, gpa: std.mem.Allocator) void {
         self.prev_layers.deinit(gpa);
         self.curr_layers.deinit(gpa);
+        self.prev_index_map.deinit(gpa);
+        self.curr_index_map.deinit(gpa);
         self.backdrop_halos.deinit(gpa);
         self.* = .{};
     }
@@ -347,7 +351,7 @@ pub const DamageTracker = struct {
             result.ui_dirty = true;
             result.full_repaint = true;
         } else {
-            self.diffSnapshots(&result);
+            try self.diffSnapshots(gpa, &result);
             if (result.damage.hasAny()) {
                 var max_halo: f32 = 0;
                 for (self.backdrop_halos.items) |bh| {
@@ -373,7 +377,7 @@ pub const DamageTracker = struct {
         return result;
     }
 
-    fn diffSnapshots(self: *const DamageTracker, out: *DamageResult) void {
+    fn diffSnapshots(self: *DamageTracker, gpa: std.mem.Allocator, out: *DamageResult) !void {
         const markOverlappingExternal = struct {
             fn run(layers: []const LayerSnapshot, rect: geom.Rect, out_dmg: *DamageResult) void {
                 for (layers) |l| {
@@ -384,17 +388,25 @@ pub const DamageTracker = struct {
             }
         }.run;
 
+        // Build O(N) LayerId -> index maps (reusing capacity across frames).
+        self.prev_index_map.clearRetainingCapacity();
+        try self.prev_index_map.ensureTotalCapacity(gpa, @intCast(self.prev_layers.items.len));
+        for (self.prev_layers.items, 0..) |prev, p_i| {
+            const gop = self.prev_index_map.getOrPutAssumeCapacity(prev.id);
+            if (!gop.found_existing) gop.value_ptr.* = p_i;
+        }
+
+        self.curr_index_map.clearRetainingCapacity();
+        try self.curr_index_map.ensureTotalCapacity(gpa, @intCast(self.curr_layers.items.len));
+        for (self.curr_layers.items, 0..) |curr, c_i| {
+            const gop = self.curr_index_map.getOrPutAssumeCapacity(curr.id);
+            if (!gop.found_existing) gop.value_ptr.* = c_i;
+        }
+
         // Order change among surviving layers alters Z-compositing -> mark union dirty.
         var prev_idx: usize = 0;
         for (self.curr_layers.items) |curr| {
-            var found: ?usize = null;
-            for (self.prev_layers.items, 0..) |prev, p_i| {
-                if (prev.id == curr.id) {
-                    found = p_i;
-                    break;
-                }
-            }
-            if (found) |p_i| {
+            if (self.prev_index_map.get(curr.id)) |p_i| {
                 const prev = self.prev_layers.items[p_i];
                 const reordered = p_i < prev_idx;
                 if (reordered) {
@@ -439,16 +451,9 @@ pub const DamageTracker = struct {
             }
         }
 
-        // Removed layers.
+        // Removed layers (O(N) lookup).
         for (self.prev_layers.items) |prev| {
-            var still_present = false;
-            for (self.curr_layers.items) |curr| {
-                if (curr.id == prev.id) {
-                    still_present = true;
-                    break;
-                }
-            }
-            if (!still_present) {
+            if (!self.curr_index_map.contains(prev.id)) {
                 out.damage.add(prev.world_rect);
                 out.ui_dirty = true;
                 if (prev.kind_tag == .backdrop_filter) {
@@ -698,6 +703,7 @@ pub const CompositePlan = struct {
                 for (backdrops.items) |bf| {
                     if (bf.paint_order > item.paint_order and geom.Rect.overlaps(bf.world_rect, item.slot.world_rect)) {
                         mode = .inline_dl;
+
                         break;
                     }
                 }

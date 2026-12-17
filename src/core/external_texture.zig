@@ -3,8 +3,9 @@
 //! Producers (camera capture, screen share, hardware video decoders, 3D views)
 //! publish OS-level `PlatformBuffer` frames (`NV12`, `BGRA8`, or `RGBA8`) into a
 //! generational stream slot. Superseded unpresented frames are released immediately
-//! without back-pressuring the producer; presented frames remain pinned until the
-//! raster presenter reports `onFramePresented` for the retiring GPU submission.
+//! without back-pressuring the producer; presented frames remain pinned in a
+//! bounded per-slot retiring queue (`MAX_RETIRING_PER_SLOT = 4`) keyed by
+//! `(window_id, retire_after_seq)` until the GPU finishes scanning out.
 
 const std = @import("std");
 const geom = @import("geom.zig");
@@ -113,8 +114,10 @@ pub const AcquiredFrame = struct {
     frame_gen: u64,
 };
 
+pub const MAX_RETIRING_PER_SLOT: usize = 4;
+
 /// Thread-safe external texture registry with latest-wins publishing and bounded
-/// two-slot in-flight retirement tied to GPU frame presentation sequence numbers.
+/// multi-slot in-flight retirement tied to per-window GPU presentation sequence numbers.
 pub const ExternalTextureRegistry = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -135,7 +138,8 @@ pub const ExternalTextureRegistry = struct {
         staged: ?ExternalFrame = null,
         active: ?ExternalFrame = null,
         active_gen: u64 = 0,
-        retiring: ?RetiringFrame = null,
+        retiring: [MAX_RETIRING_PER_SLOT]RetiringFrame = undefined,
+        retiring_len: u8 = 0,
     };
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io) ExternalTextureRegistry {
@@ -156,10 +160,10 @@ pub const ExternalTextureRegistry = struct {
                 to_release.append(self.gpa, f) catch f.invokeRelease();
                 s.active = null;
             }
-            if (s.retiring) |r| {
+            for (s.retiring[0..s.retiring_len]) |r| {
                 to_release.append(self.gpa, r.frame) catch r.frame.invokeRelease();
-                s.retiring = null;
             }
+            s.retiring_len = 0;
             s.alive = false;
         }
         self.slots.deinit(self.gpa);
@@ -179,6 +183,7 @@ pub const ExternalTextureRegistry = struct {
             var s = &self.slots.items[idx];
             s.alive = true;
             s.frame_gen = 0;
+            s.retiring_len = 0;
             return ExternalStreamId.pack(idx, s.generation);
         }
 
@@ -191,7 +196,7 @@ pub const ExternalTextureRegistry = struct {
     }
 
     pub fn unregister(self: *ExternalTextureRegistry, id: ExternalStreamId) void {
-        var release_buf: [3]ExternalFrame = undefined;
+        var release_buf: [2 + MAX_RETIRING_PER_SLOT]ExternalFrame = undefined;
         var release_len: usize = 0;
 
         {
@@ -209,11 +214,11 @@ pub const ExternalTextureRegistry = struct {
                 release_len += 1;
                 s.active = null;
             }
-            if (s.retiring) |r| {
+            for (s.retiring[0..s.retiring_len]) |r| {
                 release_buf[release_len] = r.frame;
                 release_len += 1;
-                s.retiring = null;
             }
+            s.retiring_len = 0;
             s.alive = false;
             s.generation = if (s.generation == std.math.maxInt(u32)) 1 else s.generation + 1;
             const unpacked = id.unpack().?;
@@ -266,6 +271,8 @@ pub const ExternalTextureRegistry = struct {
     /// Called on the RasterThread during frame `present_seq` on `window_id` to promote any newly
     /// staged frame to active and borrow the current active frame for GPU sampling.
     /// The superseded active frame is queued to retire once `present_seq` finishes presenting on `window_id`.
+    /// Up to `MAX_RETIRING_PER_SLOT` in-flight frames are tracked concurrently to support
+    /// multi-buffered GPU pipelines and multi-window consumers without premature eviction.
     pub fn acquireForPresent(
         self: *ExternalTextureRegistry,
         id: ExternalStreamId,
@@ -283,14 +290,21 @@ pub const ExternalTextureRegistry = struct {
             if (s.staged) |next| {
                 s.staged = null;
                 if (s.active) |prev_active| {
-                    if (s.retiring) |older| {
-                        forced_evict = older.frame;
+                    if (s.retiring_len >= MAX_RETIRING_PER_SLOT) {
+                        // Overflow guard: evict the oldest retiring entry only if queue is full.
+                        forced_evict = s.retiring[0].frame;
+                        var j: usize = 1;
+                        while (j < s.retiring_len) : (j += 1) {
+                            s.retiring[j - 1] = s.retiring[j];
+                        }
+                        s.retiring_len -= 1;
                     }
-                    s.retiring = .{
+                    s.retiring[s.retiring_len] = .{
                         .frame = prev_active,
                         .window_id = window_id,
                         .retire_after_seq = present_seq,
                     };
+                    s.retiring_len += 1;
                 }
                 s.active = next;
                 s.active_gen = s.frame_gen;
@@ -305,7 +319,7 @@ pub const ExternalTextureRegistry = struct {
     }
 
     /// Called when the GPU finishes presenting frame `completed_seq` on `window_id`
-    /// (e.g. Metal `addPresentedHandler` or GLES fence signal), releasing any
+    /// (e.g. Metal `addPresentedHandler` or GLES/Vulkan fence signal), releasing any
     /// superseded active frames whose final referencing frame has now scanned out.
     pub fn onFramePresented(self: *ExternalTextureRegistry, window_id: u32, completed_seq: u64) void {
         var stack_buf: [16]ExternalFrame = undefined;
@@ -318,7 +332,10 @@ pub const ExternalTextureRegistry = struct {
             defer self.mu.unlock(self.io);
 
             for (self.slots.items) |*s| {
-                if (s.retiring) |r| {
+                var write_idx: usize = 0;
+                var read_idx: usize = 0;
+                while (read_idx < s.retiring_len) : (read_idx += 1) {
+                    const r = s.retiring[read_idx];
                     if (r.window_id == window_id and completed_seq >= r.retire_after_seq) {
                         if (stack_len < stack_buf.len) {
                             stack_buf[stack_len] = r.frame;
@@ -326,9 +343,12 @@ pub const ExternalTextureRegistry = struct {
                         } else {
                             extra.append(self.gpa, r.frame) catch r.frame.invokeRelease();
                         }
-                        s.retiring = null;
+                    } else {
+                        s.retiring[write_idx] = r;
+                        write_idx += 1;
                     }
                 }
+                s.retiring_len = @intCast(write_idx);
             }
         }
 
@@ -353,7 +373,7 @@ pub const ExternalTextureRegistry = struct {
     }
 };
 
-test "ExternalTextureRegistry latest-wins eviction, ABA generation safety, and present retirement" {
+test "ExternalTextureRegistry latest-wins eviction, ABA generation safety, and multi-in-flight retirement" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -362,6 +382,7 @@ test "ExternalTextureRegistry latest-wins eviction, ABA generation safety, and p
         tag_a: Entry = undefined,
         tag_b: Entry = undefined,
         tag_c: Entry = undefined,
+        tag_d: Entry = undefined,
 
         const Self = @This();
 
@@ -380,6 +401,7 @@ test "ExternalTextureRegistry latest-wins eviction, ABA generation safety, and p
     probe.tag_a = .{ .parent = &probe, .bit = 1 << 0 };
     probe.tag_b = .{ .parent = &probe, .bit = 1 << 1 };
     probe.tag_c = .{ .parent = &probe, .bit = 1 << 2 };
+    probe.tag_d = .{ .parent = &probe, .bit = 1 << 3 };
 
     var reg = ExternalTextureRegistry.init(gpa, io);
     defer reg.deinit();
@@ -417,20 +439,29 @@ test "ExternalTextureRegistry latest-wins eviction, ABA generation safety, and p
     reg.onFramePresented(1, 10);
     try std.testing.expectEqual(@as(u32, 1 << 0), probe.released_mask);
 
-    // Publish C, acquire on frame #11: B moves to retiring(win=1, seq=11) and releases only after win=1 present(11).
+    // Double-buffered in-flight test: publish C (seq 11) and D (seq 12) before seq 11 finishes.
+    // Neither B nor C should be prematurely force-evicted while in-flight.
     try std.testing.expect(reg.publish(id1, mkFrame(&dummy_px, &probe.tag_c)));
     _ = reg.acquireForPresent(id1, 1, 11).?;
+    try std.testing.expect(reg.publish(id1, mkFrame(&dummy_px, &probe.tag_d)));
+    _ = reg.acquireForPresent(id1, 1, 12).?;
     try std.testing.expectEqual(@as(u32, 1 << 0), probe.released_mask);
+
+    // Unrelated window or older seq must not retire B or C.
     reg.onFramePresented(2, 100);
     try std.testing.expectEqual(@as(u32, 1 << 0), probe.released_mask);
     reg.onFramePresented(1, 10);
     try std.testing.expectEqual(@as(u32, 1 << 0), probe.released_mask);
+
+    // Completing seq 11 retires B only; completing seq 12 retires C.
     reg.onFramePresented(1, 11);
     try std.testing.expectEqual(@as(u32, (1 << 0) | (1 << 1)), probe.released_mask);
-
-    // Unregister releases active C and invalidates stale id1 via generation bump (ABA-safe).
-    reg.unregister(id1);
+    reg.onFramePresented(1, 12);
     try std.testing.expectEqual(@as(u32, (1 << 0) | (1 << 1) | (1 << 2)), probe.released_mask);
+
+    // Unregister releases active D and invalidates stale id1 via generation bump (ABA-safe).
+    reg.unregister(id1);
+    try std.testing.expectEqual(@as(u32, (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3)), probe.released_mask);
     const id2 = try reg.register();
     try std.testing.expect(id1 != id2);
 

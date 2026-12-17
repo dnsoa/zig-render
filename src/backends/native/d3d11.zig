@@ -9,10 +9,10 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const geom = @import("geom.zig");
-const ext = @import("external_texture.zig");
-const compositor = @import("compositor.zig");
-const scheduler = @import("scheduler.zig");
+const geom = @import("../../core/geom.zig");
+const ext = @import("../../core/external_texture.zig");
+const compositor = @import("../../core/compositor.zig");
+const scheduler = @import("../../core/scheduler.zig");
 const n2d = @import("native_2d.zig");
 
 pub const is_windows = builtin.target.os.tag == .windows;
