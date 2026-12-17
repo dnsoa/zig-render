@@ -124,6 +124,7 @@ pub const ExternalTextureRegistry = struct {
 
     const RetiringFrame = struct {
         frame: ExternalFrame,
+        window_id: u32,
         retire_after_seq: u64,
     };
 
@@ -262,12 +263,13 @@ pub const ExternalTextureRegistry = struct {
         return s.frame_gen;
     }
 
-    /// Called on the RasterThread during frame `present_seq` to promote any newly
+    /// Called on the RasterThread during frame `present_seq` on `window_id` to promote any newly
     /// staged frame to active and borrow the current active frame for GPU sampling.
-    /// The superseded active frame is queued to retire once `present_seq` finishes presenting.
+    /// The superseded active frame is queued to retire once `present_seq` finishes presenting on `window_id`.
     pub fn acquireForPresent(
         self: *ExternalTextureRegistry,
         id: ExternalStreamId,
+        window_id: u32,
         present_seq: u64,
     ) ?AcquiredFrame {
         var forced_evict: ?ExternalFrame = null;
@@ -286,6 +288,7 @@ pub const ExternalTextureRegistry = struct {
                     }
                     s.retiring = .{
                         .frame = prev_active,
+                        .window_id = window_id,
                         .retire_after_seq = present_seq,
                     };
                 }
@@ -301,9 +304,10 @@ pub const ExternalTextureRegistry = struct {
         return out;
     }
 
-    /// Called when the GPU finishes presenting frame `completed_seq`, releasing any
+    /// Called when the GPU finishes presenting frame `completed_seq` on `window_id`
+    /// (e.g. Metal `addPresentedHandler` or GLES fence signal), releasing any
     /// superseded active frames whose final referencing frame has now scanned out.
-    pub fn onFramePresented(self: *ExternalTextureRegistry, completed_seq: u64) void {
+    pub fn onFramePresented(self: *ExternalTextureRegistry, window_id: u32, completed_seq: u64) void {
         var stack_buf: [16]ExternalFrame = undefined;
         var stack_len: usize = 0;
         var extra: std.ArrayListUnmanaged(ExternalFrame) = .empty;
@@ -315,7 +319,7 @@ pub const ExternalTextureRegistry = struct {
 
             for (self.slots.items) |*s| {
                 if (s.retiring) |r| {
-                    if (completed_seq >= r.retire_after_seq) {
+                    if (r.window_id == window_id and completed_seq >= r.retire_after_seq) {
                         if (stack_len < stack_buf.len) {
                             stack_buf[stack_len] = r.frame;
                             stack_len += 1;
@@ -408,18 +412,20 @@ test "ExternalTextureRegistry latest-wins eviction, ABA generation safety, and p
     try std.testing.expectEqual(@as(u64, 2), reg.frameGen(id1));
 
     // Raster frame #10 acquires B -> B stays pinned while on screen.
-    const acq1 = reg.acquireForPresent(id1, 10).?;
+    const acq1 = reg.acquireForPresent(id1, 1, 10).?;
     try std.testing.expectEqual(@as(u64, 2), acq1.frame_gen);
-    reg.onFramePresented(10);
+    reg.onFramePresented(1, 10);
     try std.testing.expectEqual(@as(u32, 1 << 0), probe.released_mask);
 
-    // Publish C, acquire on frame #11: B moves to retiring(11) and releases only after present(11).
+    // Publish C, acquire on frame #11: B moves to retiring(win=1, seq=11) and releases only after win=1 present(11).
     try std.testing.expect(reg.publish(id1, mkFrame(&dummy_px, &probe.tag_c)));
-    _ = reg.acquireForPresent(id1, 11).?;
+    _ = reg.acquireForPresent(id1, 1, 11).?;
     try std.testing.expectEqual(@as(u32, 1 << 0), probe.released_mask);
-    reg.onFramePresented(10);
+    reg.onFramePresented(2, 100);
     try std.testing.expectEqual(@as(u32, 1 << 0), probe.released_mask);
-    reg.onFramePresented(11);
+    reg.onFramePresented(1, 10);
+    try std.testing.expectEqual(@as(u32, 1 << 0), probe.released_mask);
+    reg.onFramePresented(1, 11);
     try std.testing.expectEqual(@as(u32, (1 << 0) | (1 << 1)), probe.released_mask);
 
     // Unregister releases active C and invalidates stale id1 via generation bump (ABA-safe).

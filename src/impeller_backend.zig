@@ -97,6 +97,8 @@ extern fn zrMetalPresentVideoOnly(
 extern fn zrMetalStageIosurfaceToRgba(
     iosurface: *anyopaque,
     format: c_int,
+    color_matrix: c_int,
+    full_range: c_int,
     dst_rgba: [*]u8,
     dst_w: u32,
     dst_h: u32,
@@ -736,6 +738,8 @@ fn stageExternalFrameAsImpellerTexture(
                 staged_ok = zrMetalStageIosurfaceToRgba(
                     ios.surface,
                     formatToMetalCode(ios.format),
+                    if (frame.color_space.matrix == .bt601) 1 else 0,
+                    if (frame.color_space.range == .full) 1 else 0,
                     dst.ptr,
                     frame.width,
                     frame.height,
@@ -883,6 +887,7 @@ fn ensureTextureUploaded(ctx: imp.ImpellerContext, tex: canvas.Texture) imp.Impe
 fn ensureDisplayListCompiled(
     ctx: imp.ImpellerContext,
     ext_reg: ?*ext.ExternalTextureRegistry,
+    window_id: u32,
     frame_seq: u64,
     dl: canvas.DisplayList,
 ) imp.ImpellerDisplayList {
@@ -896,7 +901,7 @@ fn ensureDisplayListCompiled(
             break;
         }
     }
-    const built = buildImpellerDisplayList(ctx, ext_reg, frame_seq, d.cull_bounds, d.ops, d.grad_stops) orelse return null;
+    const built = buildImpellerDisplayList(ctx, ext_reg, window_id, frame_seq, d.cull_bounds, d.ops, d.grad_stops) orelse return null;
     if (!has_dynamic_external) {
         d.native_dl = @ptrCast(built);
     }
@@ -906,6 +911,7 @@ fn ensureDisplayListCompiled(
 fn buildImpellerDisplayList(
     ctx: imp.ImpellerContext,
     ext_reg: ?*ext.ExternalTextureRegistry,
+    window_id: u32,
     frame_seq: u64,
     cull_bounds: geom.Rect,
     ops: []const canvas.RecordedOp,
@@ -1103,7 +1109,7 @@ fn buildImpellerDisplayList(
             },
             .draw_external_texture => |ec| {
                 if (ctx != null and ext_reg != null) {
-                    if (ext_reg.?.acquireForPresent(ec.stream, frame_seq)) |acq| {
+                    if (ext_reg.?.acquireForPresent(ec.stream, window_id, frame_seq)) |acq| {
                         drawInlineExternalTexture(b, ctx.?, acq.frame, ec);
                     }
                 }
@@ -1111,7 +1117,7 @@ fn buildImpellerDisplayList(
             .draw_display_list => |dd| {
                 const child_ci = dd.child.inner orelse continue;
                 const was_cached = child_ci.native_dl != null;
-                const child_imp = ensureDisplayListCompiled(ctx, ext_reg, frame_seq, dd.child) orelse continue;
+                const child_imp = ensureDisplayListCompiled(ctx, ext_reg, window_id, frame_seq, dd.child) orelse continue;
                 defer if (!was_cached and child_ci.native_dl == null) imp.ImpellerDisplayListRelease(child_imp);
 
                 imp.ImpellerDisplayListBuilderSave(b);
@@ -1736,7 +1742,7 @@ pub const Engine = struct {
         if (self.mode == .headless or target == .headless) {
             if (ext_reg) |reg| {
                 for (plan.external_slots) |slot| {
-                    _ = reg.acquireForPresent(slot.cmd.stream, frame_seq);
+                    _ = reg.acquireForPresent(slot.cmd.stream, window_id, frame_seq);
                 }
             }
             return true;
@@ -1766,6 +1772,7 @@ pub const Engine = struct {
         plan: *const compositor.CompositePlan,
         phys_w: i32,
         phys_h: i32,
+        window_id: u32,
         frame_seq: u64,
         ext_reg: ?*ext.ExternalTextureRegistry,
     ) imp.ImpellerDisplayList {
@@ -1833,7 +1840,7 @@ pub const Engine = struct {
                     const dl = plan.retained_dls[dl_idx];
                     const di = dl.inner orelse continue;
                     const was_cached = di.native_dl != null;
-                    const imp_dl = ensureDisplayListCompiled(ctx, ext_reg, frame_seq, dl) orelse continue;
+                    const imp_dl = ensureDisplayListCompiled(ctx, ext_reg, window_id, frame_seq, dl) orelse continue;
                     defer if (!was_cached and di.native_dl == null) imp.ImpellerDisplayListRelease(imp_dl);
                     imp.ImpellerDisplayListBuilderDrawDisplayList(b, imp_dl, 1.0);
                 },
@@ -1846,7 +1853,7 @@ pub const Engine = struct {
                         },
                         .inline_dl => {
                             if (ext_reg) |reg| {
-                                if (reg.acquireForPresent(es.cmd.stream, frame_seq)) |acq| {
+                                if (reg.acquireForPresent(es.cmd.stream, window_id, frame_seq)) |acq| {
                                     drawInlineExternalTexture(b, ctx, acq.frame, es.cmd);
                                 }
                             }
@@ -1862,9 +1869,10 @@ pub const Engine = struct {
     pub fn collectMetalQuads(
         slots: []const compositor.PlannedExternalSlot,
         paint_scale: f32,
+        window_id: u32,
         frame_seq: u64,
         ext_reg: ?*ext.ExternalTextureRegistry,
-        out_quads: *[16]ZrMetalVideoQuad,
+        out_quads: *[compositor.MAX_PRESENT_UNDERLAY_SLOTS]ZrMetalVideoQuad,
     ) usize {
         const reg = ext_reg orelse return 0;
         const scale = if (std.math.isFinite(paint_scale) and paint_scale > 0) paint_scale else 1.0;
@@ -1873,7 +1881,7 @@ pub const Engine = struct {
         for (slots) |es| {
             if (es.mode != .present_underlay) continue;
             if (count >= out_quads.len) break;
-            const acq = reg.acquireForPresent(es.cmd.stream, frame_seq) orelse continue;
+            const acq = reg.acquireForPresent(es.cmd.stream, window_id, frame_seq) orelse continue;
             const frame = acq.frame;
 
             var q = ZrMetalVideoQuad{
@@ -1951,8 +1959,8 @@ pub const Engine = struct {
         const mb = slot.metal_backing.?;
         const backing_valid = zrMetalBackingIsValid(mb, phys_w, phys_h) != 0;
 
-        var quads: [16]ZrMetalVideoQuad = undefined;
-        const quad_count = collectMetalQuads(plan.external_slots, plan.paint_scale, frame_seq, ext_reg, &quads);
+        var quads: [compositor.MAX_PRESENT_UNDERLAY_SLOTS]ZrMetalVideoQuad = undefined;
+        const quad_count = collectMetalQuads(plan.external_slots, plan.paint_scale, slot.window_id, frame_seq, ext_reg, &quads);
         const quads_ptr: ?[*]const ZrMetalVideoQuad = if (quad_count > 0) &quads else null;
 
         // Zero-Impeller fast path: static UI + new external video frame.
@@ -1963,7 +1971,7 @@ pub const Engine = struct {
             }
         }
 
-        const frame_dl = self.buildFrameDisplayList(plan, phys_w, phys_h, frame_seq, ext_reg) orelse return false;
+        const frame_dl = self.buildFrameDisplayList(plan, phys_w, phys_h, slot.window_id, frame_seq, ext_reg) orelse return false;
         defer imp.ImpellerDisplayListRelease(frame_dl);
 
         const partial: compositor.PartialPlan = if (!backing_valid or plan.full_repaint or !plan.damage.hasAny())
@@ -2052,6 +2060,7 @@ pub const Engine = struct {
         target_fbo: u32,
         phys_w: i32,
         phys_h: i32,
+        window_id: u32,
         frame_seq: u64,
         plan: *const compositor.CompositePlan,
         ext_reg: ?*ext.ExternalTextureRegistry,
@@ -2064,6 +2073,7 @@ pub const Engine = struct {
                 self.egl_procs,
                 self.egl_display,
                 ext_reg.?,
+                window_id,
                 frame_seq,
                 plan.external_slots,
                 plan.paint_scale,
@@ -2114,6 +2124,7 @@ pub const Engine = struct {
                 self.egl_procs,
                 self.egl_display,
                 ext_reg.?,
+                slot.window_id,
                 frame_seq,
                 plan.external_slots,
                 plan.paint_scale,
@@ -2127,7 +2138,7 @@ pub const Engine = struct {
             }
         }
 
-        const frame_dl = self.buildFrameDisplayList(plan, phys_w, phys_h, frame_seq, ext_reg) orelse return false;
+        const frame_dl = self.buildFrameDisplayList(plan, phys_w, phys_h, slot.window_id, frame_seq, ext_reg) orelse return false;
         defer imp.ImpellerDisplayListRelease(frame_dl);
 
         const partial: compositor.PartialPlan = if (!backing_valid or plan.full_repaint or !plan.damage.hasAny())
@@ -2188,7 +2199,7 @@ pub const Engine = struct {
                                 gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, target_fbo);
                                 if (scissor_was_on) gl.enable(GlProcs.GL_SCISSOR_TEST);
 
-                                if (self.presentGlesBackingToTarget(&slot.gl, gl, target_fbo, phys_w, phys_h, frame_seq, plan, ext_reg)) {
+                                if (self.presentGlesBackingToTarget(&slot.gl, gl, target_fbo, phys_w, phys_h, slot.window_id, frame_seq, plan, ext_reg)) {
                                     self.partial_tile_frames +|= 1;
                                     return true;
                                 }
@@ -2217,7 +2228,7 @@ pub const Engine = struct {
         }
         slot.gl.valid = true;
 
-        if (!self.presentGlesBackingToTarget(&slot.gl, gl, target_fbo, phys_w, phys_h, frame_seq, plan, ext_reg)) {
+        if (!self.presentGlesBackingToTarget(&slot.gl, gl, target_fbo, phys_w, phys_h, slot.window_id, frame_seq, plan, ext_reg)) {
             slot.gl.valid = false;
             return false;
         }
@@ -2423,7 +2434,7 @@ test "Impeller Metal GPU: zero-copy NV12 IOSurface + rounded clip + HUD blend + 
         try std.testing.expect(!plan.canSkipUiRaster());
 
         try std.testing.expect(engine.presentPlan(1, offscreen.presentTarget(), 320, 200, 1, &plan, &ext_reg));
-        ext_reg.onFramePresented(1);
+        ext_reg.onFramePresented(1, 1);
     }
 
     try std.testing.expectEqual(@as(u64, 1), engine.seed_frames);
@@ -2471,7 +2482,7 @@ test "Impeller Metal GPU: zero-copy NV12 IOSurface + rounded clip + HUD blend + 
         try std.testing.expect(plan.canSkipUiRaster());
 
         try std.testing.expect(engine.presentPlan(1, offscreen.presentTarget(), 320, 200, 2, &plan, &ext_reg));
-        ext_reg.onFramePresented(2);
+        ext_reg.onFramePresented(1, 2);
     }
 
     try std.testing.expectEqual(@as(u64, 1), engine.seed_frames);
@@ -2509,7 +2520,7 @@ test "Impeller Metal GPU: zero-copy NV12 IOSurface + rounded clip + HUD blend + 
         try std.testing.expect(!plan.canSkipUiRaster());
 
         try std.testing.expect(engine.presentPlan(1, offscreen.presentTarget(), 320, 200, 3, &plan, &ext_reg));
-        ext_reg.onFramePresented(3);
+        ext_reg.onFramePresented(1, 3);
     }
 
     try std.testing.expectEqual(@as(u64, 1), engine.partial_tile_frames);
@@ -2590,7 +2601,7 @@ test "Impeller Metal GPU: BackdropFilter over NV12 IOSurface triggers .inline_dl
     try std.testing.expectEqual(compositor.ExternalCompositeMode.inline_dl, plan.external_slots[0].mode);
 
     try std.testing.expect(engine.presentPlan(1, offscreen.presentTarget(), 240, 160, 1, &plan, &ext_reg));
-    ext_reg.onFramePresented(1);
+    ext_reg.onFramePresented(1, 1);
 
     const readback = try gpa.alloc(u8, 240 * 160 * 4);
     defer gpa.free(readback);
@@ -2873,7 +2884,7 @@ test "Impeller OpenGL ES 3.0 + EGL (ANGLE): GlBacking + GlesVideoCompositor NV12
         defer plan.deinit(gpa);
 
         try std.testing.expect(engine.presentPlan(1, .{ .gl_fbo = 0 }, 320, 200, 1, &plan, &ext_reg));
-        ext_reg.onFramePresented(1);
+        ext_reg.onFramePresented(1, 1);
     }
 
     const gl_rgba = try gpa.alloc(u8, 320 * 200 * 4);
@@ -2912,7 +2923,7 @@ test "Impeller OpenGL ES 3.0 + EGL (ANGLE): GlBacking + GlesVideoCompositor NV12
         try std.testing.expect(plan.canSkipUiRaster());
 
         try std.testing.expect(engine.presentPlan(1, .{ .gl_fbo = 0 }, 320, 200, 2, &plan, &ext_reg));
-        ext_reg.onFramePresented(2);
+        ext_reg.onFramePresented(1, 2);
     }
 
     try std.testing.expectEqual(@as(u64, 1), engine.video_only_frames);
@@ -2942,7 +2953,7 @@ test "Impeller OpenGL ES 3.0 + EGL (ANGLE): GlBacking + GlesVideoCompositor NV12
         defer plan.deinit(gpa);
 
         try std.testing.expect(engine.presentPlan(1, .{ .gl_fbo = 0 }, 320, 200, 3, &plan, &ext_reg));
-        ext_reg.onFramePresented(3);
+        ext_reg.onFramePresented(1, 3);
     }
 
     try std.testing.expectEqual(@as(u64, 1), engine.partial_tile_frames);

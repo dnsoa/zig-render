@@ -267,7 +267,10 @@ pub const DamageList = struct {
 pub const LeafKindTag = enum(u8) {
     ui_leaf,
     external_texture,
+    backdrop_filter,
 };
+
+pub const MAX_PRESENT_UNDERLAY_SLOTS: usize = 16;
 
 pub const LayerSnapshot = struct {
     id: LayerId,
@@ -365,6 +368,16 @@ pub const DamageTracker = struct {
     }
 
     fn diffSnapshots(self: *const DamageTracker, out: *DamageResult) void {
+        const markOverlappingExternal = struct {
+            fn run(layers: []const LayerSnapshot, rect: geom.Rect, out_dmg: *DamageResult) void {
+                for (layers) |l| {
+                    if (l.kind_tag == .external_texture and geom.Rect.overlaps(rect, l.world_rect)) {
+                        out_dmg.damage.add(l.world_rect);
+                    }
+                }
+            }
+        }.run;
+
         // Order change among surviving layers alters Z-compositing -> mark union dirty.
         var prev_idx: usize = 0;
         for (self.curr_layers.items) |curr| {
@@ -377,7 +390,8 @@ pub const DamageTracker = struct {
             }
             if (found) |p_i| {
                 const prev = self.prev_layers.items[p_i];
-                if (p_i < prev_idx) {
+                const reordered = p_i < prev_idx;
+                if (reordered) {
                     out.damage.add(prev.world_rect);
                     out.damage.add(curr.world_rect);
                     out.ui_dirty = true;
@@ -397,14 +411,23 @@ pub const DamageTracker = struct {
                     out.ui_dirty = true;
                 } else if (prev.content_gen != curr.content_gen) {
                     out.damage.add(curr.world_rect);
-                    if (curr.kind_tag == .ui_leaf) {
+                    if (curr.kind_tag != .external_texture) {
                         out.ui_dirty = true;
                     }
+                }
+
+                if ((geom_changed or reordered) and (prev.kind_tag == .backdrop_filter or curr.kind_tag == .backdrop_filter)) {
+                    markOverlappingExternal(self.prev_layers.items, prev.world_rect, out);
+                    markOverlappingExternal(self.curr_layers.items, curr.world_rect, out);
                 }
             } else {
                 // Added layer.
                 out.damage.add(curr.world_rect);
                 out.ui_dirty = true;
+                if (curr.kind_tag == .backdrop_filter) {
+                    markOverlappingExternal(self.prev_layers.items, curr.world_rect, out);
+                    markOverlappingExternal(self.curr_layers.items, curr.world_rect, out);
+                }
             }
         }
 
@@ -420,6 +443,10 @@ pub const DamageTracker = struct {
             if (!still_present) {
                 out.damage.add(prev.world_rect);
                 out.ui_dirty = true;
+                if (prev.kind_tag == .backdrop_filter) {
+                    markOverlappingExternal(self.prev_layers.items, prev.world_rect, out);
+                    markOverlappingExternal(self.curr_layers.items, prev.world_rect, out);
+                }
             }
         }
     }
@@ -488,7 +515,7 @@ pub const DamageTracker = struct {
                 if (!world.isValid()) return;
                 try self.curr_layers.append(gpa, .{
                     .id = node.id,
-                    .kind_tag = .ui_leaf,
+                    .kind_tag = .backdrop_filter,
                     .world_rect = world,
                     .content_gen = bf.dl_gen,
                     .effective_opacity = accum_opacity * bf.filter.opacity,
@@ -653,6 +680,7 @@ pub const CompositePlan = struct {
         errdefer gpa.free(final_slots);
 
         var any_inline = false;
+        var underlay_count: usize = 0;
         for (raw_slots.items, 0..) |item, i| {
             var mode: ExternalCompositeMode = if (item.slot.opacity >= 0.999 and item.axis_aligned)
                 .present_underlay
@@ -665,6 +693,13 @@ pub const CompositePlan = struct {
                         mode = .inline_dl;
                         break;
                     }
+                }
+            }
+            if (mode == .present_underlay) {
+                if (underlay_count >= MAX_PRESENT_UNDERLAY_SLOTS) {
+                    mode = .inline_dl;
+                } else {
+                    underlay_count += 1;
                 }
             }
             if (mode == .inline_dl) any_inline = true;
@@ -1125,4 +1160,81 @@ test "computePartialPlan packs localized dirty rects and falls back to full when
 
     const huge = [_]geom.Rect{.{ .x = 0, .y = 0, .w = 1000, .h = 600 }};
     try std.testing.expect(computePartialPlan(1280, 800, 1.0, &huge, 0) == .full);
+}
+
+test "backdrop filter toggle damages full overlapping external texture rect" {
+    const gpa = std.testing.allocator;
+    const viewport = geom.Rect{ .x = 0, .y = 0, .w = 1280, .h = 800 };
+    const video_box = geom.Rect{ .x = 100, .y = 100, .w = 640, .h = 360 };
+    const bf_box = geom.Rect{ .x = 200, .y = 200, .w = 120, .h = 60 };
+    const stream = ext.ExternalStreamId.pack(0, 1);
+
+    var tree: LayerTree = .{};
+    defer tree.deinit(gpa);
+    var tracker: DamageTracker = .{};
+    defer tracker.deinit(gpa);
+
+    // Frame 1: video + backdrop filter -> inline_dl
+    tree.clear();
+    const r1 = try tree.addRoot(gpa);
+    _ = try tree.addExternalTexture(gpa, r1, 1, .{ .cmd = .{ .stream = stream, .dst = video_box }, .frame_gen = 1 });
+    _ = try tree.addBackdropFilter(gpa, r1, 2, .{ .filter = .{ .rect = bf_box, .blur_sigma = 8.0 }, .dl_gen = 1 });
+    const d1 = try tracker.compute(gpa, &tree, viewport);
+    var p1 = try CompositePlan.build(gpa, &tree, d1, viewport, 1.0);
+    defer p1.deinit(gpa);
+    try std.testing.expectEqual(ExternalCompositeMode.inline_dl, p1.external_slots[0].mode);
+
+    // Frame 2: remove backdrop filter with frame_gen unchanged -> full video_box damaged
+    tree.clear();
+    const r2 = try tree.addRoot(gpa);
+    _ = try tree.addExternalTexture(gpa, r2, 1, .{ .cmd = .{ .stream = stream, .dst = video_box }, .frame_gen = 1 });
+    const d2 = try tracker.compute(gpa, &tree, viewport);
+    try std.testing.expect(d2.ui_dirty);
+    try std.testing.expect(d2.damage.hasAny());
+    var covers_video = false;
+    for (d2.damage.slice()) |dr| {
+        if (dr.x <= video_box.x and dr.y <= video_box.y and
+            dr.x + dr.w >= video_box.x + video_box.w and
+            dr.y + dr.h >= video_box.y + video_box.h)
+        {
+            covers_video = true;
+        }
+    }
+    try std.testing.expect(covers_video);
+    var p2 = try CompositePlan.build(gpa, &tree, d2, viewport, 1.0);
+    defer p2.deinit(gpa);
+    try std.testing.expectEqual(ExternalCompositeMode.present_underlay, p2.external_slots[0].mode);
+    try std.testing.expect(!p2.canSkipUiRaster());
+}
+
+test "CompositePlan degrades external slots beyond MAX_PRESENT_UNDERLAY_SLOTS to inline_dl" {
+    const gpa = std.testing.allocator;
+    const viewport = geom.Rect{ .x = 0, .y = 0, .w = 1920, .h = 1080 };
+    var tree: LayerTree = .{};
+    defer tree.deinit(gpa);
+    var tracker: DamageTracker = .{};
+    defer tracker.deinit(gpa);
+
+    const root = try tree.addRoot(gpa);
+    const total = MAX_PRESENT_UNDERLAY_SLOTS + 1;
+    var i: usize = 0;
+    while (i < total) : (i += 1) {
+        const x: f32 = @floatFromInt((i % 5) * 100);
+        const y: f32 = @floatFromInt((i / 5) * 100);
+        _ = try tree.addExternalTexture(gpa, root, @intCast(i + 1), .{
+            .cmd = .{ .stream = ext.ExternalStreamId.pack(@intCast(i), 1), .dst = .{ .x = x, .y = y, .w = 80, .h = 60 } },
+            .frame_gen = 1,
+        });
+    }
+    const dmg = try tracker.compute(gpa, &tree, viewport);
+    var plan = try CompositePlan.build(gpa, &tree, dmg, viewport, 1.0);
+    defer plan.deinit(gpa);
+
+    try std.testing.expectEqual(total, plan.external_slots.len);
+    i = 0;
+    while (i < MAX_PRESENT_UNDERLAY_SLOTS) : (i += 1) {
+        try std.testing.expectEqual(ExternalCompositeMode.present_underlay, plan.external_slots[i].mode);
+    }
+    try std.testing.expectEqual(ExternalCompositeMode.inline_dl, plan.external_slots[MAX_PRESENT_UNDERLAY_SLOTS].mode);
+    try std.testing.expect(plan.ui_dirty);
 }

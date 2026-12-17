@@ -347,6 +347,8 @@ pub fn detectImportCaps(gl: GlProcs, egl: EglProcs, egl_display: ?*anyopaque) ex
 
 // ---- Windows D3D11 Shared Handle + IDXGIKeyedMutex Minimal COM Shim ---------
 
+pub const dmabuf_egl_attrs_len: usize = 6 + 4 * 10 + 4 + 1;
+
 const win_d3d11 = struct {
     const GUID = extern struct {
         Data1: u32,
@@ -777,6 +779,7 @@ pub const GlesVideoCompositor = struct {
         egl: EglProcs,
         egl_display: ?*anyopaque,
         reg: *ext.ExternalTextureRegistry,
+        window_id: u32,
         present_seq: u64,
         slots: []const compositor.PlannedExternalSlot,
         paint_scale: f32,
@@ -811,7 +814,7 @@ pub const GlesVideoCompositor = struct {
 
         for (slots) |slot| {
             if (slot.mode != .present_underlay) continue;
-            const acq = reg.acquireForPresent(slot.cmd.stream, present_seq) orelse continue;
+            const acq = reg.acquireForPresent(slot.cmd.stream, window_id, present_seq) orelse continue;
             self.drawExternalQuad(gl, egl, egl_display, acq.frame, slot, paint_scale, fw, fh);
         }
 
@@ -868,7 +871,7 @@ pub const GlesVideoCompositor = struct {
                 const img_target = gl.eglImageTargetTexture2DOES orelse return;
                 if (dma.plane_count == 0 or dma.plane_count > 4) return;
 
-                var attrs: [44]i32 = undefined;
+                var attrs: [dmabuf_egl_attrs_len]i32 = undefined;
                 var n: usize = 0;
                 attrs[n] = EglProcs.EGL_WIDTH;
                 attrs[n + 1] = @intCast(frame.width);
@@ -1246,4 +1249,8 @@ test "hasToken and computeGlBlitCoords Y-inversion" {
     try std.testing.expectEqual(@as(i32, 128 - 74), bc.src_y0);
     try std.testing.expectEqual(@as(i32, 1000 - 94), bc.dst_y0);
     try std.testing.expectEqual(@as(i32, 1000 - 24), bc.dst_y1);
+}
+
+test "dmabuf_egl_attrs_len holds 4 planes with modifiers, NV12 hints, and EGL_NONE" {
+    try std.testing.expect(dmabuf_egl_attrs_len >= 6 + 4 * 10 + 4 + 1);
 }

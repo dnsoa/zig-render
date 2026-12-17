@@ -56,6 +56,9 @@ pub const RasterHooks = struct {
     setSwapInterval: ?*const fn (ctx: *anyopaque, window_id: u32, interval: i32) void = null,
     presentPlan: *const fn (ctx: *anyopaque, packet: *const FramePacket) bool,
     swapBuffers: ?*const fn (ctx: *anyopaque, window_id: u32) void = null,
+    /// Invoked after CPU present submission; tie `ExternalTextureRegistry.onFramePresented`
+    /// to actual GPU completion (e.g. Metal `addPresentedHandler` or GLES fence) when zero-copy
+    /// producers recycle buffers immediately on release.
     onFramePresented: ?*const fn (ctx: *anyopaque, telemetry: PresentTelemetry) void = null,
 };
 

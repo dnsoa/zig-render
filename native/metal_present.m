@@ -307,6 +307,10 @@ static BOOL zrIsFlutterDrawableProtocol(Protocol* proto) {
     _compositePipeline = nil;
     _linearSampler = nil;
     _nearestSampler = nil;
+    _tileTexture = nil;
+    _tileWidth = 0;
+    _tileHeight = 0;
+    _tileShrinkStreak = 0;
   }
   _device = dev;
   _pixelFormat = fmt;
@@ -1046,6 +1050,11 @@ int zrMetalPresentVideoOnly(void* backing_ptr,
       dstTex = td.texture;
     }
 
+    if (b.device != dstTex.device || b.pixelFormat != dstTex.pixelFormat) {
+      b.backingValid = NO;
+      return 0;
+    }
+
     id<MTLCommandBuffer> cb = [b.commandQueue commandBuffer];
     if (cb == nil) return 0;
 
@@ -1073,6 +1082,8 @@ int zrMetalPresentVideoOnly(void* backing_ptr,
 /// for the 1% `.inline_dl` optical fallback path (BackdropFilter / fractional opacity).
 int zrMetalStageIosurfaceToRgba(void* iosurface_ptr,
                                 int format,
+                                int color_matrix,
+                                int full_range,
                                 uint8_t* dst_rgba,
                                 uint32_t dst_w,
                                 uint32_t dst_h) {
@@ -1100,10 +1111,15 @@ int zrMetalStageIosurfaceToRgba(void* iosurface_ptr,
       .width = (vImagePixelCount)dst_w,
       .rowBytes = (size_t)dst_w * 4u,
     };
-    vImage_YpCbCrPixelRange range = {16, 128, 235, 240, 255, 0, 255, 1};
+    vImage_YpCbCrPixelRange range = full_range
+        ? (vImage_YpCbCrPixelRange){0, 128, 255, 255, 255, 0, 255, 0}
+        : (vImage_YpCbCrPixelRange){16, 128, 235, 240, 255, 0, 255, 1};
+    const vImage_YpCbCrToARGBMatrix* matrix =
+        color_matrix == 1 ? kvImage_YpCbCrToARGBMatrix_ITU_R_601_4
+                          : kvImage_YpCbCrToARGBMatrix_ITU_R_709_2;
     vImage_YpCbCrToARGB info;
     if (vImageConvert_YpCbCrToARGB_GenerateConversion(
-            kvImage_YpCbCrToARGBMatrix_ITU_R_709_2,
+            matrix,
             &range,
             &info,
             kvImage420Yp8_CbCr8,
