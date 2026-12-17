@@ -573,6 +573,19 @@ pub const PlannedExternalSlot = struct {
     mode: ExternalCompositeMode,
 };
 
+pub const PlanPaintOp = union(enum) {
+    save_offset: geom.Point,
+    save_transform: TransformNode,
+    save_opacity: struct { bounds: geom.Rect, alpha: f32 },
+    save_clip_rect: geom.Rect,
+    save_clip_rrect: geom.RRect,
+    restore,
+    backdrop_filter: geom.BackdropFilter,
+    punch_hole: geom.RRect,
+    display_list: u32,
+    external_slot: u32,
+};
+
 /// Raster-thread execution plan compiled from `LayerTree` + `DamageResult`.
 pub const CompositePlan = struct {
     viewport: geom.Rect,
@@ -583,6 +596,7 @@ pub const CompositePlan = struct {
     backdrop_halo_px: i32 = 0,
     external_slots: []PlannedExternalSlot = &.{},
     retained_dls: []canvas.DisplayList = &.{},
+    paint_ops: []PlanPaintOp = &.{},
 
     const UpperBackdrop = struct {
         world_rect: geom.Rect,
@@ -614,9 +628,12 @@ pub const CompositePlan = struct {
             dls.deinit(gpa);
         }
 
+        var ops: std.ArrayListUnmanaged(PlanPaintOp) = .empty;
+        errdefer ops.deinit(gpa);
+
         var paint_order: u32 = 0;
         if (tree.root != NO_NODE and tree.root < tree.nodes.items.len) {
-            try walkPlan(
+            _ = try walkPlan(
                 gpa,
                 tree,
                 tree.root,
@@ -627,6 +644,7 @@ pub const CompositePlan = struct {
                 &raw_slots,
                 &backdrops,
                 &dls,
+                &ops,
                 0,
             );
         }
@@ -657,6 +675,9 @@ pub const CompositePlan = struct {
         }
 
         const owned_dls = try dls.toOwnedSlice(gpa);
+        errdefer gpa.free(owned_dls);
+        const owned_ops = try ops.toOwnedSlice(gpa);
+
         const halo_px: i32 = if (dmg.backdrop_halo > 0 and paint_scale > 0)
             @intFromFloat(@ceil(dmg.backdrop_halo * paint_scale))
         else
@@ -672,6 +693,7 @@ pub const CompositePlan = struct {
             .backdrop_halo_px = halo_px,
             .external_slots = final_slots,
             .retained_dls = owned_dls,
+            .paint_ops = owned_ops,
         };
     }
 
@@ -679,12 +701,36 @@ pub const CompositePlan = struct {
         for (self.retained_dls) |*d| d.release();
         if (self.retained_dls.len > 0) gpa.free(self.retained_dls);
         if (self.external_slots.len > 0) gpa.free(self.external_slots);
+        if (self.paint_ops.len > 0) gpa.free(self.paint_ops);
         self.* = .{ .viewport = .{} };
     }
 
     /// True when the persistent 1x UI backing texture requires zero 2D re-rasterization this frame.
     pub fn canSkipUiRaster(self: *const CompositePlan) bool {
         return !self.ui_dirty and !self.full_repaint and self.external_slots.len > 0;
+    }
+
+    fn walkChildren(
+        gpa: std.mem.Allocator,
+        tree: *const LayerTree,
+        first_child: u32,
+        mat: geom.Mat2D,
+        clip_rr: geom.RRect,
+        accum_opacity: f32,
+        paint_order: *u32,
+        raw_slots: *std.ArrayListUnmanaged(RawSlot),
+        backdrops: *std.ArrayListUnmanaged(UpperBackdrop),
+        dls: *std.ArrayListUnmanaged(canvas.DisplayList),
+        ops: *std.ArrayListUnmanaged(PlanPaintOp),
+        depth: u32,
+    ) std.mem.Allocator.Error!geom.Rect {
+        var bounds: geom.Rect = .{};
+        var child = first_child;
+        while (child != NO_NODE) : (child = tree.nodes.items[child].next_sibling) {
+            const cb = try walkPlan(gpa, tree, child, mat, clip_rr, accum_opacity, paint_order, raw_slots, backdrops, dls, ops, depth + 1);
+            bounds = geom.Rect.unionRect(bounds, cb);
+        }
+        return bounds;
     }
 
     fn walkPlan(
@@ -698,52 +744,76 @@ pub const CompositePlan = struct {
         raw_slots: *std.ArrayListUnmanaged(RawSlot),
         backdrops: *std.ArrayListUnmanaged(UpperBackdrop),
         dls: *std.ArrayListUnmanaged(canvas.DisplayList),
+        ops: *std.ArrayListUnmanaged(PlanPaintOp),
         depth: u32,
-    ) !void {
-        if (depth >= MAX_TREE_DEPTH or accum_opacity <= 0.001) return;
+    ) std.mem.Allocator.Error!geom.Rect {
+        if (depth >= MAX_TREE_DEPTH or accum_opacity <= 0.001) return .{};
         const node = tree.nodes.items[idx];
         switch (node.kind) {
             .container => {
-                var child = node.first_child;
-                while (child != NO_NODE) : (child = tree.nodes.items[child].next_sibling) {
-                    try walkPlan(gpa, tree, child, mat, clip_rr, accum_opacity, paint_order, raw_slots, backdrops, dls, depth + 1);
-                }
+                return walkChildren(gpa, tree, node.first_child, mat, clip_rr, accum_opacity, paint_order, raw_slots, backdrops, dls, ops, depth);
             },
             .offset => |pt| {
                 const next_mat = mat.translate(pt.x, pt.y);
-                var child = node.first_child;
-                while (child != NO_NODE) : (child = tree.nodes.items[child].next_sibling) {
-                    try walkPlan(gpa, tree, child, next_mat, clip_rr, accum_opacity, paint_order, raw_slots, backdrops, dls, depth + 1);
+                const mark = ops.items.len;
+                try ops.append(gpa, .{ .save_offset = pt });
+                const sub = try walkChildren(gpa, tree, node.first_child, next_mat, clip_rr, accum_opacity, paint_order, raw_slots, backdrops, dls, ops, depth);
+                if (ops.items.len == mark + 1) {
+                    ops.shrinkRetainingCapacity(mark);
+                    return .{};
                 }
+                try ops.append(gpa, .restore);
+                return if (sub.isValid()) .{ .x = sub.x + pt.x, .y = sub.y + pt.y, .w = sub.w, .h = sub.h } else .{};
             },
             .transform => |tr| {
                 const next_mat = mat.applyTransform(tr.xf, tr.pivot_w, tr.pivot_h);
-                var child = node.first_child;
-                while (child != NO_NODE) : (child = tree.nodes.items[child].next_sibling) {
-                    try walkPlan(gpa, tree, child, next_mat, clip_rr, accum_opacity, paint_order, raw_slots, backdrops, dls, depth + 1);
+                const mark = ops.items.len;
+                try ops.append(gpa, .{ .save_transform = tr });
+                const sub = try walkChildren(gpa, tree, node.first_child, next_mat, clip_rr, accum_opacity, paint_order, raw_slots, backdrops, dls, ops, depth);
+                if (ops.items.len == mark + 1) {
+                    ops.shrinkRetainingCapacity(mark);
+                    return .{};
                 }
+                try ops.append(gpa, .restore);
+                const local_m = geom.Mat2D.identity().applyTransform(tr.xf, tr.pivot_w, tr.pivot_h);
+                return local_m.mapRect(sub);
             },
             .opacity => |alpha| {
-                const next_op = accum_opacity * std.math.clamp(alpha, 0.0, 1.0);
-                if (next_op <= 0.001) return;
-                var child = node.first_child;
-                while (child != NO_NODE) : (child = tree.nodes.items[child].next_sibling) {
-                    try walkPlan(gpa, tree, child, mat, clip_rr, next_op, paint_order, raw_slots, backdrops, dls, depth + 1);
+                const clamped = std.math.clamp(alpha, 0.0, 1.0);
+                const next_op = accum_opacity * clamped;
+                if (next_op <= 0.001) return .{};
+                if (clamped >= 0.999) {
+                    return walkChildren(gpa, tree, node.first_child, mat, clip_rr, next_op, paint_order, raw_slots, backdrops, dls, ops, depth);
                 }
+                const mark = ops.items.len;
+                try ops.append(gpa, .{ .save_opacity = .{ .bounds = .{}, .alpha = clamped } });
+                const sub = try walkChildren(gpa, tree, node.first_child, mat, clip_rr, next_op, paint_order, raw_slots, backdrops, dls, ops, depth);
+                if (ops.items.len == mark + 1 or !sub.isValid()) {
+                    ops.shrinkRetainingCapacity(mark);
+                    return .{};
+                }
+                ops.items[mark].save_opacity.bounds = sub;
+                try ops.append(gpa, .restore);
+                return sub;
             },
             .clip_rect => |cr| {
                 const next_rect = geom.Rect.intersect(clip_rr.rect, mat.mapRect(cr));
-                if (!next_rect.isValid()) return;
+                if (!next_rect.isValid()) return .{};
                 const next_clip = geom.RRect{ .rect = next_rect, .radii = clip_rr.radii };
-                var child = node.first_child;
-                while (child != NO_NODE) : (child = tree.nodes.items[child].next_sibling) {
-                    try walkPlan(gpa, tree, child, mat, next_clip, accum_opacity, paint_order, raw_slots, backdrops, dls, depth + 1);
+                const mark = ops.items.len;
+                try ops.append(gpa, .{ .save_clip_rect = cr });
+                const sub = try walkChildren(gpa, tree, node.first_child, mat, next_clip, accum_opacity, paint_order, raw_slots, backdrops, dls, ops, depth);
+                if (ops.items.len == mark + 1) {
+                    ops.shrinkRetainingCapacity(mark);
+                    return .{};
                 }
+                try ops.append(gpa, .restore);
+                return geom.Rect.intersect(cr, sub);
             },
             .clip_rrect => |rr| {
                 const mapped = mat.mapRect(rr.rect);
                 const next_rect = geom.Rect.intersect(clip_rr.rect, mapped);
-                if (!next_rect.isValid()) return;
+                if (!next_rect.isValid()) return .{};
                 const scale = mat.maxAxisScale();
                 const scaled_radii = geom.CornerRadii{
                     .top_left = rr.radii.top_left * scale,
@@ -755,13 +825,19 @@ pub const CompositePlan = struct {
                     .rect = next_rect,
                     .radii = if (!scaled_radii.isZero()) scaled_radii else clip_rr.radii,
                 };
-                var child = node.first_child;
-                while (child != NO_NODE) : (child = tree.nodes.items[child].next_sibling) {
-                    try walkPlan(gpa, tree, child, mat, next_clip, accum_opacity, paint_order, raw_slots, backdrops, dls, depth + 1);
+                const mark = ops.items.len;
+                try ops.append(gpa, .{ .save_clip_rrect = rr });
+                const sub = try walkChildren(gpa, tree, node.first_child, mat, next_clip, accum_opacity, paint_order, raw_slots, backdrops, dls, ops, depth);
+                if (ops.items.len == mark + 1) {
+                    ops.shrinkRetainingCapacity(mark);
+                    return .{};
                 }
+                try ops.append(gpa, .restore);
+                return geom.Rect.intersect(rr.rect, sub);
             },
             .backdrop_filter => |bf| {
                 paint_order.* += 1;
+                if (!bf.filter.rect.isValid()) return .{};
                 if (bf.filter.blur_sigma > 0.01) {
                     const halo = bf.filter.blur_sigma * 3.0 * mat.maxAxisScale();
                     const world = geom.Rect.intersect(mat.mapRect(bf.filter.rect), clip_rr.rect).expand(halo);
@@ -769,22 +845,32 @@ pub const CompositePlan = struct {
                         try backdrops.append(gpa, .{ .world_rect = world, .paint_order = paint_order.* });
                     }
                 }
+                try ops.append(gpa, .{ .backdrop_filter = bf.filter });
+                return bf.filter.rect;
             },
-            .punch_hole => {
+            .punch_hole => |rr| {
                 paint_order.* += 1;
+                if (!rr.rect.isValid()) return .{};
+                try ops.append(gpa, .{ .punch_hole = rr });
+                return rr.rect;
             },
             .display_list => |dn| {
                 paint_order.* += 1;
                 if (dn.dl.valid()) {
+                    const dl_idx: u32 = @intCast(dls.items.len);
                     try dls.append(gpa, dn.dl.retain());
+                    try ops.append(gpa, .{ .display_list = dl_idx });
+                    return if (dn.overflow > 0) dn.local_bounds.expand(dn.overflow) else dn.local_bounds;
                 }
+                return .{};
             },
             .external_texture => |et| {
                 paint_order.* += 1;
                 const world = mat.mapRect(et.cmd.dst);
                 const visible = geom.Rect.intersect(world, clip_rr.rect);
-                if (!visible.isValid()) return;
+                if (!visible.isValid()) return .{};
                 const axis_aligned = @abs(mat.b) <= 1e-4 and @abs(mat.c) <= 1e-4 and mat.a > 0 and mat.d > 0;
+                const slot_idx: u32 = @intCast(raw_slots.items.len);
                 try raw_slots.append(gpa, .{
                     .paint_order = paint_order.*,
                     .axis_aligned = axis_aligned,
@@ -797,6 +883,8 @@ pub const CompositePlan = struct {
                         .mode = .present_underlay,
                     },
                 });
+                try ops.append(gpa, .{ .external_slot = slot_idx });
+                return et.cmd.dst;
             },
         }
     }

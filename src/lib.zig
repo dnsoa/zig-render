@@ -11,7 +11,10 @@
 //! - `compositor`: Flat pointer-free `LayerTree`, multi-rect `DamageTracker`
 //!   (`MAX_DAMAGE_RECTS = 4`), `CompositePlan` (`.present_underlay` zero-copy fast path
 //!   vs. `.inline_dl` optical fallback), and 64px-aligned dirty-tile `PartialPlan`.
+//! - `gles_compositor`: Header-free GLES 3.0 + EGL zero-copy `VideoPresentCompositor`
+//!   (`DMABUF`, `AHardwareBuffer`, Windows ANGLE `IDXGIKeyedMutex`, CPU `NV12`/`RGBA`).
 //! - `scheduler`: `VsyncPacer` and lazy double-buffered `RasterThread`.
+//! - `Engine`: Unified rendering & partial-present engine (`-Dbackend=headless` or `-Dbackend=impeller`).
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -20,11 +23,12 @@ pub const geom = @import("geom.zig");
 pub const canvas = @import("canvas.zig");
 pub const external_texture = @import("external_texture.zig");
 pub const compositor = @import("compositor.zig");
+pub const gles_compositor = @import("gles_compositor.zig");
 pub const scheduler = @import("scheduler.zig");
+pub const impeller_backend = if (build_options.backend == .impeller) @import("impeller_backend.zig") else struct {};
 
 pub const active_backend = build_options.backend;
 
-// Top-level convenience re-exports.
 pub const Point = geom.Point;
 pub const Size = geom.Size;
 pub const ISize = geom.ISize;
@@ -34,6 +38,9 @@ pub const RRect = geom.RRect;
 pub const LayerTransform = geom.LayerTransform;
 pub const Mat2D = geom.Mat2D;
 pub const Color = geom.Color;
+pub const GradientStop = geom.GradientStop;
+pub const LinearGradient = geom.LinearGradient;
+pub const RadialGradient = geom.RadialGradient;
 pub const BlendMode = geom.BlendMode;
 pub const Sampling = geom.Sampling;
 pub const Rotation = geom.Rotation;
@@ -76,16 +83,93 @@ pub const DamageList = compositor.DamageList;
 pub const DamageResult = compositor.DamageResult;
 pub const DamageTracker = compositor.DamageTracker;
 pub const ExternalCompositeMode = compositor.ExternalCompositeMode;
+pub const PlanPaintOp = compositor.PlanPaintOp;
 pub const CompositePlan = compositor.CompositePlan;
 pub const PartialPlan = compositor.PartialPlan;
 pub const computePartialPlan = compositor.computePartialPlan;
 
+pub const ProcAddressFn = scheduler.ProcAddressFn;
 pub const BackendDesc = scheduler.BackendDesc;
+pub const PresentTarget = scheduler.PresentTarget;
 pub const PresentTelemetry = scheduler.PresentTelemetry;
 pub const FramePacket = scheduler.FramePacket;
 pub const RasterHooks = scheduler.RasterHooks;
 pub const VsyncPacer = scheduler.VsyncPacer;
 pub const RasterThread = scheduler.RasterThread;
+
+pub const HeadlessEngine = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    seed_frames: u64 = 0,
+    partial_tile_frames: u64 = 0,
+    video_only_frames: u64 = 0,
+
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, _: BackendDesc) !HeadlessEngine {
+        return .{ .gpa = gpa, .io = io };
+    }
+
+    pub fn deinit(_: *HeadlessEngine) void {}
+
+    pub fn importCaps(_: *const HeadlessEngine) ImportCaps {
+        return .headless;
+    }
+
+    pub fn destroyWindow(_: *HeadlessEngine, _: u32) void {}
+
+    pub fn createTextureRgba(self: *HeadlessEngine, rgba: []const u8, w: u32, h: u32) ?Texture {
+        return Texture.createFromRgba(self.gpa, rgba, w, h);
+    }
+
+    pub fn createTextureRgbaOwned(
+        self: *HeadlessEngine,
+        _: [*]const u8,
+        len: usize,
+        w: u32,
+        h: u32,
+        on_release: external_texture.ReleaseFn,
+        release_ctx: ?*anyopaque,
+    ) ?Texture {
+        return Texture.createFromRgbaOwned(self.gpa, len, w, h, on_release, release_ctx);
+    }
+
+    pub fn createTextureGl(_: *HeadlessEngine, _: u32, _: u32, _: u32) ?Texture {
+        return null;
+    }
+
+    pub fn presentPacket(self: *HeadlessEngine, pkt: *const FramePacket, ext_reg: ?*ExternalTextureRegistry) bool {
+        return self.presentPlan(pkt.window_id, pkt.target, pkt.phys_w, pkt.phys_h, pkt.frame_seq, &pkt.plan, ext_reg);
+    }
+
+    pub fn presentPlan(
+        self: *HeadlessEngine,
+        _: u32,
+        _: PresentTarget,
+        phys_w: i32,
+        phys_h: i32,
+        frame_seq: u64,
+        plan: *const CompositePlan,
+        ext_reg: ?*ExternalTextureRegistry,
+    ) bool {
+        if (phys_w <= 0 or phys_h <= 0) return false;
+        if (ext_reg) |reg| {
+            for (plan.external_slots) |slot| {
+                _ = reg.acquireForPresent(slot.cmd.stream, frame_seq);
+            }
+        }
+        if (plan.canSkipUiRaster()) {
+            self.video_only_frames +|= 1;
+        } else if (!plan.full_repaint and plan.damage.hasAny() and
+            computePartialPlan(phys_w, phys_h, plan.paint_scale, plan.damage.slice(), plan.backdrop_halo_px) == .atlas)
+        {
+            self.partial_tile_frames +|= 1;
+        } else {
+            self.seed_frames +|= 1;
+        }
+        return true;
+    }
+};
+
+pub const Engine = if (build_options.backend == .impeller) impeller_backend.Engine else HeadlessEngine;
 
 test "end-to-end pipeline: ExternalTextureRegistry -> LayerTree -> CompositePlan -> RasterThread retirement" {
     const gpa = std.testing.allocator;
@@ -154,7 +238,6 @@ test "end-to-end pipeline: ExternalTextureRegistry -> LayerTree -> CompositePlan
     const y_plane: [4]u8 = @splat(16);
     const uv_plane: [2]u8 = @splat(128);
 
-    // Frame 1: seed UI + NV12 frame #1 -> UI rasterizes once (1x backing seeded) + video composites.
     try std.testing.expect(ext_reg.publish(stream, .{
         .width = 2,
         .height = 2,
@@ -185,7 +268,6 @@ test "end-to-end pipeline: ExternalTextureRegistry -> LayerTree -> CompositePlan
     try std.testing.expectEqual(@as(u32, 1), sim.video_composites.load(.acquire));
     try std.testing.expectEqual(@as(u32, 0), released_frames.load(.acquire));
 
-    // Frame 2: publish NV12 frame #2 with static UI -> 0 additional UI rasters, frame #1 retired after present!
     try std.testing.expect(ext_reg.publish(stream, .{
         .width = 2,
         .height = 2,
@@ -222,5 +304,9 @@ test {
     _ = canvas;
     _ = external_texture;
     _ = compositor;
+    _ = gles_compositor;
     _ = scheduler;
+    if (build_options.backend == .impeller) {
+        _ = impeller_backend;
+    }
 }

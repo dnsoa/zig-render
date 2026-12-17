@@ -1,15 +1,15 @@
 # zig-render 架构设计
 
-> 状态：**v0.1（R0 基线已落地，R1/R2 推进中）**　｜　最低工具链：**Zig `0.17.1`**
+> 状态：**v0.2（R0 与 R1 已落地，R2 推进中）**　｜　最低工具链：**Zig `0.17.1`**
 
 ## 0. 定位与设计目标
 
 `zig-render` 是面向跨平台桌面与移动应用（macOS、iOS、Windows、Linux X11/Wayland、Android）以及无头 CI 环境的**保留式 2D 矢量、富文本排版与硬件视频零拷贝 GPU 合成底座库**。
 
 核心设计准则：
-1. **零窗口框架绑定（Bring Your Own Window）**：不耦合 GLFW、SDL3、QuickJS、CSS 或任何 Widget 布局树；仅通过极简 `BackendDesc` 与 `RasterHooks` 对接宿主窗口或离屏缓冲。
-2. **零后端符号泄漏与编译期多后端（`-Dbackend=headless | impeller | native`）**：公开 API 不出现任何 `Impeller*`、`MTL*` 或 `GL*` 类型。`headless` 后端零 C/C++ GPU SDK 下载，秒级编译并支持 `std.testing.allocator` 严格泄漏审计；`impeller` 后端按目标平台懒加载单个预编译包；远期 `native` 后端可无缝接入原生 SDF/字形图集管线。
-3. **五端统一的真零拷贝视频合成（`NV12` / `BGRA8` / `RGBA8`）**：一字不改上游预编译 Impeller SDK，依托持久化 1x UI 离屏缓冲（`PartialPresenter`）与双后端（Metal + GLES 3.0）`VideoPresentCompositor` 在 `RasterThread` 上屏阶段直接零拷贝采样原生硬件缓冲。
+1. **零窗口框架绑定（Bring Your Own Window）**：不耦合 GLFW、SDL3、QuickJS、CSS 或任何 Widget 布局树；仅通过极简 `BackendDesc`、`PresentTarget` 与 `RasterHooks` 对接宿主窗口或离屏缓冲。
+2. **零后端符号泄漏与编译期多后端（`-Dbackend=headless | impeller | native`）**：公开 API（`Engine`、`DisplayList`、`Recorder`、`Path`、`Texture`、`FontContext`、`Paragraph`）不出现任何 `Impeller*`、`MTL*` 或 `GL*` 类型。`headless` 后端零 C/C++ GPU SDK 下载，秒级编译并支持 `std.testing.allocator` 严格泄漏审计；`impeller` 后端通过 `b.dependencyLazy` 按目标平台懒加载单个预编译包；远期 `native` 后端可无缝接入原生 SDF/字形图集管线。
+3. **五端统一的真零拷贝视频合成（`NV12` / `BGRA8` / `RGBA8`）**：一字不改上游预编译 Impeller SDK，依托持久化 1x UI 离屏缓冲（`PartialPresenter`）与双后端（Metal + GLES 3.0）`VideoPresentCompositor` 在呈现阶段直接零拷贝采样原生硬件缓冲。
 4. **稳态零分配与局部脏区光栅化**：扁平索引式 `LayerTree`、`MAX_DAMAGE_RECTS = 4` 多脏区追踪、64px 对齐脏区图集（`PartialPlan`），以及“UI 静止仅视频刷新时 0 次 2D UI 光栅化”快路径。
 
 ## 1. 模块分层
@@ -21,21 +21,26 @@ flowchart TD
         Geom["src/geom.zig：Point / Rect / RRect / Mat2D / Color / ColorSpace"]
         Canvas["src/canvas.zig：Recorder / DisplayList / Path / Texture / FontContext / Paragraph"]
         Ext["src/external_texture.zig：PlatformBuffer(NV12/BGRA/RGBA) / ImportCaps / ExternalTextureRegistry"]
-        Comp["src/compositor.zig：LayerTree / DamageTracker / CompositePlan / PartialPlan"]
-        Sched["src/scheduler.zig：RasterThread（双缓冲合并） / VsyncPacer"]
-        Backend["Backend 层（编译期切换）：headless（R0） | impeller + VideoPresentCompositor（R1） | native（R2+）"]
+        Comp["src/compositor.zig：LayerTree / DamageTracker / CompositePlan(PlanPaintOp) / PartialPlan"]
+        Sched["src/scheduler.zig：BackendDesc / PresentTarget / RasterThread / VsyncPacer"]
+        Gles["src/gles_compositor.zig：GlProcs / EglProcs / ESSL 3.00 & EXTERNAL_OES / ANGLE D3D11 IDXGIKeyedMutex"]
+        Imp["src/impeller_backend.zig + native/metal_present.m：Engine / GlBacking / ZrMetalPartialBacking"]
     end
 
     Caller --> Canvas
     Caller --> Ext
     Caller --> Comp
     Caller --> Sched
+    Caller --> Imp
     Canvas --> Geom
     Ext --> Geom
     Comp --> Canvas
     Comp --> Ext
     Sched --> Comp
-    Backend --> Sched
+    Gles --> Comp
+    Gles --> Ext
+    Imp --> Gles
+    Imp --> Sched
 ```
 
 ## 2. 为什么必须在 `PartialPresenter` 呈现层做跨平台视频零拷贝？
@@ -44,34 +49,47 @@ flowchart TD
 
 | 平台瓶颈 | 根因 | `zig-render` 的解法 |
 | :--- | :--- | :--- |
-| **macOS / iOS (Metal)** | Impeller C API 无 `MTLTexture` / `IOSurface` 导入入口 | 在 Metal 呈现回调同一条 `MTLCommandBuffer` 内用 `[device newTextureWithDescriptor:iosurface:plane:]` 直接采样双平面 `NV12` / `BGRA` `IOSurface` |
-| **Linux (EGL) & Android (`AHardwareBuffer`)** | Impeller GLES 仅采样 `GL_TEXTURE_2D`，不支持 `GL_OES_EGL_image_external_essl3`（`samplerExternalOES`）；NVIDIA 及带 tiled/compressed modifier 或 `NV12` 的 `DMABUF` / `AHB` 绑 `GL_TEXTURE_2D` 会报 `GL_INVALID_OPERATION` | 在 GLES 3.0 呈现阶段使用自建 ESSL 3.00 `samplerExternalOES` 着色器直接零拷贝采样 `EGLImage` |
-| **Windows (ANGLE-D3D11)** | Media Foundation 硬解使用独立 `ID3D11Device`，跨设备共享需 `IDXGIKeyedMutex`；塞进延迟 DisplayList 无法围绕单次采样精确配对 `AcquireSync / ReleaseSync` | 在呈现阶段单次合成 draw call 前后精确执行 `OpenSharedResource1 → AcquireSync → Draw → glFlush → ReleaseSync` |
-| **五端共同带宽税** | 硬解/采集原生输出均为 `NV12`（12 bpp），Impeller 仅收 `RGBA8888`（32 bpp），强转带来 **2.67×** 显存带宽膨胀与额外 VPP pass | `PlatformBuffer` 与 `ImportCaps` 原生一等支持 `nv12` + `ColorSpace`（BT.601/709，limited/full） |
+| **macOS / iOS (Metal)** | Impeller C API 无 `MTLTexture` / `IOSurface` 导入入口 | 在 `flutterPrepareForPresent:` 同一条 `MTLCommandBuffer` 内用 `[device newTextureWithDescriptor:iosurface:plane:]` 直接零拷贝绑定双平面 `NV12`（`R8Unorm` + `RG8Unorm`）或 `BGRA8`/`RGBA8` `IOSurface` |
+| **Linux (EGL) & Android (`AHardwareBuffer`)** | Impeller GLES 仅采样 `GL_TEXTURE_2D`，不支持 `GL_OES_EGL_image_external_essl3`（`samplerExternalOES`）；NVIDIA 及带 tiled/compressed modifier 或 `NV12` 的 `DMABUF` / `AHB` 绑 `GL_TEXTURE_2D` 会报 `GL_INVALID_OPERATION` | 在 `src/gles_compositor.zig` 呈现阶段使用自建 ESSL 3.00 `samplerExternalOES` 着色器直接零拷贝采样 `EGL_LINUX_DMA_BUF_EXT` / `EGL_NATIVE_BUFFER_ANDROID` `EGLImage` |
+| **Windows (ANGLE-D3D11)** | Media Foundation 硬解使用独立 `ID3D11Device`，跨设备共享需 `IDXGIKeyedMutex`；塞进延迟 DisplayList 无法围绕单次采样精确配对 `AcquireSync / ReleaseSync` | 通过 `eglQueryDisplayAttribEXT` + `eglQueryDeviceAttribEXT(EGL_D3D11_DEVICE_ANGLE)` 取回 ANGLE D3D11 设备，单次合成 draw call 前后精确执行 `OpenSharedResource1 → AcquireSync(0, 16ms) → EGL_D3D_TEXTURE_ANGLE(plane 0/1) → Draw → glFlush → ReleaseSync` |
+| **五端共同带宽税** | 硬解/采集原生输出均为 `NV12`（12 bpp），Impeller 仅收 `RGBA8888`（32 bpp），强转带来 **2.67×** 显存带宽膨胀与额外 VPP pass | `PlatformBuffer`、`ImportCaps` 与 MSL/ESSL 3.00 着色器原生一等支持 `nv12` + `ColorSpace`（BT.601/709，limited/full） |
 
 ## 3. `CompositePlan` 双路径自动路由
 
-`CompositePlan.build` 在每次构建帧计划时对 `LayerTree` 做一次线性扫描，无需上层手动指定模式：
+`CompositePlan.build` 在每次构建帧计划时对 `LayerTree` 做一次线性扫描，生成供 GPU 后端直接回放的扁平 `PlanPaintOp` 序列（含自动紧致子树包围盒的 `.save_opacity`），无需上层手动指定合成模式：
 
 1. **`.present_underlay` 快路径（覆盖 99% 视频通话、会议宫格、录屏预览、本地播放）**：
    - **条件**：`external_texture` 节点累计不透明度 `== 1.0`、轴对齐，且绘制顺序在其上方的图层中没有与之包围盒相交的 `BackdropFilter`（常规半透明悬浮控制条、字幕、弹窗、圆角裁剪均完全兼容）。
-   - **执行**：UI 离屏 1x `backing` 在视频区录制抗锯齿圆角 `DstOut` 挖孔，上方悬浮控件照常预乘 `SrcOver` 绘制进 `backing`；`RasterThread` 上屏阶段先零拷贝画视频 quad，再预乘 `SrcOver` 叠合 `backing`（代数上与顺序内联混合逐比特等价）。
-   - **静默跳过 UI 光栅化**：当 `DamageTracker` 判定 `ui_dirty == false`（仅 `external_texture.frame_gen` 推进）时，`plan.canSkipUiRaster() == true`，五端均无需重跑 2D UI 引擎光栅化，直接复用上一帧 UI `backing` 与新视频帧合成上屏。
+   - **执行**：UI 离屏 1x `backing` 在视频区录制抗锯齿圆角 `DestinationOut` 挖孔，上方悬浮控件照常预乘 `SrcOver` 绘制进 `backing`；`Engine.presentPlan` 上屏阶段先零拷贝绘制视频 quad（片段着色器解析 SDF 圆角抗锯齿覆盖度 `cov`），再预乘 `SrcOver` 叠合 `backing`（代数上与顺序内联混合等价）。
+   - **静默跳过 UI 光栅化**：当 `DamageTracker` 判定 `ui_dirty == false`（仅 `external_texture.frame_gen` 推进）时，`plan.canSkipUiRaster() == true`，Metal（`zrMetalPresentVideoOnly`）与 GLES（`GlesVideoCompositor.compositePresent`）均完全跳过 Impeller（**0 次 DisplayList 光栅化**），直接将新视频帧与缓存的 1x UI `backing` 合成上屏。
 2. **`.inline_dl` 光学回退路径（1% 复杂光学混合场景）**：
    - **条件**：视频自身处于 `0 < opacity < 1` 交叉淡入淡出，或上方盖有相交的 `BackdropFilter` 毛玻璃需直接模糊视频像素。
-   - **执行**：`plan.ui_dirty` 自动置为 `true`；在 `RasterThread` 持有图形上下文时，GLES 端复用同一着色器先将 `EXTERNAL_OES` / `NV12` 离屏 blit 到流复用的 `RGBA8 GL_TEXTURE_2D`（仍 0 CPU 拷贝），Metal 端经 `vImage` 上传为内联纹理，随后交由 2D 引擎统一做高斯模糊或半透明混合。
+   - **执行**：`plan.ui_dirty` 自动置为 `true`；Metal 端经 `Accelerate` `vImage` SIMD 转换、CPU 缓冲端经内联解码路径上传为瞬态 `ImpellerTexture`，交由 Impeller `SaveLayer` + `ImageFilter(Blur)` 统一完成高斯模糊或半透明混合。
 
-## 4. 线程与生命周期不变量
+## 4. R1 双后端实现与懒加载构建隔离
 
-1. **UI 线程不触碰 GL/Metal 外部导入**：UI 线程仅构造纯数据 `LayerTree` → `DamageResult` → `CompositePlan`，所有 `ExternalTextureRegistry.acquireForPresent` 与原生句柄绑定均在 `RasterThread` 执行。
+1. **按需懒加载预编译依赖（`build.zig.zon` + `build.zig`）**：
+   - 所有预编译 Impeller `1.4.0`（`macos-arm64/x64`、`linux-x64/arm64`、`windows-x64`、`android-arm64`）与 ANGLE（`macos-arm64/x64`、`windows-x64/arm64`）均标记为 `.lazy = true`。
+   - 默认 `-Dbackend=headless` 下载 `0` 字节外部包；`-Dbackend=impeller` 仅通过 `b.dependencyLazy` 拉取当前交叉目标所需的归档。
+   - 提供 `zig_render.installRuntimeLibs` 构建辅助函数，在 Windows 目标自动部署 `impeller.dll`、`libEGL.dll`、`libGLESv2.dll` 与 `d3dcompiler_47.dll`。
+2. **无头文件 GLES 3.0 / EGL / D3D11 动态绑定（`src/gles_compositor.zig`）**：
+   - 不依赖宿主系统的 `<GLES3/gl3.h>`、`<EGL/egl.h>` 或 `<d3d11_1.h>`，任意宿主机均可零配置交叉编译五端目标。
+   - `GlStateGuard` 完整保存并隔离 Impeller GLES 3.0 上下文状态（含 `GL_SAMPLER_BINDING`、`GL_PIXEL_UNPACK_BUFFER_BINDING`、`GL_COLOR_WRITEMASK`、VAO、Program、Blend、Scissor/Stencil/Depth 与目标 `target_fbo`），杜绝纹理单元采样器对象污染。
+3. **保留式 `DisplayList` 子树缓存与局部瓦片图集**：
+   - 不含动态外部纹理的 `canvas.DisplayList` 编译一次后即缓存原生 `ImpellerDisplayList` 句柄，跨帧复用复杂度 `O(1)`。
+   - 局部脏区命中 `.atlas` 时，Metal 渲染至 64px 对齐 `tileTexture` 并在同一 `MTLCommandBuffer` 内 `MTLBlitCommandEncoder` 拷入 `backingTexture`；GLES 渲染至最高 4x MSAA 的瓦片 FBO 后经 `computeGlBlitCoords`（自动翻转 OpenGL 底部原点 Y 轴）`glBlitFramebuffer` 合并回 `backing_fbo`。
+
+## 5. 线程与生命周期不变量
+
+1. **UI 线程不触碰 GL/Metal 外部导入**：UI 线程仅构造纯数据 `LayerTree` → `DamageResult` → `CompositePlan`，所有 `ExternalTextureRegistry.acquireForPresent` 与原生句柄绑定均在光栅化/呈现侧执行。
 2. **有界双缓冲合并（`<= 2` in-flight / window）**：当 `RasterThread` 正在光栅化帧 `N`，而 UI 线程连续提交帧 `N+1` 与 `N+2` 时，`N+2` 原地覆盖尚未开始的 `N+1`，并通过 `coalescePlans` 合并 `N+1` 的 `DamageList`、`ui_dirty` 与 `backdrop_halo_px`，绝不丢失中间帧脏区，也绝不产生队列积压延迟。
 3. **无背压最新帧胜出与在途保护**：生产者任意线程调用 `publish` 覆盖未消费帧时立即在锁外 `release` 旧帧；已被 `acquireForPresent(id, seq)` 取走上屏的帧，在被下一帧替换后保留于 `retiring` 槽位，直到 `onFramePresented(completed_seq >= seq)` 确认 GPU 扫描完成后才调用 `release`。
-4. **窗口销毁安全排空**：宿主销毁操作系统窗口前调用 `RasterThread.drainWindow(window_id)`，丢弃待执行帧并同步等待该窗口正在执行的帧完成。
+4. **窗口销毁安全排空**：宿主销毁操作系统窗口前调用 `RasterThread.drainWindow(window_id)` 与 `Engine.destroyWindow(window_id)`，安全回收离屏 `backing` 与瓦片纹理。
 
-## 5. 路线图（R0 → R2）
+## 6. 路线图（R0 → R2）
 
 | 阶段 | 交付范围 | 验收门禁 |
 | :--- | :--- | :--- |
-| **R0（已完成）** | 独立仓库基线、`geom`、`canvas`（含 `Paragraph` UTF-8 换行与光标命中无头模型）、`external_texture`（世代防 ABA + 在途回收）、`compositor`（`LayerTree` + 4 脏区 `DamageTracker` + `CompositePlan` + 64px 脏区图集 `PartialPlan`）、`scheduler`（`RasterThread` + `VsyncPacer`）、五目标交叉编译 `check` | `zig fmt --check`、`zig build verify`（单测 + 5 目标交叉检查 + 示例运行）全绿，`std.testing.allocator` 0 泄漏 |
-| **R1** | `build.zig.zon` 按目标平台 `lazy = true` 接入预编译 Impeller SDK 与 Windows/macOS ANGLE（含 `installRuntimeLibs` DLL 部署）；迁入 Metal `ZiMetalPartialBacking` 与 GLES 3.0 `GlBacking`，落地双后端 `VideoPresentCompositor`（`IOSurface` / `GL_TEXTURE_EXTERNAL_OES` / `IDXGIKeyedMutex`） | 五端快路径 1080p60 持续 60 s CPU `memcpy` = 0；UI 静止时 2D 光栅化调用 = 0；圆角 + 半透明叠层与内联路径像素误差 ≤ 1 LSB |
-| **R2** | `millken/zi` 切换依赖 `dnsoa/zig-render`（移除 `zi` 内置 `third_party/impeller` 与 `c.imp`）；`podto/zi-media` 与 `podto/zi-video` 接入零拷贝外部纹理；按需演进 `-Dbackend=native` 轻量 SDF 后端 | `zi` 既有测试集 100% 零回归；无头 `zi test` 免下载图形 SDK |
+| **R0（已完成）** | 独立仓库基线、`geom`、`canvas`（含 `Paragraph` UTF-8 换行与光标命中无头模型）、`external_texture`（世代防 ABA + 在途回收）、`compositor`（`LayerTree` + 4 脏区 `DamageTracker` + `CompositePlan` + 64px 脏区图集 `PartialPlan`）、`scheduler`（`RasterThread` + `VsyncPacer`）、五目标交叉编译 `check` | `zig fmt --check`、`zig build verify`（10/10 单测 + 5 目标交叉检查 + 示例运行）全绿，`std.testing.allocator` 0 泄漏 |
+| **R1（已完成）** | `build.zig.zon` 按目标平台 `lazy = true` 接入预编译 Impeller `1.4.0` 与 Windows/macOS ANGLE（含 `installRuntimeLibs` DLL 部署）；落地统一 `Engine`、Metal `ZrMetalPartialBacking` 与 GLES 3.0 `GlBacking` 双后端 `PartialPresenter` + `VideoPresentCompositor`（`IOSurface` / `GL_TEXTURE_EXTERNAL_OES` / `IDXGIKeyedMutex`） | `-Dbackend=headless` 0 下载全绿；`-Dbackend=impeller` Debug & ReleaseFast 14/14 硬件 GPU 像素回读测试全绿（Metal `IOSurface` `NV12` 圆角裁剪 + 半透明 HUD + Frame 2 `0`-Impeller 换帧与旧帧回收 + Frame 3 局部瓦片 + `BackdropFilter` `.inline_dl` + 富文本/路径/渐变/阴影 + ANGLE GLES 3.0 Pbuffer 全链路回读），0 泄漏 |
+| **R2（下一步）** | `millken/zi` 切换依赖 `dnsoa/zig-render`（移除 `zi` 内置 `third_party/impeller` 与 `c.imp`）；`podto/zi-media` 与 `podto/zi-video` 接入零拷贝外部纹理；按需演进 `-Dbackend=native` 轻量 SDF 后端 | `zi` 既有测试集 100% 零回归；无头 `zi test` 免下载图形 SDK |

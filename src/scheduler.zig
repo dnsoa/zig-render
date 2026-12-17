@@ -12,7 +12,20 @@ pub const BackendDesc = union(enum) {
     gles: struct {
         get_proc_address: ProcAddressFn,
         proc_ctx: ?*anyopaque = null,
+        egl_get_proc_address: ?ProcAddressFn = null,
+        egl_proc_ctx: ?*anyopaque = null,
+        egl_display: ?*anyopaque = null,
     },
+    headless,
+};
+
+pub const PresentTarget = union(enum) {
+    /// Apple `CAMetalLayer*` (`__bridge void*`).
+    metal_layer: *anyopaque,
+    /// Offscreen Metal test drawable created by `OffscreenTarget`.
+    metal_offscreen: *anyopaque,
+    /// OpenGL ES target framebuffer (`0` for window default FBO).
+    gl_fbo: u32,
     headless,
 };
 
@@ -28,6 +41,7 @@ pub const PresentTelemetry = struct {
 
 pub const FramePacket = struct {
     window_id: u32,
+    target: PresentTarget = .headless,
     phys_w: i32,
     phys_h: i32,
     frame_seq: u64,

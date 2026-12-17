@@ -3,13 +3,65 @@
     .version = "0.1.0",
     .fingerprint = 0xd80c42ede5b1d0ee,
     .minimum_zig_version = "0.17.1",
-    .dependencies = .{},
+    .dependencies = .{
+        .impeller_macos_arm64 = .{
+            .url = "https://storage.googleapis.com/flutter_infra_release/flutter/3c952cd4046b15de447ef557b143bfb616352e28/darwin-arm64/impeller_sdk.zip",
+            .hash = "N-V-__8AAD4lqjy-V0c4ZbzpPp9h1nAL3zykSA4kk4wtlWax",
+            .lazy = true,
+        },
+        .impeller_macos_x64 = .{
+            .url = "https://storage.googleapis.com/flutter_infra_release/flutter/3c952cd4046b15de447ef557b143bfb616352e28/darwin-x64/impeller_sdk.zip",
+            .hash = "N-V-__8AAN7g6DxUpnn0JKSEYKFshrWJfuBd7hyvC4a0z4sL",
+            .lazy = true,
+        },
+        .impeller_linux_x64 = .{
+            .url = "https://storage.googleapis.com/flutter_infra_release/flutter/3c952cd4046b15de447ef557b143bfb616352e28/linux-x64/impeller_sdk.zip",
+            .hash = "N-V-__8AAFwTkQSghaqKinKFsjvyEw8uW6rplA3dVZoU0WWA",
+            .lazy = true,
+        },
+        .impeller_linux_arm64 = .{
+            .url = "https://storage.googleapis.com/flutter_infra_release/flutter/3c952cd4046b15de447ef557b143bfb616352e28/linux-arm64/impeller_sdk.zip",
+            .hash = "N-V-__8AAAzgegSPzX17hGYPVN8P5FyxlN1Qb4tyuSxcLLb7",
+            .lazy = true,
+        },
+        .impeller_windows_x64 = .{
+            .url = "https://storage.googleapis.com/flutter_infra_release/flutter/3c952cd4046b15de447ef557b143bfb616352e28/windows-x64/impeller_sdk.zip",
+            .hash = "N-V-__8AALIGUhkVHSLVUpTzmRkZQtXzAE1fy0vjR_S1giPe",
+            .lazy = true,
+        },
+        .impeller_android_arm64 = .{
+            .url = "https://storage.googleapis.com/flutter_infra_release/flutter/3c952cd4046b15de447ef557b143bfb616352e28/android-arm64/impeller_sdk.zip",
+            .hash = "N-V-__8AACAlqDQ8znnnOD-sDd2UXvQD37Q6oDaquhwELXo3",
+            .lazy = true,
+        },
+        .angle_macos_arm64 = .{
+            .url = "https://github.com/kivy/angle-builder/releases/download/chromium-7151_rev1/angle-macos-arm64.tar.gz",
+            .hash = "N-V-__8AAJiqsQA6R4-2Y1jAhXHDZRlWXGWf4a4GUCga7sH8",
+            .lazy = true,
+        },
+        .angle_macos_x64 = .{
+            .url = "https://github.com/kivy/angle-builder/releases/download/chromium-7151_rev1/angle-macos-x64.tar.gz",
+            .hash = "N-V-__8AACBkuwDYFnDfgzYcFJ3dFkjf1ZhcMYS_YZcLkolp",
+            .lazy = true,
+        },
+        .angle_windows_x64 = .{
+            .url = "https://github.com/mmozeiko/build-angle/releases/download/2026-12-13/angle-x64-2026-12-13.zip",
+            .hash = "N-V-__8AAOdUMgFNbFSH5fCQ1U9S_sKMMtufmQ5SaBiXkCM2",
+            .lazy = true,
+        },
+        .angle_windows_arm64 = .{
+            .url = "https://github.com/mmozeiko/build-angle/releases/download/2026-12-13/angle-arm64-2026-12-13.zip",
+            .hash = "N-V-__8AAPdiYAFzJ_zJWB8ZGTVq1oWhWHzy1cuo8eXBsdfn",
+            .lazy = true,
+        },
+    },
     .paths = .{
         "build.zig",
         "build.zig.zon",
         "LICENSE",
         "README.md",
         "docs",
+        "native",
         "src",
     },
 }

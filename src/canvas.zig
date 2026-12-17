@@ -3,11 +3,17 @@
 //! Public handles (`DisplayList`, `Path`, `Texture`, `Paragraph`, `FontContext`)
 //! expose zero backend-specific C symbols (`Impeller*`, `MTL*`, `GL*`). Under
 //! `-Dbackend=headless`, operations record into deterministic pure-Zig structures
-//! audited by `std.testing.allocator` with zero GPU or C SDK dependencies.
+//! audited by `std.testing.allocator` with zero GPU or C SDK dependencies; under
+//! `-Dbackend=impeller`, handles lower directly into immutable native Impeller
+//! display lists, paragraphs, paths, and GPU textures.
 
 const std = @import("std");
+const build_options = @import("build_options");
 const geom = @import("geom.zig");
 const ext = @import("external_texture.zig");
+
+const use_impeller = build_options.backend == .impeller;
+const imp_bridge = if (use_impeller) @import("impeller_backend.zig") else struct {};
 
 pub const ExternalTextureCommand = struct {
     stream: ext.ExternalStreamId,
@@ -77,15 +83,32 @@ pub const ParagraphMetrics = struct {
     line_count: u32,
 };
 
+pub const SpanOp = union(enum) {
+    push: TextStyle,
+    pop,
+    text: struct {
+        start: u32,
+        len: u32,
+    },
+};
+
 pub const FontContext = struct {
     gpa: std.mem.Allocator,
     registered_families: std.ArrayListUnmanaged([]u8) = .empty,
+    native_typo: ?*anyopaque = null,
 
     pub fn init(gpa: std.mem.Allocator) FontContext {
-        return .{ .gpa = gpa };
+        return .{
+            .gpa = gpa,
+            .native_typo = if (comptime use_impeller) imp_bridge.typoCreate() else null,
+        };
     }
 
     pub fn deinit(self: *FontContext) void {
+        if (comptime use_impeller) {
+            imp_bridge.typoRelease(self.native_typo);
+            self.native_typo = null;
+        }
         for (self.registered_families.items) |name| {
             self.gpa.free(name);
         }
@@ -95,6 +118,9 @@ pub const FontContext = struct {
 
     pub fn registerMemoryFont(self: *FontContext, font_bytes: []const u8, family_alias: []const u8) !void {
         if (font_bytes.len == 0 or family_alias.len == 0) return error.InvalidFontData;
+        if (comptime use_impeller) {
+            try imp_bridge.typoRegisterFont(self.native_typo, font_bytes, family_alias);
+        }
         const owned = try self.gpa.dupe(u8, family_alias);
         errdefer self.gpa.free(owned);
         try self.registered_families.append(self.gpa, owned);
@@ -108,13 +134,14 @@ pub const FontContext = struct {
 pub const Paragraph = struct {
     inner: ?*Inner = null,
 
-    const Inner = struct {
+    pub const Inner = struct {
         gpa: std.mem.Allocator,
         refs: std.atomic.Value(u32) = .init(1),
         text: []u8,
         metrics: ParagraphMetrics,
         lines: []LineMetric,
         avg_advance: f32,
+        native_para: ?*anyopaque = null,
     };
 
     pub fn retain(self: Paragraph) Paragraph {
@@ -128,6 +155,9 @@ pub const Paragraph = struct {
         if (self.inner) |p| {
             self.inner = null;
             if (p.refs.fetchSub(1, .acq_rel) == 1) {
+                if (comptime use_impeller) {
+                    imp_bridge.paragraphRelease(p.native_para);
+                }
                 const gpa = p.gpa;
                 gpa.free(p.text);
                 gpa.free(p.lines);
@@ -161,6 +191,11 @@ pub const Paragraph = struct {
     pub fn hitTestByteOnLine(self: Paragraph, line_idx: usize, local_x: f32) usize {
         const p = self.inner orelse return 0;
         if (p.lines.len == 0) return 0;
+        if (comptime use_impeller) {
+            if (p.native_para) |np| {
+                return imp_bridge.paragraphHitTestByteOnLine(np, p.text, p.lines, line_idx, local_x);
+            }
+        }
         const clamped_idx = @min(line_idx, p.lines.len - 1);
         const lm = p.lines[clamped_idx];
         if (local_x <= 0 or p.avg_advance <= 0) return lm.start_byte;
@@ -198,41 +233,65 @@ fn glyphAdvance(cp: u21, narrow_advance: f32) f32 {
 
 pub const ParagraphBuilder = struct {
     gpa: std.mem.Allocator,
-    style_stack: std.ArrayListUnmanaged(TextStyle) = .empty,
+    fonts: *FontContext,
+    span_ops: std.ArrayListUnmanaged(SpanOp) = .empty,
     text_buf: std.ArrayListUnmanaged(u8) = .empty,
+    style_depth: u32 = 0,
     max_font_size: f32 = 14.0,
     max_line_mult: f32 = 1.25,
 
     pub fn init(fonts: *FontContext) ParagraphBuilder {
-        return .{ .gpa = fonts.gpa };
+        return .{ .gpa = fonts.gpa, .fonts = fonts };
     }
 
     pub fn deinit(self: *ParagraphBuilder) void {
-        self.style_stack.deinit(self.gpa);
+        self.span_ops.deinit(self.gpa);
         self.text_buf.deinit(self.gpa);
     }
 
     pub fn pushStyle(self: *ParagraphBuilder, style: TextStyle) !void {
         const safe_size = @max(1.0, style.size);
-        if (self.text_buf.items.len == 0 and self.style_stack.items.len == 0) {
+        if (self.text_buf.items.len == 0 and self.style_depth == 0) {
             self.max_font_size = safe_size;
             self.max_line_mult = @max(1.0, style.line_height_multiplier);
         } else {
             self.max_font_size = @max(self.max_font_size, safe_size);
             self.max_line_mult = @max(self.max_line_mult, style.line_height_multiplier);
         }
-        try self.style_stack.append(self.gpa, style);
+        try self.span_ops.append(self.gpa, .{ .push = style });
+        self.style_depth += 1;
     }
 
     pub fn popStyle(self: *ParagraphBuilder) void {
-        _ = self.style_stack.pop();
+        if (self.style_depth == 0) return;
+        self.style_depth -= 1;
+        self.span_ops.append(self.gpa, .pop) catch {};
     }
 
     pub fn addText(self: *ParagraphBuilder, utf8_text: []const u8) !void {
+        if (utf8_text.len == 0) return;
+        const start: u32 = @intCast(self.text_buf.items.len);
+        const len: u32 = @intCast(utf8_text.len);
         try self.text_buf.appendSlice(self.gpa, utf8_text);
+        try self.span_ops.append(self.gpa, .{ .text = .{ .start = start, .len = len } });
     }
 
     pub fn build(self: *ParagraphBuilder, max_width: f32) !Paragraph {
+        if (comptime use_impeller) {
+            if (self.fonts.native_typo) |nt| {
+                return imp_bridge.paragraphBuild(
+                    self.gpa,
+                    nt,
+                    self.span_ops.items,
+                    self.text_buf.items,
+                    max_width,
+                );
+            }
+        }
+        return self.buildHeadless(max_width);
+    }
+
+    fn buildHeadless(self: *ParagraphBuilder, max_width: f32) !Paragraph {
         const narrow_adv = self.max_font_size * 0.55;
         const line_h = @ceil(self.max_font_size * self.max_line_mult);
         const baseline = @ceil(self.max_font_size * 0.82);
@@ -336,11 +395,12 @@ pub const PathOp = union(enum) {
 pub const Path = struct {
     inner: ?*Inner = null,
 
-    const Inner = struct {
+    pub const Inner = struct {
         gpa: std.mem.Allocator,
         refs: std.atomic.Value(u32) = .init(1),
         ops: []PathOp,
         bounds: geom.Rect,
+        native_path: ?*anyopaque = null,
     };
 
     pub fn retain(self: Path) Path {
@@ -352,11 +412,18 @@ pub const Path = struct {
         if (self.inner) |p| {
             self.inner = null;
             if (p.refs.fetchSub(1, .acq_rel) == 1) {
+                if (comptime use_impeller) {
+                    imp_bridge.pathRelease(p.native_path);
+                }
                 const gpa = p.gpa;
                 gpa.free(p.ops);
                 gpa.destroy(p);
             }
         }
+    }
+
+    pub fn valid(self: Path) bool {
+        return self.inner != null;
     }
 
     pub fn bounds(self: Path) geom.Rect {
@@ -397,6 +464,12 @@ pub const PathBuilder = struct {
         try self.ops.append(self.gpa, .{ .line_to = pt });
     }
 
+    pub fn quadraticTo(self: *PathBuilder, ctrl: geom.Point, to: geom.Point) !void {
+        self.includePt(ctrl);
+        self.includePt(to);
+        try self.ops.append(self.gpa, .{ .quad_to = .{ .ctrl = ctrl, .to = to } });
+    }
+
     pub fn cubicTo(self: *PathBuilder, c1: geom.Point, c2: geom.Point, to: geom.Point) !void {
         self.includePt(c1);
         self.includePt(c2);
@@ -411,15 +484,24 @@ pub const PathBuilder = struct {
     pub fn build(self: *PathBuilder) !Path {
         const owned = try self.gpa.dupe(PathOp, self.ops.items);
         errdefer self.gpa.free(owned);
-        const inner = try self.gpa.create(Path.Inner);
-        const b: geom.Rect = if (self.max_x > self.min_x and self.max_y > self.min_y)
+
+        var b: geom.Rect = if (self.max_x > self.min_x and self.max_y > self.min_y)
             .{ .x = self.min_x, .y = self.min_y, .w = self.max_x - self.min_x, .h = self.max_y - self.min_y }
         else
             .{};
+
+        var native_path: ?*anyopaque = null;
+        if (comptime use_impeller) {
+            native_path = try imp_bridge.pathCreate(owned, &b);
+        }
+        errdefer if (comptime use_impeller) imp_bridge.pathRelease(native_path);
+
+        const inner = try self.gpa.create(Path.Inner);
         inner.* = .{
             .gpa = self.gpa,
             .ops = owned,
             .bounds = b,
+            .native_path = native_path,
         };
         return .{ .inner = inner };
     }
@@ -431,10 +513,12 @@ pub const Texture = struct {
     w: u32 = 0,
     h: u32 = 0,
 
-    const Inner = struct {
+    pub const Inner = struct {
         gpa: std.mem.Allocator,
         refs: std.atomic.Value(u32) = .init(1),
         byte_len: usize,
+        cpu_rgba: ?[]u8 = null,
+        native_tex: ?*anyopaque = null,
         on_release: ?ext.ReleaseFn = null,
         release_ctx: ?*anyopaque = null,
     };
@@ -445,10 +529,19 @@ pub const Texture = struct {
         const expected = std.math.mul(usize, px_count, 4) catch return null;
         if (rgba.len != expected) return null;
 
-        const inner = gpa.create(Inner) catch return null;
+        var cpu_copy: ?[]u8 = null;
+        if (comptime use_impeller) {
+            cpu_copy = gpa.dupe(u8, rgba) catch return null;
+        }
+
+        const inner = gpa.create(Inner) catch {
+            if (cpu_copy) |buf| gpa.free(buf);
+            return null;
+        };
         inner.* = .{
             .gpa = gpa,
             .byte_len = expected,
+            .cpu_rgba = cpu_copy,
         };
         return .{ .inner = inner, .w = w, .h = h };
     }
@@ -499,6 +592,10 @@ pub const Texture = struct {
         if (self.inner) |t| {
             self.inner = null;
             if (t.refs.fetchSub(1, .acq_rel) == 1) {
+                if (comptime use_impeller) {
+                    imp_bridge.textureRelease(t.native_tex);
+                }
+                if (t.cpu_rgba) |buf| t.gpa.free(buf);
                 if (t.on_release) |cb| cb(t.release_ctx);
                 t.gpa.destroy(t);
             }
@@ -523,27 +620,60 @@ pub const RecordedOp = union(enum) {
     fill_rrect: struct { rrect: geom.RRect, color: geom.Color },
     clear_rrect: geom.RRect,
     stroke_rrect: struct { rrect: geom.RRect, color: geom.Color, width: f32 },
+    fill_linear_gradient: struct {
+        rrect: geom.RRect,
+        start: geom.Point,
+        end: geom.Point,
+        stops_off: u32,
+        stops_len: u32,
+    },
+    fill_radial_gradient: struct {
+        rrect: geom.RRect,
+        center: geom.Point,
+        radius: f32,
+        stops_off: u32,
+        stops_len: u32,
+    },
     box_shadow: BoxShadow,
     backdrop_filter: geom.BackdropFilter,
     draw_line: struct { p0: geom.Point, p1: geom.Point, color: geom.Color, width: f32 },
-    fill_path: struct { bounds: geom.Rect, color: geom.Color },
-    stroke_path: struct { bounds: geom.Rect, color: geom.Color, width: f32 },
-    draw_texture: struct { dst: geom.Rect, tex_w: u32, tex_h: u32 },
-    draw_paragraph: struct { origin: geom.Point, size: geom.Size },
+    fill_path: struct { path: Path, bounds: geom.Rect, color: geom.Color },
+    stroke_path: struct { path: Path, bounds: geom.Rect, color: geom.Color, width: f32 },
+    draw_texture: struct {
+        tex: Texture,
+        src: geom.Rect,
+        dst: geom.Rect,
+        tex_w: u32,
+        tex_h: u32,
+        sampling: geom.Sampling,
+    },
+    draw_paragraph: struct { para: Paragraph, origin: geom.Point, size: geom.Size },
     draw_external_texture: ExternalTextureCommand,
-    draw_display_list: struct { bounds: geom.Rect, offset: geom.Point, opacity: f32 },
+    draw_display_list: struct { child: DisplayList, bounds: geom.Rect, offset: geom.Point, opacity: f32 },
 };
+
+fn releaseOpHandles(op: *RecordedOp) void {
+    switch (op.*) {
+        .fill_path => |*fp| fp.path.release(),
+        .stroke_path => |*sp| sp.path.release(),
+        .draw_texture => |*dt| dt.tex.release(),
+        .draw_paragraph => |*dp| dp.para.release(),
+        .draw_display_list => |*dd| dd.child.release(),
+        else => {},
+    }
+}
 
 /// Immutable, thread-safe ref-counted display list recorded by `Recorder`.
 pub const DisplayList = struct {
     inner: ?*Inner = null,
 
-    const Inner = struct {
+    pub const Inner = struct {
         gpa: std.mem.Allocator,
         refs: std.atomic.Value(u32) = .init(1),
         cull_bounds: geom.Rect,
         ops: []RecordedOp,
-        nested_dls: []DisplayList,
+        grad_stops: []geom.GradientStop,
+        native_dl: ?*anyopaque = null,
     };
 
     pub fn retain(self: DisplayList) DisplayList {
@@ -555,9 +685,12 @@ pub const DisplayList = struct {
         if (self.inner) |d| {
             self.inner = null;
             if (d.refs.fetchSub(1, .acq_rel) == 1) {
+                if (comptime use_impeller) {
+                    imp_bridge.displayListRelease(d.native_dl);
+                }
                 const gpa = d.gpa;
-                for (d.nested_dls) |*child| child.release();
-                gpa.free(d.nested_dls);
+                for (d.ops) |*op| releaseOpHandles(op);
+                if (d.grad_stops.len > 0) gpa.free(d.grad_stops);
                 gpa.free(d.ops);
                 gpa.destroy(d);
             }
@@ -586,15 +719,15 @@ pub const Recorder = struct {
     cull_bounds: geom.Rect,
     save_depth: u32 = 0,
     ops: std.ArrayListUnmanaged(RecordedOp) = .empty,
-    nested_dls: std.ArrayListUnmanaged(DisplayList) = .empty,
+    grad_stops: std.ArrayListUnmanaged(geom.GradientStop) = .empty,
 
     pub fn init(gpa: std.mem.Allocator, cull_bounds: geom.Rect) Recorder {
         return .{ .gpa = gpa, .cull_bounds = cull_bounds };
     }
 
     pub fn deinit(self: *Recorder) void {
-        for (self.nested_dls.items) |*child| child.release();
-        self.nested_dls.deinit(self.gpa);
+        for (self.ops.items) |*op| releaseOpHandles(op);
+        self.grad_stops.deinit(self.gpa);
         self.ops.deinit(self.gpa);
     }
 
@@ -656,6 +789,34 @@ pub const Recorder = struct {
         } });
     }
 
+    pub fn fillLinearGradient(self: *Recorder, rect: geom.Rect, radii: geom.CornerRadii, grad: geom.LinearGradient) !void {
+        if (grad.stops.len < 2) return;
+        const off: u32 = @intCast(self.grad_stops.items.len);
+        const len: u32 = @intCast(grad.stops.len);
+        try self.grad_stops.appendSlice(self.gpa, grad.stops);
+        try self.ops.append(self.gpa, .{ .fill_linear_gradient = .{
+            .rrect = .{ .rect = rect, .radii = radii },
+            .start = grad.start,
+            .end = grad.end,
+            .stops_off = off,
+            .stops_len = len,
+        } });
+    }
+
+    pub fn fillRadialGradient(self: *Recorder, rect: geom.Rect, radii: geom.CornerRadii, grad: geom.RadialGradient) !void {
+        if (grad.stops.len < 2 or grad.radius <= 0) return;
+        const off: u32 = @intCast(self.grad_stops.items.len);
+        const len: u32 = @intCast(grad.stops.len);
+        try self.grad_stops.appendSlice(self.gpa, grad.stops);
+        try self.ops.append(self.gpa, .{ .fill_radial_gradient = .{
+            .rrect = .{ .rect = rect, .radii = radii },
+            .center = grad.center,
+            .radius = grad.radius,
+            .stops_off = off,
+            .stops_len = len,
+        } });
+    }
+
     pub fn fillBoxShadow(self: *Recorder, shadow: BoxShadow) !void {
         try self.ops.append(self.gpa, .{ .box_shadow = shadow });
     }
@@ -670,23 +831,48 @@ pub const Recorder = struct {
 
     pub fn fillPath(self: *Recorder, path: Path, color: geom.Color) !void {
         if (path.inner == null) return;
-        try self.ops.append(self.gpa, .{ .fill_path = .{ .bounds = path.bounds(), .color = color } });
+        var retained = path.retain();
+        errdefer retained.release();
+        try self.ops.append(self.gpa, .{ .fill_path = .{ .path = retained, .bounds = path.bounds(), .color = color } });
     }
 
     pub fn strokePath(self: *Recorder, path: Path, color: geom.Color, width: f32) !void {
         if (path.inner == null) return;
-        try self.ops.append(self.gpa, .{ .stroke_path = .{ .bounds = path.bounds(), .color = color, .width = width } });
+        var retained = path.retain();
+        errdefer retained.release();
+        try self.ops.append(self.gpa, .{ .stroke_path = .{ .path = retained, .bounds = path.bounds(), .color = color, .width = width } });
     }
 
     pub fn drawTexture(self: *Recorder, dst: geom.Rect, tex: Texture) !void {
+        return self.drawTextureRect(
+            .{ .x = 0, .y = 0, .w = @floatFromInt(tex.w), .h = @floatFromInt(tex.h) },
+            dst,
+            tex,
+            .linear,
+        );
+    }
+
+    pub fn drawTextureRect(self: *Recorder, src: geom.Rect, dst: geom.Rect, tex: Texture, sampling: geom.Sampling) !void {
         if (!tex.valid()) return;
-        try self.ops.append(self.gpa, .{ .draw_texture = .{ .dst = dst, .tex_w = tex.w, .tex_h = tex.h } });
+        var retained = tex.retain();
+        errdefer retained.release();
+        try self.ops.append(self.gpa, .{ .draw_texture = .{
+            .tex = retained,
+            .src = src,
+            .dst = dst,
+            .tex_w = tex.w,
+            .tex_h = tex.h,
+            .sampling = sampling,
+        } });
     }
 
     pub fn drawParagraph(self: *Recorder, para: Paragraph, origin: geom.Point) !void {
         if (!para.valid()) return;
         const m = para.metrics();
+        var retained = para.retain();
+        errdefer retained.release();
         try self.ops.append(self.gpa, .{ .draw_paragraph = .{
+            .para = retained,
             .origin = origin,
             .size = .{ .w = m.longest_line_width, .h = m.height },
         } });
@@ -698,8 +884,10 @@ pub const Recorder = struct {
 
     pub fn drawDisplayList(self: *Recorder, child: DisplayList, offset: geom.Point, opacity: f32) !void {
         if (!child.valid() or opacity <= 0.001) return;
-        try self.nested_dls.append(self.gpa, child.retain());
+        var retained = child.retain();
+        errdefer retained.release();
         try self.ops.append(self.gpa, .{ .draw_display_list = .{
+            .child = retained,
             .bounds = child.bounds(),
             .offset = offset,
             .opacity = opacity,
@@ -712,18 +900,29 @@ pub const Recorder = struct {
         const owned_ops = try self.gpa.dupe(RecordedOp, self.ops.items);
         errdefer self.gpa.free(owned_ops);
 
-        const owned_nested = try self.gpa.dupe(DisplayList, self.nested_dls.items);
-        errdefer self.gpa.free(owned_nested);
-        // Ownership of retained child references moves into `DisplayList.Inner`.
-        self.nested_dls.clearRetainingCapacity();
-        self.ops.clearRetainingCapacity();
+        const owned_stops: []geom.GradientStop = if (self.grad_stops.items.len > 0)
+            try self.gpa.dupe(geom.GradientStop, self.grad_stops.items)
+        else
+            &.{};
+        errdefer if (owned_stops.len > 0) self.gpa.free(owned_stops);
+
+        var native_dl: ?*anyopaque = null;
+        if (comptime use_impeller) {
+            native_dl = imp_bridge.displayListTryBuildStatic(self.cull_bounds, owned_ops, owned_stops);
+        }
+        errdefer if (comptime use_impeller) imp_bridge.displayListRelease(native_dl);
 
         const inner = try self.gpa.create(DisplayList.Inner);
+        // Transfer retained handle ownership from `self.ops` into `owned_ops`.
+        self.ops.clearRetainingCapacity();
+        self.grad_stops.clearRetainingCapacity();
+
         inner.* = .{
             .gpa = self.gpa,
             .cull_bounds = self.cull_bounds,
             .ops = owned_ops,
-            .nested_dls = owned_nested,
+            .grad_stops = owned_stops,
+            .native_dl = native_dl,
         };
         return .{ .inner = inner };
     }
