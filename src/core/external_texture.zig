@@ -356,6 +356,102 @@ pub const ExternalTextureRegistry = struct {
         for (extra.items) |f| f.invokeRelease();
     }
 
+    /// Release all retiring in-flight frames bound to `window_id` immediately
+    /// (called on surface/swapchain destruction or window teardown).
+    pub fn releaseWindowInFlight(self: *ExternalTextureRegistry, window_id: u32) void {
+        var stack_buf: [16]ExternalFrame = undefined;
+        var stack_len: usize = 0;
+        var extra: std.ArrayListUnmanaged(ExternalFrame) = .empty;
+        defer extra.deinit(self.gpa);
+
+        {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+
+            for (self.slots.items) |*s| {
+                var write_idx: usize = 0;
+                var read_idx: usize = 0;
+                while (read_idx < s.retiring_len) : (read_idx += 1) {
+                    const r = s.retiring[read_idx];
+                    if (r.window_id == window_id) {
+                        if (stack_len < stack_buf.len) {
+                            stack_buf[stack_len] = r.frame;
+                            stack_len += 1;
+                        } else {
+                            extra.append(self.gpa, r.frame) catch r.frame.invokeRelease();
+                        }
+                    } else {
+                        s.retiring[write_idx] = r;
+                        write_idx += 1;
+                    }
+                }
+                s.retiring_len = @intCast(write_idx);
+            }
+        }
+
+        for (stack_buf[0..stack_len]) |f| f.invokeRelease();
+        for (extra.items) |f| f.invokeRelease();
+    }
+
+    /// Release all retiring in-flight frames across every window; when `drop_active_gpu_handles`
+    /// is true (e.g. after GPU DeviceLost recovery), also drop staged/active frames backed by
+    /// device-bound GPU handles (`.dxgi_shared`, `.dmabuf`, `.ahardware_buffer`, `.iosurface`)
+    /// while preserving `.cpu` RAM frames.
+    pub fn resetAllInFlight(self: *ExternalTextureRegistry, drop_active_gpu_handles: bool) void {
+        var stack_buf: [16]ExternalFrame = undefined;
+        var stack_len: usize = 0;
+        var extra: std.ArrayListUnmanaged(ExternalFrame) = .empty;
+        defer extra.deinit(self.gpa);
+
+        const pushFrame = struct {
+            fn run(
+                gpa: std.mem.Allocator,
+                sbuf: *[16]ExternalFrame,
+                slen: *usize,
+                ext_list: *std.ArrayListUnmanaged(ExternalFrame),
+                f: ExternalFrame,
+            ) void {
+                if (slen.* < sbuf.len) {
+                    sbuf[slen.*] = f;
+                    slen.* += 1;
+                } else {
+                    ext_list.append(gpa, f) catch f.invokeRelease();
+                }
+            }
+        }.run;
+
+        {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+
+            for (self.slots.items) |*s| {
+                for (s.retiring[0..s.retiring_len]) |r| {
+                    pushFrame(self.gpa, &stack_buf, &stack_len, &extra, r.frame);
+                }
+                s.retiring_len = 0;
+
+                if (drop_active_gpu_handles) {
+                    if (s.active) |act| {
+                        if (act.buffer != .cpu) {
+                            pushFrame(self.gpa, &stack_buf, &stack_len, &extra, act);
+                            s.active = null;
+                            s.active_gen = 0;
+                        }
+                    }
+                    if (s.staged) |stg| {
+                        if (stg.buffer != .cpu) {
+                            pushFrame(self.gpa, &stack_buf, &stack_len, &extra, stg);
+                            s.staged = null;
+                        }
+                    }
+                }
+            }
+        }
+
+        for (stack_buf[0..stack_len]) |f| f.invokeRelease();
+        for (extra.items) |f| f.invokeRelease();
+    }
+
     fn resolveMutLocked(self: *ExternalTextureRegistry, id: ExternalStreamId) ?*Slot {
         const u = id.unpack() orelse return null;
         if (u.index >= self.slots.items.len) return null;
@@ -468,4 +564,89 @@ test "ExternalTextureRegistry latest-wins eviction, ABA generation safety, and m
     probe.released_mask = 0;
     try std.testing.expect(!reg.publish(id1, mkFrame(&dummy_px, &probe.tag_a)));
     try std.testing.expectEqual(@as(u32, 1 << 0), probe.released_mask);
+}
+
+test "P3: ExternalTextureRegistry releaseWindowInFlight and resetAllInFlight release retiring and GPU active frames without leaks" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const Probe = struct {
+        released_mask: u32 = 0,
+        tags: [5]Entry = undefined,
+
+        const Self = @This();
+        const Entry = struct {
+            parent: *Self,
+            bit: u32,
+        };
+
+        fn onRelease(raw: ?*anyopaque) callconv(.c) void {
+            const e: *Entry = @ptrCast(@alignCast(raw.?));
+            e.parent.released_mask |= e.bit;
+        }
+    };
+
+    var probe: Probe = .{};
+    for (&probe.tags, 0..) |*t, i| {
+        t.* = .{ .parent = &probe, .bit = @as(u32, 1) << @intCast(i) };
+    }
+
+    var reg = ExternalTextureRegistry.init(gpa, io);
+    defer reg.deinit();
+
+    const s_cpu = try reg.register();
+    const s_gpu = try reg.register();
+    const dummy_px = [_]u8{ 0, 0, 0, 255 };
+
+    // CPU stream: retiring on win 1 + retiring on win 2 + active CPU frame.
+    try std.testing.expect(reg.publish(s_cpu, .{
+        .width = 1,
+        .height = 1,
+        .buffer = .{ .cpu = .{ .planes = .{ &dummy_px, &.{} }, .strides = .{ 4, 0 }, .format = .rgba8 } },
+        .release = Probe.onRelease,
+        .release_ctx = &probe.tags[0],
+    }));
+    _ = reg.acquireForPresent(s_cpu, 1, 1).?;
+    try std.testing.expect(reg.publish(s_cpu, .{
+        .width = 1,
+        .height = 1,
+        .buffer = .{ .cpu = .{ .planes = .{ &dummy_px, &.{} }, .strides = .{ 4, 0 }, .format = .rgba8 } },
+        .release = Probe.onRelease,
+        .release_ctx = &probe.tags[1],
+    }));
+    _ = reg.acquireForPresent(s_cpu, 1, 2).?;
+    try std.testing.expect(reg.publish(s_cpu, .{
+        .width = 1,
+        .height = 1,
+        .buffer = .{ .cpu = .{ .planes = .{ &dummy_px, &.{} }, .strides = .{ 4, 0 }, .format = .rgba8 } },
+        .release = Probe.onRelease,
+        .release_ctx = &probe.tags[2],
+    }));
+    _ = reg.acquireForPresent(s_cpu, 2, 1).?;
+
+    // GPU handle stream: retiring + active iosurface handle.
+    try std.testing.expect(reg.publish(s_gpu, .{
+        .width = 1,
+        .height = 1,
+        .buffer = .{ .iosurface = .{ .surface = @ptrFromInt(0x1000), .format = .nv12 } },
+        .release = Probe.onRelease,
+        .release_ctx = &probe.tags[3],
+    }));
+    _ = reg.acquireForPresent(s_gpu, 1, 1).?;
+    try std.testing.expect(reg.publish(s_gpu, .{
+        .width = 1,
+        .height = 1,
+        .buffer = .{ .iosurface = .{ .surface = @ptrFromInt(0x2000), .format = .nv12 } },
+        .release = Probe.onRelease,
+        .release_ctx = &probe.tags[4],
+    }));
+    _ = reg.acquireForPresent(s_gpu, 1, 2).?;
+
+    // Releasing window 1 drops tags[0] and tags[3], leaving window 2 retiring (tags[1]) and actives intact.
+    reg.releaseWindowInFlight(1);
+    try std.testing.expectEqual(@as(u32, (1 << 0) | (1 << 3)), probe.released_mask);
+
+    // resetAllInFlight(true) drops window 2 retiring (tags[1]) and GPU active (tags[4]), keeping CPU active (tags[2]).
+    reg.resetAllInFlight(true);
+    try std.testing.expectEqual(@as(u32, (1 << 0) | (1 << 1) | (1 << 3) | (1 << 4)), probe.released_mask);
 }

@@ -81,6 +81,7 @@ typedef struct ZrMetalVideoQuad {
 @property(nonatomic, assign) int tileWidth;
 @property(nonatomic, assign) int tileHeight;
 @property(nonatomic, assign) int tileShrinkStreak;
+@property(nonatomic, assign) int lastStatus;
 @property(nonatomic, assign) BOOL backingValid;
 - (BOOL)ensureBackingForDevice:(id<MTLDevice>)dev format:(MTLPixelFormat)fmt width:(int)w height:(int)h;
 - (BOOL)ensureTileForDevice:(id<MTLDevice>)dev format:(MTLPixelFormat)fmt width:(int)w height:(int)h;

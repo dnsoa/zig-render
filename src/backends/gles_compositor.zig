@@ -10,7 +10,8 @@ const builtin = @import("builtin");
 const geom = @import("../core/geom.zig");
 const ext = @import("../core/external_texture.zig");
 const compositor = @import("../core/compositor.zig");
-const ProcAddressFn = @import("../core/scheduler.zig").ProcAddressFn;
+const scheduler = @import("../core/scheduler.zig");
+const ProcAddressFn = scheduler.ProcAddressFn;
 
 pub const GlProcs = struct {
     pub const GL_FALSE: u8 = 0;
@@ -91,8 +92,14 @@ pub const GlProcs = struct {
     pub const GL_PIXEL_UNPACK_BUFFER: u32 = 0x88EC;
     pub const GL_PIXEL_UNPACK_BUFFER_BINDING: u32 = 0x88EF;
     pub const GL_SAMPLER_BINDING: u32 = 0x8919;
+    pub const GL_NO_ERROR: u32 = 0;
+    pub const GL_CONTEXT_LOST: u32 = 0x0507;
+    pub const GL_GUILTY_CONTEXT_RESET: u32 = 0x8253;
+    pub const GL_INNOCENT_CONTEXT_RESET: u32 = 0x8254;
+    pub const GL_UNKNOWN_CONTEXT_RESET: u32 = 0x8255;
 
     getError: *const fn () callconv(.c) u32,
+    getGraphicsResetStatus: ?*const fn () callconv(.c) u32 = null,
     getString: *const fn (u32) callconv(.c) ?[*:0]const u8,
     getStringi: ?*const fn (u32, u32) callconv(.c) ?[*:0]const u8,
     getIntegerv: *const fn (u32, [*]i32) callconv(.c) void,
@@ -236,6 +243,9 @@ pub const GlProcs = struct {
             .drawArrays = loadFn(*const fn (u32, i32, i32) callconv(.c) void, loader, ctx, "glDrawArrays") orelse return null,
             .readPixels = loadFn(*const fn (i32, i32, i32, i32, u32, u32, [*]u8) callconv(.c) void, loader, ctx, "glReadPixels"),
             .eglImageTargetTexture2DOES = loadFn(*const fn (u32, *anyopaque) callconv(.c) void, loader, ctx, "glEGLImageTargetTexture2DOES"),
+            .getGraphicsResetStatus = loadFn(*const fn () callconv(.c) u32, loader, ctx, "glGetGraphicsResetStatus") orelse
+                loadFn(*const fn () callconv(.c) u32, loader, ctx, "glGetGraphicsResetStatusKHR") orelse
+                loadFn(*const fn () callconv(.c) u32, loader, ctx, "glGetGraphicsResetStatusEXT"),
         };
     }
 
@@ -311,7 +321,13 @@ pub const EglProcs = struct {
     pub const EGL_D3D11_DEVICE_ANGLE: i32 = 0x33A1;
     pub const EGL_D3D_TEXTURE_ANGLE: u32 = 0x33A3;
     pub const EGL_D3D11_TEXTURE_PLANE_ANGLE: i32 = 0x3492;
+    pub const EGL_SUCCESS: i32 = 0x3000;
+    pub const EGL_BAD_CONTEXT: i32 = 0x3006;
+    pub const EGL_BAD_NATIVE_WINDOW: i32 = 0x300B;
+    pub const EGL_BAD_SURFACE: i32 = 0x300D;
+    pub const EGL_CONTEXT_LOST: i32 = 0x300E;
 
+    getError: ?*const fn () callconv(.c) i32 = null,
     getCurrentDisplay: ?*const fn () callconv(.c) ?*anyopaque = null,
     queryString: ?*const fn (?*anyopaque, i32) callconv(.c) ?[*:0]const u8 = null,
     createImageKHR: ?*const fn (?*anyopaque, ?*anyopaque, u32, ?*anyopaque, [*]const i32) callconv(.c) ?*anyopaque = null,
@@ -327,6 +343,7 @@ pub const EglProcs = struct {
 
     pub fn load(loader: ProcAddressFn, ctx: ?*anyopaque) EglProcs {
         return .{
+            .getError = loadFn(*const fn () callconv(.c) i32, loader, ctx, "eglGetError"),
             .getCurrentDisplay = loadFn(*const fn () callconv(.c) ?*anyopaque, loader, ctx, "eglGetCurrentDisplay"),
             .queryString = loadFn(*const fn (?*anyopaque, i32) callconv(.c) ?[*:0]const u8, loader, ctx, "eglQueryString"),
             .createImageKHR = loadFn(*const fn (?*anyopaque, ?*anyopaque, u32, ?*anyopaque, [*]const i32) callconv(.c) ?*anyopaque, loader, ctx, "eglCreateImageKHR"),
@@ -1512,4 +1529,28 @@ test "buildDmabufEglAttrs holds 4 planes with modifiers, NV12 hints, and EGL_NON
     try std.testing.expect(n < attrs.len);
     try std.testing.expectEqual(@as(usize, 50), n);
     try std.testing.expectEqual(EglProcs.EGL_NONE, attrs[n]);
+}
+
+pub fn classifyGlEglError(gl_err: u32, reset_status: u32, egl_err: i32) ?scheduler.PresentError {
+    if (reset_status != GlProcs.GL_NO_ERROR or
+        gl_err == GlProcs.GL_CONTEXT_LOST or
+        egl_err == EglProcs.EGL_CONTEXT_LOST or
+        egl_err == EglProcs.EGL_BAD_CONTEXT)
+    {
+        return error.DeviceLost;
+    }
+    if (egl_err == EglProcs.EGL_BAD_SURFACE or egl_err == EglProcs.EGL_BAD_NATIVE_WINDOW) {
+        return error.SwapchainOutOfDate;
+    }
+    return null;
+}
+
+test "P3: GLES/EGL context and surface lost classification" {
+    try std.testing.expectEqual(@as(?scheduler.PresentError, null), classifyGlEglError(GlProcs.GL_NO_ERROR, GlProcs.GL_NO_ERROR, EglProcs.EGL_SUCCESS));
+    try std.testing.expectEqual(@as(?scheduler.PresentError, error.DeviceLost), classifyGlEglError(GlProcs.GL_CONTEXT_LOST, GlProcs.GL_NO_ERROR, EglProcs.EGL_SUCCESS));
+    try std.testing.expectEqual(@as(?scheduler.PresentError, error.DeviceLost), classifyGlEglError(GlProcs.GL_NO_ERROR, GlProcs.GL_GUILTY_CONTEXT_RESET, EglProcs.EGL_SUCCESS));
+    try std.testing.expectEqual(@as(?scheduler.PresentError, error.DeviceLost), classifyGlEglError(GlProcs.GL_NO_ERROR, GlProcs.GL_NO_ERROR, EglProcs.EGL_CONTEXT_LOST));
+    try std.testing.expectEqual(@as(?scheduler.PresentError, error.DeviceLost), classifyGlEglError(GlProcs.GL_NO_ERROR, GlProcs.GL_NO_ERROR, EglProcs.EGL_BAD_CONTEXT));
+    try std.testing.expectEqual(@as(?scheduler.PresentError, error.SwapchainOutOfDate), classifyGlEglError(GlProcs.GL_NO_ERROR, GlProcs.GL_NO_ERROR, EglProcs.EGL_BAD_SURFACE));
+    try std.testing.expectEqual(@as(?scheduler.PresentError, error.SwapchainOutOfDate), classifyGlEglError(GlProcs.GL_NO_ERROR, GlProcs.GL_NO_ERROR, EglProcs.EGL_BAD_NATIVE_WINDOW));
 }

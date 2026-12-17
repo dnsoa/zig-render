@@ -815,6 +815,12 @@ int zrMetalBackingIsValid(void* backing_ptr, int full_w, int full_h) {
              : 0;
 }
 
+int zrMetalBackingLastStatus(void* backing_ptr) {
+  if (backing_ptr == NULL) return 2;
+  ZrMetalPartialBacking* b = (__bridge ZrMetalPartialBacking*)backing_ptr;
+  return b.lastStatus;
+}
+
 void zrResolveTarget(void* layer_ptr,
                      void* test_dest_ptr,
                      int full_w,
@@ -946,8 +952,10 @@ int zrMetalPresentVideoOnly(void* backing_ptr,
   int ok = 0;
   @autoreleasepool {
     ZrMetalPartialBacking* b = (__bridge ZrMetalPartialBacking*)backing_ptr;
+    b.lastStatus = 0;
     if (!b.backingValid || b.backingTexture == nil || b.commandQueue == nil ||
         b.fullWidth != full_w || b.fullHeight != full_h) {
+      b.lastStatus = (b.commandQueue == nil) ? 2 : 1;
       return 0;
     }
 
@@ -960,6 +968,7 @@ int zrMetalPresentVideoOnly(void* backing_ptr,
       real = [layer nextDrawable];
       if (real == nil || real.texture == nil ||
           (int)real.texture.width != full_w || (int)real.texture.height != full_h) {
+        b.lastStatus = 1;
         return 0;
       }
       dstTex = real.texture;
@@ -967,6 +976,7 @@ int zrMetalPresentVideoOnly(void* backing_ptr,
       td = (__bridge ZrOffscreenMetalDrawable*)test_dest_ptr;
       if (td.texture == nil ||
           (int)td.texture.width != full_w || (int)td.texture.height != full_h) {
+        b.lastStatus = 1;
         return 0;
       }
       dstTex = td.texture;
@@ -974,13 +984,18 @@ int zrMetalPresentVideoOnly(void* backing_ptr,
 
     if (b.device != dstTex.device || b.pixelFormat != dstTex.pixelFormat) {
       b.backingValid = NO;
+      b.lastStatus = 1;
       return 0;
     }
 
     id<MTLCommandBuffer> cb = [b.commandQueue commandBuffer];
-    if (cb == nil) return 0;
+    if (cb == nil) {
+      b.lastStatus = 2;
+      return 0;
+    }
 
     if (![b encodeVideoAndBackingComposite:cb dstTex:dstTex quads:quads quadCount:quad_count]) {
+      b.lastStatus = 4;
       return 0;
     }
 #if TARGET_OS_OSX

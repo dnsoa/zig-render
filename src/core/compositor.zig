@@ -311,6 +311,7 @@ pub const DamageTracker = struct {
     curr_index_map: std.AutoHashMapUnmanaged(LayerId, usize) = .empty,
     backdrop_halos: std.ArrayListUnmanaged(BackdropHalo) = .empty,
     prev_viewport: geom.Rect = .{},
+    prev_paint_scale: f32 = 0,
     has_baseline: bool = false,
 
     pub fn deinit(self: *DamageTracker, gpa: std.mem.Allocator) void {
@@ -332,10 +333,22 @@ pub const DamageTracker = struct {
         tree: *const LayerTree,
         viewport: geom.Rect,
     ) !DamageResult {
+        return self.computeWithScale(gpa, tree, viewport, 1.0);
+    }
+
+    pub fn computeWithScale(
+        self: *DamageTracker,
+        gpa: std.mem.Allocator,
+        tree: *const LayerTree,
+        viewport: geom.Rect,
+        paint_scale: f32,
+    ) !DamageResult {
         self.curr_layers.clearRetainingCapacity();
         self.backdrop_halos.clearRetainingCapacity();
 
         if (!viewport.isValid()) return .{};
+
+        const scale = if (std.math.isFinite(paint_scale) and paint_scale > 0) paint_scale else 1.0;
 
         if (tree.root != NO_NODE and tree.root < tree.nodes.items.len) {
             try self.collectNode(gpa, tree, tree.root, geom.Mat2D.identity(), viewport, 0, 1.0, 0);
@@ -344,9 +357,10 @@ pub const DamageTracker = struct {
         const resized = !self.has_baseline or
             @abs(self.prev_viewport.w - viewport.w) > 0.5 or
             @abs(self.prev_viewport.h - viewport.h) > 0.5;
+        const dpi_changed = self.prev_paint_scale <= 0 or @abs(self.prev_paint_scale - scale) > 1e-3;
 
         var result: DamageResult = .{};
-        if (resized) {
+        if (resized or dpi_changed) {
             result.damage = DamageList.fromSingle(viewport);
             result.ui_dirty = true;
             result.full_repaint = true;
@@ -373,6 +387,7 @@ pub const DamageTracker = struct {
 
         std.mem.swap(std.ArrayListUnmanaged(LayerSnapshot), &self.prev_layers, &self.curr_layers);
         self.prev_viewport = viewport;
+        self.prev_paint_scale = scale;
         self.has_baseline = true;
         return result;
     }
@@ -1339,4 +1354,46 @@ test "CompositePlan degrades external slots beyond MAX_PRESENT_UNDERLAY_SLOTS to
     }
     try std.testing.expectEqual(ExternalCompositeMode.inline_dl, plan.external_slots[MAX_PRESENT_UNDERLAY_SLOTS].mode);
     try std.testing.expect(plan.ui_dirty);
+}
+
+test "P3: DamageTracker.computeWithScale forces full_repaint on DPI scale change and resize" {
+    const gpa = std.testing.allocator;
+    const viewport = geom.Rect{ .x = 0, .y = 0, .w = 400, .h = 300 };
+    var tree: LayerTree = .{};
+    defer tree.deinit(gpa);
+    var tracker: DamageTracker = .{};
+    defer tracker.deinit(gpa);
+
+    var rec = canvas.Recorder.init(gpa, viewport);
+    defer rec.deinit();
+    try rec.fillRect(viewport, geom.Color.rgba(0.1, 0.2, 0.3, 1.0));
+    var dl = try rec.finish();
+    defer dl.release();
+
+    const root = try tree.addRoot(gpa);
+    _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = dl, .local_bounds = viewport, .dl_gen = 1 });
+
+    // Frame 1 at 1.0x -> full_repaint = true
+    const d1 = try tracker.computeWithScale(gpa, &tree, viewport, 1.0);
+    try std.testing.expect(d1.full_repaint);
+    try std.testing.expect(d1.ui_dirty);
+
+    // Frame 2 unchanged at 1.0x -> no damage, no full_repaint
+    const d2 = try tracker.computeWithScale(gpa, &tree, viewport, 1.0);
+    try std.testing.expect(!d2.full_repaint);
+    try std.testing.expect(!d2.ui_dirty);
+
+    // Frame 3 switches monitor DPI to 2.0x -> must force full_repaint
+    const d3 = try tracker.computeWithScale(gpa, &tree, viewport, 2.0);
+    try std.testing.expect(d3.full_repaint);
+    try std.testing.expect(d3.ui_dirty);
+
+    // Frame 4 unchanged at 2.0x -> clean
+    const d4 = try tracker.computeWithScale(gpa, &tree, viewport, 2.0);
+    try std.testing.expect(!d4.full_repaint);
+
+    // Frame 5 viewport resize at 2.0x -> must force full_repaint
+    const d5 = try tracker.computeWithScale(gpa, &tree, .{ .x = 0, .y = 0, .w = 480, .h = 300 }, 2.0);
+    try std.testing.expect(d5.full_repaint);
+    try std.testing.expect(d5.ui_dirty);
 }

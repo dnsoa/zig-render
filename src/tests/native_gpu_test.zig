@@ -3093,3 +3093,451 @@ test "P1: Oversized glyph (>254px) transient fallback renders with Golden Pixel 
         }
     }
 }
+
+test "P3: Metal GPU SwapchainOutOfDate, DeviceLost recovery, DPI scale switch, retained Texture/Glyph re-upload & ExternalTexture in-flight release" {
+    if (comptime !is_apple_metal) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const W1: i32 = 200;
+    const H1: i32 = 120;
+    const W2: i32 = 400;
+    const H2: i32 = 240;
+    const vp = geom.Rect{ .x = 0, .y = 0, .w = @floatFromInt(W1), .h = @floatFromInt(H1) };
+
+    var engine = try Engine.init(gpa, io, .metal);
+    defer engine.deinit();
+
+    var off_1x = try OffscreenTarget.initMetal(@intCast(W1), @intCast(H1));
+    defer off_1x.deinit();
+    var off_2x = try OffscreenTarget.initMetal(@intCast(W2), @intCast(H2));
+    defer off_2x.deinit();
+
+    // Retained 4x4 green canvas.Texture (kept alive across device recovery via epoch + cpu_rgba)
+    var tex_pixels: [4 * 4 * 4]u8 = @splat(0);
+    for (0..16) |i| {
+        tex_pixels[i * 4 + 0] = 0;
+        tex_pixels[i * 4 + 1] = 255;
+        tex_pixels[i * 4 + 2] = 0;
+        tex_pixels[i * 4 + 3] = 255;
+    }
+    var retained_tex = engine.createTextureRgba(&tex_pixels, 4, 4) orelse return error.OutOfMemory;
+    defer retained_tex.release();
+
+    // Retained minimal TTF glyph paragraph ("A", white)
+    var fonts = canvas.FontContext.init(gpa);
+    defer fonts.deinit();
+    const ttf_bytes = try nfont.buildMinimalTestTtf(gpa);
+    defer gpa.free(ttf_bytes);
+    try fonts.registerMemoryFont(ttf_bytes, "RecoveryTtf");
+
+    var pb = canvas.ParagraphBuilder.init(&fonts);
+    defer pb.deinit();
+    try pb.pushStyle(.{ .family = "RecoveryTtf", .size = 64.0, .color = geom.Color.rgba(1, 1, 1, 1) });
+    try pb.addText("A");
+    pb.popStyle();
+    var para = try pb.build(200);
+    defer para.release();
+
+    var rec = canvas.Recorder.init(gpa, vp);
+    defer rec.deinit();
+    try rec.fillRect(vp, geom.Color.rgba(0, 0, 0, 1));
+    try rec.drawTextureRect(.{ .x = 0, .y = 0, .w = 4, .h = 4 }, .{ .x = 12, .y = 12, .w = 40, .h = 40 }, retained_tex, .nearest);
+    try rec.drawParagraph(para, .{ .x = 72, .y = 16 });
+    var dl = try rec.finish();
+    defer dl.release();
+
+    // ExternalTextureRegistry with 2 NV12 IOSurfaces to verify in-flight + GPU-active release
+    var ext_reg = ext.ExternalTextureRegistry.init(gpa, io);
+    defer ext_reg.deinit();
+    const stream = try ext_reg.register();
+    defer ext_reg.unregister(stream);
+
+    const SurfReleaseCtx = struct {
+        surf: ?*anyopaque,
+        released: *std.atomic.Value(u32),
+
+        fn onRelease(raw: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.surf) |s| {
+                zrIosurfaceRelease(s);
+                self.surf = null;
+            }
+            _ = self.released.fetchAdd(1, .acq_rel);
+        }
+    };
+    var released_count = std.atomic.Value(u32).init(0);
+
+    const y_green: [32 * 32]u8 = @splat(173);
+    const uv_green: [32 * 16]u8 = @splat(42);
+    const surf1 = try TestIosurface.initNv12(32, 32, &y_green, 32, &uv_green, 32);
+    var rel1 = SurfReleaseCtx{ .surf = surf1.handle, .released = &released_count };
+    var rel1_published = false;
+    errdefer if (!rel1_published) if (rel1.surf) |s| zrIosurfaceRelease(s);
+
+    const y_red: [32 * 32]u8 = @splat(63);
+    const uv_red: [32 * 16]u8 = @splat(128);
+    const surf2 = try TestIosurface.initNv12(32, 32, &y_red, 32, &uv_red, 32);
+    var rel2 = SurfReleaseCtx{ .surf = surf2.handle, .released = &released_count };
+    var rel2_published = false;
+    errdefer if (!rel2_published) if (rel2.surf) |s| zrIosurfaceRelease(s);
+
+    rel1_published = true;
+    try std.testing.expect(ext_reg.publish(stream, .{
+        .width = 32,
+        .height = 32,
+        .color_space = .{ .matrix = .bt709, .range = .limited },
+        .buffer = .{ .iosurface = .{ .surface = rel1.surf.?, .format = .nv12 } },
+        .release = SurfReleaseCtx.onRelease,
+        .release_ctx = &rel1,
+    }));
+
+    const video_box = geom.Rect{ .x = 12, .y = 70, .w = 32, .h = 32 };
+    var tree: compositor.LayerTree = .{};
+    defer tree.deinit(gpa);
+    var tracker: compositor.DamageTracker = .{};
+    defer tracker.deinit(gpa);
+
+    // 1) Initial 1x frame on off_1x
+    {
+        tree.clear();
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = dl, .local_bounds = vp, .dl_gen = 1 });
+        _ = try tree.addExternalTexture(gpa, root, 2, .{ .cmd = .{ .stream = stream, .dst = video_box }, .frame_gen = ext_reg.frameGen(stream) });
+        const dmg = try tracker.computeWithScale(gpa, &tree, vp, 1.0);
+        var plan1 = try compositor.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
+        defer plan1.deinit(gpa);
+        const out1 = try engine.presentPlanDetailed(1, off_1x.presentTarget(), W1, H1, 1, &plan1, &ext_reg, 0);
+        try std.testing.expectEqual(scheduler.PresentOutcome.seed, out1);
+        ext_reg.onFramePresented(1, 1);
+        try std.testing.expectEqual(@as(u64, 1), engine.deviceEpoch());
+    }
+
+    // 2) Target mismatch (off_2x passed with 1x dimensions) -> error.SwapchainOutOfDate
+    {
+        tree.clear();
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = dl, .local_bounds = vp, .dl_gen = 1 });
+        _ = try tree.addExternalTexture(gpa, root, 2, .{ .cmd = .{ .stream = stream, .dst = video_box }, .frame_gen = ext_reg.frameGen(stream) });
+        const dmg = try tracker.computeWithScale(gpa, &tree, vp, 1.0);
+        var plan_mismatch = try compositor.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
+        defer plan_mismatch.deinit(gpa);
+        try std.testing.expectError(
+            error.SwapchainOutOfDate,
+            engine.presentPlanDetailed(1, off_2x.presentTarget(), W1, H1, 2, &plan_mismatch, &ext_reg, 0),
+        );
+    }
+
+    // 3) Present frame 2 on off_1x without onFramePresented (so frame 1 enters retiring queue),
+    //    then invalidateSurface releases retiring frame1 & resets window slot
+    rel2_published = true;
+    try std.testing.expect(ext_reg.publish(stream, .{
+        .width = 32,
+        .height = 32,
+        .color_space = .{ .matrix = .bt709, .range = .limited },
+        .buffer = .{ .iosurface = .{ .surface = rel2.surf.?, .format = .nv12 } },
+        .release = SurfReleaseCtx.onRelease,
+        .release_ctx = &rel2,
+    }));
+    {
+        tree.clear();
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = dl, .local_bounds = vp, .dl_gen = 1 });
+        _ = try tree.addExternalTexture(gpa, root, 2, .{ .cmd = .{ .stream = stream, .dst = video_box }, .frame_gen = ext_reg.frameGen(stream) });
+        const dmg = try tracker.computeWithScale(gpa, &tree, vp, 1.0);
+        var plan_mid = try compositor.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
+        defer plan_mid.deinit(gpa);
+        _ = try engine.presentPlanDetailed(1, off_1x.presentTarget(), W1, H1, 2, &plan_mid, &ext_reg, 0);
+    }
+    engine.invalidateSurface(1, &ext_reg);
+    try std.testing.expectEqual(@as(u32, 1), released_count.load(.acquire));
+
+    // 4) DPI 1.0 -> 2.0 + resize forces .seed on off_2x (400x240)
+    {
+        const dmg2 = try tracker.computeWithScale(gpa, &tree, vp, 2.0);
+        var plan2 = try compositor.CompositePlan.build(gpa, &tree, dmg2, vp, 2.0);
+        defer plan2.deinit(gpa);
+        try std.testing.expect(plan2.full_repaint);
+        const out2 = try engine.presentPlanDetailed(1, off_2x.presentTarget(), W2, H2, 3, &plan2, &ext_reg, 0);
+        try std.testing.expectEqual(scheduler.PresentOutcome.seed, out2);
+        ext_reg.onFramePresented(1, 3);
+    }
+
+    // 5) Simulate Metal DeviceLost -> present returns error.DeviceLost
+    engine.simulateMetalDeviceLostForTest();
+    {
+        const dmg_lost = try tracker.computeWithScale(gpa, &tree, vp, 2.0);
+        var plan_lost = try compositor.CompositePlan.build(gpa, &tree, dmg_lost, vp, 2.0);
+        defer plan_lost.deinit(gpa);
+        try std.testing.expectError(
+            error.DeviceLost,
+            engine.presentPlanDetailed(1, off_2x.presentTarget(), W2, H2, 4, &plan_lost, &ext_reg, 0),
+        );
+    }
+
+    // 6) recoverDevice rebuilds driver, bumps epoch & recoveryCount, releases active GPU IOSurface
+    try engine.recoverDevice(null, &ext_reg);
+    try std.testing.expectEqual(@as(u64, 2), engine.deviceEpoch());
+    try std.testing.expectEqual(@as(u64, 1), engine.recoveryCount());
+    try std.testing.expectEqual(@as(u32, 2), released_count.load(.acquire));
+
+    // 7) Re-present the SAME retained DisplayList after recovery -> .seed + valid pixels
+    {
+        tree.clear();
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = dl, .local_bounds = vp, .dl_gen = 1 });
+        const dmg3 = try tracker.computeWithScale(gpa, &tree, vp, 2.0);
+        var plan3 = try compositor.CompositePlan.build(gpa, &tree, dmg3, vp, 2.0);
+        defer plan3.deinit(gpa);
+        const out3 = try engine.presentPlanDetailed(1, off_2x.presentTarget(), W2, H2, 5, &plan3, &ext_reg, 0);
+        try std.testing.expectEqual(scheduler.PresentOutcome.seed, out3);
+    }
+
+    const rb_buf = try gpa.alloc(u8, @intCast(W2 * H2 * 4));
+    defer gpa.free(rb_buf);
+    try std.testing.expect(off_2x.readRgba(rb_buf));
+
+    // Texture at logical (12..52, 12..52) -> physical (24..104, 24..104) at 2x
+    try expectColorNear(pixelAt(rb_buf, @intCast(W2), 50, 50), .{ 0, 255, 0, 255 }, 4);
+
+    // Glyph "A" at logical (72, 16) size 64 -> physical (140..280, 20..180) at 2x
+    var bright_glyph_px: usize = 0;
+    for (20..180) |py| {
+        for (140..280) |px| {
+            const c = pixelAt(rb_buf, @intCast(W2), @intCast(px), @intCast(py));
+            if (c[0] > 180 and c[1] > 180 and c[2] > 180) bright_glyph_px += 1;
+        }
+    }
+    try std.testing.expect(bright_glyph_px > 40);
+}
+
+test "P3: Cross-backend Surface invalidation, DPI switch & DeviceLost recovery (Software / GLES / Vulkan)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const W1: i32 = 160;
+    const H1: i32 = 120;
+    const W2: i32 = 320;
+    const H2: i32 = 240;
+    const vp = geom.Rect{ .x = 0, .y = 0, .w = @floatFromInt(W1), .h = @floatFromInt(H1) };
+
+    // 4x4 blue retained texture + minimal TTF "A"
+    var blue_pixels: [4 * 4 * 4]u8 = @splat(0);
+    for (0..16) |i| {
+        blue_pixels[i * 4 + 0] = 0;
+        blue_pixels[i * 4 + 1] = 0;
+        blue_pixels[i * 4 + 2] = 255;
+        blue_pixels[i * 4 + 3] = 255;
+    }
+
+    var fonts = canvas.FontContext.init(gpa);
+    defer fonts.deinit();
+    const ttf_bytes = try nfont.buildMinimalTestTtf(gpa);
+    defer gpa.free(ttf_bytes);
+    try fonts.registerMemoryFont(ttf_bytes, "CrossRecoveryTtf");
+
+    var pb = canvas.ParagraphBuilder.init(&fonts);
+    defer pb.deinit();
+    try pb.pushStyle(.{ .family = "CrossRecoveryTtf", .size = 64.0, .color = geom.Color.rgba(1, 1, 1, 1) });
+    try pb.addText("A");
+    pb.popStyle();
+    var para = try pb.build(200);
+    defer para.release();
+
+    const rb_buf = try gpa.alloc(u8, @intCast(W2 * H2 * 4));
+    defer gpa.free(rb_buf);
+
+    // 1) Software backend
+    {
+        var sw_engine = try Engine.init(gpa, io, .software);
+        defer sw_engine.deinit();
+        var sw_out = try nsw.SwOffscreenTarget.init(gpa, @intCast(W2), @intCast(H2));
+        defer sw_out.deinit();
+
+        var tex = sw_engine.createTextureRgba(&blue_pixels, 4, 4) orelse return error.OutOfMemory;
+        defer tex.release();
+        var rec = canvas.Recorder.init(gpa, vp);
+        defer rec.deinit();
+        try rec.fillRect(vp, geom.Color.rgba(0, 0, 0, 1));
+        try rec.drawTextureRect(.{ .x = 0, .y = 0, .w = 4, .h = 4 }, .{ .x = 10, .y = 10, .w = 40, .h = 40 }, tex, .nearest);
+        try rec.drawParagraph(para, .{ .x = 64, .y = 16 });
+        var dl = try rec.finish();
+        defer dl.release();
+
+        var tree: compositor.LayerTree = .{};
+        defer tree.deinit(gpa);
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = dl, .local_bounds = vp, .dl_gen = 1 });
+
+        var tracker: compositor.DamageTracker = .{};
+        defer tracker.deinit(gpa);
+        var ext_reg = ext.ExternalTextureRegistry.init(gpa, io);
+        defer ext_reg.deinit();
+
+        const d1 = try tracker.computeWithScale(gpa, &tree, vp, 1.0);
+        var p1 = try compositor.CompositePlan.build(gpa, &tree, d1, vp, 1.0);
+        defer p1.deinit(gpa);
+        try std.testing.expectEqual(scheduler.PresentOutcome.seed, try sw_engine.presentPlanDetailed(1, sw_out.presentTarget(), W1, H1, 1, &p1, &ext_reg, 0));
+
+        sw_engine.invalidateSurface(1, &ext_reg);
+        const d2 = try tracker.computeWithScale(gpa, &tree, vp, 2.0);
+        var p2 = try compositor.CompositePlan.build(gpa, &tree, d2, vp, 2.0);
+        defer p2.deinit(gpa);
+        try std.testing.expect(p2.full_repaint);
+        try std.testing.expectEqual(scheduler.PresentOutcome.seed, try sw_engine.presentPlanDetailed(1, sw_out.presentTarget(), W2, H2, 2, &p2, &ext_reg, 0));
+
+        try sw_engine.recoverDevice(null, &ext_reg);
+        try std.testing.expectEqual(@as(u64, 2), sw_engine.deviceEpoch());
+        try std.testing.expectEqual(@as(u64, 1), sw_engine.recoveryCount());
+
+        const d3 = try tracker.computeWithScale(gpa, &tree, vp, 2.0);
+        var p3 = try compositor.CompositePlan.build(gpa, &tree, d3, vp, 2.0);
+        defer p3.deinit(gpa);
+        try std.testing.expectEqual(scheduler.PresentOutcome.seed, try sw_engine.presentPlanDetailed(1, sw_out.presentTarget(), W2, H2, 3, &p3, &ext_reg, 0));
+
+        const sw_px = sw_out.pixels();
+        try expectColorNear(pixelAt(sw_px, @intCast(W2), 50, 50), .{ 0, 0, 255, 255 }, 4);
+        var bright: usize = 0;
+        for (20..180) |py| {
+            for (120..260) |px| {
+                const c = pixelAt(sw_px, @intCast(W2), @intCast(px), @intCast(py));
+                if (c[0] > 180 and c[1] > 180 and c[2] > 180) bright += 1;
+            }
+        }
+        try std.testing.expect(bright > 40);
+    }
+
+    // 2) ANGLE GLES backend (when available)
+    if (try AngleTestContext.initPbuffer(gpa, @intCast(W2), @intCast(H2))) |angle_ctx| {
+        var gles_engine = try Engine.init(gpa, io, angle_ctx.backendDesc());
+        defer {
+            gles_engine.deinit();
+            angle_ctx.deinit();
+        }
+
+        var tex = gles_engine.createTextureRgba(&blue_pixels, 4, 4) orelse return error.OutOfMemory;
+        defer tex.release();
+        var rec = canvas.Recorder.init(gpa, vp);
+        defer rec.deinit();
+        try rec.fillRect(vp, geom.Color.rgba(0, 0, 0, 1));
+        try rec.drawTextureRect(.{ .x = 0, .y = 0, .w = 4, .h = 4 }, .{ .x = 10, .y = 10, .w = 40, .h = 40 }, tex, .nearest);
+        try rec.drawParagraph(para, .{ .x = 64, .y = 16 });
+        var dl = try rec.finish();
+        defer dl.release();
+
+        var tree: compositor.LayerTree = .{};
+        defer tree.deinit(gpa);
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = dl, .local_bounds = vp, .dl_gen = 1 });
+
+        var tracker: compositor.DamageTracker = .{};
+        defer tracker.deinit(gpa);
+        var ext_reg = ext.ExternalTextureRegistry.init(gpa, io);
+        defer ext_reg.deinit();
+
+        const d1 = try tracker.computeWithScale(gpa, &tree, vp, 1.0);
+        var p1 = try compositor.CompositePlan.build(gpa, &tree, d1, vp, 1.0);
+        defer p1.deinit(gpa);
+        try std.testing.expectEqual(scheduler.PresentOutcome.seed, try gles_engine.presentPlanDetailed(2, .{ .gl_fbo = 0 }, W1, H1, 1, &p1, &ext_reg, 0));
+
+        gles_engine.invalidateSurface(2, &ext_reg);
+        const d2 = try tracker.computeWithScale(gpa, &tree, vp, 2.0);
+        var p2 = try compositor.CompositePlan.build(gpa, &tree, d2, vp, 2.0);
+        defer p2.deinit(gpa);
+        try std.testing.expect(p2.full_repaint);
+        try std.testing.expectEqual(scheduler.PresentOutcome.seed, try gles_engine.presentPlanDetailed(2, .{ .gl_fbo = 0 }, W2, H2, 2, &p2, &ext_reg, 0));
+
+        try gles_engine.recoverDevice(null, &ext_reg);
+        try std.testing.expectEqual(@as(u64, 2), gles_engine.deviceEpoch());
+        try std.testing.expectEqual(@as(u64, 1), gles_engine.recoveryCount());
+
+        const d3 = try tracker.computeWithScale(gpa, &tree, vp, 2.0);
+        var p3 = try compositor.CompositePlan.build(gpa, &tree, d3, vp, 2.0);
+        defer p3.deinit(gpa);
+        try std.testing.expectEqual(scheduler.PresentOutcome.seed, try gles_engine.presentPlanDetailed(2, .{ .gl_fbo = 0 }, W2, H2, 3, &p3, &ext_reg, 0));
+
+        try angle_ctx.readTopDownRgba(rb_buf);
+        try expectColorNear(pixelAt(rb_buf, @intCast(W2), 50, 50), .{ 0, 0, 255, 255 }, 4);
+        var bright: usize = 0;
+        for (20..180) |py| {
+            for (120..260) |px| {
+                const c = pixelAt(rb_buf, @intCast(W2), @intCast(px), @intCast(py));
+                if (c[0] > 180 and c[1] > 180 and c[2] > 180) bright += 1;
+            }
+        }
+        try std.testing.expect(bright > 40);
+    }
+
+    // 3) Vulkan backend (when available)
+    if (comptime build_options.native_vulkan) {
+        if (Engine.init(gpa, io, .{ .vulkan = .{} })) |vk_init| {
+            var vk_engine = vk_init;
+            var vk_out: ?nvk.VkOffscreenTarget = try nvk.VkOffscreenTarget.init(vk_engine.vulkanRenderer().?, @intCast(W1), @intCast(H1));
+            defer {
+                if (vk_out) |*vo| vo.deinit();
+                vk_engine.deinit();
+            }
+
+            var tex = vk_engine.createTextureRgba(&blue_pixels, 4, 4) orelse return error.OutOfMemory;
+            defer tex.release();
+            var rec = canvas.Recorder.init(gpa, vp);
+            defer rec.deinit();
+            try rec.fillRect(vp, geom.Color.rgba(0, 0, 0, 1));
+            try rec.drawTextureRect(.{ .x = 0, .y = 0, .w = 4, .h = 4 }, .{ .x = 10, .y = 10, .w = 40, .h = 40 }, tex, .nearest);
+            try rec.drawParagraph(para, .{ .x = 64, .y = 16 });
+            var dl = try rec.finish();
+            defer dl.release();
+
+            var tree: compositor.LayerTree = .{};
+            defer tree.deinit(gpa);
+            const root = try tree.addRoot(gpa);
+            _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = dl, .local_bounds = vp, .dl_gen = 1 });
+
+            var tracker: compositor.DamageTracker = .{};
+            defer tracker.deinit(gpa);
+            var ext_reg = ext.ExternalTextureRegistry.init(gpa, io);
+            defer ext_reg.deinit();
+
+            const d1 = try tracker.computeWithScale(gpa, &tree, vp, 1.0);
+            var p1 = try compositor.CompositePlan.build(gpa, &tree, d1, vp, 1.0);
+            defer p1.deinit(gpa);
+            try std.testing.expectEqual(scheduler.PresentOutcome.seed, try vk_engine.presentPlanDetailed(3, vk_out.?.presentTarget(), W1, H1, 1, &p1, &ext_reg, 0));
+
+            vk_engine.invalidateSurface(3, &ext_reg);
+            vk_out.?.deinit();
+            vk_out = null;
+            vk_out = try nvk.VkOffscreenTarget.init(vk_engine.vulkanRenderer().?, @intCast(W2), @intCast(H2));
+
+            const d2 = try tracker.computeWithScale(gpa, &tree, vp, 2.0);
+            var p2 = try compositor.CompositePlan.build(gpa, &tree, d2, vp, 2.0);
+            defer p2.deinit(gpa);
+            try std.testing.expect(p2.full_repaint);
+            try std.testing.expectEqual(scheduler.PresentOutcome.seed, try vk_engine.presentPlanDetailed(3, vk_out.?.presentTarget(), W2, H2, 2, &p2, &ext_reg, 0));
+
+            // Destroy VkOffscreenTarget before recoverDevice so old VkDevice resources are freed cleanly
+            vk_out.?.deinit();
+            vk_out = null;
+            try vk_engine.recoverDevice(null, &ext_reg);
+            try std.testing.expectEqual(@as(u64, 2), vk_engine.deviceEpoch());
+            try std.testing.expectEqual(@as(u64, 1), vk_engine.recoveryCount());
+
+            vk_out = try nvk.VkOffscreenTarget.init(vk_engine.vulkanRenderer().?, @intCast(W2), @intCast(H2));
+            const d3 = try tracker.computeWithScale(gpa, &tree, vp, 2.0);
+            var p3 = try compositor.CompositePlan.build(gpa, &tree, d3, vp, 2.0);
+            defer p3.deinit(gpa);
+            try std.testing.expectEqual(scheduler.PresentOutcome.seed, try vk_engine.presentPlanDetailed(3, vk_out.?.presentTarget(), W2, H2, 3, &p3, &ext_reg, 0));
+
+            try std.testing.expect(vk_out.?.readRgba(rb_buf));
+            try expectColorNear(pixelAt(rb_buf, @intCast(W2), 50, 50), .{ 0, 0, 255, 255 }, 4);
+            var bright: usize = 0;
+            for (20..180) |py| {
+                for (120..260) |px| {
+                    const c = pixelAt(rb_buf, @intCast(W2), @intCast(px), @intCast(py));
+                    if (c[0] > 180 and c[1] > 180 and c[2] > 180) bright += 1;
+                }
+            }
+            try std.testing.expect(bright > 40);
+        } else |err| switch (err) {
+            error.VulkanLoaderUnavailable, error.VulkanNoPhysicalDevice, error.VulkanInstanceCreateFailed => {},
+            else => return err,
+        }
+    }
+}
