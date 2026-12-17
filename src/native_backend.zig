@@ -7,6 +7,9 @@
 //!   (`src/native_gles.zig` + `src/gles_compositor.zig`) across Linux (X11/Wayland
 //!   `DMABUF`), Android (`AHardwareBuffer`), and Windows/macOS (ANGLE), plus lazy
 //!   Linux/Android TrueType (`.ttf`/`.ttc`) system font discovery.
+//! - Step 3 (N3): Header-free Windows Direct3D 11.1+ / DXGI / HLSL SM 5.0 GPU driver
+//!   (`src/native_d3d11.zig`) + DirectWrite system/custom-memory typography & color Emoji
+//!   (`src/native_font.zig`), zero ANGLE and zero external DLLs.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -19,8 +22,10 @@ const gles_comp = @import("gles_compositor.zig");
 const nfont = @import("native_font.zig");
 const n2d = @import("native_2d.zig");
 const ngles = @import("native_gles.zig");
+const nd3d = @import("native_d3d11.zig");
 
 const is_apple_metal = builtin.target.os.tag == .macos or builtin.target.os.tag == .ios;
+const is_windows_d3d11 = builtin.target.os.tag == .windows;
 
 pub const ZrMetalCopyRegion = extern struct {
     src_x: c_int = 0,
@@ -396,6 +401,7 @@ const NativeTexHandle = struct {
             tex_id: u32,
             graveyard: *GlTexGraveyard,
         },
+        d3d11_srv: *nd3d.ComObj,
     },
 
     fn createMetal(gpa: std.mem.Allocator, mtl_tex: *anyopaque) ?*NativeTexHandle {
@@ -423,6 +429,13 @@ const NativeTexHandle = struct {
         return h;
     }
 
+    fn createD3d11Srv(gpa: std.mem.Allocator, srv: *nd3d.ComObj, add_ref: bool) ?*NativeTexHandle {
+        const h = gpa.create(NativeTexHandle) catch return null;
+        if (add_ref) nd3d.comAddRef(srv);
+        h.* = .{ .gpa = gpa, .kind = .{ .d3d11_srv = srv } };
+        return h;
+    }
+
     fn destroy(self: *NativeTexHandle) void {
         const gpa = self.gpa;
         switch (self.kind) {
@@ -434,6 +447,7 @@ const NativeTexHandle = struct {
                 g.graveyard.retireOwned(g.tex_id);
                 g.graveyard.dropRef();
             },
+            .d3d11_srv => |srv| nd3d.comRelease(srv),
         }
         gpa.destroy(self);
     }
@@ -508,6 +522,7 @@ const WindowSlot = struct {
     window_id: u32,
     metal_backing: ?*anyopaque = null,
     gl_backing: ngles.NativeGlBacking = .{},
+    d3d11_backing: nd3d.NativeD3d11Backing = .{},
 
     fn destroy(self: *WindowSlot, gl_opt: ?gles_comp.GlProcs) void {
         if (comptime is_apple_metal) {
@@ -517,13 +532,14 @@ const WindowSlot = struct {
             }
         }
         self.gl_backing.destroyAll(gl_opt);
+        self.d3d11_backing.destroyAll();
     }
 };
 
 pub const Engine = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
-    mode: enum { headless, metal, gles },
+    mode: enum { headless, metal, gles, d3d11 },
     caps: ext.ImportCaps = .headless,
 
     metal_renderer: ?*anyopaque = null,
@@ -533,6 +549,7 @@ pub const Engine = struct {
     gles_renderer: ngles.NativeGles2D = .{},
     gles_video: gles_comp.GlesVideoCompositor = .{},
     gl_graveyard: ?*GlTexGraveyard = null,
+    d3d11_renderer: nd3d.NativeD3d112D = .{},
 
     glyph_atlas: nfont.GlyphAtlas,
     grad_atlas: n2d.GradientAtlas,
@@ -599,6 +616,20 @@ pub const Engine = struct {
                     .compiler = n2d.FrameCompiler.init(gpa),
                 };
             },
+            .d3d11 => |d| {
+                if (comptime !is_windows_d3d11) return error.UnsupportedBackend;
+                const dr = try nd3d.NativeD3d112D.initDevice(d.device, d.prefer_warp);
+                return .{
+                    .gpa = gpa,
+                    .io = io,
+                    .mode = .d3d11,
+                    .caps = .{ .dxgi_shared = true, .nv12 = true },
+                    .d3d11_renderer = dr,
+                    .glyph_atlas = nfont.GlyphAtlas.init(gpa),
+                    .grad_atlas = n2d.GradientAtlas.init(gpa),
+                    .compiler = n2d.FrameCompiler.init(gpa),
+                };
+            },
         }
     }
 
@@ -615,6 +646,7 @@ pub const Engine = struct {
             gy.shutdownAndDeleteAll(self.gl_procs);
             self.gl_graveyard = null;
         }
+        self.d3d11_renderer.destroy();
         self.clearStagedBlobsLocked();
         self.staged_blobs.deinit(self.gpa);
         self.compiler.deinit();
@@ -688,6 +720,24 @@ pub const Engine = struct {
             }
         }
 
+        if (self.mode == .d3d11) {
+            const srv = self.d3d11_renderer.uploadRgbaSrv(rgba.ptr, w, h) orelse return null;
+            const handle = NativeTexHandle.createD3d11Srv(self.gpa, srv, false) orelse {
+                nd3d.comRelease(srv);
+                return null;
+            };
+            const inner = self.gpa.create(canvas.Texture.Inner) catch {
+                handle.destroy();
+                return null;
+            };
+            inner.* = .{
+                .gpa = self.gpa,
+                .byte_len = expected,
+                .native_tex = @ptrCast(handle),
+            };
+            return .{ .inner = inner, .w = w, .h = h };
+        }
+
         return canvas.Texture.createFromRgba(self.gpa, rgba, w, h);
     }
 
@@ -742,6 +792,26 @@ pub const Engine = struct {
             }
         }
 
+        if (self.mode == .d3d11) {
+            const srv_opt = self.d3d11_renderer.uploadRgbaSrv(rgba_ptr, w, h);
+            on_release(release_ctx);
+            const srv = srv_opt orelse return null;
+            const handle = NativeTexHandle.createD3d11Srv(self.gpa, srv, false) orelse {
+                nd3d.comRelease(srv);
+                return null;
+            };
+            const inner = self.gpa.create(canvas.Texture.Inner) catch {
+                handle.destroy();
+                return null;
+            };
+            inner.* = .{
+                .gpa = self.gpa,
+                .byte_len = expected,
+                .native_tex = @ptrCast(handle),
+            };
+            return .{ .inner = inner, .w = w, .h = h };
+        }
+
         if (self.mode == .gles) {
             var tex = canvas.Texture.createFromRgbaOwned(self.gpa, len, w, h, on_release, release_ctx) orelse return null;
             tex.inner.?.owned_rgba = rgba_ptr;
@@ -769,17 +839,44 @@ pub const Engine = struct {
         return .{ .inner = inner, .w = w, .h = h };
     }
 
+    /// Wrap a host-owned `ID3D11ShaderResourceView*` (`AddRef`'d on creation and
+    /// `Release`'d when the returned `Texture` drops to zero references).
+    pub fn createTextureD3d11Srv(self: *Engine, raw_srv: *anyopaque, w: u32, h: u32) ?canvas.Texture {
+        if (self.mode != .d3d11 or w == 0 or h == 0) return null;
+        const px = std.math.mul(usize, w, h) catch return null;
+        const expected = std.math.mul(usize, px, 4) catch return null;
+
+        const srv: *nd3d.ComObj = @ptrCast(@alignCast(raw_srv));
+        const handle = NativeTexHandle.createD3d11Srv(self.gpa, srv, true) orelse return null;
+        const inner = self.gpa.create(canvas.Texture.Inner) catch {
+            handle.destroy();
+            return null;
+        };
+        inner.* = .{
+            .gpa = self.gpa,
+            .byte_len = expected,
+            .native_tex = @ptrCast(handle),
+        };
+        return .{ .inner = inner, .w = w, .h = h };
+    }
+
+    /// Return the underlying `ID3D11Device*` when running under `.d3d11` (`null` otherwise).
+    pub fn rawD3d11Device(self: *const Engine) ?*anyopaque {
+        return if (self.mode == .d3d11) self.d3d11_renderer.rawDevice() else null;
+    }
+
     pub fn presentPacket(
         self: *Engine,
         pkt: *const scheduler.FramePacket,
         ext_reg: ?*ext.ExternalTextureRegistry,
     ) bool {
-        return self.presentPlan(
+        return self.presentPlanInternal(
             pkt.window_id,
             pkt.target,
             pkt.phys_w,
             pkt.phys_h,
             pkt.frame_seq,
+            pkt.swap_interval,
             &pkt.plan,
             ext_reg,
         );
@@ -792,6 +889,20 @@ pub const Engine = struct {
         phys_w: i32,
         phys_h: i32,
         frame_seq: u64,
+        plan: *const compositor.CompositePlan,
+        ext_reg: ?*ext.ExternalTextureRegistry,
+    ) bool {
+        return self.presentPlanInternal(window_id, target, phys_w, phys_h, frame_seq, 1, plan, ext_reg);
+    }
+
+    fn presentPlanInternal(
+        self: *Engine,
+        window_id: u32,
+        target: scheduler.PresentTarget,
+        phys_w: i32,
+        phys_h: i32,
+        frame_seq: u64,
+        swap_interval: i32,
         plan: *const compositor.CompositePlan,
         ext_reg: ?*ext.ExternalTextureRegistry,
     ) bool {
@@ -821,6 +932,7 @@ pub const Engine = struct {
         return switch (self.mode) {
             .metal => self.presentMetalLocked(slot, target, phys_w, phys_h, frame_seq, plan, ext_reg),
             .gles => self.presentGlesLocked(slot, target, phys_w, phys_h, frame_seq, plan, ext_reg),
+            .d3d11 => self.presentD3d11Locked(slot, target, phys_w, phys_h, frame_seq, swap_interval, plan, ext_reg),
             .headless => unreachable,
         };
     }
@@ -863,6 +975,10 @@ pub const Engine = struct {
                     .gl_owned => |g| if (g.tex_id != 0) @ptrFromInt(@as(usize, g.tex_id)) else null,
                     else => null,
                 },
+                .d3d11 => return switch (handle.kind) {
+                    .d3d11_srv => |srv| @ptrCast(srv),
+                    else => null,
+                },
                 .headless => return null,
             }
         }
@@ -902,6 +1018,25 @@ pub const Engine = struct {
                     return @ptrFromInt(@as(usize, gid));
                 }
             },
+            .d3d11 => {
+                if (self.d3d11_renderer.uploadRgbaSrv(src_ptr, tex.w, tex.h)) |srv| {
+                    const h = NativeTexHandle.createD3d11Srv(ti.gpa, srv, false) orelse {
+                        nd3d.comRelease(srv);
+                        return null;
+                    };
+                    ti.native_tex = @ptrCast(h);
+                    if (ti.owned_rgba != null) {
+                        ti.owned_rgba = null;
+                        if (ti.on_release) |cb| {
+                            const ctx = ti.release_ctx;
+                            ti.on_release = null;
+                            ti.release_ctx = null;
+                            cb(ctx);
+                        }
+                    }
+                    return @ptrCast(srv);
+                }
+            },
             .headless => {},
         }
         return null;
@@ -927,6 +1062,20 @@ pub const Engine = struct {
                         frame.width,
                         frame.height,
                     ) != 0;
+                }
+            },
+            .dxgi_shared => |dx| {
+                if (comptime is_windows_d3d11) {
+                    if (self.mode == .d3d11) {
+                        ok = self.d3d11_renderer.stageDxgiSharedToRgba(
+                            dx,
+                            frame.color_space,
+                            frame.width,
+                            frame.height,
+                            dst,
+                            convertNv12ToRgbaCpu,
+                        );
+                    }
                 }
             },
             .cpu => |cpu| {
@@ -1488,6 +1637,233 @@ pub const Engine = struct {
             }
         }
         slot.gl_backing.valid = false;
+        return false;
+    }
+
+    fn presentD3d11BackingToTargetLocked(
+        self: *Engine,
+        d3b: *const nd3d.NativeD3d11Backing,
+        target: scheduler.PresentTarget,
+        phys_w: i32,
+        phys_h: i32,
+        window_id: u32,
+        frame_seq: u64,
+        swap_interval: i32,
+        plan: *const compositor.CompositePlan,
+        ext_reg: ?*ext.ExternalTextureRegistry,
+    ) bool {
+        const backing_srv = d3b.backing.srv orelse return false;
+        if (ext_reg != null and hasUnderlaySlots(plan)) {
+            return self.d3d11_renderer.compositePresent(
+                ext_reg.?,
+                window_id,
+                frame_seq,
+                plan.external_slots,
+                plan.paint_scale,
+                backing_srv,
+                target,
+                phys_w,
+                phys_h,
+                swap_interval,
+            );
+        }
+        return self.d3d11_renderer.presentBackingOnly(
+            backing_srv,
+            target,
+            phys_w,
+            phys_h,
+            swap_interval,
+        );
+    }
+
+    fn submitD3d11CompiledLocked(
+        self: *Engine,
+        d3b: *nd3d.NativeD3d11Backing,
+        is_tile: bool,
+        phys_w: i32,
+        phys_h: i32,
+        tile_w: i32,
+        tile_h: i32,
+        tiles: []const compositor.TileRects,
+    ) bool {
+        const g_dirty_y0 = if (self.glyph_atlas.hasDirty()) self.glyph_atlas.dirty_y0 else 0;
+        const g_dirty_y1 = if (self.glyph_atlas.hasDirty()) self.glyph_atlas.dirty_y1 else 0;
+
+        const ok = self.d3d11_renderer.render(
+            self.gpa,
+            d3b,
+            is_tile,
+            phys_w,
+            phys_h,
+            tile_w,
+            tile_h,
+            tiles,
+            self.compiler.verts.items,
+            self.compiler.prims.items,
+            self.compiler.clips.items,
+            self.compiler.cmds.items,
+            self.glyph_atlas.pixels,
+            self.glyph_atlas.width,
+            self.glyph_atlas.height,
+            g_dirty_y0,
+            g_dirty_y1,
+            if (self.grad_atlas.row_count > 0) self.grad_atlas.pixels else &.{},
+            n2d.GRAD_RAMP_WIDTH,
+            self.grad_atlas.height,
+            self.grad_atlas.row_count,
+            self.compiler.transients.items,
+        );
+        if (ok) {
+            self.glyph_atlas.clearDirty();
+            return true;
+        }
+        return false;
+    }
+
+    fn presentD3d11Locked(
+        self: *Engine,
+        slot: *WindowSlot,
+        target: scheduler.PresentTarget,
+        phys_w: i32,
+        phys_h: i32,
+        frame_seq: u64,
+        swap_interval: i32,
+        plan: *const compositor.CompositePlan,
+        ext_reg: ?*ext.ExternalTextureRegistry,
+    ) bool {
+        if (comptime !is_windows_d3d11) return false;
+        switch (target) {
+            .dxgi_swapchain, .d3d11_rtv, .d3d11_offscreen => {},
+            else => return false,
+        }
+        defer self.clearStagedBlobsLocked();
+
+        const backing_valid = slot.d3d11_backing.isValidFor(phys_w, phys_h);
+
+        // Zero-2D-raster fast path: static UI + new external video frame.
+        if (plan.canSkipUiRaster() and backing_valid and ext_reg != null and hasUnderlaySlots(plan)) {
+            if (slot.d3d11_backing.backing.srv) |bsrv| {
+                if (self.d3d11_renderer.compositePresent(
+                    ext_reg.?,
+                    slot.window_id,
+                    frame_seq,
+                    plan.external_slots,
+                    plan.paint_scale,
+                    bsrv,
+                    target,
+                    phys_w,
+                    phys_h,
+                    swap_interval,
+                )) {
+                    self.video_only_frames +|= 1;
+                    return true;
+                }
+            }
+        }
+
+        const hooks = n2d.BackendHooks{
+            .ctx = self,
+            .ensureTexture = Engine.ensureTextureHook,
+            .stageExternalRgba = Engine.stageExternalHook,
+        };
+
+        if (self.glyph_atlas.full_hit) {
+            self.glyph_atlas.reset();
+        }
+
+        const partial: compositor.PartialPlan = if (!backing_valid or plan.full_repaint or !plan.damage.hasAny())
+            .full
+        else
+            compositor.computePartialPlan(phys_w, phys_h, plan.paint_scale, plan.damage.slice(), plan.backdrop_halo_px);
+
+        switch (partial) {
+            .atlas => |*atlas| {
+                if (self.compileTilesWithEvictionRetryLocked(
+                    plan,
+                    atlas.slice(),
+                    slot.window_id,
+                    frame_seq,
+                    ext_reg,
+                    hooks,
+                )) {
+                    if (self.submitD3d11CompiledLocked(
+                        &slot.d3d11_backing,
+                        true,
+                        phys_w,
+                        phys_h,
+                        atlas.atlas_w,
+                        atlas.atlas_h,
+                        atlas.slice(),
+                    )) {
+                        if (self.presentD3d11BackingToTargetLocked(
+                            &slot.d3d11_backing,
+                            target,
+                            phys_w,
+                            phys_h,
+                            slot.window_id,
+                            frame_seq,
+                            swap_interval,
+                            plan,
+                            ext_reg,
+                        )) {
+                            self.partial_tile_frames +|= 1;
+                            return true;
+                        }
+                    }
+                }
+                slot.d3d11_backing.valid = false;
+                self.clearStagedBlobsLocked();
+            },
+            .full => {},
+        }
+
+        const full_tile = [_]compositor.TileRects{.{
+            .render_x = 0,
+            .render_y = 0,
+            .render_w = phys_w,
+            .render_h = phys_h,
+            .copy_x = 0,
+            .copy_y = 0,
+            .copy_w = phys_w,
+            .copy_h = phys_h,
+        }};
+        if (!self.compileTilesWithEvictionRetryLocked(
+            plan,
+            &full_tile,
+            slot.window_id,
+            frame_seq,
+            ext_reg,
+            hooks,
+        )) {
+            slot.d3d11_backing.valid = false;
+            return false;
+        }
+
+        if (self.submitD3d11CompiledLocked(
+            &slot.d3d11_backing,
+            false,
+            phys_w,
+            phys_h,
+            0,
+            0,
+            &.{},
+        )) {
+            if (self.presentD3d11BackingToTargetLocked(
+                &slot.d3d11_backing,
+                target,
+                phys_w,
+                phys_h,
+                slot.window_id,
+                frame_seq,
+                swap_interval,
+                plan,
+                ext_reg,
+            )) {
+                self.seed_frames +|= 1;
+                return true;
+            }
+        }
+        slot.d3d11_backing.valid = false;
         return false;
     }
 
@@ -2260,11 +2636,12 @@ test "R1-M2: GlyphAtlas 4096-row saturation evicts cleanly and renders post-over
 // ---- Hardware Native OpenGL ES 3.0 + EGL (ANGLE) Verification Tests ---------
 
 const AngleTestContext = struct {
-    const dl = struct {
+    const is_posix_dl = builtin.target.os.tag == .macos or builtin.target.os.tag == .linux;
+    const dl = if (is_posix_dl) struct {
         extern "c" fn dlopen(path: [*:0]const u8, mode: c_int) ?*anyopaque;
         extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
         extern "c" fn dlclose(handle: *anyopaque) c_int;
-    };
+    } else struct {};
 
     const EglGetDisplayFn = *const fn (?*anyopaque) callconv(.c) ?*anyopaque;
     const EglInitializeFn = *const fn (?*anyopaque, ?*i32, ?*i32) callconv(.c) u32;
@@ -2275,7 +2652,7 @@ const AngleTestContext = struct {
     const EglMakeCurrentFn = *const fn (?*anyopaque, ?*anyopaque, ?*anyopaque, ?*anyopaque) callconv(.c) u32;
     const EglDestroySurfaceFn = *const fn (?*anyopaque, ?*anyopaque) callconv(.c) u32;
     const EglDestroyContextFn = *const fn (?*anyopaque, ?*anyopaque) callconv(.c) u32;
-    const EglTerminateFn = *const fn (?*anyopaque) callconv(.c) u32;
+    const EglTerminateBoolFn = *const fn (?*anyopaque) callconv(.c) u32;
     const EglGetProcAddressFn = *const fn ([*:0]const u8) callconv(.c) ?*anyopaque;
     const GlReadPixelsFn = *const fn (i32, i32, i32, i32, u32, u32, *anyopaque) callconv(.c) void;
     const GlIsTextureFn = *const fn (u32) callconv(.c) u8;
@@ -2292,11 +2669,12 @@ const AngleTestContext = struct {
     egl_make_current: EglMakeCurrentFn,
     egl_destroy_surface: EglDestroySurfaceFn,
     egl_destroy_context: EglDestroyContextFn,
-    egl_terminate: EglTerminateFn,
+    egl_terminate: EglTerminateBoolFn,
     gl_read_pixels: GlReadPixelsFn,
     gl_is_texture: GlIsTextureFn,
 
     fn resolveProc(name: [*:0]const u8, raw: ?*anyopaque) callconv(.c) ?*anyopaque {
+        if (comptime !is_posix_dl) return null;
         const self: *const AngleTestContext = @ptrCast(@alignCast(raw.?));
         if (dl.dlsym(self.gles_lib, name)) |p| return p;
         if (dl.dlsym(self.egl_lib, name)) |p| return p;
@@ -2304,7 +2682,7 @@ const AngleTestContext = struct {
     }
 
     fn initPbuffer(gpa: std.mem.Allocator, width: u32, height: u32) !?*AngleTestContext {
-        if (comptime builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return null;
+        if (comptime !is_posix_dl) return null;
         const rtld_now_global: c_int = if (builtin.target.os.tag == .macos) (0x2 | 0x8) else (0x2 | 0x100);
         const gles_lib = (if (builtin.target.os.tag == .macos)
             (dl.dlopen("zig-out/lib/libGLESv2.dylib", rtld_now_global) orelse dl.dlopen("./libGLESv2.dylib", rtld_now_global))
@@ -2327,7 +2705,7 @@ const AngleTestContext = struct {
         const eglMakeCurrent: EglMakeCurrentFn = @ptrCast(@alignCast(dl.dlsym(egl_lib, "eglMakeCurrent") orelse return null));
         const eglDestroySurface: EglDestroySurfaceFn = @ptrCast(@alignCast(dl.dlsym(egl_lib, "eglDestroySurface") orelse return null));
         const eglDestroyContext: EglDestroyContextFn = @ptrCast(@alignCast(dl.dlsym(egl_lib, "eglDestroyContext") orelse return null));
-        const eglTerminate: EglTerminateFn = @ptrCast(@alignCast(dl.dlsym(egl_lib, "eglTerminate") orelse return null));
+        const eglTerminate: EglTerminateBoolFn = @ptrCast(@alignCast(dl.dlsym(egl_lib, "eglTerminate") orelse return null));
         const eglGetProcAddress: EglGetProcAddressFn = @ptrCast(@alignCast(dl.dlsym(egl_lib, "eglGetProcAddress") orelse return null));
 
         const dpy = eglGetDisplay(null) orelse return null;
@@ -2393,12 +2771,14 @@ const AngleTestContext = struct {
     }
 
     fn deinit(self: *AngleTestContext) void {
-        _ = self.egl_make_current(self.dpy, null, null, null);
-        _ = self.egl_destroy_context(self.dpy, self.gl_ctx);
-        _ = self.egl_destroy_surface(self.dpy, self.surf);
-        _ = self.egl_terminate(self.dpy);
-        _ = dl.dlclose(self.egl_lib);
-        _ = dl.dlclose(self.gles_lib);
+        if (comptime is_posix_dl) {
+            _ = self.egl_make_current(self.dpy, null, null, null);
+            _ = self.egl_destroy_context(self.dpy, self.gl_ctx);
+            _ = self.egl_destroy_surface(self.dpy, self.surf);
+            _ = self.egl_terminate(self.dpy);
+            _ = dl.dlclose(self.egl_lib);
+            _ = dl.dlclose(self.gles_lib);
+        }
         self.gpa.destroy(self);
     }
 
@@ -3103,4 +3483,265 @@ test "Native GLES 3.0 + EGL (ANGLE): worker-thread createTextureRgba/Owned witho
     try expectColorNear(pixelAt(readback, 160, 65, 25), .{ 255, 180, 0, 255 }, 6);
     const blurred_seam = pixelAt(readback, 160, 120, 50);
     try std.testing.expect(blurred_seam[0] > 70 and blurred_seam[2] > 70);
+}
+
+// ---- Native Direct3D 11 + DirectWrite Verification Tests --------------------
+
+test "NativeTexHandle.createD3d11Srv: COM AddRef/Release ref-count balance and OOM safety" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const win_cc: std.builtin.CallingConvention = if (is_windows_d3d11) .winapi else .c;
+
+    if (comptime !is_windows_d3d11) {
+        try std.testing.expectError(error.UnsupportedBackend, Engine.init(gpa, io, .{ .d3d11 = .{} }));
+    }
+
+    const MockSrv = extern struct {
+        com: nd3d.ComObj,
+        refs: u32,
+
+        fn queryInterface(_: *nd3d.ComObj, _: *const nd3d.GUID, out: *?*anyopaque) callconv(win_cc) i32 {
+            out.* = null;
+            return -2147467262; // E_NOINTERFACE
+        }
+
+        fn addRef(raw: *nd3d.ComObj) callconv(win_cc) u32 {
+            const self: *@This() = @fieldParentPtr("com", raw);
+            self.refs += 1;
+            return self.refs;
+        }
+
+        fn release(raw: *nd3d.ComObj) callconv(win_cc) u32 {
+            const self: *@This() = @fieldParentPtr("com", raw);
+            self.refs -= 1;
+            return self.refs;
+        }
+
+        const vtbl = [3]*const anyopaque{
+            @ptrCast(&queryInterface),
+            @ptrCast(&addRef),
+            @ptrCast(&release),
+        };
+    };
+
+    var mock = MockSrv{
+        .com = .{ .vtbl = &MockSrv.vtbl },
+        .refs = 1,
+    };
+
+    // OOM before `comAddRef`: ref-count must stay untouched at 1.
+    var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    try std.testing.expect(NativeTexHandle.createD3d11Srv(fa.allocator(), &mock.com, true) == null);
+    try std.testing.expectEqual(@as(u32, 1), mock.refs);
+
+    // Borrowed host SRV (`add_ref = true`): increments to 2, drops back to 1 on `destroy`.
+    const borrowed = NativeTexHandle.createD3d11Srv(gpa, &mock.com, true).?;
+    try std.testing.expectEqual(@as(u32, 2), mock.refs);
+    borrowed.destroy();
+    try std.testing.expectEqual(@as(u32, 1), mock.refs);
+
+    // Engine-uploaded SRV (`add_ref = false`): adopts existing 1 ref and drops to 0 on `destroy`.
+    const owned = NativeTexHandle.createD3d11Srv(gpa, &mock.com, false).?;
+    try std.testing.expectEqual(@as(u32, 1), mock.refs);
+    owned.destroy();
+    try std.testing.expectEqual(@as(u32, 0), mock.refs);
+}
+
+test "Native Direct3D 11 + DirectWrite (WARP): NV12 rounded video + 0-UI-raster Frame 2 + multi-rect dirty-tile Frame 3 + BackdropFilter + typography" {
+    if (comptime !is_windows_d3d11) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var engine = try Engine.init(gpa, io, .{ .d3d11 = .{ .prefer_warp = true } });
+    defer engine.deinit();
+    try std.testing.expect(engine.importCaps().dxgi_shared);
+    try std.testing.expect(engine.importCaps().nv12);
+    const raw_dev = engine.rawD3d11Device().?;
+
+    var offscreen = try nd3d.D3d11OffscreenTarget.init(raw_dev, 320, 200);
+    defer offscreen.deinit();
+
+    var fonts = canvas.FontContext.init(gpa);
+    defer fonts.deinit();
+    var pb = canvas.ParagraphBuilder.init(&fonts);
+    defer pb.deinit();
+    try pb.pushStyle(.{ .size = 20, .weight = .w700, .color = geom.Color.rgba(1, 1, 1, 1) });
+    try pb.addText("D3D11 DirectWrite 渲染");
+    pb.popStyle();
+    var para = try pb.build(200);
+    defer para.release();
+
+    var ext_reg = ext.ExternalTextureRegistry.init(gpa, io);
+    defer ext_reg.deinit();
+    const stream = try ext_reg.register();
+    defer ext_reg.unregister(stream);
+
+    const y_green: [32 * 32]u8 = @splat(173);
+    var uv_green: [32 * 16]u8 = undefined;
+    {
+        var i: usize = 0;
+        while (i < uv_green.len) : (i += 2) {
+            uv_green[i] = 42;
+            uv_green[i + 1] = 26;
+        }
+    }
+    const y_red: [32 * 32]u8 = @splat(63);
+    var uv_red: [32 * 16]u8 = undefined;
+    {
+        var i: usize = 0;
+        while (i < uv_red.len) : (i += 2) {
+            uv_red[i] = 102;
+            uv_red[i + 1] = 240;
+        }
+    }
+
+    const viewport = geom.Rect{ .x = 0, .y = 0, .w = 320, .h = 200 };
+    const video_box = geom.Rect{ .x = 40, .y = 30, .w = 160, .h = 120 };
+    const hud_rect = geom.Rect{ .x = 60, .y = 110, .w = 120, .h = 30 };
+    const b1_rect = geom.Rect{ .x = 250, .y = 20, .w = 32, .h = 32 };
+    const b2_rect = geom.Rect{ .x = 250, .y = 150, .w = 32, .h = 32 };
+
+    var bg_rec = canvas.Recorder.init(gpa, viewport);
+    defer bg_rec.deinit();
+    try bg_rec.fillRect(viewport, geom.Color.hex(0x102030));
+    try bg_rec.drawParagraph(para, .{ .x = 8, .y = 4 });
+    var bg_dl = try bg_rec.finish();
+    defer bg_dl.release();
+
+    var hud_rec = canvas.Recorder.init(gpa, hud_rect);
+    defer hud_rec.deinit();
+    try hud_rec.fillRect(hud_rect, geom.Color.rgba(1.0, 1.0, 1.0, 0.5));
+    var hud_dl = try hud_rec.finish();
+    defer hud_dl.release();
+
+    var b1_rec1 = canvas.Recorder.init(gpa, b1_rect);
+    defer b1_rec1.deinit();
+    try b1_rec1.fillRect(b1_rect, geom.Color.hex(0x102030));
+    var b1_dl1 = try b1_rec1.finish();
+    defer b1_dl1.release();
+
+    var b2_rec1 = canvas.Recorder.init(gpa, b2_rect);
+    defer b2_rec1.deinit();
+    try b2_rec1.fillRect(b2_rect, geom.Color.hex(0x102030));
+    var b2_dl1 = try b2_rec1.finish();
+    defer b2_dl1.release();
+
+    var tree: compositor.LayerTree = .{};
+    defer tree.deinit(gpa);
+    var tracker: compositor.DamageTracker = .{};
+    defer tracker.deinit(gpa);
+
+    const readback = try gpa.alloc(u8, 320 * 200 * 4);
+    defer gpa.free(readback);
+
+    try std.testing.expect(ext_reg.publish(stream, .{
+        .width = 32,
+        .height = 32,
+        .color_space = .{ .matrix = .bt709, .range = .limited },
+        .buffer = .{ .cpu = .{
+            .planes = .{ &y_green, &uv_green },
+            .strides = .{ 32, 32 },
+            .format = .nv12,
+        } },
+    }));
+
+    {
+        tree.clear();
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = bg_dl, .local_bounds = viewport, .dl_gen = 1 });
+        const clip = try tree.addClipRRect(gpa, root, 2, .{ .rect = video_box, .radii = geom.CornerRadii.all(24) });
+        _ = try tree.addExternalTexture(gpa, clip, 3, .{
+            .cmd = .{ .stream = stream, .dst = video_box },
+            .frame_gen = ext_reg.frameGen(stream),
+        });
+        _ = try tree.addDisplayList(gpa, root, 4, .{ .dl = hud_dl, .local_bounds = hud_rect, .dl_gen = 1 });
+        _ = try tree.addDisplayList(gpa, root, 5, .{ .dl = b1_dl1, .local_bounds = b1_rect, .dl_gen = 1 });
+        _ = try tree.addDisplayList(gpa, root, 6, .{ .dl = b2_dl1, .local_bounds = b2_rect, .dl_gen = 1 });
+
+        const dmg = try tracker.compute(gpa, &tree, viewport);
+        var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, viewport, 1.0);
+        defer plan.deinit(gpa);
+        try std.testing.expect(engine.presentPlan(1, offscreen.presentTarget(), 320, 200, 1, &plan, &ext_reg));
+        ext_reg.onFramePresented(1, 1);
+    }
+
+    try std.testing.expectEqual(@as(u64, 1), engine.seed_frames);
+    try std.testing.expect(offscreen.readRgba(readback));
+    try expectColorNear(pixelAt(readback, 320, 100, 70), .{ 0, 255, 0, 255 }, 8);
+    try expectColorNear(pixelAt(readback, 320, 100, 125), .{ 128, 255, 128, 255 }, 10);
+
+    // Frame 2: Video-only fast path (0 UI raster).
+    try std.testing.expect(ext_reg.publish(stream, .{
+        .width = 32,
+        .height = 32,
+        .color_space = .{ .matrix = .bt709, .range = .limited },
+        .buffer = .{ .cpu = .{
+            .planes = .{ &y_red, &uv_red },
+            .strides = .{ 32, 32 },
+            .format = .nv12,
+        } },
+    }));
+
+    {
+        tree.clear();
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = bg_dl, .local_bounds = viewport, .dl_gen = 1 });
+        const clip = try tree.addClipRRect(gpa, root, 2, .{ .rect = video_box, .radii = geom.CornerRadii.all(24) });
+        _ = try tree.addExternalTexture(gpa, clip, 3, .{
+            .cmd = .{ .stream = stream, .dst = video_box },
+            .frame_gen = ext_reg.frameGen(stream),
+        });
+        _ = try tree.addDisplayList(gpa, root, 4, .{ .dl = hud_dl, .local_bounds = hud_rect, .dl_gen = 1 });
+        _ = try tree.addDisplayList(gpa, root, 5, .{ .dl = b1_dl1, .local_bounds = b1_rect, .dl_gen = 1 });
+        _ = try tree.addDisplayList(gpa, root, 6, .{ .dl = b2_dl1, .local_bounds = b2_rect, .dl_gen = 1 });
+
+        const dmg = try tracker.compute(gpa, &tree, viewport);
+        var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, viewport, 1.0);
+        defer plan.deinit(gpa);
+        try std.testing.expect(plan.canSkipUiRaster());
+        try std.testing.expect(engine.presentPlan(1, offscreen.presentTarget(), 320, 200, 2, &plan, &ext_reg));
+        ext_reg.onFramePresented(1, 2);
+    }
+
+    try std.testing.expectEqual(@as(u64, 1), engine.video_only_frames);
+    try std.testing.expect(offscreen.readRgba(readback));
+    try expectColorNear(pixelAt(readback, 320, 100, 70), .{ 255, 0, 0, 255 }, 8);
+
+    // Frame 3: Two disjoint badges mutate -> PartialPlan.atlas CopySubresourceRegion.
+    var b1_rec2 = canvas.Recorder.init(gpa, b1_rect);
+    defer b1_rec2.deinit();
+    try b1_rec2.fillRect(b1_rect, geom.Color.rgba(0.0, 0.5, 1.0, 1.0));
+    var b1_dl2 = try b1_rec2.finish();
+    defer b1_dl2.release();
+
+    var b2_rec2 = canvas.Recorder.init(gpa, b2_rect);
+    defer b2_rec2.deinit();
+    try b2_rec2.fillRect(b2_rect, geom.Color.rgba(1.0, 1.0, 0.0, 1.0));
+    var b2_dl2 = try b2_rec2.finish();
+    defer b2_dl2.release();
+
+    {
+        tree.clear();
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = bg_dl, .local_bounds = viewport, .dl_gen = 1 });
+        const clip = try tree.addClipRRect(gpa, root, 2, .{ .rect = video_box, .radii = geom.CornerRadii.all(24) });
+        _ = try tree.addExternalTexture(gpa, clip, 3, .{
+            .cmd = .{ .stream = stream, .dst = video_box },
+            .frame_gen = ext_reg.frameGen(stream),
+        });
+        _ = try tree.addDisplayList(gpa, root, 4, .{ .dl = hud_dl, .local_bounds = hud_rect, .dl_gen = 1 });
+        _ = try tree.addDisplayList(gpa, root, 5, .{ .dl = b1_dl2, .local_bounds = b1_rect, .dl_gen = 2 });
+        _ = try tree.addDisplayList(gpa, root, 6, .{ .dl = b2_dl2, .local_bounds = b2_rect, .dl_gen = 2 });
+
+        const dmg = try tracker.compute(gpa, &tree, viewport);
+        var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, viewport, 1.0);
+        defer plan.deinit(gpa);
+        try std.testing.expect(engine.presentPlan(1, offscreen.presentTarget(), 320, 200, 3, &plan, &ext_reg));
+        ext_reg.onFramePresented(1, 3);
+    }
+
+    try std.testing.expectEqual(@as(u64, 1), engine.partial_tile_frames);
+    try std.testing.expect(offscreen.readRgba(readback));
+    try expectColorNear(pixelAt(readback, 320, 266, 36), .{ 0, 128, 255, 255 }, 6);
+    try expectColorNear(pixelAt(readback, 320, 266, 166), .{ 255, 255, 0, 255 }, 6);
 }

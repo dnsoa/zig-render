@@ -28,6 +28,8 @@ pub const scheduler = @import("scheduler.zig");
 pub const native_font = @import("native_font.zig");
 pub const native_2d = @import("native_2d.zig");
 pub const native_gles = @import("native_gles.zig");
+pub const native_d3d11 = @import("native_d3d11.zig");
+pub const D3d11OffscreenTarget = native_d3d11.D3d11OffscreenTarget;
 pub const impeller_backend = if (build_options.backend == .impeller) @import("impeller_backend.zig") else struct {};
 pub const native_backend = if (build_options.backend == .native) @import("native_backend.zig") else struct {};
 
@@ -141,6 +143,14 @@ pub const HeadlessEngine = struct {
     }
 
     pub fn createTextureGl(_: *HeadlessEngine, _: u32, _: u32, _: u32) ?Texture {
+        return null;
+    }
+
+    pub fn createTextureD3d11Srv(_: *HeadlessEngine, _: *anyopaque, _: u32, _: u32) ?Texture {
+        return null;
+    }
+
+    pub fn rawD3d11Device(_: *const HeadlessEngine) ?*anyopaque {
         return null;
     }
 

@@ -500,17 +500,44 @@ pub fn build(b: *std.Build) !void {
             const resolved = b.resolveTargetQuery(query);
             const cross_opts = b.addOptions();
             cross_opts.addOption(Backend, "backend", .native);
+            const cross_opts_mod = cross_opts.createModule();
             const cross_mod = b.createModule(.{
                 .root_source_file = b.path("src/lib.zig"),
                 .target = resolved,
                 .optimize = .debug,
             });
-            cross_mod.addImport("build_options", cross_opts.createModule());
+            cross_mod.addImport("build_options", cross_opts_mod);
             const obj = b.addObject(.{
                 .name = b.fmt("check-native-{s}", .{triple}),
                 .root_module = cross_mod,
             });
             check_step.dependOn(&obj.step);
+
+            if (resolved.result.os.tag == .windows) {
+                const win_test_mod = b.createModule(.{
+                    .root_source_file = b.path("src/lib.zig"),
+                    .target = resolved,
+                    .optimize = .debug,
+                });
+                win_test_mod.addImport("build_options", cross_opts_mod);
+                const win_test_exe = b.addTest(.{
+                    .name = b.fmt("check-test-native-{s}", .{triple}),
+                    .root_module = win_test_mod,
+                });
+                check_step.dependOn(&win_test_exe.step);
+
+                const win_ex_mod = b.createModule(.{
+                    .root_source_file = b.path("src/example.zig"),
+                    .target = resolved,
+                    .optimize = .debug,
+                });
+                win_ex_mod.addImport("zig_render", cross_mod);
+                const win_ex_exe = b.addExecutable(.{
+                    .name = b.fmt("check-exe-native-{s}", .{triple}),
+                    .root_module = win_ex_mod,
+                });
+                check_step.dependOn(&win_ex_exe.step);
+            }
         }
     }
 

@@ -1557,6 +1557,7 @@ pub const Engine = struct {
                     .caps = gles_comp.detectImportCaps(gl, egl, g.egl_display),
                 };
             },
+            .d3d11 => return error.UnsupportedBackend,
         }
     }
 
@@ -1710,6 +1711,14 @@ pub const Engine = struct {
             .native_tex = @ptrCast(imp_tex),
         };
         return .{ .inner = inner, .w = w, .h = h };
+    }
+
+    pub fn createTextureD3d11Srv(_: *Engine, _: *anyopaque, _: u32, _: u32) ?canvas.Texture {
+        return null;
+    }
+
+    pub fn rawD3d11Device(_: *const Engine) ?*anyopaque {
+        return null;
     }
 
     pub fn presentPacket(
