@@ -27,6 +27,7 @@ pub const gles_compositor = @import("gles_compositor.zig");
 pub const scheduler = @import("scheduler.zig");
 pub const native_font = @import("native_font.zig");
 pub const native_2d = @import("native_2d.zig");
+pub const native_gles = @import("native_gles.zig");
 pub const impeller_backend = if (build_options.backend == .impeller) @import("impeller_backend.zig") else struct {};
 pub const native_backend = if (build_options.backend == .native) @import("native_backend.zig") else struct {};
 
@@ -319,6 +320,7 @@ test {
     _ = scheduler;
     _ = native_font;
     _ = native_2d;
+    _ = native_gles;
     if (build_options.backend == .impeller) {
         _ = impeller_backend;
     } else if (build_options.backend == .native) {

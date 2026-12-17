@@ -9,7 +9,7 @@ A windowing-agnostic retained 2D vector, rich-typography, and zero-copy external
 - **Zero windowing lock-in**: Bring your own OS window or offscreen target via `BackendDesc`, `PresentTarget`, and `RasterHooks`. Zero dependency on GLFW, SDL, JS runtimes, CSS, or widget trees.
 - **Zero backend symbol leakage & lazy SDK fetching**: Public types (`Engine`, `DisplayList`, `Recorder`, `Path`, `Texture`, `Paragraph`, `FontContext`) expose zero `Impeller*`, `MTL*`, or `GL*` symbols.
   - `-Dbackend=headless` (default): `0` bytes of C/C++ GPU SDK downloads, deterministic 2D recording & UTF-8/CJK paragraph metrics, strict `std.testing.allocator` leak auditing.
-  - `-Dbackend=native`: `0` bytes of external C/C++ GPU SDK downloads — pure-Zig 2D vector/SDF/path-tessellation/gradient-atlas core (`src/native_2d.zig`), pure-Zig TrueType (`TTF`) outline rasterizer + Apple CoreText/CoreGraphics shaper & dynamic Shelf RGBA8 `GlyphAtlas` (`src/native_font.zig`), paired with native OS GPU drivers (Step 1 N1: Apple Metal on macOS/iOS; N2–N4 roadmap: OpenGL ES 3.0/EGL, Direct3D 11 + DirectWrite, Vulkan 1.1+ / CPU fallback).
+  - `-Dbackend=native`: `0` bytes of external C/C++ GPU SDK downloads (`-Dwith-angle=false`) — pure-Zig 2D vector/SDF/path-tessellation/gradient-atlas core (`src/native_2d.zig`), pure-Zig TrueType (`TTF`/`.ttc`) outline rasterizer + Apple CoreText/CoreGraphics shaper + Linux/Android system TrueType font fallback & dynamic Shelf RGBA8 `GlyphAtlas` (`src/native_font.zig`), paired with native OS GPU drivers (N1: Apple Metal on macOS/iOS; N2: header-free OpenGL ES 3.0 / OpenGL 3.3 Core + EGL in `src/native_gles.zig`; N3–N5 roadmap: Direct3D 11 + DirectWrite, Vulkan 1.1+, deterministic SIMD CPU fallback).
   - `-Dbackend=impeller`: Lazily fetches **only** the active target's prebuilt Impeller `1.4.0` archive (plus prebuilt ANGLE `libEGL`/`libGLESv2` on Windows/macOS) with zero source patches, and exposes `installRuntimeLibs` for Windows DLL / macOS dylib staging.
 - **5-platform zero-copy external textures (`NV12` / `BGRA8` / `RGBA8`)**: `PlatformBuffer` models native OS handles (`IOSurface`, `DXGI` NT shared handle with `IDXGIKeyedMutex`, `DMABUF` with DRM modifiers, `AHardwareBuffer`, and `cpu` fallback). `ExternalTextureRegistry` provides generational ABA-safe stream slots, lock-free latest-wins publishing, and bounded in-flight retirement tied to GPU presentation callbacks.
 - **Dual-backend `PartialPresenter` & `VideoPresentCompositor`**:
@@ -27,7 +27,8 @@ A windowing-agnostic retained 2D vector, rich-typography, and zero-copy external
 - **R0 (Completed)**: Complete public IR/API contract, `-Dbackend=headless` deterministic 2D recorder & UTF-8 rich-paragraph metrics/hit-testing, `ExternalTextureRegistry`, `LayerTree` + `DamageTracker`, `CompositePlan`, `PartialPlan`, `RasterThread` + `VsyncPacer`, and 5-target cross-checks.
 - **R1 (Completed)**: `-Dbackend=impeller` integration with lazy per-target prebuilt Impeller `1.4.0` & ANGLE artifacts (`installRuntimeLibs`), unified `Engine`, dual-backend Metal (`IOSurface`) + GLES 3.0 (`GL_TEXTURE_EXTERNAL_OES` / ANGLE-D3D11 `IDXGIKeyedMutex`) `PartialPresenter` & `VideoPresentCompositor`, and hardware pixel-readback GPU tests across Apple Metal and ANGLE GLES 3.0 ([`docs/design.md`](docs/design.md)).
 - **N1 (Completed)**: `-Dbackend=native` Step 1 — zero-download backend-agnostic Native 2D vector/SDF/path/gradient compiler (`src/native_2d.zig`), pure-Zig TrueType (`TTF`) + Apple CoreText typography & Shelf RGBA8 `GlyphAtlas` (`src/native_font.zig`), and pure Apple Metal GPU backend (`native/metal_native.m` + `src/native_backend.zig`) with full `PartialPresenter`, separable two-pass Gaussian `BackdropFilter`, and zero-copy `IOSurface` `NV12`/`BGRA8`/`RGBA8`.
-- **N2–N4 (Next)**: Step-by-step `-Dbackend=native` expansion to OpenGL ES 3.0 + EGL (`N2`), Windows Direct3D 11 + DirectWrite (`N3`), and Vulkan 1.1+ / CPU software fallback (`N4`).
+- **N2 (Completed)**: `-Dbackend=native` Step 2 — header-free OpenGL ES 3.0 / OpenGL 3.3 Core + EGL native GPU backend (`src/native_gles.zig` + `src/gles_compositor.zig`, `GL_RGBA32UI` `usampler2D` primitive/clip data textures, 64px-aligned dirty-tile `glBlitFramebuffer`, separable two-pass Gaussian `BackdropFilter`, `0`-UI-raster `video_only` fast path, zero-copy `DMABUF`/`AHardwareBuffer` `samplerExternalOES` & Windows ANGLE-D3D11 `IDXGIKeyedMutex`, thread-safe `GlTexGraveyard`), plus TrueType Collection (`.ttc`) container parsing, ref-counted `SharedFontBlob`, and lazy Linux/Android system TrueType font discovery (`Roboto`/`NotoSans`/`DejaVu`/CJK fallback).
+- **N3–N5 (Next)**: Step-by-step `-Dbackend=native` expansion to Windows Direct3D 11 + DirectWrite (`N3`), Vulkan 1.1+ (`N4`), and deterministic pure-Zig SIMD CPU software fallback (`N5`).
 
 ## Requirements
 
@@ -40,8 +41,9 @@ A windowing-agnostic retained 2D vector, rich-typography, and zero-copy external
 zig fmt --check build.zig build.zig.zon src
 zig build verify --summary all
 
-# Zero-download Native GPU backend verification (pure Metal + CoreText/TTF + SDF/Atlas)
+# Native GPU backend verification (Apple Metal + OpenGL ES 3.0 / EGL + CoreText/TTF + SDF/Atlas)
 zig build verify -Dbackend=native --summary all
+zig build check -Dbackend=native -Dwith-angle=false --summary all
 zig build test -Dbackend=native -Doptimize=ReleaseFast --summary all
 
 # Impeller GPU backend verification (lazily fetches active target's Impeller + ANGLE archives)
