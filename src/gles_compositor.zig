@@ -347,6 +347,84 @@ pub fn detectImportCaps(gl: GlProcs, egl: EglProcs, egl_display: ?*anyopaque) ex
 
 // ---- Windows D3D11 Shared Handle + IDXGIKeyedMutex Minimal COM Shim ---------
 
+pub const dmabuf_egl_attrs_len: usize = 6 + 4 * 10 + 4 + 1;
+
+fn buildDmabufEglAttrs(
+    width: u32,
+    height: u32,
+    dma: @FieldType(ext.PlatformBuffer, "dmabuf"),
+    color_space: geom.ColorSpace,
+    has_mod: bool,
+    attrs: *[dmabuf_egl_attrs_len]i32,
+) usize {
+    var n: usize = 0;
+    attrs[n] = EglProcs.EGL_WIDTH;
+    attrs[n + 1] = @intCast(width);
+    attrs[n + 2] = EglProcs.EGL_HEIGHT;
+    attrs[n + 3] = @intCast(height);
+    attrs[n + 4] = EglProcs.EGL_LINUX_DRM_FOURCC_EXT;
+    attrs[n + 5] = @bitCast(dma.fourcc);
+    n += 6;
+
+    const fd_keys = [4]i32{
+        EglProcs.EGL_DMA_BUF_PLANE0_FD_EXT,
+        EglProcs.EGL_DMA_BUF_PLANE1_FD_EXT,
+        EglProcs.EGL_DMA_BUF_PLANE2_FD_EXT,
+        EglProcs.EGL_DMA_BUF_PLANE3_FD_EXT,
+    };
+    const off_keys = [4]i32{
+        EglProcs.EGL_DMA_BUF_PLANE0_OFFSET_EXT,
+        EglProcs.EGL_DMA_BUF_PLANE1_OFFSET_EXT,
+        EglProcs.EGL_DMA_BUF_PLANE2_OFFSET_EXT,
+        EglProcs.EGL_DMA_BUF_PLANE3_OFFSET_EXT,
+    };
+    const pitch_keys = [4]i32{
+        EglProcs.EGL_DMA_BUF_PLANE0_PITCH_EXT,
+        EglProcs.EGL_DMA_BUF_PLANE1_PITCH_EXT,
+        EglProcs.EGL_DMA_BUF_PLANE2_PITCH_EXT,
+        EglProcs.EGL_DMA_BUF_PLANE3_PITCH_EXT,
+    };
+    const mod_lo_keys = [4]i32{
+        EglProcs.EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT,
+        EglProcs.EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT,
+        EglProcs.EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT,
+        EglProcs.EGL_DMA_BUF_PLANE3_MODIFIER_LO_EXT,
+    };
+    const mod_hi_keys = [4]i32{
+        EglProcs.EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT,
+        EglProcs.EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT,
+        EglProcs.EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT,
+        EglProcs.EGL_DMA_BUF_PLANE3_MODIFIER_HI_EXT,
+    };
+
+    var pi: usize = 0;
+    while (pi < dma.plane_count) : (pi += 1) {
+        attrs[n] = fd_keys[pi];
+        attrs[n + 1] = dma.planes[pi].fd;
+        attrs[n + 2] = off_keys[pi];
+        attrs[n + 3] = @intCast(dma.planes[pi].offset);
+        attrs[n + 4] = pitch_keys[pi];
+        attrs[n + 5] = @intCast(dma.planes[pi].stride);
+        n += 6;
+        if (has_mod) {
+            attrs[n] = mod_lo_keys[pi];
+            attrs[n + 1] = @bitCast(@as(u32, @truncate(dma.modifier)));
+            attrs[n + 2] = mod_hi_keys[pi];
+            attrs[n + 3] = @bitCast(@as(u32, @truncate(dma.modifier >> 32)));
+            n += 4;
+        }
+    }
+    if (dma.format == .nv12) {
+        attrs[n] = EglProcs.EGL_YUV_COLOR_SPACE_HINT_EXT;
+        attrs[n + 1] = if (color_space.matrix == .bt601) EglProcs.EGL_ITU_REC601_EXT else EglProcs.EGL_ITU_REC709_EXT;
+        attrs[n + 2] = EglProcs.EGL_SAMPLE_RANGE_HINT_EXT;
+        attrs[n + 3] = if (color_space.range == .full) EglProcs.EGL_YUV_FULL_RANGE_EXT else EglProcs.EGL_YUV_NARROW_RANGE_EXT;
+        n += 4;
+    }
+    attrs[n] = EglProcs.EGL_NONE;
+    return n;
+}
+
 const win_d3d11 = struct {
     const GUID = extern struct {
         Data1: u32,
@@ -777,6 +855,7 @@ pub const GlesVideoCompositor = struct {
         egl: EglProcs,
         egl_display: ?*anyopaque,
         reg: *ext.ExternalTextureRegistry,
+        window_id: u32,
         present_seq: u64,
         slots: []const compositor.PlannedExternalSlot,
         paint_scale: f32,
@@ -811,7 +890,7 @@ pub const GlesVideoCompositor = struct {
 
         for (slots) |slot| {
             if (slot.mode != .present_underlay) continue;
-            const acq = reg.acquireForPresent(slot.cmd.stream, present_seq) orelse continue;
+            const acq = reg.acquireForPresent(slot.cmd.stream, window_id, present_seq) orelse continue;
             self.drawExternalQuad(gl, egl, egl_display, acq.frame, slot, paint_scale, fw, fh);
         }
 
@@ -868,74 +947,10 @@ pub const GlesVideoCompositor = struct {
                 const img_target = gl.eglImageTargetTexture2DOES orelse return;
                 if (dma.plane_count == 0 or dma.plane_count > 4) return;
 
-                var attrs: [44]i32 = undefined;
-                var n: usize = 0;
-                attrs[n] = EglProcs.EGL_WIDTH;
-                attrs[n + 1] = @intCast(frame.width);
-                attrs[n + 2] = EglProcs.EGL_HEIGHT;
-                attrs[n + 3] = @intCast(frame.height);
-                attrs[n + 4] = EglProcs.EGL_LINUX_DRM_FOURCC_EXT;
-                attrs[n + 5] = @bitCast(dma.fourcc);
-                n += 6;
-
-                const fd_keys = [4]i32{
-                    EglProcs.EGL_DMA_BUF_PLANE0_FD_EXT,
-                    EglProcs.EGL_DMA_BUF_PLANE1_FD_EXT,
-                    EglProcs.EGL_DMA_BUF_PLANE2_FD_EXT,
-                    EglProcs.EGL_DMA_BUF_PLANE3_FD_EXT,
-                };
-                const off_keys = [4]i32{
-                    EglProcs.EGL_DMA_BUF_PLANE0_OFFSET_EXT,
-                    EglProcs.EGL_DMA_BUF_PLANE1_OFFSET_EXT,
-                    EglProcs.EGL_DMA_BUF_PLANE2_OFFSET_EXT,
-                    EglProcs.EGL_DMA_BUF_PLANE3_OFFSET_EXT,
-                };
-                const pitch_keys = [4]i32{
-                    EglProcs.EGL_DMA_BUF_PLANE0_PITCH_EXT,
-                    EglProcs.EGL_DMA_BUF_PLANE1_PITCH_EXT,
-                    EglProcs.EGL_DMA_BUF_PLANE2_PITCH_EXT,
-                    EglProcs.EGL_DMA_BUF_PLANE3_PITCH_EXT,
-                };
-                const mod_lo_keys = [4]i32{
-                    EglProcs.EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT,
-                    EglProcs.EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT,
-                    EglProcs.EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT,
-                    EglProcs.EGL_DMA_BUF_PLANE3_MODIFIER_LO_EXT,
-                };
-                const mod_hi_keys = [4]i32{
-                    EglProcs.EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT,
-                    EglProcs.EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT,
-                    EglProcs.EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT,
-                    EglProcs.EGL_DMA_BUF_PLANE3_MODIFIER_HI_EXT,
-                };
                 const has_mod = dma.modifier != EglProcs.DRM_FORMAT_MOD_INVALID and
                     egl.hasExtension(dpy, "EGL_EXT_image_dma_buf_import_modifiers");
-
-                var pi: usize = 0;
-                while (pi < dma.plane_count) : (pi += 1) {
-                    attrs[n] = fd_keys[pi];
-                    attrs[n + 1] = dma.planes[pi].fd;
-                    attrs[n + 2] = off_keys[pi];
-                    attrs[n + 3] = @intCast(dma.planes[pi].offset);
-                    attrs[n + 4] = pitch_keys[pi];
-                    attrs[n + 5] = @intCast(dma.planes[pi].stride);
-                    n += 6;
-                    if (has_mod) {
-                        attrs[n] = mod_lo_keys[pi];
-                        attrs[n + 1] = @bitCast(@as(u32, @truncate(dma.modifier)));
-                        attrs[n + 2] = mod_hi_keys[pi];
-                        attrs[n + 3] = @bitCast(@as(u32, @truncate(dma.modifier >> 32)));
-                        n += 4;
-                    }
-                }
-                if (dma.format == .nv12) {
-                    attrs[n] = EglProcs.EGL_YUV_COLOR_SPACE_HINT_EXT;
-                    attrs[n + 1] = if (cm == 1) EglProcs.EGL_ITU_REC601_EXT else EglProcs.EGL_ITU_REC709_EXT;
-                    attrs[n + 2] = EglProcs.EGL_SAMPLE_RANGE_HINT_EXT;
-                    attrs[n + 3] = if (fr == 1) EglProcs.EGL_YUV_FULL_RANGE_EXT else EglProcs.EGL_YUV_NARROW_RANGE_EXT;
-                    n += 4;
-                }
-                attrs[n] = EglProcs.EGL_NONE;
+                var attrs: [dmabuf_egl_attrs_len]i32 = undefined;
+                _ = buildDmabufEglAttrs(frame.width, frame.height, dma, frame.color_space, has_mod, &attrs);
 
                 const img = create_img(dpy, EglProcs.EGL_NO_CONTEXT, EglProcs.EGL_LINUX_DMA_BUF_EXT, null, &attrs) orelse return;
                 defer _ = destroy_img(dpy, img);
@@ -1246,4 +1261,24 @@ test "hasToken and computeGlBlitCoords Y-inversion" {
     try std.testing.expectEqual(@as(i32, 128 - 74), bc.src_y0);
     try std.testing.expectEqual(@as(i32, 1000 - 94), bc.dst_y0);
     try std.testing.expectEqual(@as(i32, 1000 - 24), bc.dst_y1);
+}
+
+test "buildDmabufEglAttrs holds 4 planes with modifiers, NV12 hints, and EGL_NONE" {
+    var attrs: [dmabuf_egl_attrs_len]i32 = undefined;
+    const dma: @FieldType(ext.PlatformBuffer, "dmabuf") = .{
+        .fourcc = 0x3231564E,
+        .modifier = 0x0100000000000001,
+        .planes = .{
+            .{ .fd = 10, .offset = 0, .stride = 1920 },
+            .{ .fd = 11, .offset = 1920 * 1080, .stride = 1920 },
+            .{ .fd = 12, .offset = 0, .stride = 960 },
+            .{ .fd = 13, .offset = 0, .stride = 960 },
+        },
+        .plane_count = 4,
+        .format = .nv12,
+    };
+    const n = buildDmabufEglAttrs(1920, 1080, dma, .{ .matrix = .bt709, .range = .limited }, true, &attrs);
+    try std.testing.expect(n < attrs.len);
+    try std.testing.expectEqual(@as(usize, 50), n);
+    try std.testing.expectEqual(EglProcs.EGL_NONE, attrs[n]);
 }

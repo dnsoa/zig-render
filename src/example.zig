@@ -47,13 +47,13 @@ pub fn main(init: std.process.Init) !void {
         fn present(raw: *anyopaque, pkt: *const zr.FramePacket) bool {
             const self: *@This() = @ptrCast(@alignCast(raw));
             for (pkt.plan.external_slots) |slot| {
-                _ = self.reg.acquireForPresent(slot.cmd.stream, pkt.frame_seq);
+                _ = self.reg.acquireForPresent(slot.cmd.stream, pkt.window_id, pkt.frame_seq);
             }
             return true;
         }
         fn onDone(raw: *anyopaque, tel: zr.PresentTelemetry) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            if (tel.ok) self.reg.onFramePresented(tel.frame_seq);
+            if (tel.ok) self.reg.onFramePresented(tel.window_id, tel.frame_seq);
         }
     };
     var host = Host{ .reg = &ext_reg };

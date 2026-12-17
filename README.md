@@ -108,7 +108,8 @@ if (dmg.damage.hasAny()) {
         &plan,
         &ext_reg,
     );
-    ext_reg.onFramePresented(next_seq);
+    // Call on GPU completion (e.g. Metal addPresentedHandler / GLES fence) before recycling producer buffers.
+    ext_reg.onFramePresented(1, next_seq);
 }
 ```
 

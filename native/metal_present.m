@@ -302,11 +302,17 @@ static BOOL zrIsFlutterDrawableProtocol(Protocol* proto) {
   desc.storageMode = MTLStorageModePrivate;
   id<MTLTexture> tex = [dev newTextureWithDescriptor:desc];
   if (tex == nil) return NO;
-  if (_device != dev) {
-    _commandQueue = [dev newCommandQueue];
+  if (_device != dev || _pixelFormat != fmt) {
+    if (_device != dev) {
+      _commandQueue = [dev newCommandQueue];
+      _linearSampler = nil;
+      _nearestSampler = nil;
+    }
     _compositePipeline = nil;
-    _linearSampler = nil;
-    _nearestSampler = nil;
+    _tileTexture = nil;
+    _tileWidth = 0;
+    _tileHeight = 0;
+    _tileShrinkStreak = 0;
   }
   _device = dev;
   _pixelFormat = fmt;
@@ -321,7 +327,7 @@ static BOOL zrIsFlutterDrawableProtocol(Protocol* proto) {
   if (dev == nil || w <= 0 || h <= 0) return NO;
   int wantW = (w + 63) & ~63;
   int wantH = (h + 63) & ~63;
-  if (_tileTexture != nil && _device == dev && _pixelFormat == fmt &&
+  if (_tileTexture != nil && _device == dev && _tileTexture.pixelFormat == fmt &&
       _tileWidth >= wantW && _tileHeight >= wantH) {
     int64_t curArea = (int64_t)_tileWidth * (int64_t)_tileHeight;
     int64_t wantArea = (int64_t)wantW * (int64_t)wantH;
@@ -335,7 +341,8 @@ static BOOL zrIsFlutterDrawableProtocol(Protocol* proto) {
   }
   int allocW = wantW;
   int allocH = wantH;
-  if (_tileTexture != nil && _device == dev && _pixelFormat == fmt && _tileShrinkStreak < 64) {
+  if (_tileTexture != nil && _device == dev && _tileTexture.pixelFormat == fmt &&
+      _tileShrinkStreak < 64) {
     if (_tileWidth > allocW) allocW = _tileWidth;
     if (_tileHeight > allocH) allocH = _tileHeight;
   }
@@ -1046,6 +1053,11 @@ int zrMetalPresentVideoOnly(void* backing_ptr,
       dstTex = td.texture;
     }
 
+    if (b.device != dstTex.device || b.pixelFormat != dstTex.pixelFormat) {
+      b.backingValid = NO;
+      return 0;
+    }
+
     id<MTLCommandBuffer> cb = [b.commandQueue commandBuffer];
     if (cb == nil) return 0;
 
@@ -1073,6 +1085,8 @@ int zrMetalPresentVideoOnly(void* backing_ptr,
 /// for the 1% `.inline_dl` optical fallback path (BackdropFilter / fractional opacity).
 int zrMetalStageIosurfaceToRgba(void* iosurface_ptr,
                                 int format,
+                                int color_matrix,
+                                int full_range,
                                 uint8_t* dst_rgba,
                                 uint32_t dst_w,
                                 uint32_t dst_h) {
@@ -1100,10 +1114,15 @@ int zrMetalStageIosurfaceToRgba(void* iosurface_ptr,
       .width = (vImagePixelCount)dst_w,
       .rowBytes = (size_t)dst_w * 4u,
     };
-    vImage_YpCbCrPixelRange range = {16, 128, 235, 240, 255, 0, 255, 1};
+    vImage_YpCbCrPixelRange range = full_range
+        ? (vImage_YpCbCrPixelRange){0, 128, 255, 255, 255, 0, 255, 0}
+        : (vImage_YpCbCrPixelRange){16, 128, 235, 240, 255, 0, 255, 1};
+    const vImage_YpCbCrToARGBMatrix* matrix =
+        color_matrix == 1 ? kvImage_YpCbCrToARGBMatrix_ITU_R_601_4
+                          : kvImage_YpCbCrToARGBMatrix_ITU_R_709_2;
     vImage_YpCbCrToARGB info;
     if (vImageConvert_YpCbCrToARGB_GenerateConversion(
-            kvImage_YpCbCrToARGBMatrix_ITU_R_709_2,
+            matrix,
             &range,
             &info,
             kvImage420Yp8_CbCr8,

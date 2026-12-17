@@ -146,7 +146,7 @@ pub const HeadlessEngine = struct {
 
     pub fn presentPlan(
         self: *HeadlessEngine,
-        _: u32,
+        window_id: u32,
         _: PresentTarget,
         phys_w: i32,
         phys_h: i32,
@@ -157,7 +157,7 @@ pub const HeadlessEngine = struct {
         if (phys_w <= 0 or phys_h <= 0) return false;
         if (ext_reg) |reg| {
             for (plan.external_slots) |slot| {
-                _ = reg.acquireForPresent(slot.cmd.stream, frame_seq);
+                _ = reg.acquireForPresent(slot.cmd.stream, window_id, frame_seq);
             }
         }
         if (plan.canSkipUiRaster()) {
@@ -190,7 +190,7 @@ test "end-to-end pipeline: ExternalTextureRegistry -> LayerTree -> CompositePlan
                 _ = self.ui_rasters.fetchAdd(1, .monotonic);
             }
             for (pkt.plan.external_slots) |slot| {
-                if (self.reg.acquireForPresent(slot.cmd.stream, pkt.frame_seq) != null) {
+                if (self.reg.acquireForPresent(slot.cmd.stream, pkt.window_id, pkt.frame_seq) != null) {
                     _ = self.video_composites.fetchAdd(1, .monotonic);
                 }
             }
@@ -199,7 +199,7 @@ test "end-to-end pipeline: ExternalTextureRegistry -> LayerTree -> CompositePlan
 
         fn onPresented(raw: *anyopaque, tel: PresentTelemetry) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            if (tel.ok) self.reg.onFramePresented(tel.frame_seq);
+            if (tel.ok) self.reg.onFramePresented(tel.window_id, tel.frame_seq);
         }
     };
 
