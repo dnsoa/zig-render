@@ -159,6 +159,13 @@ pub const GlyphAtlas = struct {
         return self.dirty_y1 > self.dirty_y0 and self.pixels.len > 0;
     }
 
+    pub fn markAllDirty(self: *GlyphAtlas) void {
+        if (self.height > 0 and self.pixels.len > 0) {
+            self.dirty_y0 = 0;
+            self.dirty_y1 = self.height;
+        }
+    }
+
     fn ensureHeight(self: *GlyphAtlas, min_h: u32) !bool {
         if (min_h <= self.height) return false;
         if (min_h > MAX_ATLAS_HEIGHT) {

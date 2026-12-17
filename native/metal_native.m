@@ -9,6 +9,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <TargetConditionals.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -419,7 +420,11 @@ static NSString* const kZrNative2DMslSource = @
 
 #define ZR_MAX_LAYER_STACK 8
 
-@interface ZrMetalNative2D : NSObject
+@interface ZrMetalNative2D : NSObject {
+ @public
+  id<MTLTexture> _layerPool[ZR_MAX_LAYER_STACK];
+  _Atomic int _deviceLost;
+}
 @property(nonatomic, strong, nullable) id<MTLDevice> device;
 @property(nonatomic, strong, nullable) id<MTLRenderPipelineState> srcOverPso;
 @property(nonatomic, strong, nullable) id<MTLRenderPipelineState> dstOutPso;
@@ -432,11 +437,10 @@ static NSString* const kZrNative2DMslSource = @
 @property(nonatomic, strong, nullable) id<MTLTexture> blurPing;
 @property(nonatomic, strong, nullable) id<MTLTexture> blurPong;
 @property(nonatomic, assign) MTLPixelFormat psoFormat;
+@property(nonatomic, assign) int lastStatus;
 @end
 
-@implementation ZrMetalNative2D {
-  id<MTLTexture> _layerPool[ZR_MAX_LAYER_STACK];
-}
+@implementation ZrMetalNative2D
 
 - (BOOL)ensurePipelinesForDevice:(id<MTLDevice>)dev format:(MTLPixelFormat)fmt {
   if (dev == nil) return NO;
@@ -629,6 +633,42 @@ void zrMetalNative2DDestroy(void* renderer_ptr) {
   if (renderer_ptr != NULL) CFRelease(renderer_ptr);
 }
 
+int zrMetalNative2DLastStatus(void* renderer_ptr) {
+  if (renderer_ptr == NULL) return 2;
+  ZrMetalNative2D* r = (__bridge ZrMetalNative2D*)renderer_ptr;
+  if (atomic_load(&r->_deviceLost) != 0) return 2;
+  return r.lastStatus;
+}
+
+void zrMetalNative2DMarkDeviceLost(void* renderer_ptr) {
+  if (renderer_ptr == NULL) return;
+  ZrMetalNative2D* r = (__bridge ZrMetalNative2D*)renderer_ptr;
+  atomic_store(&r->_deviceLost, 1);
+  r.lastStatus = 2;
+}
+
+void zrMetalNative2DReset(void* renderer_ptr) {
+  if (renderer_ptr == NULL) return;
+  @autoreleasepool {
+    ZrMetalNative2D* r = (__bridge ZrMetalNative2D*)renderer_ptr;
+    r.srcOverPso = nil;
+    r.dstOutPso = nil;
+    r.blurPso = nil;
+    r.linearSampler = nil;
+    r.nearestSampler = nil;
+    r.whiteTex = nil;
+    r.glyphTex = nil;
+    r.gradTex = nil;
+    r.blurPing = nil;
+    r.blurPong = nil;
+    for (int i = 0; i < ZR_MAX_LAYER_STACK; ++i) r->_layerPool[i] = nil;
+    r.device = nil;
+    r.psoFormat = MTLPixelFormatInvalid;
+    r.lastStatus = 0;
+    atomic_store(&r->_deviceLost, 0);
+  }
+}
+
 void zrMetalNative2DPinTargetDevice(void* renderer_ptr,
                                     void* layer_ptr,
                                     void* test_dest_ptr,
@@ -771,30 +811,54 @@ int zrMetalNative2DRender(
   @autoreleasepool {
     ZrMetalNative2D* r = (__bridge ZrMetalNative2D*)renderer_ptr;
     ZrMetalPartialBacking* b = (__bridge ZrMetalPartialBacking*)backing_ptr;
+    if (atomic_load(&r->_deviceLost) != 0) {
+      r.lastStatus = 2;
+      return 0;
+    }
+    r.lastStatus = 0;
 
     id<MTLDevice> dev = nil;
     MTLPixelFormat fmt = MTLPixelFormatBGRA8Unorm;
     zrResolveTarget(layer_ptr, test_dest_ptr, full_w, full_h, &dev, &fmt);
-    if (dev == nil) return 0;
+    if (dev == nil) {
+      r.lastStatus = 2;
+      return 0;
+    }
 
     if (is_tile) {
       if (!b.backingValid || b.backingTexture == nil ||
           b.fullWidth != full_w || b.fullHeight != full_h ||
           b.device != dev || b.pixelFormat != fmt) {
         b.backingValid = NO;
+        r.lastStatus = 1;
         return 0;
       }
-      if (tile_w <= 0 || tile_h <= 0 || regions == NULL || region_count <= 0) return 0;
-      if (![b ensureTileForDevice:dev format:fmt width:tile_w height:tile_h]) return 0;
+      if (tile_w <= 0 || tile_h <= 0 || regions == NULL || region_count <= 0) {
+        r.lastStatus = 4;
+        return 0;
+      }
+      if (![b ensureTileForDevice:dev format:fmt width:tile_w height:tile_h]) {
+        r.lastStatus = 2;
+        return 0;
+      }
     } else {
-      if (![b ensureBackingForDevice:dev format:fmt width:full_w height:full_h]) return 0;
+      if (![b ensureBackingForDevice:dev format:fmt width:full_w height:full_h]) {
+        r.lastStatus = 2;
+        return 0;
+      }
     }
 
     if (b.commandQueue == nil) {
       b.commandQueue = [dev newCommandQueue];
-      if (b.commandQueue == nil) return 0;
+      if (b.commandQueue == nil) {
+        r.lastStatus = 2;
+        return 0;
+      }
     }
-    if (![r ensurePipelinesForDevice:dev format:fmt]) return 0;
+    if (![r ensurePipelinesForDevice:dev format:fmt]) {
+      r.lastStatus = 3;
+      return 0;
+    }
 
     if (glyph_rgba != NULL && glyph_w > 0 && glyph_h > 0) {
       id<MTLTexture> gTex = r.glyphTex;
@@ -867,7 +931,10 @@ int zrMetalNative2DRender(
                           options:MTLResourceStorageModeShared];
 
     id<MTLCommandBuffer> cb = [b.commandQueue commandBuffer];
-    if (cb == nil) return 0;
+    if (cb == nil) {
+      r.lastStatus = 2;
+      return 0;
+    }
 
     id<MTLTexture> rootTarget = is_tile ? b.tileTexture : b.backingTexture;
     int rootLogicW = is_tile ? (int)rootTarget.width : full_w;
@@ -1224,8 +1291,20 @@ int zrMetalNative2DRender(
 #endif
       if (td != nil) td.waitCommandBuffer = cb;
       if (real != nil) [cb presentDrawable:real];
+      __weak ZrMetalNative2D* weakR = r;
+      [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+        if (completed.status == MTLCommandBufferStatusError) {
+          ZrMetalNative2D* strongR = weakR;
+          if (strongR != nil) {
+            atomic_store(&strongR->_deviceLost, 1);
+            strongR.lastStatus = 2;
+          }
+        }
+      }];
       [cb commit];
       ok = 1;
+    } else {
+      r.lastStatus = 1;
     }
   }
   return ok;

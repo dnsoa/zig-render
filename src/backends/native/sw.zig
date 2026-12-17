@@ -1526,6 +1526,9 @@ pub const SwPresenter = struct {
     const Slot = struct {
         window_id: u32,
         backing: SwWindowBacking = .{},
+        last_paint_scale: f32 = 0,
+        last_phys_w: i32 = 0,
+        last_phys_h: i32 = 0,
     };
 
     gpa: std.mem.Allocator,
@@ -1576,6 +1579,39 @@ pub const SwPresenter = struct {
                 return;
             }
         }
+    }
+
+    pub fn invalidateSurface(self: *SwPresenter, window_id: u32, ext_reg: ?*ext.ExternalTextureRegistry) void {
+        {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            for (self.slots.items) |*s| {
+                if (s.window_id == window_id) {
+                    s.backing.destroyAll(self.gpa);
+                    s.last_paint_scale = 0;
+                    s.last_phys_w = 0;
+                    s.last_phys_h = 0;
+                    break;
+                }
+            }
+        }
+        if (ext_reg) |reg| reg.releaseWindowInFlight(window_id);
+    }
+
+    pub fn recoverDevice(self: *SwPresenter, ext_reg: ?*ext.ExternalTextureRegistry) void {
+        {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            for (self.slots.items) |*s| {
+                s.backing.destroyAll(self.gpa);
+                s.last_paint_scale = 0;
+                s.last_phys_w = 0;
+                s.last_phys_h = 0;
+            }
+            self.clearStagedLocked();
+            self.glyph_atlas.markAllDirty();
+        }
+        if (ext_reg) |reg| reg.resetAllInFlight(true);
     }
 
     fn clearStagedLocked(self: *SwPresenter) void {
@@ -1757,6 +1793,11 @@ pub const SwPresenter = struct {
         defer self.clearStagedLocked();
 
         const slot = self.getOrCreateSlotLocked(window_id) orelse return false;
+        const scale_changed = slot.last_paint_scale > 0 and @abs(slot.last_paint_scale - plan.paint_scale) > 1e-3;
+        const size_changed = slot.last_phys_w > 0 and (slot.last_phys_w != phys_w or slot.last_phys_h != phys_h);
+        if (scale_changed or size_changed) {
+            slot.backing.valid = false;
+        }
         const backing_valid = slot.backing.isValidFor(phys_w, phys_h);
 
         if (plan.canSkipUiRaster() and backing_valid and ext_reg != null and hasUnderlaySlots(plan)) {
@@ -1771,6 +1812,9 @@ pub const SwPresenter = struct {
                 phys_w,
                 phys_h,
             )) {
+                slot.last_paint_scale = plan.paint_scale;
+                slot.last_phys_w = phys_w;
+                slot.last_phys_h = phys_h;
                 self.video_only_frames +|= 1;
                 return true;
             }
@@ -1795,6 +1839,9 @@ pub const SwPresenter = struct {
                     self.submitCompiledLocked(&slot.backing, true, phys_w, phys_h, atlas.atlas_w, atlas.atlas_h, atlas.slice()) and
                     self.presentBackingLocked(&slot.backing, target, phys_w, phys_h, window_id, frame_seq, plan, ext_reg))
                 {
+                    slot.last_paint_scale = plan.paint_scale;
+                    slot.last_phys_w = phys_w;
+                    slot.last_phys_h = phys_h;
                     self.partial_tile_frames +|= 1;
                     return true;
                 }
@@ -1821,6 +1868,9 @@ pub const SwPresenter = struct {
         if (self.submitCompiledLocked(&slot.backing, false, phys_w, phys_h, 0, 0, &.{}) and
             self.presentBackingLocked(&slot.backing, target, phys_w, phys_h, window_id, frame_seq, plan, ext_reg))
         {
+            slot.last_paint_scale = plan.paint_scale;
+            slot.last_phys_w = phys_w;
+            slot.last_phys_h = phys_h;
             self.seed_frames +|= 1;
             return true;
         }

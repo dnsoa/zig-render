@@ -162,6 +162,7 @@ pub const RasterHooks = struct {
     makeCurrent: ?*const fn (ctx: *anyopaque, window_id: ?u32) void = null,
     setSwapInterval: ?*const fn (ctx: *anyopaque, window_id: u32, interval: i32) void = null,
     presentPlan: *const fn (ctx: *anyopaque, packet: *const FramePacket) bool,
+    presentPlanDetailed: ?*const fn (ctx: *anyopaque, packet: *const FramePacket) PresentError!PresentOutcome = null,
     swapBuffers: ?*const fn (ctx: *anyopaque, window_id: u32) void = null,
     /// Invoked after CPU present submission; tie `ExternalTextureRegistry.onFramePresented`
     /// to actual GPU completion (e.g. Metal `addPresentedHandler` or GLES fence) when zero-copy
@@ -435,7 +436,15 @@ pub const RasterThread = struct {
             const skipped_ui = pkt.plan.canSkipUiRaster();
             if (skipped_ui) _ = self.ui_raster_skipped.fetchAdd(1, .monotonic);
 
-            const ok = self.hooks.presentPlan(self.hooks.ctx, &pkt);
+            var present_err: ?PresentError = null;
+            const ok = if (self.hooks.presentPlanDetailed) |detailed_fn| blk: {
+                if (detailed_fn(self.hooks.ctx, &pkt)) |_| {
+                    break :blk true;
+                } else |err| {
+                    present_err = err;
+                    break :blk false;
+                }
+            } else self.hooks.presentPlan(self.hooks.ctx, &pkt);
             const swap_ns = monotonicNowNs(self.io);
             if (ok) {
                 if (self.hooks.swapBuffers) |sb| sb(self.hooks.ctx, pkt.window_id);
@@ -461,7 +470,7 @@ pub const RasterThread = struct {
                     .present_done_ns = present_done_ns,
                     .skipped_ui_raster = skipped_ui,
                     .ok = ok,
-                    .err = if (ok) null else PresentError.PresentFailed,
+                    .err = if (ok) null else (present_err orelse PresentError.PresentFailed),
                 });
             }
 
@@ -477,8 +486,11 @@ pub const RasterThread = struct {
 /// Union dirty regions, `ui_dirty`, `full_repaint`, and `backdrop_halo_px` across a
 /// superseded pending frame so coalescing never loses damage from an intermediate UI frame.
 pub fn coalescePlans(older: *const compositor.CompositePlan, newer: *compositor.CompositePlan) void {
-    newer.ui_dirty = older.ui_dirty or newer.ui_dirty;
-    newer.full_repaint = older.full_repaint or newer.full_repaint;
+    const scale_or_vp_changed = @abs(older.paint_scale - newer.paint_scale) > 1e-3 or
+        @abs(older.viewport.w - newer.viewport.w) > 0.5 or
+        @abs(older.viewport.h - newer.viewport.h) > 0.5;
+    newer.ui_dirty = older.ui_dirty or newer.ui_dirty or scale_or_vp_changed;
+    newer.full_repaint = older.full_repaint or newer.full_repaint or scale_or_vp_changed;
     newer.backdrop_halo_px = @max(older.backdrop_halo_px, newer.backdrop_halo_px);
     if (newer.full_repaint) {
         newer.damage = compositor.DamageList.fromSingle(newer.viewport);
@@ -555,4 +567,61 @@ test "VsyncPacer phase alignment" {
     pacer.recordPresent(100_000_000);
     const wait = pacer.timeUntilNextVsyncNs(105_000_000);
     try std.testing.expect(wait > 11_000_000 and wait < 12_000_000);
+}
+
+test "P3: coalescePlans forces full_repaint on DPI/viewport change and RasterThread forwards typed PresentError in PresentTelemetry" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const vp = geom.Rect{ .x = 0, .y = 0, .w = 400, .h = 300 };
+    var tree: compositor.LayerTree = .{};
+    defer tree.deinit(gpa);
+    _ = try tree.addRoot(gpa);
+
+    const dmg = compositor.DamageResult{
+        .damage = compositor.DamageList.fromSingle(.{ .x = 10, .y = 10, .w = 20, .h = 20 }),
+        .ui_dirty = true,
+        .full_repaint = false,
+    };
+    const older = try compositor.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
+    var newer = try compositor.CompositePlan.build(gpa, &tree, dmg, vp, 2.0);
+    var older_mut = older;
+    defer older_mut.deinit(gpa);
+    defer newer.deinit(gpa);
+
+    coalescePlans(&older_mut, &newer);
+    try std.testing.expect(newer.full_repaint);
+    try std.testing.expect(newer.ui_dirty);
+
+    const Host = struct {
+        seen_err: ?PresentError = null,
+        seen_ok: bool = true,
+
+        fn presentPlan(_: *anyopaque, _: *const FramePacket) bool {
+            return false;
+        }
+        fn presentPlanDetailed(_: *anyopaque, pkt: *const FramePacket) PresentError!PresentOutcome {
+            return if (pkt.frame_seq == 1) error.DeviceLost else error.SwapchainOutOfDate;
+        }
+        fn onPresented(raw: *anyopaque, tel: PresentTelemetry) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.seen_err = tel.err;
+            self.seen_ok = tel.ok;
+        }
+    };
+
+    var host: Host = .{};
+    var rt = RasterThread.init(gpa, io, .{
+        .ctx = &host,
+        .presentPlan = Host.presentPlan,
+        .presentPlanDetailed = Host.presentPlanDetailed,
+        .onFramePresented = Host.onPresented,
+    });
+    defer rt.deinit();
+
+    const p1 = try compositor.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
+    try rt.submit(.{ .window_id = 1, .phys_w = 400, .phys_h = 300, .frame_seq = 1, .plan = p1 });
+    rt.drainAll();
+    try std.testing.expect(!host.seen_ok);
+    try std.testing.expectEqual(@as(?PresentError, error.DeviceLost), host.seen_err);
 }

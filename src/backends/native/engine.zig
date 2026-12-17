@@ -49,6 +49,18 @@ pub const metal = metal_ffi;
 
 extern fn zrMetalNative2DCreate() ?*anyopaque;
 extern fn zrMetalNative2DDestroy(renderer: ?*anyopaque) void;
+extern fn zrMetalNative2DLastStatus(renderer: ?*anyopaque) c_int;
+extern fn zrMetalNative2DReset(renderer: ?*anyopaque) void;
+extern fn zrMetalNative2DMarkDeviceLost(renderer: ?*anyopaque) void;
+
+fn mapMetalStatusToPresentError(code: c_int) scheduler.PresentError {
+    return switch (code) {
+        1 => error.SwapchainOutOfDate,
+        2 => error.DeviceLost,
+        3 => error.ShaderCompileFailed,
+        else => error.PresentFailed,
+    };
+}
 extern fn zrMetalNative2DPinTargetDevice(
     renderer: ?*anyopaque,
     layer: ?*anyopaque,
@@ -131,6 +143,7 @@ fn destroyVkTexItem(ctx: VkDestroyCtx, item: *nvk.VkOwnedTex) void {
 
 pub const NativeTexHandle = struct {
     gpa: std.mem.Allocator,
+    device_epoch: u64 = 0,
     vk_view_cache: u64 = 0,
     kind: union(enum) {
         metal: *anyopaque,
@@ -288,6 +301,9 @@ const WindowBacking = union(enum) {
 const WindowSlot = struct {
     window_id: u32,
     backing: WindowBacking = .none,
+    last_paint_scale: f32 = 0,
+    last_phys_w: i32 = 0,
+    last_phys_h: i32 = 0,
 };
 
 fn hasUnderlaySlots(plan: *const compositor.CompositePlan) bool {
@@ -302,8 +318,11 @@ fn hasUnderlaySlots(plan: *const compositor.CompositePlan) bool {
 pub const Engine = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
+    init_desc: scheduler.BackendDesc,
     driver: DriverState,
     caps: ext.ImportCaps = .headless,
+    device_epoch: u64 = 1,
+    recovery_count: u64 = 0,
 
     glyph_atlas: nfont.GlyphAtlas,
     grad_atlas: n2d.GradientAtlas,
@@ -319,7 +338,11 @@ pub const Engine = struct {
 
     pub const collectMetalQuads = metal_ffi.collectMetalQuads;
 
-    pub fn init(gpa: std.mem.Allocator, io: std.Io, desc: scheduler.BackendDesc) !Engine {
+    fn initDriverFromDesc(
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        desc: scheduler.BackendDesc,
+    ) !struct { driver: DriverState, caps: ext.ImportCaps } {
         var driver: DriverState = .headless;
         var caps: ext.ImportCaps = .headless;
 
@@ -376,30 +399,31 @@ pub const Engine = struct {
                 } };
             },
         }
-
-        return .{
-            .gpa = gpa,
-            .io = io,
-            .driver = driver,
-            .caps = caps,
-            .glyph_atlas = nfont.GlyphAtlas.init(gpa),
-            .grad_atlas = n2d.GradientAtlas.init(gpa),
-            .compiler = n2d.FrameCompiler.init(gpa),
-        };
+        return .{ .driver = driver, .caps = caps };
     }
 
-    /// Release all per-window GPU resources and engine state.
-    /// Under `.gles`, call on the thread where the EGL/GL context is current.
-    pub fn deinit(self: *Engine) void {
-        self.mu.lockUncancelable(self.io);
+    fn teardownDriverLocked(self: *Engine, gl_context_lost: bool) void {
         if (self.driver == .vulkan) {
             if (self.driver.vulkan.renderer.dev) |vdev| {
                 _ = self.driver.vulkan.renderer.dfns.deviceWaitIdle(vdev);
             }
         }
-        for (self.slots.items) |*s| s.backing.destroy(self.gpa, &self.driver);
-        self.slots.deinit(self.gpa);
-        self.slots = .empty;
+        for (self.slots.items) |*s| {
+            if (self.driver == .gles and gl_context_lost) {
+                switch (s.backing) {
+                    .gles => |*glb| {
+                        glb.destroyAll(null);
+                        s.backing = .none;
+                    },
+                    else => s.backing.destroy(self.gpa, &self.driver),
+                }
+            } else {
+                s.backing.destroy(self.gpa, &self.driver);
+            }
+            s.last_paint_scale = 0;
+            s.last_phys_w = 0;
+            s.last_phys_h = 0;
+        }
 
         switch (self.driver) {
             .headless => {},
@@ -407,9 +431,10 @@ pub const Engine = struct {
                 if (comptime enable_metal) zrMetalNative2DDestroy(mr);
             },
             .gles => |*g| {
-                g.renderer.destroy(g.gl_procs);
-                g.video.destroy(g.gl_procs);
-                g.graveyard.shutdownAndDestroyAll(@as(?gles_comp.GlProcs, g.gl_procs), destroyGlTexItem);
+                const gl_opt: ?gles_comp.GlProcs = if (gl_context_lost) null else g.gl_procs;
+                g.renderer.destroy(gl_opt);
+                g.video.destroy(gl_opt);
+                g.graveyard.shutdownAndDestroyAll(gl_opt, destroyGlTexItem);
             },
             .d3d11 => |*d| d.destroy(),
             .vulkan => |*v| {
@@ -423,6 +448,34 @@ pub const Engine = struct {
             .software => |*s| s.destroy(self.gpa),
         }
         self.driver = .headless;
+        self.caps = .headless;
+    }
+
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, desc: scheduler.BackendDesc) !Engine {
+        const init_res = try initDriverFromDesc(gpa, io, desc);
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .init_desc = desc,
+            .driver = init_res.driver,
+            .caps = init_res.caps,
+            .glyph_atlas = nfont.GlyphAtlas.init(gpa),
+            .grad_atlas = n2d.GradientAtlas.init(gpa),
+            .compiler = n2d.FrameCompiler.init(gpa),
+        };
+    }
+
+    /// Release all per-window GPU resources and engine state.
+    /// Under `.gles`, call on the thread where the EGL/GL context is current.
+    pub fn deinit(self: *Engine) void {
+        self.mu.lockUncancelable(self.io);
+        const gl_lost = switch (self.driver) {
+            .gles => |*g| if (g.renderer.last_err) |e| e == error.DeviceLost else false,
+            else => false,
+        };
+        self.teardownDriverLocked(gl_lost);
+        self.slots.deinit(self.gpa);
+        self.slots = .empty;
 
         self.clearStagedBlobsLocked();
         self.staged_blobs.deinit(self.gpa);
@@ -430,6 +483,77 @@ pub const Engine = struct {
         self.grad_atlas.deinit();
         self.glyph_atlas.deinit();
         self.mu.unlock(self.io);
+    }
+
+    pub fn deviceEpoch(self: *const Engine) u64 {
+        return self.device_epoch;
+    }
+
+    pub fn recoveryCount(self: *const Engine) u64 {
+        return self.recovery_count;
+    }
+
+    pub fn simulateMetalDeviceLostForTest(self: *Engine) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (self.driver == .metal) {
+            if (comptime enable_metal) zrMetalNative2DMarkDeviceLost(self.driver.metal);
+        }
+    }
+
+    /// Invalidate and release cached backing/tile surfaces for `window_id` (e.g. on
+    /// SwapchainOutOfDate / surface destruction / resize) and retire any window-bound
+    /// external texture frames cleanly.
+    pub fn invalidateSurface(self: *Engine, window_id: u32, ext_reg: ?*ext.ExternalTextureRegistry) void {
+        {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            for (self.slots.items) |*s| {
+                if (s.window_id == window_id) {
+                    if (self.driver == .vulkan) {
+                        self.driver.vulkan.renderer.waitAllFramesIdle();
+                    }
+                    s.backing.destroy(self.gpa, &self.driver);
+                    s.last_paint_scale = 0;
+                    s.last_phys_w = 0;
+                    s.last_phys_h = 0;
+                    break;
+                }
+            }
+        }
+        if (ext_reg) |reg| reg.releaseWindowInFlight(window_id);
+    }
+
+    /// Reentrant GPU device recovery (e.g. after D3D11 TDR, EGL context lost, Vulkan/Metal DeviceLost).
+    /// Tears down all dead-device window backings, pipelines, and graveyards, recreates the driver,
+    /// bumps `device_epoch` so retained `Texture` handles lazily re-upload, marks `GlyphAtlas` dirty,
+    /// and releases in-flight / dead GPU external frames outside `self.mu`.
+    pub fn recoverDevice(
+        self: *Engine,
+        new_desc: ?scheduler.BackendDesc,
+        ext_reg: ?*ext.ExternalTextureRegistry,
+    ) !void {
+        {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+
+            const effective_desc = new_desc orelse self.init_desc;
+            const gl_lost = switch (self.driver) {
+                .gles => |*g| if (g.renderer.last_err) |e| e == error.DeviceLost else false,
+                else => false,
+            };
+            self.teardownDriverLocked(gl_lost);
+            self.clearStagedBlobsLocked();
+
+            const init_res = try initDriverFromDesc(self.gpa, self.io, effective_desc);
+            self.driver = init_res.driver;
+            self.caps = init_res.caps;
+            self.init_desc = effective_desc;
+            self.device_epoch += 1;
+            self.recovery_count += 1;
+            self.glyph_atlas.markAllDirty();
+        }
+        if (ext_reg) |reg| reg.resetAllInFlight(true);
     }
 
     fn clearStagedBlobsLocked(self: *Engine) void {
@@ -483,6 +607,7 @@ pub const Engine = struct {
                         self.gpa.free(cpu_copy);
                         return null;
                     };
+                    handle.device_epoch = self.device_epoch;
                     const inner = self.gpa.create(canvas.Texture.Inner) catch {
                         handle.destroy();
                         self.gpa.free(cpu_copy);
@@ -499,21 +624,29 @@ pub const Engine = struct {
                 }
             },
             .d3d11 => |*dr| {
+                const cpu_copy = self.gpa.dupe(u8, rgba) catch return null;
                 self.mu.lockUncancelable(self.io);
                 const srv_opt = dr.uploadRgbaSrv(rgba.ptr, w, h);
                 self.mu.unlock(self.io);
-                const srv = srv_opt orelse return null;
-                const handle = NativeTexHandle.createD3d11Srv(self.gpa, srv, false) orelse {
-                    nd3d.comRelease(srv);
+                const srv = srv_opt orelse {
+                    self.gpa.free(cpu_copy);
                     return null;
                 };
+                const handle = NativeTexHandle.createD3d11Srv(self.gpa, srv, false) orelse {
+                    nd3d.comRelease(srv);
+                    self.gpa.free(cpu_copy);
+                    return null;
+                };
+                handle.device_epoch = self.device_epoch;
                 const inner = self.gpa.create(canvas.Texture.Inner) catch {
                     handle.destroy();
+                    self.gpa.free(cpu_copy);
                     return null;
                 };
                 inner.* = .{
                     .gpa = self.gpa,
                     .byte_len = expected,
+                    .cpu_rgba = cpu_copy,
                     .native_tex_atomic = .init(@ptrCast(handle)),
                     .native_release_atomic = .init(textureRelease),
                 };
@@ -566,6 +699,7 @@ pub const Engine = struct {
                         zrMetalTexRelease(valid_tex);
                         return null;
                     };
+                    handle.device_epoch = self.device_epoch;
                     const inner = self.gpa.create(canvas.Texture.Inner) catch {
                         handle.destroy();
                         return null;
@@ -589,6 +723,7 @@ pub const Engine = struct {
                     nd3d.comRelease(srv);
                     return null;
                 };
+                handle.device_epoch = self.device_epoch;
                 const inner = self.gpa.create(canvas.Texture.Inner) catch {
                     handle.destroy();
                     return null;
@@ -618,6 +753,7 @@ pub const Engine = struct {
         const expected = std.math.mul(usize, px, 4) catch return null;
 
         const handle = NativeTexHandle.createGlBorrowed(self.gpa, gl_tex_id) orelse return null;
+        handle.device_epoch = self.device_epoch;
         const inner = self.gpa.create(canvas.Texture.Inner) catch {
             handle.destroy();
             return null;
@@ -638,6 +774,7 @@ pub const Engine = struct {
 
         const srv: *nd3d.ComObj = @ptrCast(@alignCast(raw_srv));
         const handle = NativeTexHandle.createD3d11Srv(self.gpa, srv, true) orelse return null;
+        handle.device_epoch = self.device_epoch;
         const inner = self.gpa.create(canvas.Texture.Inner) catch {
             handle.destroy();
             return null;
@@ -661,6 +798,7 @@ pub const Engine = struct {
         const expected = std.math.mul(usize, px, 4) catch return null;
 
         const handle = NativeTexHandle.createVkBorrowed(self.gpa, raw_view) orelse return null;
+        handle.device_epoch = self.device_epoch;
         const inner = self.gpa.create(canvas.Texture.Inner) catch {
             handle.destroy();
             return null;
@@ -785,16 +923,18 @@ pub const Engine = struct {
     // ---- Race-Free Lazy Texture Upload & `.inline_dl` Staging Hooks ---------
 
     fn extractBackendTexPtr(self: *Engine, ti: *canvas.Texture.Inner, tex: canvas.Texture, handle: *NativeTexHandle) ?*anyopaque {
+        const stale_epoch = handle.device_epoch != 0 and handle.device_epoch != self.device_epoch;
         switch (self.driver) {
             .metal => |mr| {
                 if (comptime enable_metal) {
                     if (handle.kind == .metal) {
                         const mtl_tex = handle.kind.metal;
-                        if (zrMetalTexMatchesRendererDevice(mr, mtl_tex) == 0) {
+                        if (stale_epoch or zrMetalTexMatchesRendererDevice(mr, mtl_tex) == 0) {
                             if (ti.cpu_rgba) |rgba| {
                                 if (zrMetalNative2DUploadRgba(mr, rgba.ptr, tex.w, tex.h)) |rebound| {
                                     zrMetalTexRelease(mtl_tex);
                                     handle.kind = .{ .metal = rebound };
+                                    handle.device_epoch = self.device_epoch;
                                     return rebound;
                                 }
                             }
@@ -805,18 +945,73 @@ pub const Engine = struct {
                 }
                 return null;
             },
-            .gles => return switch (handle.kind) {
-                .gl_borrowed => |gid| if (gid != 0) @ptrFromInt(@as(usize, gid)) else null,
-                .gl_owned => |g| if (g.tex_id != 0) @ptrFromInt(@as(usize, g.tex_id)) else null,
-                else => null,
+            .gles => |*gl_st| {
+                if (stale_epoch) {
+                    const rgba = ti.cpu_rgba orelse return null;
+                    const gid = ngles.NativeGles2D.uploadRgbaTexture(gl_st.gl_procs, rgba.ptr, tex.w, tex.h) orelse return null;
+                    if (!gl_st.graveyard.trackOwned(gid)) {
+                        gl_st.gl_procs.deleteTextures(1, &gid);
+                        return null;
+                    }
+                    switch (handle.kind) {
+                        .gl_owned => |old_g| {
+                            old_g.graveyard.retireOwned(old_g.tex_id);
+                            old_g.graveyard.dropRef();
+                        },
+                        else => {},
+                    }
+                    handle.kind = .{ .gl_owned = .{ .tex_id = gid, .graveyard = gl_st.graveyard.retain() } };
+                    handle.device_epoch = self.device_epoch;
+                    return @ptrFromInt(@as(usize, gid));
+                }
+                return switch (handle.kind) {
+                    .gl_borrowed => |gid| if (gid != 0) @ptrFromInt(@as(usize, gid)) else null,
+                    .gl_owned => |g| if (g.tex_id != 0) @ptrFromInt(@as(usize, g.tex_id)) else null,
+                    else => null,
+                };
             },
-            .d3d11 => return switch (handle.kind) {
-                .d3d11_srv => |srv| @ptrCast(srv),
-                else => null,
+            .d3d11 => |*dr| {
+                if (stale_epoch) {
+                    const rgba = ti.cpu_rgba orelse return null;
+                    const srv2 = dr.uploadRgbaSrv(rgba.ptr, tex.w, tex.h) orelse return null;
+                    switch (handle.kind) {
+                        .d3d11_srv => |old_srv| nd3d.comRelease(old_srv),
+                        else => {},
+                    }
+                    handle.kind = .{ .d3d11_srv = srv2 };
+                    handle.device_epoch = self.device_epoch;
+                    return @ptrCast(srv2);
+                }
+                return switch (handle.kind) {
+                    .d3d11_srv => |srv| @ptrCast(srv),
+                    else => null,
+                };
             },
-            .vulkan => return switch (handle.kind) {
-                .vk_borrowed, .vk_owned => if (handle.vk_view_cache != 0) @ptrCast(&handle.vk_view_cache) else null,
-                else => null,
+            .vulkan => |*vk_st| {
+                if (stale_epoch) {
+                    const rgba = ti.cpu_rgba orelse return null;
+                    const vdev = vk_st.renderer.dev orelse return null;
+                    var vtex2 = vk_st.renderer.uploadRgbaTexture(rgba.ptr, tex.w, tex.h) orelse return null;
+                    if (!vk_st.graveyard.trackOwned(vtex2)) {
+                        vtex2.destroy(vdev, &vk_st.renderer.dfns);
+                        return null;
+                    }
+                    switch (handle.kind) {
+                        .vk_owned => |old_v| {
+                            old_v.graveyard.retireOwned(old_v.view);
+                            old_v.graveyard.dropRef();
+                        },
+                        else => {},
+                    }
+                    handle.vk_view_cache = vtex2.view;
+                    handle.kind = .{ .vk_owned = .{ .view = vtex2.view, .graveyard = vk_st.graveyard.retain() } };
+                    handle.device_epoch = self.device_epoch;
+                    return @ptrCast(&handle.vk_view_cache);
+                }
+                return switch (handle.kind) {
+                    .vk_borrowed, .vk_owned => if (handle.vk_view_cache != 0) @ptrCast(&handle.vk_view_cache) else null,
+                    else => null,
+                };
             },
             .headless, .software => return null,
         }
@@ -839,6 +1034,7 @@ pub const Engine = struct {
                         zrMetalTexRelease(mtl_tex);
                         return null;
                     };
+                    h.device_epoch = self.device_epoch;
                     if (!ti.publishLazyNativeTex(@ptrCast(h), textureRelease)) {
                         h.destroy();
                         if (ti.getNativeTex()) |existing| {
@@ -856,6 +1052,7 @@ pub const Engine = struct {
                     g.gl_procs.deleteTextures(1, &gid);
                     return null;
                 };
+                h.device_epoch = self.device_epoch;
                 if (!ti.publishLazyNativeTex(@ptrCast(h), textureRelease)) {
                     h.destroy();
                     if (ti.getNativeTex()) |existing| {
@@ -872,6 +1069,7 @@ pub const Engine = struct {
                     nd3d.comRelease(srv);
                     return null;
                 };
+                h.device_epoch = self.device_epoch;
                 if (!ti.publishLazyNativeTex(@ptrCast(h), textureRelease)) {
                     h.destroy();
                     if (ti.getNativeTex()) |existing| {
@@ -889,6 +1087,7 @@ pub const Engine = struct {
                     vtex.destroy(vdev, &v.renderer.dfns);
                     return null;
                 };
+                h.device_epoch = self.device_epoch;
                 if (!ti.publishLazyNativeTex(@ptrCast(h), textureRelease)) {
                     h.destroy();
                     if (ti.getNativeTex()) |existing| {
@@ -1081,7 +1280,29 @@ pub const Engine = struct {
         };
         defer self.clearStagedBlobsLocked();
 
-        const backing_valid = try self.prepareBackingLocked(slot, target, phys_w, phys_h);
+        var backing_valid = try self.prepareBackingLocked(slot, target, phys_w, phys_h);
+        const scale_changed = slot.last_paint_scale > 0 and @abs(slot.last_paint_scale - plan.paint_scale) > 1e-3;
+        const size_changed = slot.last_phys_w > 0 and (slot.last_phys_w != phys_w or slot.last_phys_h != phys_h);
+        if (scale_changed or size_changed) {
+            self.invalidateBackingLocked(slot, if (size_changed) 0 else phys_w, if (size_changed) 0 else phys_h);
+            backing_valid = false;
+        }
+
+        if (self.driver == .metal) {
+            if (comptime enable_metal) {
+                if (zrMetalNative2DLastStatus(self.driver.metal) == 2) {
+                    self.invalidateBackingLocked(slot, 0, 0);
+                    return error.DeviceLost;
+                }
+            }
+        }
+        if (self.driver == .gles) {
+            const g = &self.driver.gles;
+            if (g.renderer.checkDeviceHealth(g.gl_procs, g.egl_procs)) |gerr| {
+                self.invalidateBackingLocked(slot, 0, 0);
+                return gerr;
+            }
+        }
 
         // Metal collects underlay quads once up front (shared between video_only and render+present).
         var metal_quads: [compositor.MAX_PRESENT_UNDERLAY_SLOTS]ZrMetalVideoQuad = undefined;
@@ -1111,11 +1332,18 @@ pub const Engine = struct {
                 &metal_quads,
                 metal_quad_count,
             )) {
+                slot.last_paint_scale = plan.paint_scale;
+                slot.last_phys_w = phys_w;
+                slot.last_phys_h = phys_h;
                 self.video_only_frames +|= 1;
                 return .video_only;
             }
-            if (self.driver == .vulkan and target == .vk_swapchain) {
-                return self.lastVulkanError();
+            const err = self.lastDriverErrorLocked(slot);
+            if ((self.driver == .vulkan and target == .vk_swapchain) or
+                err == error.DeviceLost or err == error.SwapchainOutOfDate or err == error.ShaderCompileFailed)
+            {
+                self.invalidateBackingLocked(slot, 0, 0);
+                return err;
             }
         }
 
@@ -1162,12 +1390,18 @@ pub const Engine = struct {
                         &metal_quads,
                         metal_quad_count,
                     )) {
+                        slot.last_paint_scale = plan.paint_scale;
+                        slot.last_phys_w = phys_w;
+                        slot.last_phys_h = phys_h;
                         self.partial_tile_frames +|= 1;
                         return .partial_tile;
                     }
-                    if (self.driver == .vulkan and target == .vk_swapchain) {
-                        self.invalidateBackingLocked(slot, phys_w, phys_h);
-                        return self.lastVulkanError();
+                    const err = self.lastDriverErrorLocked(slot);
+                    if ((self.driver == .vulkan and target == .vk_swapchain) or
+                        err == error.DeviceLost or err == error.SwapchainOutOfDate or err == error.ShaderCompileFailed)
+                    {
+                        self.invalidateBackingLocked(slot, 0, 0);
+                        return err;
                     }
                 }
                 self.invalidateBackingLocked(slot, phys_w, phys_h);
@@ -1217,20 +1451,39 @@ pub const Engine = struct {
             &metal_quads,
             metal_quad_count,
         )) {
+            slot.last_paint_scale = plan.paint_scale;
+            slot.last_phys_w = phys_w;
+            slot.last_phys_h = phys_h;
             self.seed_frames +|= 1;
             return .seed;
         }
 
-        self.invalidateBackingLocked(slot, phys_w, phys_h);
-        if (self.driver == .vulkan) return self.lastVulkanError();
-        return error.PresentFailed;
+        self.invalidateBackingLocked(slot, 0, 0);
+        return self.lastDriverErrorLocked(slot);
     }
 
-    fn lastVulkanError(self: *const Engine) scheduler.PresentError {
-        if (self.driver == .vulkan) {
-            return self.driver.vulkan.renderer.lastPresentError();
+    fn lastDriverErrorLocked(self: *Engine, slot: *const WindowSlot) scheduler.PresentError {
+        switch (self.driver) {
+            .vulkan => |*v| return v.renderer.lastPresentError(),
+            .d3d11 => |*d| return d.lastPresentError(),
+            .gles => |*g| {
+                if (g.renderer.last_err) |e| return e;
+                if (g.renderer.checkDeviceHealth(g.gl_procs, g.egl_procs)) |e| return e;
+                return error.PresentFailed;
+            },
+            .metal => |mr| {
+                if (comptime enable_metal) {
+                    const r_st = zrMetalNative2DLastStatus(mr);
+                    if (r_st != 0) return mapMetalStatusToPresentError(r_st);
+                    if (slot.backing == .metal) {
+                        const b_st = metal_ffi.zrMetalBackingLastStatus(slot.backing.metal);
+                        if (b_st != 0) return mapMetalStatusToPresentError(b_st);
+                    }
+                }
+                return error.PresentFailed;
+            },
+            .software, .headless => return error.PresentFailed,
         }
-        return error.PresentFailed;
     }
 
     fn tryPresentVideoOnlyLocked(

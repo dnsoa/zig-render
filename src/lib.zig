@@ -118,6 +118,8 @@ pub const HeadlessEngine = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     sw: ?native_sw.SwPresenter = null,
+    device_epoch: u64 = 1,
+    recovery_count: u64 = 0,
     seed_frames: u64 = 0,
     partial_tile_frames: u64 = 0,
     video_only_frames: u64 = 0,
@@ -143,6 +145,36 @@ pub const HeadlessEngine = struct {
 
     pub fn destroyWindow(self: *HeadlessEngine, window_id: u32) void {
         if (self.sw) |*sw| sw.destroyWindow(window_id);
+    }
+
+    pub fn invalidateSurface(self: *HeadlessEngine, window_id: u32, ext_reg: ?*ExternalTextureRegistry) void {
+        if (self.sw) |*sw| {
+            sw.invalidateSurface(window_id, ext_reg);
+        } else if (ext_reg) |reg| {
+            reg.releaseWindowInFlight(window_id);
+        }
+    }
+
+    pub fn recoverDevice(
+        self: *HeadlessEngine,
+        _: ?BackendDesc,
+        ext_reg: ?*ExternalTextureRegistry,
+    ) !void {
+        if (self.sw) |*sw| {
+            sw.recoverDevice(ext_reg);
+        } else if (ext_reg) |reg| {
+            reg.resetAllInFlight(true);
+        }
+        self.device_epoch += 1;
+        self.recovery_count += 1;
+    }
+
+    pub fn deviceEpoch(self: *const HeadlessEngine) u64 {
+        return self.device_epoch;
+    }
+
+    pub fn recoveryCount(self: *const HeadlessEngine) u64 {
+        return self.recovery_count;
     }
 
     pub fn createTextureRgba(self: *HeadlessEngine, rgba: []const u8, w: u32, h: u32) ?Texture {

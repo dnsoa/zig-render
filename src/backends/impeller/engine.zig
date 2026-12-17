@@ -1388,6 +1388,8 @@ pub const Engine = struct {
     slots: std.ArrayListUnmanaged(WindowSlot) = .empty,
     gles_video: gles_comp.GlesVideoCompositor = .{},
 
+    device_epoch: u64 = 1,
+    recovery_count: u64 = 0,
     seed_frames: u64 = 0,
     partial_tile_frames: u64 = 0,
     video_only_frames: u64 = 0,
@@ -1479,6 +1481,43 @@ pub const Engine = struct {
                 return;
             }
         }
+    }
+
+    pub fn invalidateSurface(self: *Engine, window_id: u32, ext_reg: ?*ext.ExternalTextureRegistry) void {
+        {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            for (self.slots.items) |*s| {
+                if (s.window_id == window_id) {
+                    s.destroy(self.gl_procs);
+                    break;
+                }
+            }
+        }
+        if (ext_reg) |reg| reg.releaseWindowInFlight(window_id);
+    }
+
+    pub fn recoverDevice(
+        self: *Engine,
+        _: ?scheduler.BackendDesc,
+        ext_reg: ?*ext.ExternalTextureRegistry,
+    ) !void {
+        {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            for (self.slots.items) |*s| s.destroy(self.gl_procs);
+            self.device_epoch += 1;
+            self.recovery_count += 1;
+        }
+        if (ext_reg) |reg| reg.resetAllInFlight(true);
+    }
+
+    pub fn deviceEpoch(self: *const Engine) u64 {
+        return self.device_epoch;
+    }
+
+    pub fn recoveryCount(self: *const Engine) u64 {
+        return self.recovery_count;
     }
 
     pub fn createTextureRgba(self: *Engine, rgba: []const u8, w: u32, h: u32) ?canvas.Texture {

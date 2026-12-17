@@ -55,6 +55,7 @@ pub extern fn zrMetalBackingCreate() ?*anyopaque;
 pub extern fn zrMetalBackingDestroy(backing: ?*anyopaque) void;
 pub extern fn zrMetalBackingInvalidate(backing: ?*anyopaque, keep_w: c_int, keep_h: c_int) void;
 pub extern fn zrMetalBackingIsValid(backing: ?*anyopaque, full_w: c_int, full_h: c_int) c_int;
+pub extern fn zrMetalBackingLastStatus(backing: ?*anyopaque) c_int;
 pub extern fn zrMetalSeedDrawableCreate(
     backing: ?*anyopaque,
     layer: ?*anyopaque,

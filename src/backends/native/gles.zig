@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const compositor = @import("../../core/compositor.zig");
+const scheduler = @import("../../core/scheduler.zig");
 const gles_comp = @import("../gles_compositor.zig");
 const n2d = @import("native_2d.zig");
 
@@ -603,6 +604,7 @@ pub const NativeGles2D = struct {
     layer_pool: [MAX_LAYER_STACK]PooledTarget = @splat(.{}),
     blur_ping: PooledTarget = .{},
     blur_pong: PooledTarget = .{},
+    last_err: ?scheduler.PresentError = null,
 
     pub fn destroy(self: *NativeGles2D, gl_opt: ?GlProcs) void {
         for (&self.layer_pool) |*lp| lp.destroy(gl_opt);
@@ -632,6 +634,21 @@ pub const NativeGles2D = struct {
             }
         }
         self.* = .{};
+    }
+
+    pub fn checkDeviceHealth(self: *NativeGles2D, gl: GlProcs, egl: gles_comp.EglProcs) ?scheduler.PresentError {
+        const reset_status: u32 = if (gl.getGraphicsResetStatus) |f| f() else GlProcs.GL_NO_ERROR;
+        const gl_err: u32 = gl.getError();
+        const egl_err: i32 = if (egl.getError) |f| f() else gles_comp.EglProcs.EGL_SUCCESS;
+        if (gles_comp.classifyGlEglError(gl_err, reset_status, egl_err)) |perr| {
+            self.last_err = perr;
+            return perr;
+        }
+        return null;
+    }
+
+    pub fn lastPresentError(self: *const NativeGles2D) scheduler.PresentError {
+        return self.last_err orelse error.PresentFailed;
     }
 
     pub fn uploadRgbaTexture(gl: GlProcs, rgba: [*]const u8, w: u32, h: u32) ?u32 {
@@ -989,7 +1006,12 @@ pub const NativeGles2D = struct {
         grad_dirty_rows: u32,
         transients: []const n2d.TransientTexDesc,
     ) bool {
+        self.last_err = null;
         if (full_w <= 0 or full_h <= 0) return false;
+        if (self.checkDeviceHealth(gl, .{}) != null) {
+            backing.valid = false;
+            return false;
+        }
 
         const guard = gles_comp.GlStateGuard.capture(gl);
         defer guard.restore(gl);
@@ -1000,12 +1022,21 @@ pub const NativeGles2D = struct {
                 return false;
             }
             if (tile_w <= 0 or tile_h <= 0 or tiles.len == 0) return false;
-            if (!backing.ensureTile(gl, tile_w, tile_h)) return false;
+            if (!backing.ensureTile(gl, tile_w, tile_h)) {
+                _ = self.checkDeviceHealth(gl, .{});
+                return false;
+            }
         } else {
-            if (!backing.ensureBacking(gl, full_w, full_h)) return false;
+            if (!backing.ensureBacking(gl, full_w, full_h)) {
+                _ = self.checkDeviceHealth(gl, .{});
+                return false;
+            }
         }
 
-        if (!self.ensurePipelines(gl)) return false;
+        if (!self.ensurePipelines(gl)) {
+            _ = self.checkDeviceHealth(gl, .{});
+            return false;
+        }
         const p2d = self.prog_2d.?;
         const pblur = self.prog_blur.?;
         const bva = gl.bindVertexArray.?;
@@ -1354,6 +1385,10 @@ pub const NativeGles2D = struct {
             backing.valid = true;
         }
 
+        if (self.checkDeviceHealth(gl, .{}) != null) {
+            backing.valid = false;
+            return false;
+        }
         return backing.valid;
     }
 };

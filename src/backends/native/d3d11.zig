@@ -58,6 +58,13 @@ pub const DXGI_FORMAT_R8_UNORM: u32 = 0x3d;
 pub const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 0x57;
 pub const DXGI_FORMAT_NV12: u32 = 0x67;
 
+pub const S_OK: i32 = 0;
+pub const DXGI_ERROR_INVALID_CALL: i32 = @bitCast(@as(u32, 0x887A0001));
+pub const DXGI_ERROR_DEVICE_REMOVED: i32 = @bitCast(@as(u32, 0x887A0005));
+pub const DXGI_ERROR_DEVICE_HUNG: i32 = @bitCast(@as(u32, 0x887A0006));
+pub const DXGI_ERROR_DEVICE_RESET: i32 = @bitCast(@as(u32, 0x887A0007));
+pub const DXGI_ERROR_DRIVER_INTERNAL_ERROR: i32 = @bitCast(@as(u32, 0x887A0020));
+
 const D3D_DRIVER_TYPE_HARDWARE: u32 = 1;
 const D3D_DRIVER_TYPE_WARP: u32 = 5;
 const D3D_FEATURE_LEVEL_11_1: u32 = 0xb100;
@@ -405,6 +412,24 @@ fn devCreateSamplerState(dev: *ComObj, desc: *const D3D11_SAMPLER_DESC) ?*ComObj
     var out: ?*ComObj = null;
     if (fn_ptr(dev, desc, &out) < 0) return null;
     return out;
+}
+
+/// Calls `ID3D11Device::GetDeviceRemovedReason` at COM vtable slot 39 (before `GetImmediateContext` at slot 40).
+pub fn devGetDeviceRemovedReason(dev: *ComObj) i32 {
+    const fn_ptr: *const fn (*ComObj) callconv(win_cc) i32 = @ptrCast(@alignCast(dev.vtbl[39]));
+    return fn_ptr(dev);
+}
+
+pub fn mapHResultToPresentError(hr: i32) scheduler.PresentError {
+    return switch (hr) {
+        DXGI_ERROR_DEVICE_REMOVED,
+        DXGI_ERROR_DEVICE_RESET,
+        DXGI_ERROR_DEVICE_HUNG,
+        DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+        => error.DeviceLost,
+        DXGI_ERROR_INVALID_CALL => error.SwapchainOutOfDate,
+        else => error.PresentFailed,
+    };
 }
 
 fn devGetImmediateContext(dev: *ComObj) ?*ComObj {
@@ -1261,6 +1286,7 @@ pub const NativeD3d112D = struct {
     dev: ?*ComObj = null,
     ctx: ?*ComObj = null,
     ready: bool = false,
+    last_hr: i32 = S_OK,
 
     vs_2d: ?*ComObj = null,
     ps_2d: ?*ComObj = null,
@@ -1361,6 +1387,23 @@ pub const NativeD3d112D = struct {
 
     pub fn rawDevice(self: *const NativeD3d112D) ?*anyopaque {
         return @ptrCast(self.dev);
+    }
+
+    pub fn lastPresentError(self: *const NativeD3d112D) scheduler.PresentError {
+        const dev = self.dev orelse return error.DeviceLost;
+        if (self.last_hr < 0) return mapHResultToPresentError(self.last_hr);
+        const reason = devGetDeviceRemovedReason(dev);
+        if (reason < 0) return mapHResultToPresentError(reason);
+        return error.PresentFailed;
+    }
+
+    fn recordDeviceRemovedIfHealthy(self: *NativeD3d112D) void {
+        if (self.last_hr >= 0) {
+            if (self.dev) |dev| {
+                const reason = devGetDeviceRemovedReason(dev);
+                if (reason < 0) self.last_hr = reason;
+            }
+        }
     }
 
     pub fn destroy(self: *NativeD3d112D) void {
@@ -1747,14 +1790,24 @@ pub const NativeD3d112D = struct {
         grad_used_rows: u32,
         transients: []const n2d.TransientTexDesc,
     ) bool {
+        self.last_hr = S_OK;
         if (phys_w <= 0 or phys_h <= 0) return false;
-        if (!self.ensurePipelineReady()) return false;
+        if (!self.ensurePipelineReady()) {
+            self.recordDeviceRemovedIfHealthy();
+            return false;
+        }
         const dev = self.dev.?;
         const ctx = self.ctx.?;
 
-        if (!backing.backing.ensureExact(dev, phys_w, phys_h)) return false;
+        if (!backing.backing.ensureExact(dev, phys_w, phys_h)) {
+            self.recordDeviceRemovedIfHealthy();
+            return false;
+        }
         if (is_tile) {
-            if (!backing.tile.ensureGrowOnly(dev, tile_w, tile_h)) return false;
+            if (!backing.tile.ensureGrowOnly(dev, tile_w, tile_h)) {
+                self.recordDeviceRemovedIfHealthy();
+                return false;
+            }
         }
 
         const guard = D3d11StateGuard.capture(ctx);
@@ -2132,6 +2185,7 @@ pub const NativeD3d112D = struct {
         dev: *ComObj,
         out_swapchain: *?*ComObj,
         out_owned_rtv: *bool,
+        out_hr: *i32,
     ) ?*ComObj {
         out_swapchain.* = null;
         out_owned_rtv.* = false;
@@ -2145,7 +2199,11 @@ pub const NativeD3d112D = struct {
                 const sc: *ComObj = @ptrCast(@alignCast(p));
                 const get_buf: *const fn (*ComObj, u32, *const GUID, *?*ComObj) callconv(win_cc) i32 = @ptrCast(@alignCast(sc.vtbl[9]));
                 var back_tex: ?*ComObj = null;
-                if (get_buf(sc, 0, &IID_ID3D11Texture2D, &back_tex) < 0 or back_tex == null) return null;
+                const hr = get_buf(sc, 0, &IID_ID3D11Texture2D, &back_tex);
+                if (hr < 0 or back_tex == null) {
+                    out_hr.* = if (hr < 0) hr else DXGI_ERROR_INVALID_CALL;
+                    return null;
+                }
                 defer comRelease(back_tex);
                 const rtv = devCreateRtv(dev, back_tex.?) orelse return null;
                 out_swapchain.* = sc;
@@ -2156,11 +2214,16 @@ pub const NativeD3d112D = struct {
         }
     }
 
-    fn presentSwapchainIfNeeded(sc_opt: ?*ComObj, swap_interval: i32) bool {
+    fn presentSwapchainIfNeeded(sc_opt: ?*ComObj, swap_interval: i32, out_hr: *i32) bool {
         const sc = sc_opt orelse return true;
         const present_fn: *const fn (*ComObj, u32, u32) callconv(win_cc) i32 = @ptrCast(@alignCast(sc.vtbl[8]));
         const sync: u32 = @intCast(std.math.clamp(swap_interval, 0, 4));
-        return present_fn(sc, sync, 0) >= 0;
+        const hr = present_fn(sc, sync, 0);
+        if (hr < 0) {
+            out_hr.* = hr;
+            return false;
+        }
+        return true;
     }
 
     pub fn presentBackingOnly(
@@ -2171,14 +2234,21 @@ pub const NativeD3d112D = struct {
         full_h: i32,
         swap_interval: i32,
     ) bool {
+        self.last_hr = S_OK;
         if (full_w <= 0 or full_h <= 0) return false;
-        if (!self.ensurePipelineReady()) return false;
+        if (!self.ensurePipelineReady()) {
+            self.recordDeviceRemovedIfHealthy();
+            return false;
+        }
         const dev = self.dev.?;
         const ctx = self.ctx.?;
 
         var sc_obj: ?*ComObj = null;
         var owned_rtv = false;
-        const target_rtv = resolveTargetRtv(target, dev, &sc_obj, &owned_rtv) orelse return false;
+        const target_rtv = resolveTargetRtv(target, dev, &sc_obj, &owned_rtv, &self.last_hr) orelse {
+            self.recordDeviceRemovedIfHealthy();
+            return false;
+        };
         {
             defer if (owned_rtv) comRelease(target_rtv);
             const guard = D3d11StateGuard.capture(ctx);
@@ -2225,7 +2295,9 @@ pub const NativeD3d112D = struct {
             ctxPsSetSrvs(ctx, 0, &unbind);
             ctxOmSetRenderTarget(ctx, null, null);
         }
-        return presentSwapchainIfNeeded(sc_obj, swap_interval);
+        const ok = presentSwapchainIfNeeded(sc_obj, swap_interval, &self.last_hr);
+        if (!ok) self.recordDeviceRemovedIfHealthy();
+        return ok;
     }
 
     pub fn compositePresent(
@@ -2241,14 +2313,21 @@ pub const NativeD3d112D = struct {
         full_h: i32,
         swap_interval: i32,
     ) bool {
+        self.last_hr = S_OK;
         if (full_w <= 0 or full_h <= 0) return false;
-        if (!self.ensurePipelineReady()) return false;
+        if (!self.ensurePipelineReady()) {
+            self.recordDeviceRemovedIfHealthy();
+            return false;
+        }
         const dev = self.dev.?;
         const ctx = self.ctx.?;
 
         var sc_obj: ?*ComObj = null;
         var owned_rtv = false;
-        const target_rtv = resolveTargetRtv(target, dev, &sc_obj, &owned_rtv) orelse return false;
+        const target_rtv = resolveTargetRtv(target, dev, &sc_obj, &owned_rtv, &self.last_hr) orelse {
+            self.recordDeviceRemovedIfHealthy();
+            return false;
+        };
         {
             defer if (owned_rtv) comRelease(target_rtv);
             const guard = D3d11StateGuard.capture(ctx);
@@ -2307,7 +2386,9 @@ pub const NativeD3d112D = struct {
             ctxPsSetSrvs(ctx, 0, &unbind);
             ctxOmSetRenderTarget(ctx, null, null);
         }
-        return presentSwapchainIfNeeded(sc_obj, swap_interval);
+        const ok = presentSwapchainIfNeeded(sc_obj, swap_interval, &self.last_hr);
+        if (!ok) self.recordDeviceRemovedIfHealthy();
+        return ok;
     }
 
     fn drawExternalQuad(
@@ -2582,4 +2663,34 @@ test "D3D11 ABI layout, HLSL SM 5.0 shader sources, and dirty-tile CopySubresour
     try std.testing.expectEqual(@as(u32, 8), clipped.box.top);
     try std.testing.expectEqual(@as(u32, 76 + 108), clipped.box.right);
     try std.testing.expectEqual(@as(u32, 8 + 48), clipped.box.bottom);
+}
+
+test "P3: D3D11 HRESULT mapping and mock ID3D11Device GetDeviceRemovedReason detection" {
+    try std.testing.expectEqual(scheduler.PresentError.DeviceLost, mapHResultToPresentError(DXGI_ERROR_DEVICE_REMOVED));
+    try std.testing.expectEqual(scheduler.PresentError.DeviceLost, mapHResultToPresentError(DXGI_ERROR_DEVICE_RESET));
+    try std.testing.expectEqual(scheduler.PresentError.DeviceLost, mapHResultToPresentError(DXGI_ERROR_DEVICE_HUNG));
+    try std.testing.expectEqual(scheduler.PresentError.DeviceLost, mapHResultToPresentError(DXGI_ERROR_DRIVER_INTERNAL_ERROR));
+    try std.testing.expectEqual(scheduler.PresentError.SwapchainOutOfDate, mapHResultToPresentError(DXGI_ERROR_INVALID_CALL));
+    try std.testing.expectEqual(scheduler.PresentError.PresentFailed, mapHResultToPresentError(@bitCast(@as(u32, 0x80070057))));
+
+    const Mock = struct {
+        var forced_reason: i32 = DXGI_ERROR_DEVICE_RESET;
+        fn getDeviceRemovedReason(_: *ComObj) callconv(win_cc) i32 {
+            return forced_reason;
+        }
+    };
+    var vtbl: [42]*const anyopaque = @splat(@ptrCast(&Mock.getDeviceRemovedReason));
+    vtbl[39] = @ptrCast(&Mock.getDeviceRemovedReason);
+    var mock_dev = ComObj{ .vtbl = &vtbl };
+
+    var d: NativeD3d112D = .{ .dev = &mock_dev };
+    try std.testing.expectEqual(scheduler.PresentError.DeviceLost, d.lastPresentError());
+
+    Mock.forced_reason = S_OK;
+    d.last_hr = DXGI_ERROR_INVALID_CALL;
+    try std.testing.expectEqual(scheduler.PresentError.SwapchainOutOfDate, d.lastPresentError());
+
+    d.dev = null;
+    d.last_hr = S_OK;
+    try std.testing.expectEqual(scheduler.PresentError.DeviceLost, d.lastPresentError());
 }
