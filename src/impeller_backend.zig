@@ -20,7 +20,7 @@ const is_apple_metal = builtin.target.os.tag == .macos or builtin.target.os.tag 
 extern "c" fn malloc(size: usize) ?*anyopaque;
 extern "c" fn free(ptr: ?*anyopaque) void;
 
-const ZrMetalCopyRegion = extern struct {
+pub const ZrMetalCopyRegion = extern struct {
     src_x: c_int = 0,
     src_y: c_int = 0,
     dst_x: c_int = 0,
@@ -29,7 +29,7 @@ const ZrMetalCopyRegion = extern struct {
     copy_h: c_int = 0,
 };
 
-const ZrMetalVideoQuad = extern struct {
+pub const ZrMetalVideoQuad = extern struct {
     iosurface: ?*anyopaque = null,
     cpu_plane0: ?[*]const u8 = null,
     cpu_plane1: ?[*]const u8 = null,
@@ -117,11 +117,36 @@ extern fn zrIosurfaceCreateBgra(
 ) ?*anyopaque;
 extern fn zrIosurfaceRelease(iosurface: ?*anyopaque) void;
 
+pub const metal = struct {
+    pub const CopyRegion = ZrMetalCopyRegion;
+    pub const VideoQuad = ZrMetalVideoQuad;
+    pub const poolPush = zrMetalPoolPush;
+    pub const poolPop = zrMetalPoolPop;
+    pub const offscreenCreate = zrMetalOffscreenCreate;
+    pub const offscreenRelease = zrMetalOffscreenRelease;
+    pub const offscreenReadRgba = zrMetalOffscreenReadRgba;
+    pub const backingCreate = zrMetalBackingCreate;
+    pub const backingDestroy = zrMetalBackingDestroy;
+    pub const backingInvalidate = zrMetalBackingInvalidate;
+    pub const backingIsValid = zrMetalBackingIsValid;
+    pub const seedDrawableCreate = zrMetalSeedDrawableCreate;
+    pub const tileDrawableCreate = zrMetalTileDrawableCreate;
+    pub const presentVideoOnly = zrMetalPresentVideoOnly;
+    pub const stageIosurfaceToRgba = zrMetalStageIosurfaceToRgba;
+    pub const iosurfaceCreateNv12 = zrIosurfaceCreateNv12;
+    pub const iosurfaceCreateBgra = zrIosurfaceCreateBgra;
+    pub const iosurfaceRelease = zrIosurfaceRelease;
+    pub const formatCode = formatToMetalCode;
+    pub const convertNv12Cpu = convertNv12ToRgbaCpu;
+    pub const collectQuads = Engine.collectMetalQuads;
+    pub const stageExternalFrame = stageExternalFrameAsImpellerTexture;
+};
+
 fn freeMallocBlob(raw: ?*anyopaque) callconv(.c) void {
     free(raw);
 }
 
-fn formatToMetalCode(fmt: ext.BufferFormat) c_int {
+pub fn formatToMetalCode(fmt: ext.BufferFormat) c_int {
     return switch (fmt) {
         .rgba8 => 0,
         .bgra8 => 1,
@@ -647,7 +672,7 @@ fn encodeBoxShadow(b: imp.ImpellerDisplayListBuilder, s: canvas.BoxShadow) void 
     }
 }
 
-fn convertNv12ToRgbaCpu(
+pub fn convertNv12ToRgbaCpu(
     cpu: ext.CpuPlanes,
     cs: geom.ColorSpace,
     w: u32,
@@ -1834,17 +1859,18 @@ pub const Engine = struct {
         return imp.ImpellerDisplayListBuilderCreateDisplayListNew(b);
     }
 
-    fn collectMetalQuads(
-        plan: *const compositor.CompositePlan,
+    pub fn collectMetalQuads(
+        slots: []const compositor.PlannedExternalSlot,
+        paint_scale: f32,
         frame_seq: u64,
         ext_reg: ?*ext.ExternalTextureRegistry,
         out_quads: *[16]ZrMetalVideoQuad,
     ) usize {
         const reg = ext_reg orelse return 0;
-        const scale = if (std.math.isFinite(plan.paint_scale) and plan.paint_scale > 0) plan.paint_scale else 1.0;
+        const scale = if (std.math.isFinite(paint_scale) and paint_scale > 0) paint_scale else 1.0;
         var count: usize = 0;
 
-        for (plan.external_slots) |es| {
+        for (slots) |es| {
             if (es.mode != .present_underlay) continue;
             if (count >= out_quads.len) break;
             const acq = reg.acquireForPresent(es.cmd.stream, frame_seq) orelse continue;
@@ -1926,7 +1952,7 @@ pub const Engine = struct {
         const backing_valid = zrMetalBackingIsValid(mb, phys_w, phys_h) != 0;
 
         var quads: [16]ZrMetalVideoQuad = undefined;
-        const quad_count = collectMetalQuads(plan, frame_seq, ext_reg, &quads);
+        const quad_count = collectMetalQuads(plan.external_slots, plan.paint_scale, frame_seq, ext_reg, &quads);
         const quads_ptr: ?[*]const ZrMetalVideoQuad = if (quad_count > 0) &quads else null;
 
         // Zero-Impeller fast path: static UI + new external video frame.
@@ -2675,9 +2701,11 @@ test "Impeller OpenGL ES 3.0 + EGL (ANGLE): GlBacking + GlesVideoCompositor NV12
         extern "c" fn dlclose(handle: *anyopaque) c_int;
     };
     const rtld_now_global: c_int = 0x2 | 0x8;
-    const gles_lib = dl.dlopen("./libGLESv2.dylib", rtld_now_global) orelse return;
+    const gles_lib = dl.dlopen("zig-out/lib/libGLESv2.dylib", rtld_now_global) orelse
+        dl.dlopen("./libGLESv2.dylib", rtld_now_global) orelse return;
     defer _ = dl.dlclose(gles_lib);
-    const egl_lib = dl.dlopen("./libEGL.dylib", rtld_now_global) orelse return;
+    const egl_lib = dl.dlopen("zig-out/lib/libEGL.dylib", rtld_now_global) orelse
+        dl.dlopen("./libEGL.dylib", rtld_now_global) orelse return;
     defer _ = dl.dlclose(egl_lib);
 
     const EglGetDisplayFn = *const fn (?*anyopaque) callconv(.c) ?*anyopaque;

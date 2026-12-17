@@ -75,6 +75,7 @@ pub const ImportCaps = external_texture.ImportCaps;
 pub const ExternalFrame = external_texture.ExternalFrame;
 pub const ExternalTextureRegistry = external_texture.ExternalTextureRegistry;
 
+pub const MAX_DAMAGE_RECTS = compositor.MAX_DAMAGE_RECTS;
 pub const LayerId = compositor.LayerId;
 pub const LayerKind = compositor.LayerKind;
 pub const LayerNode = compositor.LayerNode;
@@ -83,8 +84,11 @@ pub const DamageList = compositor.DamageList;
 pub const DamageResult = compositor.DamageResult;
 pub const DamageTracker = compositor.DamageTracker;
 pub const ExternalCompositeMode = compositor.ExternalCompositeMode;
+pub const PlannedExternalSlot = compositor.PlannedExternalSlot;
 pub const PlanPaintOp = compositor.PlanPaintOp;
 pub const CompositePlan = compositor.CompositePlan;
+pub const TileRects = compositor.TileRects;
+pub const AtlasPlan = compositor.AtlasPlan;
 pub const PartialPlan = compositor.PartialPlan;
 pub const computePartialPlan = compositor.computePartialPlan;
 

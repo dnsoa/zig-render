@@ -817,6 +817,20 @@ int zrMetalOffscreenReadRgba(void* drawable_ptr, uint8_t* out_rgba, int width, i
         return 0;
       }
       d.waitCommandBuffer = nil;
+    } else {
+      id<MTLCommandQueue> q = [tex.device newCommandQueue];
+      id<MTLCommandBuffer> cb = [q commandBuffer];
+#if TARGET_OS_OSX
+      if (tex.storageMode == MTLStorageModeManaged && cb != nil) {
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        if (blit != nil) {
+          [blit synchronizeResource:tex];
+          [blit endEncoding];
+        }
+      }
+#endif
+      [cb commit];
+      [cb waitUntilCompleted];
     }
 
     NSUInteger row_bytes = (NSUInteger)width * 4u;

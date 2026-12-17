@@ -68,16 +68,19 @@ pub fn angleDepName(t: std.Target) ?struct { dep: []const u8, prefix: []const u8
 fn configureImpellerModule(
     b: *std.Build,
     mod: *std.Build.Module,
-    impeller_dep: *std.Build.Dependency,
+    impeller_inc: std.Build.LazyPath,
+    impeller_lib: std.Build.LazyPath,
+    impeller_dyn_lib: std.Build.LazyPath,
     c_imp_mod: *std.Build.Module,
     target: std.Build.ResolvedTarget,
     static_impeller: bool,
 ) void {
     const t = target.result;
     const is_android = t.abi == .android;
+    const is_ios = t.os.tag == .ios;
     mod.link_libc = true;
     mod.addImport("c_imp", c_imp_mod);
-    mod.addIncludePath(impeller_dep.path("include"));
+    mod.addIncludePath(impeller_inc);
 
     if (t.os.tag == .macos) {
         if (!target.query.isNativeOs()) addAppleSdkPaths(b, mod, null);
@@ -100,30 +103,59 @@ fn configureImpellerModule(
         }) |fw| {
             mod.linkFramework(fw, .{});
         }
+    } else if (is_ios) {
+        addAppleSdkPaths(b, mod, if (t.abi == .simulator) "iphonesimulator" else "iphoneos");
+        mod.addCSourceFile(.{
+            .file = b.path("native/metal_present.m"),
+            .flags = &.{ "-fobjc-arc", "-fno-sanitize=undefined" },
+        });
+        for ([_][]const u8{
+            "UIKit",
+            "Foundation",
+            "CoreFoundation",
+            "CoreGraphics",
+            "QuartzCore",
+            "Metal",
+            "IOSurface",
+            "Accelerate",
+        }) |fw| {
+            mod.linkFramework(fw, .{});
+        }
     }
 
     if (t.os.tag == .windows) {
-        mod.addObjectFile(impeller_dep.path("lib/impeller.dll.lib"));
+        mod.addObjectFile(impeller_lib.path(b, "impeller.dll.lib"));
         return;
     }
 
     if (is_android) {
-        mod.addLibraryPath(impeller_dep.path("lib"));
+        mod.addLibraryPath(impeller_lib);
         mod.linkSystemLibrary("impeller", .{ .needed = true });
         return;
     }
 
-    if (static_impeller) {
+    if (static_impeller and !is_ios) {
         mod.link_libcpp = true;
-        mod.addObjectFile(impeller_dep.path("lib/libimpeller.a"));
+        mod.addObjectFile(impeller_lib.path(b, "libimpeller.a"));
         if (t.os.tag == .linux) {
             for ([_][]const u8{ "pthread", "dl", "m", "rt" }) |sys_lib| {
                 mod.linkSystemLibrary(sys_lib, .{});
             }
         }
     } else {
-        mod.addLibraryPath(impeller_dep.path("lib"));
+        mod.addLibraryPath(impeller_dyn_lib);
         mod.linkSystemLibrary("impeller", .{});
+        mod.addRPath(impeller_dyn_lib);
+        switch (t.os.tag) {
+            .macos, .ios => {
+                mod.addRPathSpecial("@loader_path");
+                mod.addRPathSpecial("@loader_path/../lib");
+            },
+            else => {
+                mod.addRPathSpecial("$ORIGIN");
+                mod.addRPathSpecial("$ORIGIN/../lib");
+            },
+        }
         if (t.os.tag == .linux) {
             for ([_][]const u8{ "pthread", "dl", "m", "rt" }) |sys_lib| {
                 mod.linkSystemLibrary(sys_lib, .{});
@@ -198,7 +230,17 @@ pub fn build(b: *std.Build) !void {
         bool,
         "static-impeller",
         "Link libimpeller.a statically on macOS/Linux (default: true)",
-    ) orelse (target.result.os.tag != .windows and target.result.abi != .android);
+    ) orelse (target.result.os.tag != .windows and target.result.abi != .android and target.result.os.tag != .ios);
+    const impeller_sdk_override = b.option(
+        std.Build.LazyPath,
+        "impeller-sdk-path",
+        "Optional local Impeller SDK directory containing include/ and lib/ (e.g. for iOS Simulator)",
+    );
+    const with_angle = b.option(
+        bool,
+        "with-angle",
+        "Fetch prebuilt ANGLE for GLES 3.0 testing/runtime",
+    ) orelse (target.result.os.tag == .macos and b.pkg_hash.len == 0);
 
     const opts = b.addOptions();
     opts.addOption(Backend, "backend", backend);
@@ -219,21 +261,30 @@ pub fn build(b: *std.Build) !void {
     test_mod.addImport("build_options", build_options_mod);
 
     var macos_angle_dep: ?*std.Build.Dependency = null;
-    var active_impeller_dep: ?*std.Build.Dependency = null;
+    var active_impeller_inc: ?std.Build.LazyPath = null;
 
     if (backend == .impeller) {
-        const dep_name = impellerDepName(target.result) orelse
-            std.debug.panic("-Dbackend=impeller is not yet supported on target '{s}'", .{
-                target.result.zigTriple(b.allocator) catch "unknown",
-            });
-
         var missing_lazy = false;
-        const imp_dep_opt = if (b.dependencyLazy(dep_name, .{})) |d| d else |_| blk: {
-            missing_lazy = true;
-            break :blk null;
-        };
+        var resolved_inc: ?std.Build.LazyPath = null;
+        var resolved_lib: ?std.Build.LazyPath = null;
 
-        if (target.result.os.tag == .macos or target.result.os.tag == .windows) {
+        if (impeller_sdk_override) |sdk_root| {
+            resolved_inc = sdk_root.path(b, "include");
+            resolved_lib = sdk_root.path(b, "lib");
+        } else {
+            const dep_name = impellerDepName(target.result) orelse
+                std.debug.panic("-Dbackend=impeller requires -Dimpeller-sdk-path=... on target '{s}'", .{
+                    target.result.zigTriple(b.allocator) catch "unknown",
+                });
+            if (b.dependencyLazy(dep_name, .{})) |d| {
+                resolved_inc = d.path("include");
+                resolved_lib = d.path("lib");
+            } else |_| {
+                missing_lazy = true;
+            }
+        }
+
+        if (with_angle) {
             if (angleDepName(target.result)) |ang| {
                 if (b.dependencyLazy(ang.dep, .{})) |ad| {
                     if (target.result.os.tag == .macos) macos_angle_dep = ad;
@@ -244,24 +295,44 @@ pub fn build(b: *std.Build) !void {
         }
 
         if (missing_lazy) return error.LazyDependencyNeeded;
-        const impeller_dep = imp_dep_opt.?;
-        active_impeller_dep = impeller_dep;
+        const impeller_inc = resolved_inc.?;
+        const impeller_lib = resolved_lib.?;
+        active_impeller_inc = impeller_inc;
+
+        b.addNamedLazyPath("impeller_include", impeller_inc);
+        b.addNamedLazyPath("impeller_lib", impeller_lib);
+
+        var impeller_dyn_lib = impeller_lib;
+        if (target.result.os.tag == .macos and builtin.os.tag == .macos) {
+            // Upstream Flutter macOS SDK ships LC_ID_DYLIB = "./libimpeller.dylib";
+            // rewrite to "@rpath/libimpeller.dylib" in a build-cache copy so LC_RPATH resolves from any cwd.
+            const patch_cmd = b.addSystemCommand(&.{
+                "/bin/sh",
+                "-c",
+                "cp \"$1\" \"$2\" && chmod u+w \"$2\" && install_name_tool -id @rpath/libimpeller.dylib \"$2\" && (codesign --force --sign - --timestamp=none \"$2\" >/dev/null 2>&1 || true)",
+                "patch-impeller-dylib",
+            });
+            patch_cmd.addFileArg(impeller_lib.path(b, "libimpeller.dylib"));
+            const patched_dylib = patch_cmd.addOutputFileArg("libimpeller.dylib");
+            b.addNamedLazyPath("impeller_macos_dylib", patched_dylib);
+            impeller_dyn_lib = patched_dylib.dirname();
+        }
 
         const tc = b.addTranslateC(.{
-            .root_source_file = impeller_dep.path("include/impeller.h"),
+            .root_source_file = impeller_inc.path(b, "impeller.h"),
             .target = target,
             .optimize = optimize,
         });
-        tc.addIncludePath(impeller_dep.path("include"));
+        tc.addIncludePath(impeller_inc);
         if (target.result.abi == .android) {
             tc.defineCMacro("_Nonnull", "");
             tc.defineCMacro("_Nullable", "");
             tc.defineCMacro("_Null_unspecified", "");
         }
-        const c_imp_mod = tc.createModule();
+        const c_imp_mod = tc.addModule("c_imp");
 
-        configureImpellerModule(b, mod, impeller_dep, c_imp_mod, target, static_impeller);
-        configureImpellerModule(b, test_mod, impeller_dep, c_imp_mod, target, static_impeller);
+        configureImpellerModule(b, mod, impeller_inc, impeller_lib, impeller_dyn_lib, c_imp_mod, target, static_impeller);
+        configureImpellerModule(b, test_mod, impeller_inc, impeller_lib, impeller_dyn_lib, c_imp_mod, target, static_impeller);
     }
 
     const test_step = b.step("test", "Run unit and integration tests");
@@ -270,7 +341,10 @@ pub fn build(b: *std.Build) !void {
         .root_module = test_mod,
     }));
     if (macos_angle_dep) |ang_dep| {
-        run_tests.setCwd(ang_dep.path(""));
+        for ([_][]const u8{ "libEGL.dylib", "libGLESv2.dylib" }) |dylib| {
+            const inst_ang = b.addInstallFileWithDir(ang_dep.path(dylib), .lib, dylib);
+            run_tests.step.dependOn(&inst_ang.step);
+        }
     }
     test_step.dependOn(&run_tests.step);
 
@@ -316,7 +390,7 @@ pub fn build(b: *std.Build) !void {
         check_step.dependOn(&obj.step);
     }
 
-    if (active_impeller_dep) |imp_dep| {
+    if (active_impeller_inc) |imp_inc| {
         for ([_][]const u8{
             "aarch64-macos",
             "x86_64-macos",
@@ -327,11 +401,11 @@ pub fn build(b: *std.Build) !void {
             const query = std.Target.Query.parse(.{ .arch_os_abi = triple }) catch @panic("invalid target triple");
             const resolved = b.resolveTargetQuery(query);
             const cross_tc = b.addTranslateC(.{
-                .root_source_file = imp_dep.path("include/impeller.h"),
+                .root_source_file = imp_inc.path(b, "impeller.h"),
                 .target = resolved,
                 .optimize = .debug,
             });
-            cross_tc.addIncludePath(imp_dep.path("include"));
+            cross_tc.addIncludePath(imp_inc);
             const cross_opts = b.addOptions();
             cross_opts.addOption(Backend, "backend", .impeller);
             const cross_mod = b.createModule(.{
