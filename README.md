@@ -25,7 +25,7 @@ A windowing-agnostic retained 2D vector, rich-typography, and zero-copy external
 
 - **R0 (Completed)**: Complete public IR/API contract, `-Dbackend=headless` deterministic 2D recorder & UTF-8 rich-paragraph metrics/hit-testing, `ExternalTextureRegistry`, `LayerTree` + `DamageTracker`, `CompositePlan`, `PartialPlan`, `RasterThread` + `VsyncPacer`, and 5-target cross-checks.
 - **R1 (Completed)**: `-Dbackend=impeller` integration with lazy per-target prebuilt Impeller `1.4.0` & ANGLE artifacts (`installRuntimeLibs`), unified `Engine`, dual-backend Metal (`IOSurface`) + GLES 3.0 (`GL_TEXTURE_EXTERNAL_OES` / ANGLE-D3D11 `IDXGIKeyedMutex`) `PartialPresenter` & `VideoPresentCompositor`, and hardware pixel-readback GPU tests across Apple Metal and ANGLE GLES 3.0 ([`docs/design.md`](docs/design.md)).
-- **R2 (Next)**: Downstream UI (`millken/zi`) & media (`podto/zi-media`, `podto/zi-video`) migration and optional lightweight `-Dbackend=native` SDF/glyph-atlas backend.
+- **R2 (Next)**: Downstream UI & media application migration to `zig-render` and optional lightweight `-Dbackend=native` SDF/glyph-atlas backend.
 
 ## Requirements
 
