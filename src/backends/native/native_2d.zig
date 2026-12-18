@@ -1117,13 +1117,7 @@ pub const FrameCompiler = struct {
         const has_blur = raw_blur and (!active_clips or can_two_layers);
         const sigmas: [2]f32 = if (has_blur) raw_sigmas else .{ 0, 0 };
 
-        var parent_handles_clips = false;
-        if (active_clips and l_blend == .src_over and (has_blur or opts.color_filter != null) and can_two_layers) {
-            try self.ensureOpenClipLayer();
-            parent_handles_clips = true;
-        } else {
-            try self.flushOpenClipLayer();
-        }
+        try self.flushOpenClipLayer();
 
         var layer_px = cur.scissor;
         var iso_px = cur.scissor;
@@ -1166,7 +1160,7 @@ pub const FrameCompiler = struct {
         }
 
         var eff_l_blend = l_blend;
-        if (active_clips and !parent_handles_clips and l_blend == .source) {
+        if (active_clips and l_blend == .source) {
             const prev_target = self.active_target_bounds;
             try self.cmds.append(self.gpa, .{
                 .kind = @backingInt(CmdKind.push_layer),
@@ -1182,10 +1176,10 @@ pub const FrameCompiler = struct {
             eff_l_blend = .plus;
         }
 
-        const use_clip_isolate = active_clips and !parent_handles_clips and
-            l_blend != .clear and can_two_layers and (has_blur or opts.color_filter != null);
+        const use_clip_isolate = active_clips and l_blend != .clear and
+            can_two_layers and (has_blur or opts.color_filter != null);
 
-        if (active_clips and !parent_handles_clips and l_blend == .clear) {
+        if (active_clips and l_blend == .clear) {
             layer_px = iso_px;
         }
 
@@ -1204,7 +1198,6 @@ pub const FrameCompiler = struct {
         self.layer_depth += 1;
         self.active_target_bounds = layer_px;
 
-        const clip_base_on_pop: u32 = if (parent_handles_clips) cur.clip_path_count else cur.clip_path_base;
         try self.states.append(self.gpa, .{
             .ctm = cur.ctm,
             .scissor = layer_px,
@@ -1219,10 +1212,10 @@ pub const FrameCompiler = struct {
             .layer_blend = eff_l_blend,
             .layer_color_filter = opts.color_filter,
             .layer_sigma_px = sigmas,
-            .layer_clip_base = clip_base_on_pop,
+            .layer_clip_base = cur.clip_path_base,
             .layer_clip_end = cur.clip_path_count,
             .parent_scissor = cur.scissor,
-            .parent_clip_idx = if (parent_handles_clips) -1 else cur.clip_idx,
+            .parent_clip_idx = cur.clip_idx,
         });
     }
 

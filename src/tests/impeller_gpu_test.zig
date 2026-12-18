@@ -727,6 +727,17 @@ test "Impeller Metal GPU P4: clipPath, 6 BlendModes, strokePathStyled (cap/join/
     var child_dl = try child_rec.finish();
     defer child_dl.release();
 
+    var diamond_sl_over = try makeDiamond(gpa, 246, 138, 15);
+    defer diamond_sl_over.release();
+    var diamond_dl_cf = try makeDiamond(gpa, 294, 138, 15);
+    defer diamond_dl_cf.release();
+
+    var cf_child_rec = canvas.Recorder.init(gpa, .{ .x = 0, .y = 0, .w = 36, .h = 36 });
+    defer cf_child_rec.deinit();
+    try cf_child_rec.fillRect(.{ .x = 0, .y = 0, .w = 36, .h = 36 }, geom.Color.rgba(0.2, 0.8, 0.1, 1.0));
+    var cf_child_dl = try cf_child_rec.finish();
+    defer cf_child_dl.release();
+
     const makeHLine = struct {
         fn build(alloc: std.mem.Allocator, x0: f32, x1: f32, y: f32) !canvas.Path {
             var b = canvas.PathBuilder.init(alloc);
@@ -743,7 +754,7 @@ test "Impeller Metal GPU P4: clipPath, 6 BlendModes, strokePathStyled (cap/join/
     defer cap_sq_p.release();
     var cap_rnd_p = try makeHLine(gpa, 18, 48, 174);
     defer cap_rnd_p.release();
-    var dash_p = try makeHLine(gpa, 224, 312, 154);
+    var dash_p = try makeHLine(gpa, 224, 312, 176);
     defer dash_p.release();
 
     const makeCorner = struct {
@@ -854,6 +865,25 @@ test "Impeller Metal GPU P4: clipPath, 6 BlendModes, strokePathStyled (cap/join/
     try rec.strokePathStyled(join_round_p, geom.Color.rgba(0.2, 0.9, 0.6, 1.0), .{ .width = 32.0, .join = .round });
     try rec.strokePathStyled(join_bevel_p, geom.Color.rgba(0.2, 0.9, 0.6, 1.0), .{ .width = 32.0, .join = .bevel });
 
+    try rec.fillRect(.{ .x = 226, .y = 118, .w = 40, .h = 40 }, geom.Color.rgba(0.1, 0.4, 0.5, 1.0));
+    try rec.save();
+    try rec.clipPath(diamond_sl_over);
+    try rec.fillRect(.{ .x = 226, .y = 118, .w = 40, .h = 6 }, geom.Color.rgba(0.9, 0.2, 0.2, 1.0));
+    try rec.saveLayer(.{ .x = 228, .y = 120, .w = 36, .h = 36 }, .{
+        .blend_mode = .source_over,
+        .image_filter = geom.ImageFilter.blurUniform(3.0),
+    });
+    try rec.fillRect(.{ .x = 230, .y = 122, .w = 32, .h = 32 }, geom.Color.rgba(0.9, 0.2, 0.2, 1.0));
+    try rec.restore();
+    try rec.restore();
+
+    try rec.fillRect(.{ .x = 274, .y = 118, .w = 40, .h = 40 }, geom.Color.rgba(0.4, 0.1, 0.5, 1.0));
+    try rec.save();
+    try rec.clipPath(diamond_dl_cf);
+    try rec.setColorFilter(geom.ColorFilter.invert());
+    try rec.drawDisplayList(cf_child_dl, .{ .x = 276, .y = 120 }, 1.0);
+    try rec.restore();
+
     try rec.strokePathStyled(dash_p, geom.Color.rgba(1.0, 0.4, 0.8, 1.0), .{
         .width = 12.0,
         .cap = .butt,
@@ -942,9 +972,14 @@ test "Impeller Metal GPU P4: clipPath, 6 BlendModes, strokePathStyled (cap/join/
     try expectColorNear(pixelAt(rb, W, 144 + 10, 154 - 9), .{ 51, 230, 153, 255 }, 4);
     try expectColorNear(pixelAt(rb, W, 196 + 10, 154 - 9), .{ 13, 15, 20, 255 }, 4);
 
-    try expectColorNear(pixelAt(rb, W, 230, 154), .{ 255, 102, 204, 255 }, 4);
-    try expectColorNear(pixelAt(rb, W, 242, 154), .{ 13, 15, 20, 255 }, 4);
-    try expectColorNear(pixelAt(rb, W, 256, 154), .{ 255, 102, 204, 255 }, 4);
+    try expectColorNear(pixelAt(rb, W, 246, 138), .{ 230, 51, 51, 255 }, 4);
+    try expectColorNear(pixelAt(rb, W, 233, 125), .{ 26, 102, 128, 255 }, 4);
+    try expectColorNear(pixelAt(rb, W, 294, 138), .{ 204, 51, 230, 255 }, 4);
+    try expectColorNear(pixelAt(rb, W, 281, 125), .{ 102, 26, 128, 255 }, 4);
+
+    try expectColorNear(pixelAt(rb, W, 230, 176), .{ 255, 102, 204, 255 }, 4);
+    try expectColorNear(pixelAt(rb, W, 242, 176), .{ 13, 15, 20, 255 }, 4);
+    try expectColorNear(pixelAt(rb, W, 256, 176), .{ 255, 102, 204, 255 }, 4);
 
     try expectColorNear(pixelAt(rb, W, 27, 209), .{ 204, 102, 26, 255 }, 4);
     try expectColorNear(pixelAt(rb, W, 69, 209), .{ 54, 54, 54, 255 }, 4);

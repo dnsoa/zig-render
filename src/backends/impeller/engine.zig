@@ -950,6 +950,15 @@ fn buildImpellerDisplayList(
     const scratch_gpa = std.heap.c_allocator;
     var state_stack: std.ArrayListUnmanaged(ImpPaintState) = .empty;
     defer state_stack.deinit(scratch_gpa);
+    {
+        var save_cap: usize = 0;
+        for (ops) |op| {
+            if (op == .save or op == .save_layer) save_cap += 1;
+        }
+        if (save_cap > 0) {
+            state_stack.ensureTotalCapacity(scratch_gpa, save_cap) catch return null;
+        }
+    }
     var dashed_ops: std.ArrayListUnmanaged(canvas.PathOp) = .empty;
     defer dashed_ops.deinit(scratch_gpa);
 
@@ -960,11 +969,10 @@ fn buildImpellerDisplayList(
             .save => {
                 var saved = cur_state;
                 saved.extra_restores = 0;
-                state_stack.append(scratch_gpa, saved) catch continue;
+                state_stack.appendAssumeCapacity(saved);
                 imp.ImpellerDisplayListBuilderSave(b);
             },
             .save_layer => |sl| {
-                state_stack.ensureUnusedCapacity(scratch_gpa, 1) catch continue;
                 var saved = cur_state;
                 saved.extra_restores = 0;
                 const alpha = std.math.clamp(sl.opts.opacity, 0.0, 1.0);

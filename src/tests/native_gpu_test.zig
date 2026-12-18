@@ -3631,6 +3631,17 @@ test "P4: Cross-Backend Hardware Golden Pixel Parity (<= +-4/255): clipPath, 6 B
     var child_dl = try child_rec.finish();
     defer child_dl.release();
 
+    var diamond_sl_over = try makeDiamond(gpa, 246, 138, 15);
+    defer diamond_sl_over.release();
+    var diamond_dl_cf = try makeDiamond(gpa, 294, 138, 15);
+    defer diamond_dl_cf.release();
+
+    var cf_child_rec = canvas.Recorder.init(gpa, .{ .x = 0, .y = 0, .w = 36, .h = 36 });
+    defer cf_child_rec.deinit();
+    try cf_child_rec.fillRect(.{ .x = 0, .y = 0, .w = 36, .h = 36 }, geom.Color.rgba(0.2, 0.8, 0.1, 1.0));
+    var cf_child_dl = try cf_child_rec.finish();
+    defer cf_child_dl.release();
+
     const makeHLine = struct {
         fn build(alloc: std.mem.Allocator, x0: f32, x1: f32, y: f32) !canvas.Path {
             var b = canvas.PathBuilder.init(alloc);
@@ -3647,7 +3658,7 @@ test "P4: Cross-Backend Hardware Golden Pixel Parity (<= +-4/255): clipPath, 6 B
     defer cap_sq_p.release();
     var cap_rnd_p = try makeHLine(gpa, 18, 48, 174);
     defer cap_rnd_p.release();
-    var dash_p = try makeHLine(gpa, 224, 312, 154);
+    var dash_p = try makeHLine(gpa, 224, 312, 176);
     defer dash_p.release();
 
     const makeCorner = struct {
@@ -3762,6 +3773,25 @@ test "P4: Cross-Backend Hardware Golden Pixel Parity (<= +-4/255): clipPath, 6 B
     try rec.strokePathStyled(join_round_p, geom.Color.rgba(0.2, 0.9, 0.6, 1.0), .{ .width = 32.0, .join = .round });
     try rec.strokePathStyled(join_bevel_p, geom.Color.rgba(0.2, 0.9, 0.6, 1.0), .{ .width = 32.0, .join = .bevel });
 
+    try rec.fillRect(.{ .x = 226, .y = 118, .w = 40, .h = 40 }, geom.Color.rgba(0.1, 0.4, 0.5, 1.0));
+    try rec.save();
+    try rec.clipPath(diamond_sl_over);
+    try rec.fillRect(.{ .x = 226, .y = 118, .w = 40, .h = 6 }, geom.Color.rgba(0.9, 0.2, 0.2, 1.0));
+    try rec.saveLayer(.{ .x = 228, .y = 120, .w = 36, .h = 36 }, .{
+        .blend_mode = .source_over,
+        .image_filter = geom.ImageFilter.blurUniform(3.0),
+    });
+    try rec.fillRect(.{ .x = 230, .y = 122, .w = 32, .h = 32 }, geom.Color.rgba(0.9, 0.2, 0.2, 1.0));
+    try rec.restore();
+    try rec.restore();
+
+    try rec.fillRect(.{ .x = 274, .y = 118, .w = 40, .h = 40 }, geom.Color.rgba(0.4, 0.1, 0.5, 1.0));
+    try rec.save();
+    try rec.clipPath(diamond_dl_cf);
+    try rec.setColorFilter(geom.ColorFilter.invert());
+    try rec.drawDisplayList(cf_child_dl, .{ .x = 276, .y = 120 }, 1.0);
+    try rec.restore();
+
     try rec.strokePathStyled(dash_p, geom.Color.rgba(1.0, 0.4, 0.8, 1.0), .{
         .width = 12.0,
         .cap = .butt,
@@ -3850,9 +3880,14 @@ test "P4: Cross-Backend Hardware Golden Pixel Parity (<= +-4/255): clipPath, 6 B
     try expectColorNear(pixelAt(sw_px, W, 144 + 10, 154 - 9), .{ 51, 230, 153, 255 }, 3);
     try expectColorNear(pixelAt(sw_px, W, 196 + 10, 154 - 9), .{ 13, 15, 20, 255 }, 3);
 
-    try expectColorNear(pixelAt(sw_px, W, 230, 154), .{ 255, 102, 204, 255 }, 3);
-    try expectColorNear(pixelAt(sw_px, W, 242, 154), .{ 13, 15, 20, 255 }, 3);
-    try expectColorNear(pixelAt(sw_px, W, 256, 154), .{ 255, 102, 204, 255 }, 3);
+    try expectColorNear(pixelAt(sw_px, W, 246, 138), .{ 230, 51, 51, 255 }, 3);
+    try expectColorNear(pixelAt(sw_px, W, 233, 125), .{ 26, 102, 128, 255 }, 3);
+    try expectColorNear(pixelAt(sw_px, W, 294, 138), .{ 204, 51, 230, 255 }, 3);
+    try expectColorNear(pixelAt(sw_px, W, 281, 125), .{ 102, 26, 128, 255 }, 3);
+
+    try expectColorNear(pixelAt(sw_px, W, 230, 176), .{ 255, 102, 204, 255 }, 3);
+    try expectColorNear(pixelAt(sw_px, W, 242, 176), .{ 13, 15, 20, 255 }, 3);
+    try expectColorNear(pixelAt(sw_px, W, 256, 176), .{ 255, 102, 204, 255 }, 3);
 
     try expectColorNear(pixelAt(sw_px, W, 27, 209), .{ 204, 102, 26, 255 }, 3);
     try expectColorNear(pixelAt(sw_px, W, 69, 209), .{ 54, 54, 54, 255 }, 3);
@@ -3876,6 +3911,10 @@ test "P4: Cross-Backend Hardware Golden Pixel Parity (<= +-4/255): clipPath, 6 B
         .{ .x = 191, .y = 22, .name = "clip_path_dl_blur_plus_out" },
         .{ .x = 298, .y = 36, .name = "clip_path_savelayer_blur_plus_in" },
         .{ .x = 285, .y = 22, .name = "clip_path_savelayer_blur_plus_out" },
+        .{ .x = 246, .y = 138, .name = "clip_path_savelayer_blur_src_over_in" },
+        .{ .x = 233, .y = 125, .name = "clip_path_savelayer_blur_src_over_out" },
+        .{ .x = 294, .y = 138, .name = "clip_path_dl_cf_src_over_in" },
+        .{ .x = 281, .y = 125, .name = "clip_path_dl_cf_src_over_out" },
         .{ .x = 266, .y = 36, .name = "sweep_grad_0deg" },
         .{ .x = 248, .y = 54, .name = "sweep_grad_90deg" },
         .{ .x = 230, .y = 36, .name = "sweep_grad_180deg" },
@@ -3895,9 +3934,9 @@ test "P4: Cross-Backend Hardware Golden Pixel Parity (<= +-4/255): clipPath, 6 B
         .{ .x = 158, .y = 140, .name = "join_round_tip_out" },
         .{ .x = 154, .y = 145, .name = "join_round_arc_in" },
         .{ .x = 206, .y = 145, .name = "join_bevel_arc_out" },
-        .{ .x = 230, .y = 154, .name = "dash_on_1" },
-        .{ .x = 242, .y = 154, .name = "dash_off_1" },
-        .{ .x = 256, .y = 154, .name = "dash_on_2" },
+        .{ .x = 230, .y = 176, .name = "dash_on_1" },
+        .{ .x = 242, .y = 176, .name = "dash_off_1" },
+        .{ .x = 256, .y = 176, .name = "dash_on_2" },
         .{ .x = 27, .y = 209, .name = "cf_invert_rect" },
         .{ .x = 69, .y = 209, .name = "cf_grayscale_tex" },
         .{ .x = 114, .y = 209, .name = "savelayer_cf_tint_mul" },
