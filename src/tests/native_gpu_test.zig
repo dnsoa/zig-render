@@ -4863,3 +4863,383 @@ test "P4 Item 4: Cross-Backend 12-Scattered-Rect PartialPlan.atlas (>4 dirty rec
         }
     }
 }
+
+test "PR-2: Cross-Backend Rich Typography Golden Pixel Parity (<= +-4/255): 5 DecorationStyles (cross-font continuous), whitespace underline, line_through, letter_spacing right-align, Latin+CJK justify, max_lines+ellipsis & InlinePlaceholder" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const W: u32 = 420;
+    const H: u32 = 340;
+
+    var sw_engine = try Engine.init(gpa, io, .software);
+    defer sw_engine.deinit();
+    var sw_out = try nsw.SwOffscreenTarget.init(gpa, W, H);
+    defer sw_out.deinit();
+
+    var metal_engine: ?Engine = null;
+    var metal_out: OffscreenTarget = .{};
+    defer {
+        metal_out.deinit();
+        if (metal_engine) |*e| e.deinit();
+    }
+    if (comptime is_apple_metal) {
+        metal_engine = try Engine.init(gpa, io, .metal);
+        metal_out = try OffscreenTarget.initMetal(W, H);
+    }
+
+    const angle_ctx: ?*AngleTestContext = try AngleTestContext.initPbuffer(gpa, W, H);
+    var gles_engine: ?Engine = null;
+    defer {
+        if (gles_engine) |*e| e.deinit();
+        if (angle_ctx) |a| a.deinit();
+    }
+    if (angle_ctx) |a| {
+        gles_engine = try Engine.init(gpa, io, a.backendDesc());
+    }
+
+    var d3d_engine: ?Engine = null;
+    var d3d_out: ?nd3d.D3d11OffscreenTarget = null;
+    defer {
+        if (d3d_out) |*o| o.deinit();
+        if (d3d_engine) |*e| e.deinit();
+    }
+    if (comptime is_windows_d3d11) {
+        d3d_engine = try Engine.init(gpa, io, .{ .d3d11 = .{ .prefer_warp = true } });
+        d3d_out = try nd3d.D3d11OffscreenTarget.init(d3d_engine.?.rawD3d11Device().?, W, H);
+    }
+
+    var vk_engine: ?Engine = if (comptime build_options.native_vulkan)
+        Engine.init(gpa, io, .{ .vulkan = .{} }) catch |err| switch (err) {
+            error.VulkanLoaderUnavailable, error.VulkanNoPhysicalDevice, error.VulkanInstanceCreateFailed => null,
+            else => return err,
+        }
+    else
+        null;
+    var vk_out: ?nvk.VkOffscreenTarget = null;
+    defer {
+        if (vk_out) |*o| o.deinit();
+        if (vk_engine) |*e| e.deinit();
+    }
+    if (vk_engine) |*ve| {
+        vk_out = try nvk.VkOffscreenTarget.init(ve.vulkanRenderer().?, W, H);
+    }
+
+    var fonts = canvas.FontContext.init(gpa);
+    defer fonts.deinit();
+    const ttf_bytes = try nfont.buildMinimalTestTtf(gpa);
+    defer gpa.free(ttf_bytes);
+    try fonts.registerMemoryFont(ttf_bytes, "Pr2Ttf");
+
+    const DecoSpec = struct {
+        style: canvas.TextDecorationStyle,
+        color: geom.Color,
+        origin: geom.Point,
+        name: []const u8,
+    };
+    const deco_specs = [_]DecoSpec{
+        .{ .style = .solid, .color = geom.Color.rgba(0.95, 0.25, 0.25, 1), .origin = .{ .x = 12, .y = 10 }, .name = "deco_solid" },
+        .{ .style = .double, .color = geom.Color.rgba(0.25, 0.95, 0.35, 1), .origin = .{ .x = 12, .y = 42 }, .name = "deco_double" },
+        .{ .style = .dotted, .color = geom.Color.rgba(0.25, 0.70, 1.00, 1), .origin = .{ .x = 12, .y = 74 }, .name = "deco_dotted" },
+        .{ .style = .dashed, .color = geom.Color.rgba(1.00, 0.80, 0.20, 1), .origin = .{ .x = 12, .y = 106 }, .name = "deco_dashed" },
+        .{ .style = .wavy, .color = geom.Color.rgba(0.95, 0.35, 0.95, 1), .origin = .{ .x = 12, .y = 138 }, .name = "deco_wavy" },
+    };
+
+    var deco_paras: [deco_specs.len]canvas.Paragraph = undefined;
+    var deco_built: usize = 0;
+    defer for (deco_paras[0..deco_built]) |*p| p.release();
+
+    for (deco_specs, 0..) |ds, idx| {
+        var pb = canvas.ParagraphBuilder.init(&fonts);
+        defer pb.deinit();
+        try pb.pushStyle(.{
+            .family = "sans-serif",
+            .size = 18.0,
+            .color = geom.Color.rgba(0.92, 0.94, 0.98, 1.0),
+            .decoration = .{ .underline = true },
+            .decoration_style = ds.style,
+            .decoration_color = ds.color,
+            .decoration_thickness_multiplier = 1.6,
+        });
+        try pb.addText("Hello世界 Test");
+        pb.popStyle();
+        deco_paras[idx] = try pb.build(300.0);
+        deco_built += 1;
+
+        const np: *const nfont.NativeParagraph = @ptrCast(@alignCast(deco_paras[idx].inner.?.native_para.?));
+        try std.testing.expectEqual(@as(usize, 1), np.decorations.len);
+    }
+
+    // Pure-whitespace underline (0 glyphs, 1 decoration)
+    var ws_para = blk: {
+        var pb = canvas.ParagraphBuilder.init(&fonts);
+        defer pb.deinit();
+        try pb.pushStyle(.{
+            .family = "Pr2Ttf",
+            .size = 18.0,
+            .decoration = .{ .underline = true },
+            .decoration_style = .solid,
+            .decoration_color = geom.Color.rgba(0.20, 0.95, 0.95, 1.0),
+            .decoration_thickness_multiplier = 1.8,
+        });
+        try pb.addText("      ");
+        pb.popStyle();
+        break :blk try pb.build(200.0);
+    };
+    defer ws_para.release();
+    {
+        const np: *const nfont.NativeParagraph = @ptrCast(@alignCast(ws_para.inner.?.native_para.?));
+        try std.testing.expectEqual(@as(usize, 1), np.decorations.len);
+    }
+
+    // Overline + line_through with distinct decoration_color
+    var strike_para = blk: {
+        var pb = canvas.ParagraphBuilder.init(&fonts);
+        defer pb.deinit();
+        try pb.pushStyle(.{
+            .family = "Pr2Ttf",
+            .size = 20.0,
+            .color = geom.Color.rgba(0.85, 0.88, 0.95, 1.0),
+            .decoration = .{ .overline = true, .line_through = true },
+            .decoration_style = .solid,
+            .decoration_color = geom.Color.rgba(1.0, 0.30, 0.15, 1.0),
+            .decoration_thickness_multiplier = 1.8,
+        });
+        try pb.addText("AAAAAA");
+        pb.popStyle();
+        break :blk try pb.build(200.0);
+    };
+    defer strike_para.release();
+
+    // letter_spacing + right align (trailing letter_spacing trimmed)
+    var ls_para = blk: {
+        var pb = canvas.ParagraphBuilder.init(&fonts);
+        defer pb.deinit();
+        try pb.pushStyle(.{
+            .family = "Pr2Ttf",
+            .size = 18.0,
+            .text_align = .right,
+            .letter_spacing = 5.0,
+            .color = geom.Color.rgba(0.95, 0.90, 0.45, 1.0),
+        });
+        try pb.addText("AAAA");
+        pb.popStyle();
+        break :blk try pb.build(180.0);
+    };
+    defer ls_para.release();
+    try std.testing.expectApproxEqAbs(@as(f32, 180.0), ls_para.lines()[0].left + ls_para.lines()[0].width, 1e-2);
+
+    // Two-tier justify: Latin multi-word + Pure CJK zero-space
+    var lat_just_para = blk: {
+        var pb = canvas.ParagraphBuilder.init(&fonts);
+        defer pb.deinit();
+        try pb.setParagraphStyle(.{ .text_align = .justify });
+        try pb.pushStyle(.{ .family = "Pr2Ttf", .size = 16.0, .color = geom.Color.rgba(0.8, 0.9, 1.0, 1.0) });
+        try pb.addText("AA AA AA AA AA");
+        pb.popStyle();
+        break :blk try pb.build(100.0);
+    };
+    defer lat_just_para.release();
+    try std.testing.expect(lat_just_para.lines().len >= 2);
+    try std.testing.expectApproxEqAbs(@as(f32, 100.0), lat_just_para.lines()[0].width, 1e-2);
+    try std.testing.expect(lat_just_para.lines()[lat_just_para.lines().len - 1].width < 100.0);
+
+    var cjk_just_para = blk: {
+        var pb = canvas.ParagraphBuilder.init(&fonts);
+        defer pb.deinit();
+        try pb.setParagraphStyle(.{ .text_align = .justify });
+        try pb.pushStyle(.{ .family = "sans-serif", .size = 16.0, .color = geom.Color.rgba(0.8, 1.0, 0.85, 1.0) });
+        try pb.addText("中文排版两端对齐测试验证文本");
+        pb.popStyle();
+        break :blk try pb.build(120.0);
+    };
+    defer cjk_just_para.release();
+    try std.testing.expect(cjk_just_para.lines().len >= 2);
+    try std.testing.expectApproxEqAbs(@as(f32, 120.0), cjk_just_para.lines()[0].width, 1e-2);
+    try std.testing.expect(cjk_just_para.lines()[cjk_just_para.lines().len - 1].width < 120.0);
+
+    // max_lines = 2 + ellipsis
+    var maxl_para = blk: {
+        var pb = canvas.ParagraphBuilder.init(&fonts);
+        defer pb.deinit();
+        try pb.setParagraphStyle(.{ .max_lines = 2, .ellipsis = "…" });
+        try pb.pushStyle(.{ .family = "Pr2Ttf", .size = 16.0, .color = geom.Color.rgba(1.0, 0.75, 0.55, 1.0) });
+        try pb.addText("AA AA AA AA AA AA");
+        pb.popStyle();
+        break :blk try pb.build(60.0);
+    };
+    defer maxl_para.release();
+    try std.testing.expect(maxl_para.metrics().did_exceed_max_lines);
+    try std.testing.expectEqual(@as(u32, 2), maxl_para.metrics().line_count);
+
+    // InlinePlaceholder + placeholderRects
+    var ph_para = blk: {
+        var pb = canvas.ParagraphBuilder.init(&fonts);
+        defer pb.deinit();
+        try pb.pushStyle(.{ .family = "Pr2Ttf", .size = 18.0, .color = geom.Color.rgba(1.0, 1.0, 1.0, 1.0) });
+        try pb.addText("AA ");
+        try pb.addPlaceholder(.{ .id = 101, .width = 28.0, .height = 16.0, .alignment = .middle });
+        try pb.addText(" AA");
+        pb.popStyle();
+        break :blk try pb.build(200.0);
+    };
+    defer ph_para.release();
+    try std.testing.expectEqual(@as(usize, 1), ph_para.placeholderRects().len);
+    try std.testing.expectEqual(@as(u32, 101), ph_para.placeholderRects()[0].id);
+
+    const vp = geom.Rect{ .x = 0, .y = 0, .w = @floatFromInt(W), .h = @floatFromInt(H) };
+    var rec = canvas.Recorder.init(gpa, vp);
+    defer rec.deinit();
+    try rec.drawPaint(geom.Color.rgba(0.06, 0.08, 0.11, 1.0));
+    for (deco_paras, 0..) |dp, idx| {
+        try rec.drawParagraph(dp, deco_specs[idx].origin);
+    }
+    const ws_origin = geom.Point{ .x = 12, .y = 182 };
+    const strike_origin = geom.Point{ .x = 12, .y = 212 };
+    const ls_origin = geom.Point{ .x = 220, .y = 10 };
+    const lat_origin = geom.Point{ .x = 220, .y = 48 };
+    const cjk_origin = geom.Point{ .x = 220, .y = 110 };
+    const maxl_origin = geom.Point{ .x = 220, .y = 180 };
+    const ph_origin = geom.Point{ .x = 220, .y = 248 };
+
+    try rec.drawParagraph(ws_para, ws_origin);
+    try rec.drawParagraph(strike_para, strike_origin);
+    try rec.drawParagraph(ls_para, ls_origin);
+    try rec.drawParagraph(lat_just_para, lat_origin);
+    try rec.drawParagraph(cjk_just_para, cjk_origin);
+    try rec.drawParagraph(maxl_para, maxl_origin);
+    try rec.drawParagraph(ph_para, ph_origin);
+
+    const ph_box = ph_para.placeholderRects()[0];
+    const badge_rect = geom.Rect{
+        .x = ph_origin.x + ph_box.rect.x,
+        .y = ph_origin.y + ph_box.rect.y,
+        .w = ph_box.rect.w,
+        .h = ph_box.rect.h,
+    };
+    try rec.fillRoundedRect(badge_rect, geom.CornerRadii.all(4.0), geom.Color.rgba(0.95, 0.35, 0.15, 1.0));
+
+    var dl = try rec.finish();
+    defer dl.release();
+
+    var tree: compositor.LayerTree = .{};
+    defer tree.deinit(gpa);
+    const root = try tree.addRoot(gpa);
+    _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = dl, .local_bounds = vp, .dl_gen = 1 });
+
+    var tracker: compositor.DamageTracker = .{};
+    defer tracker.deinit(gpa);
+    var ext_reg = ext.ExternalTextureRegistry.init(gpa, io);
+    defer ext_reg.deinit();
+    const dmg = try tracker.compute(gpa, &tree, vp);
+    var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
+    defer plan.deinit(gpa);
+
+    try std.testing.expect(sw_engine.presentPlan(81, sw_out.presentTarget(), W, H, 1, &plan, &ext_reg));
+    const sw_px = sw_out.pixels();
+
+    // Verify decoration ink on Software across every decoration style + whitespace underline + strike + badge.
+    const Probe = struct { x: u32, y: u32, name: []const u8 };
+    var probes: std.ArrayListUnmanaged(Probe) = .empty;
+    defer probes.deinit(gpa);
+
+    for (deco_paras, 0..) |dp, idx| {
+        const np: *const nfont.NativeParagraph = @ptrCast(@alignCast(dp.inner.?.native_para.?));
+        const dr = np.decorations[0];
+        const y0 = @as(i32, @intFromFloat(@floor(deco_specs[idx].origin.y + dr.y))) - 4;
+        const y1 = y0 + 9;
+        const x0 = @as(u32, @intFromFloat(@max(0.0, deco_specs[idx].origin.x + dr.x0 + 4.0)));
+        const x1 = @as(u32, @intFromFloat(@min(@as(f32, @floatFromInt(W - 1)), deco_specs[idx].origin.x + dr.x1 - 4.0)));
+        var found_ink = false;
+        var yy: i32 = y0;
+        while (yy <= y1) : (yy += 1) {
+            if (yy < 0 or yy >= @as(i32, @intCast(H))) continue;
+            var xx: u32 = x0;
+            while (xx <= x1) : (xx += 2) {
+                const px = pixelAt(sw_px, W, xx, @intCast(yy));
+                if (px[0] > 40 or px[1] > 40 or px[2] > 40) {
+                    found_ink = true;
+                    try probes.append(gpa, .{ .x = xx, .y = @intCast(yy), .name = deco_specs[idx].name });
+                    break;
+                }
+            }
+            if (found_ink) break;
+        }
+        try std.testing.expect(found_ink);
+    }
+
+    // Pure-whitespace underline must render non-background cyan pixels.
+    {
+        const np: *const nfont.NativeParagraph = @ptrCast(@alignCast(ws_para.inner.?.native_para.?));
+        const dr = np.decorations[0];
+        const px_x: u32 = @intFromFloat(ws_origin.x + (dr.x0 + dr.x1) * 0.5);
+        const px_y: u32 = @intFromFloat(ws_origin.y + dr.y);
+        const ws_px = pixelAt(sw_px, W, px_x, px_y);
+        try std.testing.expect(ws_px[1] > 180 and ws_px[2] > 180);
+        try probes.append(gpa, .{ .x = px_x, .y = px_y, .name = "whitespace_underline" });
+    }
+
+    // Overline & line_through pixels
+    {
+        const np: *const nfont.NativeParagraph = @ptrCast(@alignCast(strike_para.inner.?.native_para.?));
+        for (np.decorations) |dr| {
+            const px_x: u32 = @intFromFloat(strike_origin.x + (dr.x0 + dr.x1) * 0.5);
+            const px_y: u32 = @intFromFloat(strike_origin.y + dr.y);
+            const st_px = pixelAt(sw_px, W, px_x, px_y);
+            try std.testing.expect(st_px[0] > 180);
+            try probes.append(gpa, .{ .x = px_x, .y = px_y, .name = "strike_or_overline" });
+        }
+    }
+
+    // Placeholder badge center pixel
+    {
+        const bx: u32 = @intFromFloat(badge_rect.x + badge_rect.w * 0.5);
+        const by: u32 = @intFromFloat(badge_rect.y + badge_rect.h * 0.5);
+        try expectColorNear(pixelAt(sw_px, W, bx, by), .{ 242, 89, 38, 255 }, 4);
+        try probes.append(gpa, .{ .x = bx, .y = by, .name = "placeholder_badge" });
+    }
+
+    // Dense grid probes covering right-align letter_spacing, Latin/CJK justify, max_lines+ellipsis, and glyphs.
+    const extra_pts = [_]Probe{
+        .{ .x = 220 + 175, .y = 20, .name = "letter_spacing_right" },
+        .{ .x = 220 + 95, .y = 58, .name = "latin_justify_right" },
+        .{ .x = 220 + 112, .y = 120, .name = "cjk_justify_right" },
+        .{ .x = 220 + 35, .y = 202, .name = "max_lines_ellipsis" },
+        .{ .x = 220 + 10, .y = 258, .name = "placeholder_prefix_glyph" },
+        .{ .x = 220 + 62, .y = 258, .name = "placeholder_suffix_glyph" },
+        .{ .x = 5, .y = 5, .name = "bg_clear" },
+    };
+    try probes.appendSlice(gpa, &extra_pts);
+
+    const rb = try gpa.alloc(u8, W * H * 4);
+    defer gpa.free(rb);
+
+    if (metal_engine) |*me| {
+        try std.testing.expect(me.presentPlan(82, metal_out.presentTarget(), W, H, 1, &plan, &ext_reg));
+        try std.testing.expect(metal_out.readRgba(rb));
+        for (probes.items) |p| {
+            try expectGoldenBackendParity("Apple Metal", "PR2-RichText", p.name, p.x, p.y, pixelAt(sw_px, W, p.x, p.y), pixelAt(rb, W, p.x, p.y), 4);
+        }
+    }
+    if (gles_engine) |*ge| {
+        try std.testing.expect(ge.presentPlan(83, .{ .gl_fbo = 0 }, W, H, 1, &plan, &ext_reg));
+        try angle_ctx.?.readTopDownRgba(rb);
+        for (probes.items) |p| {
+            try expectGoldenBackendParity("GLES 3.0 (ANGLE)", "PR2-RichText", p.name, p.x, p.y, pixelAt(sw_px, W, p.x, p.y), pixelAt(rb, W, p.x, p.y), 4);
+        }
+    }
+    if (d3d_engine) |*de| {
+        const dt = &d3d_out.?;
+        try std.testing.expect(de.presentPlan(84, dt.presentTarget(), W, H, 1, &plan, &ext_reg));
+        try std.testing.expect(dt.readRgba(rb));
+        for (probes.items) |p| {
+            try expectGoldenBackendParity("Direct3D 11", "PR2-RichText", p.name, p.x, p.y, pixelAt(sw_px, W, p.x, p.y), pixelAt(rb, W, p.x, p.y), 4);
+        }
+    }
+    if (vk_engine) |*ve| {
+        const vt = &vk_out.?;
+        try std.testing.expect(ve.presentPlan(85, vt.presentTarget(), W, H, 1, &plan, &ext_reg));
+        try std.testing.expect(vt.readRgba(rb));
+        for (probes.items) |p| {
+            try expectGoldenBackendParity("Vulkan 1.1+", "PR2-RichText", p.name, p.x, p.y, pixelAt(sw_px, W, p.x, p.y), pixelAt(rb, W, p.x, p.y), 4);
+        }
+    }
+}

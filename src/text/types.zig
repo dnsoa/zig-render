@@ -116,6 +116,86 @@ pub fn zrCtRasterizeGlyphFn(
     return zrCtRasterizeGlyph(ct_font, glyph_id, raster_scale, want_color, out_info, out_rgba, rgba_cap);
 }
 
+extern fn CTFontGetUnderlinePosition(font: ?*const anyopaque) f64;
+extern fn CTFontGetUnderlineThickness(font: ?*const anyopaque) f64;
+extern fn CTFontGetUnitsPerEm(font: ?*const anyopaque) c_uint;
+extern fn CTFontCopyTable(font: ?*const anyopaque, table: u32, options: u32) ?*anyopaque;
+extern fn CFDataGetLength(theData: ?*const anyopaque) isize;
+extern fn CFDataGetBytePtr(theData: ?*const anyopaque) ?[*]const u8;
+
+pub const DecorationKind = enum(u8) {
+    underline,
+    overline,
+    line_through,
+};
+
+pub const DecorationRun = struct {
+    kind: DecorationKind,
+    style: ir.TextDecorationStyle,
+    color: geom.Color,
+    x0: f32,
+    x1: f32,
+    y: f32,
+    thickness: f32,
+    line_idx: u32,
+};
+
+pub const FontDecorationMetrics = struct {
+    underline_offset: f32,
+    underline_thickness: f32,
+    strikeout_offset: f32,
+    strikeout_thickness: f32,
+};
+
+pub fn defaultDecorationMetrics(safe_size: f32, ascent: f32) FontDecorationMetrics {
+    const t = @max(1.0, safe_size / 14.0);
+    return .{
+        .underline_offset = @max(1.5, safe_size * 0.14),
+        .underline_thickness = t,
+        .strikeout_offset = @max(1.0, ascent * 0.38),
+        .strikeout_thickness = t,
+    };
+}
+
+pub fn ctFontDecorationMetrics(ct_font: ?*const anyopaque, safe_size: f32, ascent: f32) FontDecorationMetrics {
+    var out = defaultDecorationMetrics(safe_size, ascent);
+    if (comptime !is_apple_ct) return out;
+    const f = ct_font orelse return out;
+
+    const ct_ul_thick = CTFontGetUnderlineThickness(f);
+    if (ct_ul_thick > 0.0 and std.math.isFinite(ct_ul_thick)) {
+        out.underline_thickness = @max(0.5, @as(f32, @floatCast(ct_ul_thick)));
+    }
+    const ct_ul_pos = CTFontGetUnderlinePosition(f);
+    if (ct_ul_pos < 0.0 and std.math.isFinite(ct_ul_pos)) {
+        out.underline_offset = @max(0.5, @as(f32, @floatCast(-ct_ul_pos)));
+    }
+
+    const upm_raw = CTFontGetUnitsPerEm(f);
+    if (upm_raw > 0) {
+        const os2_tag: u32 = 0x4F532F32; // 'OS/2'
+        if (CTFontCopyTable(f, os2_tag, 0)) |cf_data| {
+            defer zrCtReleaseRef(cf_data);
+            const len = CFDataGetLength(cf_data);
+            if (len >= 30) {
+                if (CFDataGetBytePtr(cf_data)) |ptr| {
+                    const bytes = ptr[0..@intCast(len)];
+                    const st_size = std.mem.readInt(i16, bytes[26..28], .big);
+                    const st_pos = std.mem.readInt(i16, bytes[28..30], .big);
+                    if (st_size > 0) {
+                        const scale = safe_size / @as(f32, @floatFromInt(upm_raw));
+                        const st_t = @max(0.5, @as(f32, @floatFromInt(st_size)) * scale);
+                        out.strikeout_thickness = st_t;
+                        const center = @as(f32, @floatFromInt(st_pos)) * scale - st_t * 0.5;
+                        if (center > 0.5) out.strikeout_offset = center;
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
 pub const GlyphSource = union(enum) {
     ct_font: struct {
         ptr: *anyopaque,
@@ -166,6 +246,20 @@ pub const ShapedAtom = struct {
     is_newline: bool,
     is_space: bool,
     can_break_before: bool,
+    style_letter_spacing: f32 = 0,
+    style_word_spacing: f32 = 0,
+    applied_letter_spacing: f32 = 0,
+    decoration: ir.TextDecorationLines = .none,
+    decoration_style: ir.TextDecorationStyle = .solid,
+    decoration_color: geom.Color = geom.Color.rgba(0, 0, 0, 1),
+    decoration_thickness_mult: f32 = 1.0,
+    underline_offset: f32 = 0,
+    underline_thickness: f32 = 0,
+    strikeout_offset: f32 = 0,
+    strikeout_thickness: f32 = 0,
+    is_placeholder: bool = false,
+    placeholder_spec: ir.InlinePlaceholder = .{ .width = 0, .height = 0 },
+    placeholder_idx: u16 = 0,
 };
 
 pub fn isCjkBreakable(cp: u21) bool {

@@ -28,6 +28,12 @@ pub const TtfFont = struct {
     loca_len: u32,
     glyf_off: u32,
     glyf_len: u32,
+    underline_position: i16 = 0,
+    underline_thickness: i16 = 0,
+    has_post_metrics: bool = false,
+    strikeout_size: i16 = 0,
+    strikeout_position: i16 = 0,
+    has_os2_strikeout: bool = false,
     font_hash: u64,
 
     const Edge = struct {
@@ -110,6 +116,12 @@ pub const TtfFont = struct {
         var loca_len: u32 = 0;
         var glyf_off: ?u32 = null;
         var glyf_len: u32 = 0;
+        var ul_pos: i16 = 0;
+        var ul_thick: i16 = 0;
+        var has_post_metrics = false;
+        var st_size: i16 = 0;
+        var st_pos: i16 = 0;
+        var has_os2_strikeout = false;
 
         var ti: usize = 0;
         while (ti < num_tables) : (ti += 1) {
@@ -140,6 +152,18 @@ pub const TtfFont = struct {
             } else if (std.mem.eql(u8, tag, "glyf")) {
                 glyf_off = off;
                 glyf_len = len;
+            } else if (std.mem.eql(u8, tag, "post")) {
+                if (len >= 12) {
+                    ul_pos = readI16(data, off + 8) orelse 0;
+                    ul_thick = readI16(data, off + 10) orelse 0;
+                    has_post_metrics = ul_thick > 0;
+                }
+            } else if (std.mem.eql(u8, tag, "OS/2")) {
+                if (len >= 30) {
+                    st_size = readI16(data, off + 26) orelse 0;
+                    st_pos = readI16(data, off + 28) orelse 0;
+                    has_os2_strikeout = st_size > 0;
+                }
             }
         }
 
@@ -185,7 +209,50 @@ pub const TtfFont = struct {
             .loca_len = loca_len,
             .glyf_off = glyf_off orelse return error.InvalidFontData,
             .glyf_len = glyf_len,
+            .underline_position = ul_pos,
+            .underline_thickness = ul_thick,
+            .has_post_metrics = has_post_metrics,
+            .strikeout_size = st_size,
+            .strikeout_position = st_pos,
+            .has_os2_strikeout = has_os2_strikeout,
             .font_hash = hasher.final(),
+        };
+    }
+
+    pub fn decorationMetrics(
+        self: *const TtfFont,
+        safe_size: f32,
+        ascent: f32,
+    ) struct {
+        underline_offset: f32,
+        underline_thickness: f32,
+        strikeout_offset: f32,
+        strikeout_thickness: f32,
+    } {
+        const def_t = @max(1.0, safe_size / 14.0);
+        const scale = safe_size / @as(f32, @floatFromInt(self.units_per_em));
+
+        var ul_t = def_t;
+        var ul_off = @max(1.5, safe_size * 0.14);
+        if (self.has_post_metrics and self.underline_thickness > 0) {
+            ul_t = @max(0.5, @as(f32, @floatFromInt(self.underline_thickness)) * scale);
+            const pos_center = (-@as(f32, @floatFromInt(self.underline_position)) * scale) + ul_t * 0.5;
+            if (pos_center > 0.5) ul_off = pos_center;
+        }
+
+        var st_t = def_t;
+        var st_off = @max(1.0, ascent * 0.38);
+        if (self.has_os2_strikeout and self.strikeout_size > 0) {
+            st_t = @max(0.5, @as(f32, @floatFromInt(self.strikeout_size)) * scale);
+            const st_center = (@as(f32, @floatFromInt(self.strikeout_position)) * scale) - st_t * 0.5;
+            if (st_center > 0.5) st_off = st_center;
+        }
+
+        return .{
+            .underline_offset = ul_off,
+            .underline_thickness = ul_t,
+            .strikeout_offset = st_off,
+            .strikeout_thickness = st_t,
         };
     }
 
@@ -1191,4 +1258,69 @@ pub fn buildMinimalTestTtf(gpa: std.mem.Allocator) ![]u8 {
         while ((out.items.len & 3) != 0) try out.append(gpa, 0);
     }
     return out.toOwnedSlice(gpa);
+}
+
+test "TtfFont parses post underline and OS/2 strikeout metrics with fallback" {
+    const gpa = std.testing.allocator;
+    const base_ttf = try buildMinimalTestTtf(gpa);
+    defer gpa.free(base_ttf);
+
+    const base_font = try TtfFont.parse(base_ttf);
+    try std.testing.expect(!base_font.has_post_metrics);
+    try std.testing.expect(!base_font.has_os2_strikeout);
+    const fb_m = base_font.decorationMetrics(28.0, 22.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), fb_m.underline_thickness, 1e-4);
+
+    // Build a minimal SFNT wrapper adding 'post' (ul_pos=-100, ul_thick=60) and 'OS/2' (st_size=50, st_pos=325).
+    const orig_n = std.mem.readInt(u16, base_ttf[4..6], .big);
+    const new_n = orig_n + 2;
+    const delta_hdr: u32 = 32;
+    var post: [12]u8 = @splat(0);
+    std.mem.writeInt(i16, post[8..10], -100, .big);
+    std.mem.writeInt(i16, post[10..12], 60, .big);
+    var os2: [32]u8 = @splat(0);
+    std.mem.writeInt(i16, os2[26..28], 50, .big);
+    std.mem.writeInt(i16, os2[28..30], 325, .big);
+
+    var patched: std.ArrayListUnmanaged(u8) = .empty;
+    defer patched.deinit(gpa);
+    try patched.appendSlice(gpa, base_ttf[0..12]);
+    std.mem.writeInt(u16, patched.items[4..6], new_n, .big);
+
+    var ti: usize = 0;
+    while (ti < orig_n) : (ti += 1) {
+        const rec_off = 12 + ti * 16;
+        try patched.appendSlice(gpa, base_ttf[rec_off .. rec_off + 16]);
+        const new_rec = patched.items[patched.items.len - 16 ..];
+        const old_off = std.mem.readInt(u32, new_rec[8..12], .big);
+        std.mem.writeInt(u32, new_rec[8..12], old_off + delta_hdr, .big);
+    }
+    const post_off: u32 = @intCast(base_ttf.len + delta_hdr);
+    const os2_off: u32 = post_off + 12;
+    for ([_]struct { tag: *const [4]u8, off: u32, len: u32 }{
+        .{ .tag = "OS/2", .off = os2_off, .len = 32 },
+        .{ .tag = "post", .off = post_off, .len = 12 },
+    }) |extra| {
+        try patched.appendSlice(gpa, extra.tag);
+        try patched.appendNTimes(gpa, 0, 4);
+        var buf4: [4]u8 = undefined;
+        std.mem.writeInt(u32, &buf4, extra.off, .big);
+        try patched.appendSlice(gpa, &buf4);
+        std.mem.writeInt(u32, &buf4, extra.len, .big);
+        try patched.appendSlice(gpa, &buf4);
+    }
+    try patched.appendSlice(gpa, base_ttf[12 + @as(usize, orig_n) * 16 ..]);
+    try patched.appendSlice(gpa, &post);
+    try patched.appendSlice(gpa, &os2);
+
+    const parsed = try TtfFont.parse(patched.items);
+    try std.testing.expect(parsed.has_post_metrics);
+    try std.testing.expect(parsed.has_os2_strikeout);
+    const dm = parsed.decorationMetrics(20.0, 16.0);
+    // 20 / 1000 = 0.02: ul_thick = 60*0.02 = 1.2; ul_offset = 100*0.02 + 0.6 = 2.6;
+    // st_thick = 50*0.02 = 1.0; st_offset = 325*0.02 - 0.5 = 6.0.
+    try std.testing.expectApproxEqAbs(@as(f32, 1.2), dm.underline_thickness, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.6), dm.underline_offset, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), dm.strikeout_thickness, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 6.0), dm.strikeout_offset, 1e-4);
 }
