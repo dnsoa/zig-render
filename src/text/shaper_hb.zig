@@ -148,6 +148,11 @@ pub const HbFaceCacheEntry = struct {
     hb_face: *anyopaque,
 };
 
+pub const StyleFallbackBucket = struct {
+    indices: [16]usize = undefined,
+    len: usize = 0,
+};
+
 pub const TypoBridge = struct {
     gpa: std.mem.Allocator,
     mu: *types.AtomicSpinLock,
@@ -155,6 +160,8 @@ pub const TypoBridge = struct {
     mem_fonts: *std.ArrayListUnmanaged(MemoryFontRef),
     sys_ft_cache: *std.ArrayListUnmanaged(SysFtCacheEntry),
     hb_face_cache: *std.ArrayListUnmanaged(HbFaceCacheEntry),
+    sys_match_cache: *std.AutoHashMapUnmanaged(u64, ?sys_fc.MatchedFontPath),
+    sys_style_fb_cache: *std.AutoHashMapUnmanaged(u64, StyleFallbackBucket),
 };
 
 pub fn hbTag(name: *const [4]u8) u32 {
@@ -323,19 +330,20 @@ fn getOrCreateDwHbFace(bridge: *const TypoBridge, dw_face: *anyopaque, key_hash:
 }
 
 fn resolveCachedFtFace(bridge: *const TypoBridge, path: []const u8, face_index: u32) ?struct {
+    idx: usize,
     face: *ft.FtFace,
     hb_face: ?*anyopaque,
 } {
     if (comptime !types.use_freetype) return null;
     bridge.mu.lock();
-    for (bridge.sys_ft_cache.items) |entry| {
+    for (bridge.sys_ft_cache.items, 0..) |entry, idx| {
         if (entry.face_index == face_index and std.mem.eql(u8, entry.path, path)) {
             const f = entry.face;
             const hb = entry.hb_face;
             const out_f = if (f) |ff| ff.retain() else null;
             const out_hb = if (hb) |hf| hb_c.hb_face_reference(hf) else null;
             bridge.mu.unlock();
-            return if (out_f) |ff| .{ .face = ff, .hb_face = out_hb } else null;
+            return if (out_f) |ff| .{ .idx = idx, .face = ff, .hb_face = out_hb } else null;
         }
     }
     bridge.mu.unlock();
@@ -345,12 +353,13 @@ fn resolveCachedFtFace(bridge: *const TypoBridge, path: []const u8, face_index: 
 
     bridge.mu.lock();
     defer bridge.mu.unlock();
-    for (bridge.sys_ft_cache.items) |entry| {
+    for (bridge.sys_ft_cache.items, 0..) |entry, idx| {
         if (entry.face_index == face_index and std.mem.eql(u8, entry.path, path)) {
             if (loaded) |ff| ff.release();
             if (hb) |hf| hb_c.hb_face_destroy(hf);
             const f = entry.face orelse return null;
             return .{
+                .idx = idx,
                 .face = f.retain(),
                 .hb_face = if (entry.hb_face) |hf| hb_c.hb_face_reference(hf) else null,
             };
@@ -362,6 +371,7 @@ fn resolveCachedFtFace(bridge: *const TypoBridge, path: []const u8, face_index: 
         if (hb) |hf| hb_c.hb_face_destroy(hf);
         return null;
     };
+    const new_idx = bridge.sys_ft_cache.items.len;
     bridge.sys_ft_cache.append(bridge.gpa, .{
         .path = owned_path,
         .face_index = face_index,
@@ -376,9 +386,121 @@ fn resolveCachedFtFace(bridge: *const TypoBridge, path: []const u8, face_index: 
 
     const ff = loaded orelse return null;
     return .{
+        .idx = new_idx,
         .face = ff.retain(),
         .hb_face = if (hb) |hf| hb_c.hb_face_reference(hf) else null,
     };
+}
+
+const CachedFallbackHit = struct {
+    face: *ft.FtFace,
+    hb_face: ?*anyopaque,
+};
+
+fn lookupOrMatchSystemFont(
+    bridge: *const TypoBridge,
+    family: []const u8,
+    weight: ir.FontWeight,
+    italic: bool,
+    locale: []const u8,
+    cluster_cp: ?u21,
+    prefer_emoji: bool,
+) ?sys_fc.MatchedFontPath {
+    const key = sys_fc.computeMatchCacheKey(family, weight, italic, locale, cluster_cp, prefer_emoji);
+
+    bridge.mu.lock();
+    if (bridge.sys_match_cache.get(key)) |cached| {
+        if (cached) |m| {
+            const duped = bridge.gpa.dupe(u8, m.path) catch {
+                bridge.mu.unlock();
+                return null;
+            };
+            const f_idx = m.face_index;
+            bridge.mu.unlock();
+            return .{ .path = duped, .face_index = f_idx };
+        }
+        bridge.mu.unlock();
+        return null;
+    }
+    bridge.mu.unlock();
+
+    const matched = sys_fc.matchSystemFontPath(bridge.gpa, family, weight, italic, locale, cluster_cp, prefer_emoji);
+
+    bridge.mu.lock();
+    defer bridge.mu.unlock();
+    if (!bridge.sys_match_cache.contains(key) and bridge.sys_match_cache.count() < 4096) {
+        if (matched) |m| {
+            if (bridge.gpa.dupe(u8, m.path)) |cached_path| {
+                bridge.sys_match_cache.put(bridge.gpa, key, .{ .path = cached_path, .face_index = m.face_index }) catch {
+                    bridge.gpa.free(cached_path);
+                };
+            } else |_| {}
+        } else {
+            bridge.sys_match_cache.put(bridge.gpa, key, null) catch {};
+        }
+    }
+    return matched;
+}
+
+fn tryStyleFallbackCache(
+    bridge: *const TypoBridge,
+    style_key: u64,
+    base_cp: u21,
+    prefer_emoji: bool,
+) ?CachedFallbackHit {
+    if (comptime !types.use_freetype) return null;
+    var snap: [16]CachedFallbackHit = undefined;
+    var snap_len: usize = 0;
+
+    bridge.mu.lock();
+    if (bridge.sys_style_fb_cache.get(style_key)) |bucket| {
+        for (bucket.indices[0..bucket.len]) |cache_idx| {
+            if (cache_idx >= bridge.sys_ft_cache.items.len) continue;
+            const entry = bridge.sys_ft_cache.items[cache_idx];
+            if (entry.face) |ff| {
+                if (prefer_emoji and !ff.has_color) continue;
+                snap[snap_len] = .{
+                    .face = ff.retain(),
+                    .hb_face = if (entry.hb_face) |hf| hb_c.hb_face_reference(hf) else null,
+                };
+                snap_len += 1;
+                if (snap_len == snap.len) break;
+            }
+        }
+    }
+    bridge.mu.unlock();
+
+    // Release bridge.mu before acquiring FtFace.mu inside hasGlyph.
+    var winner_idx: ?usize = null;
+    for (snap[0..snap_len], 0..) |cand, i| {
+        if (cand.face.hasGlyph(base_cp)) {
+            winner_idx = i;
+            break;
+        }
+    }
+    for (snap[0..snap_len], 0..) |cand, i| {
+        if (winner_idx != null and winner_idx.? == i) continue;
+        cand.face.release();
+        if (cand.hb_face) |hf| hb_c.hb_face_destroy(hf);
+    }
+    return if (winner_idx) |wi| snap[wi] else null;
+}
+
+fn recordStyleFallbackIdx(bridge: *const TypoBridge, style_key: u64, ft_cache_idx: usize) void {
+    bridge.mu.lock();
+    defer bridge.mu.unlock();
+    if (!bridge.sys_style_fb_cache.contains(style_key) and bridge.sys_style_fb_cache.count() >= 512) return;
+    const gop = bridge.sys_style_fb_cache.getOrPut(bridge.gpa, style_key) catch return;
+    if (!gop.found_existing) {
+        gop.value_ptr.* = .{};
+    }
+    for (gop.value_ptr.indices[0..gop.value_ptr.len]) |existing| {
+        if (existing == ft_cache_idx) return;
+    }
+    if (gop.value_ptr.len < gop.value_ptr.indices.len) {
+        gop.value_ptr.indices[gop.value_ptr.len] = ft_cache_idx;
+        gop.value_ptr.len += 1;
+    }
 }
 
 fn retainUniqueFtInst(list: *std.ArrayListUnmanaged(*ft.FtFaceInstance), gpa: std.mem.Allocator, inst: *ft.FtFaceInstance) !void {
@@ -720,7 +842,7 @@ fn resolveClusterFont(
                 }
             }
             if (p_face == null) {
-                if (sys_fc.matchSystemFontPath(bridge.gpa, st.family, st.weight, st.style == .italic, eff_locale, null, false)) |matched| {
+                if (lookupOrMatchSystemFont(bridge, st.family, st.weight, st.style == .italic, eff_locale, null, false)) |matched| {
                     defer bridge.gpa.free(matched.path);
                     if (resolveCachedFtFace(bridge, matched.path, matched.face_index)) |cf_res| {
                         p_face = cf_res.face;
@@ -776,41 +898,50 @@ fn resolveClusterFont(
                     .variations_applied = p.variations_applied,
                 };
             }
-            if (sys_fc.matchSystemFontPath(bridge.gpa, st.family, st.weight, st.style == .italic, eff_locale, cf.base_cp, cf.prefer_emoji)) |fb_m| {
-                defer bridge.gpa.free(fb_m.path);
-                if (resolveCachedFtFace(bridge, fb_m.path, fb_m.face_index)) |fb_cf| {
-                    defer fb_cf.face.release();
-                    if (fb_cf.face.hasGlyph(cf.base_cp)) {
-                        var fb_var_buf: [32]ir.FontVariation = undefined;
-                        const fb_vars: []const ir.FontVariation = if (cf.prefer_emoji)
-                            &.{}
-                        else
-                            types.buildEffectiveVariations(st, safe_size, &fb_var_buf);
-                        if (ft.FtFaceInstance.create(bridge.gpa, fb_cf.face, fb_vars, oblique)) |fb_inst| {
-                            const m = fb_cf.face.getMetrics(safe_size);
-                            const lh = @ceil(@max(@max(safe_size, m.ascent + m.descent + m.leading), safe_size * line_mult));
-                            const n_v = @min(fb_inst.variations.len, 32);
-                            var res = ResolvedClusterFont{
-                                .kind = .ft,
-                                .ft_inst = fb_inst,
-                                .hb_face = fb_cf.hb_face,
-                                .font_hash = fb_inst.font_hash,
-                                .is_color = fb_cf.face.has_color,
-                                .ascent = m.ascent,
-                                .descent = m.descent,
-                                .line_height = lh,
-                                .dec = m.dec,
-                                .var_count = n_v,
-                                .variations_applied = fb_cf.face.has_var and n_v > 0,
-                            };
-                            if (n_v > 0) @memcpy(res.variations[0..n_v], fb_inst.variations[0..n_v]);
-                            return res;
-                        } else |_| {
+            const fb_style_key = sys_fc.computeStyleFallbackKey(st.family, st.weight, st.style == .italic, eff_locale, cf.prefer_emoji);
+            var fb_hit: ?CachedFallbackHit = tryStyleFallbackCache(bridge, fb_style_key, cf.base_cp, cf.prefer_emoji);
+            if (fb_hit == null) {
+                if (lookupOrMatchSystemFont(bridge, st.family, st.weight, st.style == .italic, eff_locale, cf.base_cp, cf.prefer_emoji)) |fb_m| {
+                    defer bridge.gpa.free(fb_m.path);
+                    if (resolveCachedFtFace(bridge, fb_m.path, fb_m.face_index)) |fb_cf| {
+                        if (fb_cf.face.hasGlyph(cf.base_cp)) {
+                            recordStyleFallbackIdx(bridge, fb_style_key, fb_cf.idx);
+                            fb_hit = .{ .face = fb_cf.face, .hb_face = fb_cf.hb_face };
+                        } else {
+                            fb_cf.face.release();
                             if (fb_cf.hb_face) |hf| hb_c.hb_face_destroy(hf);
                         }
-                    } else {
-                        if (fb_cf.hb_face) |hf| hb_c.hb_face_destroy(hf);
                     }
+                }
+            }
+            if (fb_hit) |hit| {
+                defer hit.face.release();
+                var fb_var_buf: [32]ir.FontVariation = undefined;
+                const fb_vars: []const ir.FontVariation = if (cf.prefer_emoji)
+                    &.{}
+                else
+                    types.buildEffectiveVariations(st, safe_size, &fb_var_buf);
+                if (ft.FtFaceInstance.create(bridge.gpa, hit.face, fb_vars, oblique)) |fb_inst| {
+                    const m = hit.face.getMetrics(safe_size);
+                    const lh = @ceil(@max(@max(safe_size, m.ascent + m.descent + m.leading), safe_size * line_mult));
+                    const n_v = @min(fb_inst.variations.len, 32);
+                    var res = ResolvedClusterFont{
+                        .kind = .ft,
+                        .ft_inst = fb_inst,
+                        .hb_face = hit.hb_face,
+                        .font_hash = fb_inst.font_hash,
+                        .is_color = hit.face.has_color,
+                        .ascent = m.ascent,
+                        .descent = m.descent,
+                        .line_height = lh,
+                        .dec = m.dec,
+                        .var_count = n_v,
+                        .variations_applied = hit.face.has_var and n_v > 0,
+                    };
+                    if (n_v > 0) @memcpy(res.variations[0..n_v], fb_inst.variations[0..n_v]);
+                    return res;
+                } else |_| {
+                    if (hit.hb_face) |hf| hb_c.hb_face_destroy(hf);
                 }
             }
         }
@@ -2127,4 +2258,74 @@ test "resolveSlotScripts: UAX #24 Common/Inherited attachment and multi-script s
     try std.testing.expectEqual(hb_deva, slots[4].script);
     try std.testing.expectEqual(hb_arab, slots[5].script);
     _ = sys_fc;
+}
+
+test "R1-H1: sys_match_cache hits/negative-misses and StyleFallbackBucket deduplication without leaks" {
+    const gpa = std.testing.allocator;
+    var mu: types.AtomicSpinLock = .{};
+    var ft_lib: ft.FtLibrary = .{};
+    defer ft_lib.deinit();
+    var mem_fonts: std.ArrayListUnmanaged(MemoryFontRef) = .empty;
+    defer mem_fonts.deinit(gpa);
+    var sys_ft_cache: std.ArrayListUnmanaged(SysFtCacheEntry) = .empty;
+    defer {
+        for (sys_ft_cache.items) |se| {
+            releaseHbFace(se.hb_face);
+            if (se.face) |ff| ff.release();
+            gpa.free(se.path);
+        }
+        sys_ft_cache.deinit(gpa);
+    }
+    var hb_face_cache: std.ArrayListUnmanaged(HbFaceCacheEntry) = .empty;
+    defer {
+        for (hb_face_cache.items) |he| releaseHbFace(he.hb_face);
+        hb_face_cache.deinit(gpa);
+    }
+    var sys_match_cache: std.AutoHashMapUnmanaged(u64, ?sys_fc.MatchedFontPath) = .empty;
+    defer {
+        var it = sys_match_cache.valueIterator();
+        while (it.next()) |vp| {
+            if (vp.*) |m| gpa.free(m.path);
+        }
+        sys_match_cache.deinit(gpa);
+    }
+    var sys_style_fb_cache: std.AutoHashMapUnmanaged(u64, StyleFallbackBucket) = .empty;
+    defer sys_style_fb_cache.deinit(gpa);
+
+    const bridge = TypoBridge{
+        .gpa = gpa,
+        .mu = &mu,
+        .ft_lib = &ft_lib,
+        .mem_fonts = &mem_fonts,
+        .sys_ft_cache = &sys_ft_cache,
+        .hb_face_cache = &hb_face_cache,
+        .sys_match_cache = &sys_match_cache,
+        .sys_style_fb_cache = &sys_style_fb_cache,
+    };
+
+    // 1. Negative miss memoization: lookupOrMatchSystemFont returns null and caches null key.
+    const neg_key = sys_fc.computeMatchCacheKey("MissingFamily", .w400, false, "", 0x10FFFF, false);
+    try sys_match_cache.put(gpa, neg_key, null);
+    try std.testing.expect(lookupOrMatchSystemFont(&bridge, "MissingFamily", .w400, false, "", 0x10FFFF, false) == null);
+
+    // 2. Positive match memoization: lookupOrMatchSystemFont returns a freshly owned dupe of cached path.
+    const pos_key = sys_fc.computeMatchCacheKey("SansTest", .w400, false, "en", 0x4E2D, false);
+    try sys_match_cache.put(gpa, pos_key, .{
+        .path = try gpa.dupe(u8, "/system/fonts/NotoSansCJK.ttc"),
+        .face_index = 2,
+    });
+    const m1 = lookupOrMatchSystemFont(&bridge, "SansTest", .w400, false, "en", 0x4E2D, false).?;
+    defer gpa.free(m1.path);
+    try std.testing.expectEqualStrings("/system/fonts/NotoSansCJK.ttc", m1.path);
+    try std.testing.expectEqual(@as(u32, 2), m1.face_index);
+
+    // 3. StyleFallbackBucket deduplication across duplicate indices & cap at 16.
+    const sk = sys_fc.computeStyleFallbackKey("SansTest", .w400, false, "zh-Hans", false);
+    recordStyleFallbackIdx(&bridge, sk, 3);
+    recordStyleFallbackIdx(&bridge, sk, 3);
+    recordStyleFallbackIdx(&bridge, sk, 7);
+    const bucket = sys_style_fb_cache.get(sk).?;
+    try std.testing.expectEqual(@as(usize, 2), bucket.len);
+    try std.testing.expectEqual(@as(usize, 3), bucket.indices[0]);
+    try std.testing.expectEqual(@as(usize, 7), bucket.indices[1]);
 }

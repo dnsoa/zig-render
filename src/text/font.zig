@@ -13,6 +13,7 @@ pub const dwrite = @import("dwrite.zig");
 pub const glyph_atlas = @import("atlas.zig");
 pub const unicode = @import("unicode.zig");
 pub const layout = @import("layout.zig");
+pub const sys_fc = @import("sys_fontconfig.zig");
 pub const shaper_hb = @import("shaper_hb.zig");
 
 pub const is_apple_ct = types.is_apple_ct;
@@ -143,6 +144,8 @@ pub const TypoContext = struct {
     hb_mem_fonts: std.ArrayListUnmanaged(shaper_hb.MemoryFontRef) = .empty,
     sys_ft_cache: std.ArrayListUnmanaged(shaper_hb.SysFtCacheEntry) = .empty,
     hb_face_cache: std.ArrayListUnmanaged(shaper_hb.HbFaceCacheEntry) = .empty,
+    sys_match_cache: std.AutoHashMapUnmanaged(u64, ?sys_fc.MatchedFontPath) = .empty,
+    sys_style_fb_cache: std.AutoHashMapUnmanaged(u64, shaper_hb.StyleFallbackBucket) = .empty,
     sys_sans: SysFontSlot = .{},
     sys_mono: SysFontSlot = .{},
     sys_serif: SysFontSlot = .{},
@@ -156,6 +159,8 @@ pub const TypoContext = struct {
             .mem_fonts = &self.hb_mem_fonts,
             .sys_ft_cache = &self.sys_ft_cache,
             .hb_face_cache = &self.hb_face_cache,
+            .sys_match_cache = &self.sys_match_cache,
+            .sys_style_fb_cache = &self.sys_style_fb_cache,
         };
     }
 
@@ -193,6 +198,12 @@ pub const TypoContext = struct {
             shaper_hb.releaseHbFace(he.hb_face);
         }
         self.hb_face_cache.deinit(gpa);
+        var m_it = self.sys_match_cache.valueIterator();
+        while (m_it.next()) |val_ptr| {
+            if (val_ptr.*) |m| gpa.free(m.path);
+        }
+        self.sys_match_cache.deinit(gpa);
+        self.sys_style_fb_cache.deinit(gpa);
         self.ft_lib.deinit();
         self.sys_sans.deinit();
         self.sys_mono.deinit();

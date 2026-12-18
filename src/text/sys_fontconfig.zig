@@ -341,7 +341,7 @@ fn sfntLookupCmapFormat12(sub: []const u8, cp: u21) bool {
     const start_c = sfntReadU32(sub, goff) orelse return false;
     if (cp32 < start_c) return false;
     const start_g = sfntReadU32(sub, goff + 8) orelse return false;
-    return (start_g + (cp32 - start_c)) != 0;
+    return (start_g +% (cp32 - start_c)) != 0;
 }
 
 fn sfntLookupCmap(cmap: []const u8, cp: u21) bool {
@@ -546,6 +546,48 @@ pub const kLinuxEmojiPaths = [_][]const u8{
     "/system/fonts/NotoColorEmoji.ttf",
 };
 
+pub fn computeStyleFallbackKey(
+    family: []const u8,
+    weight: ir.FontWeight,
+    italic: bool,
+    locale: []const u8,
+    prefer_emoji: bool,
+) u64 {
+    var hasher = std.hash.Wyhash.init(0x5359_5346_425F_4B45);
+    for (family) |ch| {
+        const lc = std.ascii.toLower(ch);
+        hasher.update(&.{lc});
+    }
+    hasher.update(&.{0xFF});
+    const w_val: u16 = @backingInt(weight);
+    hasher.update(std.mem.asBytes(&w_val));
+    hasher.update(&.{if (italic) @as(u8, 1) else @as(u8, 0)});
+    hasher.update(&.{0xFE});
+    for (locale) |ch| {
+        const lc = std.ascii.toLower(ch);
+        hasher.update(&.{lc});
+    }
+    hasher.update(&.{if (prefer_emoji) @as(u8, 1) else @as(u8, 0)});
+    return hasher.final() | 1;
+}
+
+pub fn computeMatchCacheKey(
+    family: []const u8,
+    weight: ir.FontWeight,
+    italic: bool,
+    locale: []const u8,
+    cluster_cp: ?u21,
+    prefer_emoji: bool,
+) u64 {
+    const base_k = computeStyleFallbackKey(family, weight, italic, locale, prefer_emoji);
+    var hasher = std.hash.Wyhash.init(base_k);
+    const has_cp: u8 = if (cluster_cp != null) 1 else 0;
+    const cp_u32: u32 = if (cluster_cp) |cp| @intCast(cp) else 0;
+    hasher.update(&.{has_cp});
+    hasher.update(std.mem.asBytes(&cp_u32));
+    return hasher.final() | 1;
+}
+
 pub fn matchSystemFontPath(
     gpa: std.mem.Allocator,
     family: []const u8,
@@ -618,4 +660,20 @@ test "sfntProbeCoverageBytes: verifies cmap glyph coverage and color table detec
 
     const p_bad = sfntProbeCoverageBytes("not-a-font", 0, 'A');
     try std.testing.expect(!p_bad.valid);
+}
+
+test "computeStyleFallbackKey & computeMatchCacheKey: case-insensitive family/locale and distinct dimensions" {
+    const k1 = computeStyleFallbackKey("Sans-Serif", .w400, false, "zh-Hans", false);
+    const k2 = computeStyleFallbackKey("sans-serif", .w400, false, "ZH-HANS", false);
+    try std.testing.expectEqual(k1, k2);
+    try std.testing.expect(k1 != computeStyleFallbackKey("sans-serif", .w700, false, "zh-Hans", false));
+    try std.testing.expect(k1 != computeStyleFallbackKey("sans-serif", .w400, true, "zh-Hans", false));
+    try std.testing.expect(k1 != computeStyleFallbackKey("sans-serif", .w400, false, "ja", false));
+    try std.testing.expect(k1 != computeStyleFallbackKey("sans-serif", .w400, false, "zh-Hans", true));
+
+    const m_null = computeMatchCacheKey("sans-serif", .w400, false, "zh-Hans", null, false);
+    const m_zero = computeMatchCacheKey("sans-serif", .w400, false, "zh-Hans", 0, false);
+    const m_cjk = computeMatchCacheKey("sans-serif", .w400, false, "zh-Hans", 0x4E2D, false);
+    try std.testing.expect(m_null != m_zero);
+    try std.testing.expect(m_zero != m_cjk);
 }
