@@ -5798,6 +5798,146 @@ test "Issue #38: Cross-Backend Hardware Golden Pixel Parity (<= +-4/255)" {
     }
 }
 
+test "Issue #38: Fresh-engine programmable blend without prior blur" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const W: u32 = 160;
+    const H: u32 = 64;
+
+    var sw_engine = try Engine.init(gpa, io, .software);
+    defer sw_engine.deinit();
+    var sw_out = try nsw.SwOffscreenTarget.init(gpa, W, H);
+    defer sw_out.deinit();
+
+    var metal_engine: ?Engine = null;
+    var metal_out: OffscreenTarget = .{};
+    defer {
+        metal_out.deinit();
+        if (metal_engine) |*e| e.deinit();
+    }
+    if (comptime is_apple_metal) {
+        metal_engine = try Engine.init(gpa, io, .metal);
+        metal_out = try OffscreenTarget.initMetal(W, H);
+    }
+
+    const angle_ctx: ?*AngleTestContext = try AngleTestContext.initPbuffer(gpa, W, H);
+    var gles_engine: ?Engine = null;
+    defer {
+        if (gles_engine) |*e| e.deinit();
+        if (angle_ctx) |a| a.deinit();
+    }
+    if (angle_ctx) |a| {
+        gles_engine = try Engine.init(gpa, io, a.backendDesc());
+    }
+
+    var d3d_engine: ?Engine = null;
+    var d3d_out: ?nd3d.D3d11OffscreenTarget = null;
+    defer {
+        if (d3d_out) |*o| o.deinit();
+        if (d3d_engine) |*e| e.deinit();
+    }
+    if (comptime is_windows_d3d11) {
+        d3d_engine = try Engine.init(gpa, io, .{ .d3d11 = .{ .prefer_warp = true } });
+        d3d_out = try nd3d.D3d11OffscreenTarget.init(d3d_engine.?.rawD3d11Device().?, W, H);
+    }
+
+    var vk_engine: ?Engine = if (comptime build_options.native_vulkan)
+        Engine.init(gpa, io, .{ .vulkan = .{} }) catch |err| switch (err) {
+            error.VulkanLoaderUnavailable, error.VulkanNoPhysicalDevice, error.VulkanInstanceCreateFailed => null,
+            else => return err,
+        }
+    else
+        null;
+    var vk_out: ?nvk.VkOffscreenTarget = null;
+    defer {
+        if (vk_out) |*o| o.deinit();
+        if (vk_engine) |*e| e.deinit();
+    }
+    if (vk_engine) |*ve| {
+        vk_out = try nvk.VkOffscreenTarget.init(ve.vulkanRenderer().?, W, H);
+    }
+
+    const vp = geom.Rect{ .x = 0, .y = 0, .w = W, .h = H };
+    var rec = canvas.Recorder.init(gpa, vp);
+    defer rec.deinit();
+    try rec.fillRect(vp, geom.Color.rgba(0, 0, 0, 0));
+
+    const slots = [_]struct { x: f32, mode: geom.BlendMode, px_x: u32, expected: [4]u8, name: []const u8 }{
+        .{ .x = 8, .mode = .difference, .px_x = 24, .expected = .{ 102, 102, 128, 191 }, .name = "fresh_difference" },
+        .{ .x = 44, .mode = .overlay, .px_x = 60, .expected = .{ 117, 134, 140, 191 }, .name = "fresh_overlay" },
+        .{ .x = 80, .mode = .darken, .px_x = 96, .expected = .{ 102, 115, 89, 191 }, .name = "fresh_darken" },
+        .{ .x = 116, .mode = .lighten, .px_x = 132, .expected = .{ 128, 134, 140, 191 }, .name = "fresh_lighten" },
+    };
+    for (slots) |s| {
+        const r = geom.Rect{ .x = s.x, .y = 12, .w = 32, .h = 32 };
+        try rec.save();
+        try rec.setBlendMode(.source);
+        try rec.fillRect(r, geom.Color.rgba(0.4, 0.8, 1.0, 0.5));
+        try rec.restore();
+
+        try rec.saveLayer(r, .{ .blend_mode = s.mode });
+        try rec.fillRect(r, geom.Color.rgba(0.8, 0.5, 0.2, 0.5));
+        try rec.restore();
+    }
+
+    var dl = try rec.finish();
+    defer dl.release();
+
+    var tree: compositor.LayerTree = .{};
+    defer tree.deinit(gpa);
+    const root = try tree.addRoot(gpa);
+    _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = dl, .local_bounds = vp, .dl_gen = 1 });
+
+    var tracker: compositor.DamageTracker = .{};
+    defer tracker.deinit(gpa);
+    var ext_reg = ext.ExternalTextureRegistry.init(gpa, io);
+    defer ext_reg.deinit();
+
+    const dmg = try tracker.compute(gpa, &tree, vp);
+    var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
+    defer plan.deinit(gpa);
+
+    try std.testing.expect(sw_engine.presentPlan(1, sw_out.presentTarget(), W, H, 1, &plan, &ext_reg));
+    const sw_px = sw_out.pixels();
+    for (slots) |s| {
+        try expectColorNear(pixelAt(sw_px, W, s.px_x, 28), s.expected, 4);
+    }
+
+    const rb_buf = try gpa.alloc(u8, W * H * 4);
+    defer gpa.free(rb_buf);
+
+    if (metal_engine) |*me| {
+        try std.testing.expect(me.presentPlan(2, metal_out.presentTarget(), W, H, 1, &plan, &ext_reg));
+        try std.testing.expect(metal_out.readRgba(rb_buf));
+        for (slots) |s| {
+            try expectGoldenBackendParity("Apple Metal", "Issue38NoBlur", s.name, s.px_x, 28, pixelAt(sw_px, W, s.px_x, 28), pixelAt(rb_buf, W, s.px_x, 28), 4);
+        }
+    }
+    if (gles_engine) |*ge| {
+        try std.testing.expect(ge.presentPlan(3, .{ .gl_fbo = 0 }, W, H, 1, &plan, &ext_reg));
+        try angle_ctx.?.readTopDownRgba(rb_buf);
+        for (slots) |s| {
+            try expectGoldenBackendParity("GLES 3.0 (ANGLE)", "Issue38NoBlur", s.name, s.px_x, 28, pixelAt(sw_px, W, s.px_x, 28), pixelAt(rb_buf, W, s.px_x, 28), 4);
+        }
+    }
+    if (d3d_engine) |*de| {
+        const dt = &d3d_out.?;
+        try std.testing.expect(de.presentPlan(4, dt.presentTarget(), W, H, 1, &plan, &ext_reg));
+        try std.testing.expect(dt.readRgba(rb_buf));
+        for (slots) |s| {
+            try expectGoldenBackendParity("Direct3D 11 (WARP)", "Issue38NoBlur", s.name, s.px_x, 28, pixelAt(sw_px, W, s.px_x, 28), pixelAt(rb_buf, W, s.px_x, 28), 4);
+        }
+    }
+    if (vk_engine) |*ve| {
+        const vt = &vk_out.?;
+        try std.testing.expect(ve.presentPlan(5, vt.presentTarget(), W, H, 1, &plan, &ext_reg));
+        try std.testing.expect(vt.readRgba(rb_buf));
+        for (slots) |s| {
+            try expectGoldenBackendParity("Vulkan 1.1+", "Issue38NoBlur", s.name, s.px_x, 28, pixelAt(sw_px, W, s.px_x, 28), pixelAt(rb_buf, W, s.px_x, 28), 4);
+        }
+    }
+}
+
 test {
     _ = @import("complex_text_e2e_test.zig");
 }

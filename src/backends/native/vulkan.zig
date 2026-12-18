@@ -2604,6 +2604,8 @@ pub const NativeVulkan2D = struct {
         {
             var max_layer_w: [MAX_LAYER_STACK]i32 = @splat(0);
             var max_layer_h: [MAX_LAYER_STACK]i32 = @splat(0);
+            var sim_layer_w: [MAX_LAYER_STACK]i32 = @splat(0);
+            var sim_layer_h: [MAX_LAYER_STACK]i32 = @splat(0);
             var max_blur_w: i32 = 0;
             var max_blur_h: i32 = 0;
             var sim_depth: usize = 0;
@@ -2612,18 +2614,28 @@ pub const NativeVulkan2D = struct {
                 switch (kind) {
                     .push_layer => {
                         if (sim_depth < MAX_LAYER_STACK) {
-                            max_layer_w[sim_depth] = @max(max_layer_w[sim_depth], @max(1, cmd.rect_px[2]));
-                            max_layer_h[sim_depth] = @max(max_layer_h[sim_depth], @max(1, cmd.rect_px[3]));
+                            const lw = @max(1, cmd.rect_px[2]);
+                            const lh = @max(1, cmd.rect_px[3]);
+                            sim_layer_w[sim_depth] = lw;
+                            sim_layer_h[sim_depth] = lh;
+                            max_layer_w[sim_depth] = @max(max_layer_w[sim_depth], lw);
+                            max_layer_h[sim_depth] = @max(max_layer_h[sim_depth], lh);
                             sim_depth += 1;
                         }
                     },
                     .pop_layer => {
-                        if (sim_depth > 0) sim_depth -= 1;
+                        var pop_lw = @max(1, cmd.rect_px[2]);
+                        var pop_lh = @max(1, cmd.rect_px[3]);
+                        if (sim_depth > 0) {
+                            sim_depth -= 1;
+                            pop_lw = @max(pop_lw, sim_layer_w[sim_depth]);
+                            pop_lh = @max(pop_lh, sim_layer_h[sim_depth]);
+                        }
                         const pb: n2d.BlendKind = @fromBackingInt(cmd.blend);
                         const pb_prog = (pb == .overlay or pb == .darken or pb == .lighten or pb == .difference);
                         if (cmd.params[0] > 0.05 or cmd.params[1] > 0.05 or pb_prog) {
-                            max_blur_w = @max(max_blur_w, @max(1, cmd.rect_px[2]));
-                            max_blur_h = @max(max_blur_h, @max(1, cmd.rect_px[3]));
+                            max_blur_w = @max(max_blur_w, pop_lw);
+                            max_blur_h = @max(max_blur_h, pop_lh);
                         }
                     },
                     .backdrop_blur => {
@@ -3030,9 +3042,8 @@ pub const NativeVulkan2D = struct {
                     const is_prog_blend = (pop_bkind == .overlay or pop_bkind == .darken or pop_bkind == .lighten or pop_bkind == .difference);
                     if (is_prog_blend and cmd.aux_prim_vert_count >= 6 and comp_rt.view != 0 and
                         child.logic_w > 0 and child.logic_h > 0 and
-                        self.blur_ping.fb != 0 and self.blur_pong.fb != 0 and
-                        self.blur_ping.w >= child.logic_w and self.blur_ping.h >= child.logic_h and
-                        self.blur_pong.w >= child.logic_w and self.blur_pong.h >= child.logic_h)
+                        self.ensureRenderTexFormat(&self.blur_ping, child.logic_w, child.logic_h, true, rt_fmt, rp_clear) and
+                        self.ensureRenderTexFormat(&self.blur_pong, child.logic_w, child.logic_h, true, rt_fmt, rp_clear))
                     {
                         const lw = child.logic_w;
                         const lh = child.logic_h;
