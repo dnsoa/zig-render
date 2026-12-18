@@ -47,6 +47,19 @@ pub const win_dwrite = struct {
     pub const IID_IDWriteFactory2 = GUID{ .Data1 = 0x0439fc60, .Data2 = 0xca44, .Data3 = 0x4994, .Data4 = .{ 0x8d, 0xee, 0x3a, 0x9a, 0xf7, 0xb7, 0x32, 0xec } };
     pub const IID_IDWriteFontFileLoader = GUID{ .Data1 = 0x727cad4e, .Data2 = 0xd6af, .Data3 = 0x4c9e, .Data4 = .{ 0x8a, 0x08, 0xd6, 0x95, 0xb1, 0x1c, 0xaa, 0x49 } };
     pub const IID_IDWriteFontFileStream = GUID{ .Data1 = 0x6d4865fe, .Data2 = 0x0ab8, .Data3 = 0x4d91, .Data4 = .{ 0x8f, 0x62, 0x5d, 0xd6, 0xbe, 0x34, 0xa3, 0xe0 } };
+    pub const IID_IDWriteTextAnalysisSource = GUID{ .Data1 = 0x688e1a58, .Data2 = 0x5094, .Data3 = 0x47c8, .Data4 = .{ 0xad, 0xc8, 0xfb, 0xce, 0xa6, 0x0a, 0xe9, 0x2b } };
+    pub const IID_IDWriteFontFace5 = GUID{ .Data1 = 0x98eff3a5, .Data2 = 0xb667, .Data3 = 0x479a, .Data4 = .{ 0xb1, 0x45, 0xe2, 0xfa, 0x5b, 0x9f, 0xdc, 0x29 } };
+
+    pub const DWRITE_FONT_AXIS_VALUE = extern struct {
+        axisTag: u32,
+        value: f32,
+    };
+
+    pub const DWRITE_FONT_AXIS_RANGE = extern struct {
+        axisTag: u32,
+        minValue: f32,
+        maxValue: f32,
+    };
 
     const S_OK: i32 = 0;
     const E_NOINTERFACE: i32 = @bitCast(@as(u32, 0x80004002));
@@ -146,13 +159,14 @@ pub const win_dwrite = struct {
     pub const DwMemBlob = struct {
         gpa: std.mem.Allocator,
         refs: std.atomic.Value(u32) = .init(1),
+        stable_id: u64,
         bytes: []u8,
 
         pub fn create(gpa: std.mem.Allocator, font_bytes: []const u8) !*DwMemBlob {
             const copy = try gpa.dupe(u8, font_bytes);
             errdefer gpa.free(copy);
             const node = try gpa.create(DwMemBlob);
-            node.* = .{ .gpa = gpa, .bytes = copy };
+            node.* = .{ .gpa = gpa, .stable_id = types.nextStableFontId(), .bytes = copy };
             return node;
         }
 
@@ -412,14 +426,14 @@ pub const win_dwrite = struct {
         return fn_ptr(font, cp, &exists) >= 0 and exists != 0;
     }
 
-    fn faceGetMetrics(face: *ComObj) DWRITE_FONT_METRICS {
+    pub fn faceGetMetrics(face: *ComObj) DWRITE_FONT_METRICS {
         const fn_ptr: *const fn (*ComObj, *DWRITE_FONT_METRICS) callconv(win_cc) void = @ptrCast(@alignCast(face.vtbl[8]));
         var fm: DWRITE_FONT_METRICS = .{};
         fn_ptr(face, &fm);
         return fm;
     }
 
-    fn faceGlyphIndex(face: *ComObj, cp: u32) u16 {
+    pub fn faceGlyphIndex(face: *ComObj, cp: u32) u16 {
         const fn_ptr: *const fn (*ComObj, *const u32, u32, *u16) callconv(win_cc) i32 = @ptrCast(@alignCast(face.vtbl[11]));
         var gid: u16 = 0;
         if (fn_ptr(face, &cp, 1, &gid) < 0) return 0;
@@ -433,11 +447,365 @@ pub const win_dwrite = struct {
         return @as(f32, @floatFromInt(gm.advanceWidth)) * em_size / @max(@as(f32, @floatFromInt(upm)), 1.0);
     }
 
-    fn hashFacePtr(ptr: *anyopaque) u64 {
-        var x: u64 = @intFromPtr(ptr);
-        x = (x ^ (x >> 30)) *% 0xbf58476d1ce4e5b9;
-        x = (x ^ (x >> 27)) *% 0x94d049bb133111eb;
-        return (x ^ (x >> 31)) | 1;
+    pub fn tryGetFontTable(
+        raw_face: *anyopaque,
+        open_type_tag_be: u32,
+    ) ?struct { ptr: [*]const u8, len: u32, ctx: ?*anyopaque } {
+        if (comptime !is_win_dwrite) return null;
+        const face: *ComObj = @ptrCast(@alignCast(raw_face));
+        // DirectWrite `DWRITE_MAKE_OPENTYPE_TAG` expects little-endian tag order; HarfBuzz passes BE.
+        const le_tag = @byteSwap(open_type_tag_be);
+        const try_fn: *const fn (*ComObj, u32, *?*const anyopaque, *u32, *?*anyopaque, *i32) callconv(win_cc) i32 = @ptrCast(@alignCast(face.vtbl[12]));
+        var data_ptr: ?*const anyopaque = null;
+        var data_len: u32 = 0;
+        var table_ctx: ?*anyopaque = null;
+        var exists: i32 = 0;
+        if (try_fn(face, le_tag, &data_ptr, &data_len, &table_ctx, &exists) < 0 or exists == 0 or data_ptr == null or data_len == 0) {
+            if (table_ctx != null) releaseFontTable(raw_face, table_ctx);
+            return null;
+        }
+        return .{
+            .ptr = @ptrCast(data_ptr.?),
+            .len = data_len,
+            .ctx = table_ctx,
+        };
+    }
+
+    pub fn releaseFontTable(raw_face: *anyopaque, table_ctx: ?*anyopaque) void {
+        if (comptime !is_win_dwrite) return;
+        if (table_ctx == null) return;
+        const face: *ComObj = @ptrCast(@alignCast(raw_face));
+        const rel_fn: *const fn (*ComObj, ?*anyopaque) callconv(win_cc) void = @ptrCast(@alignCast(face.vtbl[13]));
+        rel_fn(face, table_ctx);
+    }
+
+    pub fn faceHasColorTables(raw_face: *anyopaque) bool {
+        if (comptime !is_win_dwrite) return false;
+        inline for ([_]u32{ 0x434F4C52, 0x43424454, 0x73626978 }) |tag_be| {
+            if (tryGetFontTable(raw_face, tag_be)) |tbl| {
+                releaseFontTable(raw_face, tbl.ctx);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn computeFaceHash(raw_face: *anyopaque, mem_blob: ?*DwMemBlob, variations: []const ir.FontVariation) u64 {
+        const face: *ComObj = @ptrCast(@alignCast(raw_face));
+        const get_idx: *const fn (*ComObj) callconv(win_cc) u32 = @ptrCast(@alignCast(face.vtbl[5]));
+        const face_idx = get_idx(face);
+        if (mem_blob) |mb| {
+            return types.computeFontHash(mb.stable_id, face_idx, variations);
+        }
+
+        const get_files: *const fn (*ComObj, *u32, ?[*]?*ComObj) callconv(win_cc) i32 = @ptrCast(@alignCast(face.vtbl[4]));
+        var file_count: u32 = 1;
+        var files: [1]?*ComObj = .{null};
+        var base_id: u64 = 0;
+        if (get_files(face, &file_count, &files) >= 0 and files[0] != null) {
+            defer comRelease(files[0]);
+            const fobj = files[0].?;
+            const get_ref_key: *const fn (*ComObj, *?*const anyopaque, *u32) callconv(win_cc) i32 = @ptrCast(@alignCast(fobj.vtbl[3]));
+            var ref_ptr: ?*const anyopaque = null;
+            var ref_sz: u32 = 0;
+            if (get_ref_key(fobj, &ref_ptr, &ref_sz) >= 0 and ref_ptr != null and ref_sz > 0 and ref_sz != @sizeOf(usize)) {
+                const key_bytes = @as([*]const u8, @ptrCast(ref_ptr.?))[0..ref_sz];
+                base_id = std.hash.Wyhash.hash(0x4457_4649_4C45, key_bytes) | 1;
+            }
+        }
+        if (base_id == 0) {
+            if (tryGetFontTable(raw_face, 0x68656164)) |head_tbl| {
+                defer releaseFontTable(raw_face, head_tbl.ctx);
+                base_id = std.hash.Wyhash.hash(0x4457_4845_4144, head_tbl.ptr[0..@min(head_tbl.len, 64)]) | 1;
+            } else {
+                base_id = types.nextStableFontId();
+            }
+        }
+        return types.computeFontHash(base_id, face_idx, variations);
+    }
+
+    pub fn createPrimaryFontFace(
+        mem_dw_face: ?*anyopaque,
+        family: []const u8,
+        weight: ir.FontWeight,
+        italic: bool,
+    ) ?struct { face: *ComObj, from_mem: bool } {
+        if (!ensureReady()) return null;
+        if (mem_dw_face) |df| {
+            comAddRef(df);
+            return .{ .face = @ptrCast(@alignCast(df)), .from_mem = true };
+        }
+        const mapped = mapCssFamily(family);
+        const w: u32 = @backingInt(weight);
+        const sys_font = findSystemFont(mapped, w, italic) orelse
+            findSystemFont("Segoe UI", w, italic) orelse
+            findSystemFont("Arial", w, italic) orelse return null;
+        defer comRelease(sys_font);
+        const face = fontCreateFace(sys_font) orelse return null;
+        return .{ .face = face, .from_mem = false };
+    }
+
+    pub fn createVariedFontFace(
+        base_face: *ComObj,
+        mem_blob: ?*DwMemBlob,
+        variations: []const ir.FontVariation,
+    ) struct { face: *ComObj, variations_applied: bool, font_hash: u64 } {
+        if (variations.len > 0) blk: {
+            const qi: *const fn (*ComObj, *const GUID, *?*ComObj) callconv(win_cc) i32 = @ptrCast(@alignCast(base_face.vtbl[0]));
+            var ff5_raw: ?*ComObj = null;
+            if (qi(base_face, &IID_IDWriteFontFace5, &ff5_raw) < 0 or ff5_raw == null) break :blk;
+            defer comRelease(ff5_raw);
+            const ff5 = ff5_raw.?;
+
+            const has_var_fn: *const fn (*ComObj) callconv(win_cc) i32 = @ptrCast(@alignCast(ff5.vtbl[55]));
+            if (has_var_fn(ff5) == 0) break :blk;
+
+            const get_res_fn: *const fn (*ComObj, *?*ComObj) callconv(win_cc) i32 = @ptrCast(@alignCast(ff5.vtbl[56]));
+            var res_raw: ?*ComObj = null;
+            if (get_res_fn(ff5, &res_raw) < 0 or res_raw == null) break :blk;
+            defer comRelease(res_raw);
+            const res = res_raw.?;
+
+            const get_axis_cnt: *const fn (*ComObj) callconv(win_cc) u32 = @ptrCast(@alignCast(res.vtbl[5]));
+            const axis_cnt = get_axis_cnt(res);
+            if (axis_cnt == 0 or axis_cnt > 32) break :blk;
+
+            var axis_vals: [32]DWRITE_FONT_AXIS_VALUE = undefined;
+            var axis_ranges: [32]DWRITE_FONT_AXIS_RANGE = undefined;
+            const get_def: *const fn (*ComObj, [*]DWRITE_FONT_AXIS_VALUE, u32) callconv(win_cc) i32 = @ptrCast(@alignCast(res.vtbl[6]));
+            const get_rng: *const fn (*ComObj, [*]DWRITE_FONT_AXIS_RANGE, u32) callconv(win_cc) i32 = @ptrCast(@alignCast(res.vtbl[7]));
+            if (get_def(res, &axis_vals, axis_cnt) < 0 or get_rng(res, &axis_ranges, axis_cnt) < 0) break :blk;
+
+            var any_matched = false;
+            for (0..axis_cnt) |ai| {
+                for (variations) |v| {
+                    const dw_tag: u32 = @bitCast(v.tag);
+                    if (axis_vals[ai].axisTag == dw_tag) {
+                        axis_vals[ai].value = std.math.clamp(v.value, axis_ranges[ai].minValue, @max(axis_ranges[ai].minValue, axis_ranges[ai].maxValue));
+                        any_matched = true;
+                    }
+                }
+            }
+            if (!any_matched) break :blk;
+
+            const create_ff: *const fn (*ComObj, u32, [*]const DWRITE_FONT_AXIS_VALUE, u32, *?*ComObj) callconv(win_cc) i32 = @ptrCast(@alignCast(res.vtbl[13]));
+            var new_ff5: ?*ComObj = null;
+            if (create_ff(res, DWRITE_FONT_SIMULATIONS_NONE, &axis_vals, axis_cnt, &new_ff5) >= 0 and new_ff5 != null) {
+                var norm_vars: [32]ir.FontVariation = undefined;
+                for (0..axis_cnt) |ai| {
+                    norm_vars[ai] = .{ .tag = @bitCast(axis_vals[ai].axisTag), .value = axis_vals[ai].value };
+                }
+                const fhash = computeFaceHash(@ptrCast(new_ff5.?), mem_blob, norm_vars[0..axis_cnt]);
+                return .{ .face = new_ff5.?, .variations_applied = true, .font_hash = fhash };
+            }
+        }
+        comAddRef(base_face);
+        return .{
+            .face = base_face,
+            .variations_applied = false,
+            .font_hash = computeFaceHash(@ptrCast(base_face), mem_blob, &.{}),
+        };
+    }
+
+    const DwClusterAnalysisSource = extern struct {
+        vtbl: [*]const *const anyopaque = &source_vtbl,
+        text_u16: [*]const u16,
+        text_len: u32,
+        locale_z: [*:0]const u16,
+
+        const source_vtbl = [_]*const anyopaque{
+            @ptrCast(&queryInterface),
+            @ptrCast(&addRef),
+            @ptrCast(&release),
+            @ptrCast(&getTextAtPosition),
+            @ptrCast(&getTextBeforePosition),
+            @ptrCast(&getParagraphReadingDirection),
+            @ptrCast(&getLocaleName),
+            @ptrCast(&getNumberSubstitution),
+        };
+
+        fn queryInterface(self: *DwClusterAnalysisSource, riid: *const GUID, ppv: *?*anyopaque) callconv(win_cc) i32 {
+            if (riid.eql(IID_IUnknown) or riid.eql(IID_IDWriteTextAnalysisSource)) {
+                ppv.* = self;
+                return S_OK;
+            }
+            ppv.* = null;
+            return E_NOINTERFACE;
+        }
+        fn addRef(_: *DwClusterAnalysisSource) callconv(win_cc) u32 {
+            return 2;
+        }
+        fn release(_: *DwClusterAnalysisSource) callconv(win_cc) u32 {
+            return 1;
+        }
+        fn getTextAtPosition(self: *DwClusterAnalysisSource, pos: u32, out_text: *[*]const u16, out_len: *u32) callconv(win_cc) i32 {
+            if (pos >= self.text_len) {
+                out_text.* = self.text_u16 + self.text_len;
+                out_len.* = 0;
+            } else {
+                out_text.* = self.text_u16 + pos;
+                out_len.* = self.text_len - pos;
+            }
+            return S_OK;
+        }
+        fn getTextBeforePosition(self: *DwClusterAnalysisSource, pos: u32, out_text: *[*]const u16, out_len: *u32) callconv(win_cc) i32 {
+            out_text.* = self.text_u16;
+            out_len.* = @min(pos, self.text_len);
+            return S_OK;
+        }
+        fn getParagraphReadingDirection(_: *DwClusterAnalysisSource) callconv(win_cc) u32 {
+            return 0;
+        }
+        fn getLocaleName(self: *DwClusterAnalysisSource, pos: u32, out_len: *u32, out_locale: *[*:0]const u16) callconv(win_cc) i32 {
+            out_len.* = if (pos < self.text_len) self.text_len - pos else 0;
+            out_locale.* = self.locale_z;
+            return S_OK;
+        }
+        fn getNumberSubstitution(_: *DwClusterAnalysisSource, pos: u32, out_len: *u32, out_sub: *?*anyopaque) callconv(win_cc) i32 {
+            out_len.* = pos;
+            out_sub.* = null;
+            return S_OK;
+        }
+    };
+
+    pub fn mapFallbackCluster(
+        family: []const u8,
+        weight: ir.FontWeight,
+        italic: bool,
+        locale: []const u8,
+        cluster_utf8: []const u8,
+        prefer_emoji: bool,
+    ) ?*ComObj {
+        if (!ensureReady()) return null;
+        const w: u32 = @backingInt(weight);
+        const first_cp: u21 = if (cluster_utf8.len > 0)
+            (std.unicode.utf8Decode(cluster_utf8[0..@min(cluster_utf8.len, std.unicode.utf8ByteSequenceLength(cluster_utf8[0]) catch 1)]) catch ' ')
+        else
+            ' ';
+
+        if (prefer_emoji) {
+            if (findSystemFont("Segoe UI Emoji", w, false)) |ef| {
+                defer comRelease(ef);
+                if (fontHasChar(ef, first_cp)) {
+                    if (fontCreateFace(ef)) |face| return face;
+                }
+            }
+        }
+
+        if (g_factory2) |fac2| {
+            const get_fb: *const fn (*ComObj, *?*ComObj) callconv(win_cc) i32 = @ptrCast(@alignCast(fac2.vtbl[26]));
+            var fb: ?*ComObj = null;
+            if (get_fb(fac2, &fb) >= 0 and fb != null) {
+                defer comRelease(fb);
+                var u16_buf: [64]u16 = undefined;
+                if (std.unicode.utf8ToUtf16Le(&u16_buf, cluster_utf8)) |u16_len| {
+                    if (u16_len > 0) {
+                        var loc_buf: [64]u16 = undefined;
+                        const loc_len = if (locale.len > 0)
+                            (std.unicode.utf8ToUtf16Le(&loc_buf, locale) catch 0)
+                        else
+                            0;
+                        loc_buf[@min(loc_len, loc_buf.len - 1)] = 0;
+
+                        var fam_buf: [128]u16 = undefined;
+                        const mapped_fam = mapCssFamily(family);
+                        const fam_len = std.unicode.utf8ToUtf16Le(&fam_buf, mapped_fam) catch 0;
+                        fam_buf[@min(fam_len, fam_buf.len - 1)] = 0;
+
+                        var src = DwClusterAnalysisSource{
+                            .text_u16 = &u16_buf,
+                            .text_len = @intCast(u16_len),
+                            .locale_z = loc_buf[0..@min(loc_len, loc_buf.len - 1) :0].ptr,
+                        };
+                        const map_chars: *const fn (
+                            *ComObj,
+                            *DwClusterAnalysisSource,
+                            u32,
+                            u32,
+                            ?*ComObj,
+                            ?[*:0]const u16,
+                            u32,
+                            u32,
+                            u32,
+                            *u32,
+                            *?*ComObj,
+                            *f32,
+                        ) callconv(win_cc) i32 = @ptrCast(@alignCast(fb.?.vtbl[3]));
+                        var mapped_len: u32 = 0;
+                        var mapped_font: ?*ComObj = null;
+                        var scale: f32 = 1.0;
+                        const dw_style: u32 = if (italic) DWRITE_FONT_STYLE_ITALIC else DWRITE_FONT_STYLE_NORMAL;
+                        if (map_chars(
+                            fb.?,
+                            &src,
+                            0,
+                            @intCast(u16_len),
+                            g_sys_coll,
+                            if (fam_len > 0) fam_buf[0..fam_len :0].ptr else null,
+                            w,
+                            dw_style,
+                            DWRITE_FONT_STRETCH_NORMAL,
+                            &mapped_len,
+                            &mapped_font,
+                            &scale,
+                        ) >= 0 and mapped_font != null) {
+                            defer comRelease(mapped_font);
+                            if (fontCreateFace(mapped_font.?)) |face| {
+                                if (faceGlyphIndex(face, first_cp) != 0) return face;
+                                comRelease(face);
+                            }
+                        }
+                    }
+                } else |_| {}
+            }
+        }
+
+        const fallback_families = [_][]const u8{
+            "Segoe UI Emoji",
+            "Microsoft YaHei",
+            "Yu Gothic UI",
+            "Malgun Gothic",
+            "Segoe UI Symbol",
+            "SimSun",
+            "Segoe UI",
+        };
+        for (fallback_families) |fb_name| {
+            if (findSystemFont(fb_name, w, italic)) |fb_font| {
+                defer comRelease(fb_font);
+                if (fontHasChar(fb_font, first_cp)) {
+                    if (fontCreateFace(fb_font)) |fb_face| return fb_face;
+                }
+            }
+        }
+        return null;
+    }
+
+    pub fn faceMetricsAndDecorations(face: *ComObj, safe_size: f32, line_mult: f32) struct {
+        ascent: f32,
+        descent: f32,
+        line_height: f32,
+        dec: types.FontDecorationMetrics,
+    } {
+        const fm = faceGetMetrics(face);
+        const upm = @max(@as(f32, @floatFromInt(fm.designUnitsPerEm)), 1.0);
+        const asc = @max(1.0, @as(f32, @floatFromInt(fm.ascent)) * safe_size / upm);
+        const desc = @max(0.0, @as(f32, @floatFromInt(fm.descent)) * safe_size / upm);
+        const lead = @max(0.0, @as(f32, @floatFromInt(fm.lineGap)) * safe_size / upm);
+        const lh = @ceil(@max(@max(safe_size, asc + desc + lead), safe_size * line_mult));
+        var dec = types.defaultDecorationMetrics(safe_size, asc);
+        if (fm.underlineThickness > 0) {
+            dec.underline_thickness = @max(0.5, @as(f32, @floatFromInt(fm.underlineThickness)) * safe_size / upm);
+            if (fm.underlinePosition < 0) {
+                dec.underline_offset = @max(0.5, (-@as(f32, @floatFromInt(fm.underlinePosition)) * safe_size / upm));
+            }
+        }
+        if (fm.strikethroughThickness > 0) {
+            dec.strikeout_thickness = @max(0.5, @as(f32, @floatFromInt(fm.strikethroughThickness)) * safe_size / upm);
+            if (fm.strikethroughPosition > 0) {
+                dec.strikeout_offset = @max(0.5, @as(f32, @floatFromInt(fm.strikethroughPosition)) * safe_size / upm);
+            }
+        }
+        return .{ .ascent = asc, .descent = desc, .line_height = lh, .dec = dec };
     }
 
     pub fn shapeSegment(
@@ -562,7 +930,7 @@ pub const win_dwrite = struct {
 
             try atoms.append(gpa, .{
                 .source = if (gid != 0)
-                    .{ .dw_face = .{ .ptr = @ptrCast(chosen_face), .font_hash = hashFacePtr(@ptrCast(chosen_face)) } }
+                    .{ .dw_face = .{ .ptr = @ptrCast(chosen_face), .font_hash = computeFaceHash(@ptrCast(chosen_face), if (used_mem) mem_dw_blob else null, &.{}) } }
                 else if (is_sp)
                     .{ .fallback_cp = ' ' }
                 else

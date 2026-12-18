@@ -10,7 +10,57 @@ const ttf = @import("ttf.zig");
 pub const is_apple_ct = (builtin.target.os.tag == .macos or builtin.target.os.tag == .ios) and
     build_options.backend == .native;
 pub const is_win_dwrite = builtin.target.os.tag == .windows and build_options.backend == .native;
+pub const use_harfbuzz = build_options.use_harfbuzz;
+pub const use_freetype = build_options.use_freetype;
 pub const win_cc: std.builtin.CallingConvention = if (builtin.target.os.tag == .windows) .winapi else .c;
+
+/// Lightweight target-independent spinlock (safe without `std.Io`).
+pub const AtomicSpinLock = struct {
+    locked: std.atomic.Value(bool) = .init(false),
+
+    pub fn lock(self: *AtomicSpinLock) void {
+        while (self.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    pub fn unlock(self: *AtomicSpinLock) void {
+        self.locked.store(false, .release);
+    }
+};
+
+var g_next_font_id: std.atomic.Value(u64) = .init(1);
+
+pub fn nextStableFontId() u64 {
+    return g_next_font_id.fetchAdd(1, .monotonic);
+}
+
+pub fn computeFontHash(base_id: u64, face_index: u32, variations: []const ir.FontVariation) u64 {
+    var hasher = std.hash.Wyhash.init(0x5A52_464F_4E54_4944);
+    hasher.update(std.mem.asBytes(&base_id));
+    hasher.update(std.mem.asBytes(&face_index));
+    if (variations.len > 0) {
+        var sorted: [32]ir.FontVariation = undefined;
+        const n = @min(variations.len, sorted.len);
+        @memcpy(sorted[0..n], variations[0..n]);
+        std.mem.sortUnstable(ir.FontVariation, sorted[0..n], {}, struct {
+            fn lessThan(_: void, a: ir.FontVariation, b: ir.FontVariation) bool {
+                return std.mem.readInt(u32, &a.tag, .big) < std.mem.readInt(u32, &b.tag, .big);
+            }
+        }.lessThan);
+        for (sorted[0..n]) |v| {
+            hasher.update(&v.tag);
+            const val_bits: u32 = @bitCast(v.value);
+            hasher.update(std.mem.asBytes(&val_bits));
+        }
+    }
+    return hasher.final() | 1;
+}
+
+pub const ZrCtVariationAxis = extern struct {
+    tag: u32 = 0,
+    value: f32 = 0,
+};
 
 pub const ZrCtShapedGlyph = extern struct {
     run_ct_font: ?*anyopaque = null,
@@ -47,6 +97,27 @@ extern fn zrCtCreateFont(
     is_italic: c_int,
     custom_cgfont: ?*anyopaque,
 ) ?*anyopaque;
+extern fn zrCtCreateFontWithVariations(
+    family_utf8: [*:0]const u8,
+    size: f32,
+    weight_num: c_int,
+    is_italic: c_int,
+    custom_cgfont: ?*anyopaque,
+    axes: ?[*]const ZrCtVariationAxis,
+    axis_count: c_int,
+) ?*anyopaque;
+extern fn zrCtFontCreateFallbackForString(
+    base_ct_font: ?*anyopaque,
+    utf8_ptr: [*]const u8,
+    utf8_len: usize,
+    locale_ptr: ?[*]const u8,
+    locale_len: usize,
+    prefer_emoji: c_int,
+) ?*anyopaque;
+extern fn zrCtFontGetHash(ct_font: ?*anyopaque) u64;
+extern fn zrCtFontCopyVariations(ct_font: ?*anyopaque, out_axes: ?[*]ZrCtVariationAxis, max_axes: c_int) c_int;
+extern fn zrCtFontGetGlyphForCodepoint(ct_font: ?*anyopaque, codepoint: u32) u16;
+extern fn zrCtFontHasColorTables(ct_font: ?*anyopaque) c_int;
 extern fn zrCtFontGetMetrics(
     ct_font: ?*anyopaque,
     out_ascent: *f32,
@@ -85,6 +156,52 @@ pub fn zrCtCreateFontFn(
     custom_cgfont: ?*anyopaque,
 ) ?*anyopaque {
     return zrCtCreateFont(family_utf8, size, weight_num, is_italic, custom_cgfont);
+}
+pub fn zrCtCreateFontWithVariationsFn(
+    family_utf8: [*:0]const u8,
+    size: f32,
+    weight_num: c_int,
+    is_italic: c_int,
+    custom_cgfont: ?*anyopaque,
+    axes: []const ZrCtVariationAxis,
+) ?*anyopaque {
+    return zrCtCreateFontWithVariations(
+        family_utf8,
+        size,
+        weight_num,
+        is_italic,
+        custom_cgfont,
+        if (axes.len > 0) axes.ptr else null,
+        @intCast(axes.len),
+    );
+}
+pub fn zrCtFontCreateFallbackForStringFn(
+    base_ct_font: ?*anyopaque,
+    cluster_utf8: []const u8,
+    locale: []const u8,
+    prefer_emoji: bool,
+) ?*anyopaque {
+    return zrCtFontCreateFallbackForString(
+        base_ct_font,
+        cluster_utf8.ptr,
+        cluster_utf8.len,
+        if (locale.len > 0) locale.ptr else null,
+        locale.len,
+        if (prefer_emoji) 1 else 0,
+    );
+}
+pub fn zrCtFontGetHashFn(ct_font: ?*anyopaque) u64 {
+    return zrCtFontGetHash(ct_font);
+}
+pub fn zrCtFontCopyVariationsFn(ct_font: ?*anyopaque, out_axes: []ZrCtVariationAxis) usize {
+    const n = zrCtFontCopyVariations(ct_font, out_axes.ptr, @intCast(out_axes.len));
+    return if (n > 0) @intCast(n) else 0;
+}
+pub fn zrCtFontGetGlyphForCodepointFn(ct_font: ?*anyopaque, cp: u21) u16 {
+    return zrCtFontGetGlyphForCodepoint(ct_font, @intCast(cp));
+}
+pub fn zrCtFontHasColorTablesFn(ct_font: ?*anyopaque) bool {
+    return zrCtFontHasColorTables(ct_font) != 0;
 }
 pub fn zrCtFontGetMetricsFn(
     ct_font: ?*anyopaque,
@@ -202,6 +319,10 @@ pub const GlyphSource = union(enum) {
         font_hash: u64,
     },
     dw_face: struct {
+        ptr: *anyopaque,
+        font_hash: u64,
+    },
+    ft_face: struct {
         ptr: *anyopaque,
         font_hash: u64,
     },

@@ -4,6 +4,7 @@
 const std = @import("std");
 const types = @import("types.zig");
 const ttf = @import("ttf.zig");
+const ft = @import("freetype.zig");
 const win_dwrite = @import("dwrite.zig").win_dwrite;
 
 const is_apple_ct = types.is_apple_ct;
@@ -397,6 +398,12 @@ pub const GlyphAtlas = struct {
                 .size_q4 = size_q4,
                 .scale_q6 = scale_q6,
             },
+            .ft_face => |ff| .{
+                .font_hash = ff.font_hash,
+                .code_or_gid = g.glyph_id,
+                .size_q4 = size_q4,
+                .scale_q6 = scale_q6,
+            },
             .ttf => |tf| .{
                 .font_hash = tf.font.font_hash ^ @as(u64, @intFromFloat(@abs(tf.oblique) * 1000.0)),
                 .code_or_gid = g.glyph_id,
@@ -457,6 +464,21 @@ pub const GlyphAtlas = struct {
             .dw_face => |df| {
                 if (comptime is_win_dwrite) {
                     if (try win_dwrite.rasterizeGlyph(self.gpa, df.ptr, g.glyph_id, g.font_size, sc)) |bmp| {
+                        return .{
+                            .rgba = bmp.rgba,
+                            .owned_buf = bmp.rgba,
+                            .width = bmp.width,
+                            .height = bmp.height,
+                            .bearing_x = bmp.bearing_x,
+                            .bearing_y = bmp.bearing_y,
+                            .is_color = bmp.is_color,
+                        };
+                    }
+                }
+            },
+            .ft_face => |ff| {
+                if (comptime types.use_freetype) {
+                    if (try ft.rasterizeFaceInstance(self.gpa, ff.ptr, g.glyph_id, g.font_size, sc, g.is_color)) |bmp| {
                         return .{
                             .rgba = bmp.rgba,
                             .owned_buf = bmp.rgba,

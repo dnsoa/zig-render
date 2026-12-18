@@ -54,6 +54,31 @@
             .hash = "N-V-__8AAPdiYAFzJ_zJWB8ZGTVq1oWhWHzy1cuo8eXBsdfn",
             .lazy = true,
         },
+        .zlib_src = .{
+            .url = "https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz",
+            .hash = "N-V-__8AAJj_QgDBhU17TCtcvdjOZZPDfkvxrEAyZkc14VN8",
+            .lazy = true,
+        },
+        .libpng_src = .{
+            .url = "https://github.com/pnggroup/libpng/archive/refs/tags/v1.6.47.tar.gz",
+            .hash = "N-V-__8AALj-XgA044hQcz2biR55YBJHsz1kKk5UkLAWkI-Z",
+            .lazy = true,
+        },
+        .freetype_src = .{
+            .url = "https://github.com/freetype/freetype/archive/refs/tags/VER-2-13-3.tar.gz",
+            .hash = "N-V-__8AAKfbpwAXnUJ6TJEaqZGWgp6F_8OhiLErejRxQ7Y5",
+            .lazy = true,
+        },
+        .sheenbidi_src = .{
+            .url = "https://github.com/Tehreer/SheenBidi/archive/refs/tags/v2.7.tar.gz",
+            .hash = "N-V-__8AAIgnFAH4A8CDdoeJ2eLxI9jTSWYriwHJ22IfrwBv",
+            .lazy = true,
+        },
+        .harfbuzz_src = .{
+            .url = "https://github.com/harfbuzz/harfbuzz/releases/download/12.3.2/harfbuzz-12.3.2.tar.xz",
+            .hash = "N-V-__8AAL5JwgUHNlVW1l97mx2-GjCteYifGlHHsVZusfb1",
+            .lazy = true,
+        },
     },
     .paths = .{
         "build.zig",
@@ -62,6 +87,7 @@
         "README.md",
         "docs",
         "native",
+        "pkg",
         "shaders",
         "src",
     },
