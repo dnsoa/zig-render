@@ -906,12 +906,14 @@ pub fn paragraphBuild(
                     &accum_w,
                     full_text,
                     resolved_base_dir,
+                    default_style,
                     &ct_fonts,
                     &dw_faces,
                     &dw_blobs,
                     &ft_faces,
                 );
             }
+            line_atom_end = visible_end;
         }
 
         // Trim trailing letter_spacing from the last visible non-placeholder atom on the line.

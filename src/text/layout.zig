@@ -273,17 +273,31 @@ pub fn appendLineClustersFromAtoms(
                 gc_end_idx += 1;
             }
             if (gc_end_idx - gc_start_idx > 1) {
+                const span_start = gclusters[gc_start_idx].start;
+                const span_end = gclusters[gc_end_idx - 1].end;
+                var total_adv = first.advance;
+                var max_asc = first.ascent;
+                var max_desc = first.descent;
                 pen_x += first.advance;
                 ai += 1;
+                while (ai < visible_atoms.len) {
+                    const nxt = visible_atoms[ai];
+                    if (nxt.is_placeholder or nxt.utf8_start < span_start or nxt.utf8_start >= span_end) break;
+                    total_adv += nxt.advance;
+                    max_asc = @max(max_asc, nxt.ascent);
+                    max_desc = @max(max_desc, nxt.descent);
+                    pen_x += nxt.advance;
+                    ai += 1;
+                }
                 try emitLigatureSubClusters(
                     gpa,
                     out,
                     gclusters[gc_start_idx..gc_end_idx],
                     line_idx,
                     atom_x,
-                    first.advance,
-                    first.ascent,
-                    first.descent,
+                    total_adv,
+                    max_asc,
+                    max_desc,
                     first.bidi_level,
                 );
                 continue;
@@ -1077,4 +1091,63 @@ test "paragraphBuildHeadless: ZWJ emoji, Devanagari conjunct, CRLF, CJK Kinsoku,
             break;
         } else |_| {}
     }
+}
+
+test "appendLineClustersFromAtoms: multi-glyph conjunct spanning multiple grapheme clusters" {
+    const gpa = std.testing.allocator;
+    const text = "नम";
+    const gcs = try unicode.computeClusters(gpa, text);
+    defer gpa.free(gcs);
+    try std.testing.expectEqual(@as(usize, 2), gcs.len);
+
+    const atoms = [_]types.ShapedAtom{
+        .{
+            .source = .{ .fallback_cp = 0x0938 },
+            .glyph_id = 101,
+            .is_color = false,
+            .utf8_start = 0,
+            .utf8_end = @intCast(text.len),
+            .advance = 12.0,
+            .y_offset = 0,
+            .ascent = 11.0,
+            .descent = 3.0,
+            .line_height = 16.0,
+            .font_size = 16.0,
+            .color = geom.Color.rgba(1, 1, 1, 1),
+            .text_align = .left,
+            .is_newline = false,
+            .is_space = false,
+            .can_break_before = false,
+        },
+        .{
+            .source = .{ .fallback_cp = 0x0947 },
+            .glyph_id = 102,
+            .is_color = false,
+            .utf8_start = 0,
+            .utf8_end = @intCast(text.len),
+            .advance = 6.0,
+            .y_offset = 0,
+            .ascent = 12.0,
+            .descent = 4.0,
+            .line_height = 16.0,
+            .font_size = 16.0,
+            .color = geom.Color.rgba(1, 1, 1, 1),
+            .text_align = .left,
+            .is_newline = false,
+            .is_space = false,
+            .can_break_before = false,
+        },
+    };
+
+    var out: std.ArrayListUnmanaged(ir.ClusterRecord) = .empty;
+    defer out.deinit(gpa);
+    try appendLineClustersFromAtoms(gpa, &out, gcs, 0, 5.0, &atoms, &.{}, null);
+    try std.testing.expectEqual(@as(usize, 2), out.items.len);
+    try std.testing.expectEqual(gcs[0].start, out.items[0].utf8_start);
+    try std.testing.expectEqual(gcs[0].end, out.items[0].utf8_end);
+    try std.testing.expectEqual(gcs[1].start, out.items[1].utf8_start);
+    try std.testing.expectEqual(gcs[1].end, out.items[1].utf8_end);
+    try std.testing.expectApproxEqAbs(@as(f32, 18.0), out.items[0].advance + out.items[1].advance, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0), out.items[0].visual_x, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 14.0), out.items[1].visual_x, 1e-4);
 }

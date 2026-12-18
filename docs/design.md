@@ -1,6 +1,6 @@
 # zig-render 架构设计
 
-> 状态：**v1.0（R0、R1 与 Native N1–N5 全部落地）**　｜　最低工具链：**Zig `0.17.1`**
+> 状态：**v1.1（R0、R1、Native N1–N5 与 Issue #21 跨平台复杂文本 P2 全部落地）**　｜　最低工具链：**Zig `0.17.1`**
 
 ## 0. 定位与设计目标
 
@@ -21,11 +21,12 @@ flowchart TD
         Facade["src/lib.zig + src/canvas.zig：顶层门面与编译期 CanvasHooks 装配"]
         Core["src/core/：geom / color / ir(无后端依赖句柄+原子Texture) / external_texture(4槽位多帧在途队列) / compositor(O(N) HashMap DamageTracker) / scheduler(PresentError & PresentOutcome + 单调时钟)"]
         Util["src/util/：deferred_queue(阻塞Mutex泛型延迟销毁队列) / metal_ffi(共享Apple Metal FFI)"]
-        Text["src/text/：types / ttf(.ttf/.ttc) / dwrite / atlas / font(CoreText/DWrite/TTF + CanvasHooks)"]
+        Pkg["pkg/ (lazy .zon)：sheenbidi / harfbuzz(AAT+FT) / freetype(17单元) / zlib / libpng"]
+        Text["src/text/：unicode(UAX #29/#14) / layout / shaper_hb / freetype / sys_fontconfig / types / ttf(.otf/.ttf/.ttc) / dwrite / atlas / font"]
         Gles["src/backends/gles_compositor.zig：GlProcs / EglProcs / ESSL 3.00 & EXTERNAL_OES / GPU .inline_dl 回读 / ANGLE D3D11 IDXGIKeyedMutex"]
-        Nat["src/backends/native/：native_2d(含子树包围盒裁剪) + engine(Tagged-Union DriverState/WindowBacking 统一呈现管线) + gles / d3d11 / vulkan(2帧流水线 + shaders/ GLSL 450源码) / sw + native/metal_native.m"]
+        Nat["src/backends/native/：native_2d(含单点合并五态装饰线与子树裁剪) + engine(Tagged-Union DriverState/WindowBacking) + gles / d3d11 / vulkan / sw + native/metal_native.m"]
         Imp["src/backends/impeller/engine.zig + native/metal_present.m：Impeller Engine / GlBacking / ZrMetalPartialBacking"]
-        Tests["src/tests/：native_gpu_test.zig + impeller_gpu_test.zig"]
+        Tests["src/tests/：native_gpu_test.zig + complex_text_e2e_test.zig + impeller_gpu_test.zig"]
     end
 
     Caller --> Facade
@@ -34,6 +35,7 @@ flowchart TD
     Facade --> Nat
     Facade --> Imp
     Text --> Core
+    Text --> Pkg
     Gles --> Core
     Nat --> Core
     Nat --> Util
@@ -100,4 +102,4 @@ flowchart TD
 | **N3（已完成）** | `-Dbackend=native` Windows Direct3D 11.1+ + DirectWrite 原生后端（`src/native_d3d11.zig` + `src/native_font.zig`，x64 / arm64 免 ANGLE、零外部 DLL）：无头文件 COM `ID3D11Device1` / `IDXGISwapChain` + HLSL SM 5.0 `StructuredBuffer` 2D 管线、64px 局部脏区 `CopySubresourceRegion`、双通道高斯 `BackdropFilter`、`0`-UI-raster `video_only` 快路径、原生 `OpenSharedResource1` + `IDXGIKeyedMutex` `DXGI_FORMAT_NV12` 双平面 SRV 零拷贝、`D3d11StateGuard`，以及 DirectWrite `IDWriteFactory2` 彩色 Emoji / 内存自定义 `IDWriteFontFileLoader` / `C:\Windows\Fonts` TTF-TTC 回退 | Windows `x86_64` / `aarch64` 零外部 DLL 测试与示例 PE 可执行文件交叉编译链接全绿，COM 引用计数与 OOM 单测 0 泄漏 |
 | **N4（已完成）** | `-Dbackend=native` Vulkan 1.1+ 原生后端（`src/native_vulkan.zig`）：无头文件动态 `vkGetInstanceProcAddr`、离线 `SPV_ENV_VULKAN_1_1` 校验 SPIR-V + Coherent `std430` SSBO & Push Constants 2D 管线、64px 局部脏区 `vkCmdCopyImage`、双通道高斯 `BackdropFilter`、`0`-UI-raster `video_only` 快路径、跨线程安全 `VkTexGraveyard`，以及 Linux `DMABUF`（`dup` 安全 + DRM modifier）/ Android `AHardwareBuffer` / Windows `D3D11_TEXTURE` `VkWin32KeyedMutexAcquireReleaseInfoKHR` + `VkSamplerYcbcrConversion` 零拷贝 | Metal + ANGLE GLES 3.0 + Vulkan 1.1+（MoltenVK）三套硬件 GPU 像素回读全绿；七端零头文件交叉编译全绿，0 泄漏 |
 | **N5（已完成）** | `-Dbackend=native` & `-Dbackend=headless` 确定性纯 Zig `@Vector` SIMD CPU 离屏软件光栅与视频合成后端（`src/native_sw.zig`：`BackendDesc.software`、`PresentTarget.cpu_rgba` 预乘/非预乘直通 RGBA8、`SwOffscreenTarget`、24.8 定点 Top-Left Fill Rule + 4 像素宽 `@Vector` SIMD SDF/Clip/高斯模糊、持久化 1x `SwWindowBacking` + 64px 局部脏区合并、`0`-UI-raster `video_only` 子矩形 `NV12` BT.601/709 合成）及跨后端黄金像素一致性套件 | 无 GPU `-Dbackend=headless` 纯 CPU 黄金像素测试全绿；`Software` 对拍 `Metal` / `GLES 3.0` / `Vulkan 1.1+` 硬件像素偏差 `<= ±4/255`，0 泄漏 |
-| **P2（规划就绪，#21）** | 跨平台统一复杂文本塑形（`pkg/{sheenbidi,harfbuzz,freetype,zlib,libpng}` 懒加载 + 显式 `extern fn` 零头文件 Fontconfig/NDK/`IDWriteFontFallback` + `.otf` CFF/CFF2 & 双侧同步可变字体）、富文本 `TextStyle`/`ParagraphStyle`（含 `locale` 与深拷贝切片池）/`InlinePlaceholder` 与 `Paragraph.Inner` 单点编辑器字素簇光标/`CaretAffinity`/`selectionRects` API（详见 [`docs/issue-21-text-shaping-plan.md`](issue-21-text-shaping-plan.md)） | 默认 `headless` 0 下载全绿；两级七端交叉检查全绿；多语言（Latin+CJK `locl`+RTL+Indic/Thai+Color Emoji）选区单测与五驱动连续合并装饰线像素偏差 `<= ±4/255`，0 泄漏 |
+| **P2（已完成，#21）** | 跨平台“塑形统一（SheenBidi + HarfBuzz）、光栅原生（CoreText / DirectWrite / FreeType）”文本管线：`pkg/{sheenbidi,harfbuzz,freetype,zlib,libpng}` 懒加载（含 AAT 与 `CBDT` 彩色 Emoji）、零头文件 OS 回退（`dlopen("libfontconfig.so.1")` / Android NDK / `IDWriteFontFallback`）、`.otf` CFF/CFF2 与可变字体双侧同步（含稳定 `font_id` 哈希）、每段落局部线程安全 `hb_buffer_t`、`ParagraphBuilder` 深拷贝切片池（`family`/`locale`/`variations`/`ellipsis`）、`native_2d.zig` 五态连续合并装饰线、`InlinePlaceholder`、换行后 UAX #9 L1/L2 视觉重排，以及 `Paragraph.Inner` 单点编辑器 UAX #29/UAX #14 字素簇光标/`CaretAffinity`/`selectionRects` API | 默认 `headless` 0 下载全绿；两级七端交叉检查全绿；PR-1~PR-4 多语言端到端验收套件（Latin + CJK `locl` + Arabic 连写/截断收尾 + BiDi 混排选区/半簇命中 + Devanagari/Thai 音标 + Color Emoji `VS15/VS16`）与五驱动黄金像素偏差 `<= ±4/255`，0 泄漏 |
