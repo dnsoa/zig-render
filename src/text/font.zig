@@ -1015,8 +1015,9 @@ pub fn paragraphBuild(
 
         const container_w = if (std.math.isFinite(max_width) and max_width > 0) max_width else accum_w;
         const line_left = layout.resolveLineLeft(eff_align, resolved_base_dir, container_w, accum_w, justified);
+        const ell_byte: u32 = if (visible_end > line_atom_start) atoms.items[visible_end - 1].utf8_end else atoms.items[line_atom_start].utf8_start;
 
-        try shaper_hb.reorderLineVisual(gpa, atoms.items[line_atom_start..visible_end], resolved_base_dir);
+        const has_bidi_line = try shaper_hb.reorderLineVisual(gpa, atoms.items[line_atom_start..visible_end], resolved_base_dir);
 
         var pen_x = line_left;
         var atom_i: usize = line_atom_start;
@@ -1056,7 +1057,6 @@ pub fn paragraphBuild(
             });
             pen_x += at.advance;
         }
-        const ell_byte: u32 = if (visible_end > line_atom_start) atoms.items[visible_end - 1].utf8_end else atoms.items[line_atom_start].utf8_start;
         for (ellipsis_atoms.items) |ea| {
             try glyphs_list.append(gpa, .{
                 .source = ea.source,
@@ -1086,16 +1086,29 @@ pub fn paragraphBuild(
         );
 
         const hb_atom: ?ShapedAtom = if (ended_by_hard_break and !line_truncated) atoms.items[line_atom_end] else null;
-        try layout.appendLineClustersFromAtoms(
-            gpa,
-            &clusters_list,
-            gclusters,
-            line_idx,
-            line_left,
-            atoms.items[line_atom_start..visible_end],
-            if (line_truncated) &.{} else atoms.items[visible_end..line_atom_end],
-            hb_atom,
-        );
+        if (has_bidi_line) {
+            try shaper_hb.appendVisualLineClusters(
+                gpa,
+                &clusters_list,
+                gclusters,
+                line_idx,
+                line_left,
+                atoms.items[line_atom_start..visible_end],
+                if (line_truncated) &.{} else atoms.items[visible_end..line_atom_end],
+                hb_atom,
+            );
+        } else {
+            try layout.appendLineClustersFromAtoms(
+                gpa,
+                &clusters_list,
+                gclusters,
+                line_idx,
+                line_left,
+                atoms.items[line_atom_start..visible_end],
+                if (line_truncated) &.{} else atoms.items[visible_end..line_atom_end],
+                hb_atom,
+            );
+        }
 
         var byte_start: usize = atoms.items[line_atom_start].utf8_start;
         var byte_end: usize = byte_start;
@@ -2125,6 +2138,60 @@ test "PR-3: HarfBuzz + SheenBidi BiDi, OTF CFF, variable font wght sync, and Fai
             try std.testing.expect(p800.lines()[0].width > p200.lines()[0].width);
         }
     }
+}
+
+test "R1-H1: BiDi visual reordering preserves ClusterRecord utf8_start ordering for ir.zig binary search queries" {
+    if (comptime !types.use_harfbuzz) return;
+    const gpa = std.testing.allocator;
+
+    const ttf_bytes = try buildMinimalTestTtf(gpa);
+    defer gpa.free(ttf_bytes);
+
+    const ctx = TypoContext.create(gpa).?;
+    defer ctx.destroy();
+    try ctx.registerFont(ttf_bytes, "BidiTri");
+
+    const text = "ab\u{05D0}\u{05D1}cd";
+    const spans = [_]ir.SpanOp{
+        .{ .push = .{ .family = "BidiTri", .size = 18.0 } },
+        .{ .text = .{ .start = 0, .len = @intCast(text.len) } },
+        .pop,
+    };
+
+    var para = try paragraphBuild(gpa, ctx, .{}, &spans, text, 500.0);
+    defer para.release();
+
+    const pi = para.inner.?;
+    try std.testing.expectEqual(@as(usize, 6), pi.clusters.len);
+    const expected_starts = [_]u32{ 0, 1, 2, 4, 6, 7 };
+    for (pi.clusters, 0..) |c, i| {
+        try std.testing.expectEqual(expected_starts[i], c.utf8_start);
+        if (i > 0) try std.testing.expect(c.utf8_start > pi.clusters[i - 1].utf8_start);
+    }
+
+    // Hebrew run [2..4] ('א') and [4..6] ('ב') must be visually reversed (L->R: ב then א).
+    try std.testing.expectEqual(@as(u8, 1), pi.clusters[2].bidi_level);
+    try std.testing.expectEqual(@as(u8, 1), pi.clusters[3].bidi_level);
+    try std.testing.expect(pi.clusters[3].visual_x < pi.clusters[2].visual_x);
+
+    // Editor queries depending on `lowerBoundStart` / `lineClusterSlice` must resolve accurately.
+    try std.testing.expectEqual(@as(usize, 2), para.snapToGraphemeBoundary(3));
+    try std.testing.expectEqual(@as(usize, 4), para.snapToGraphemeBoundary(5));
+
+    const cm = para.caretMetricsForPosition(.{ .byte_offset = 2, .affinity = .downstream });
+    try std.testing.expectEqual(ir.TextDirection.rtl, cm.direction);
+    try std.testing.expectApproxEqAbs(pi.clusters[2].visual_x + pi.clusters[2].advance, cm.x, 1e-3);
+
+    var sel_boxes: [8]ir.TextBox = undefined;
+    const sel_count = para.selectionRectsBuf(2, 6, .tight, &sel_boxes);
+    try std.testing.expect(sel_count >= 1);
+    const expected_left = pi.clusters[3].visual_x;
+    const expected_right = pi.clusters[2].visual_x + pi.clusters[2].advance;
+    try std.testing.expectApproxEqAbs(expected_left, sel_boxes[0].rect.x, 1e-3);
+    try std.testing.expectApproxEqAbs(expected_right, sel_boxes[0].rect.x + sel_boxes[0].rect.w, 1e-3);
+
+    const hit_heb2 = para.hitTestPoint(.{ .x = pi.clusters[3].visual_x + pi.clusters[3].advance * 0.25, .y = 4.0 });
+    try std.testing.expect(hit_heb2.byte_offset == 4 or hit_heb2.byte_offset == 6);
 }
 
 test {

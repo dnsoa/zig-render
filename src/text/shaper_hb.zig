@@ -1065,12 +1065,12 @@ fn shapeHbRunIntoAtoms(
         }
     } else {
         var ge: usize = infos.len;
-        var next_cluster_end: u32 = item_end_rel;
         while (ge > 0) {
             const c_start = infos[ge - 1].cluster;
             var gs = ge - 1;
             while (gs > 0 and infos[gs - 1].cluster == c_start) gs -= 1;
-            const c_end = @max(c_start, next_cluster_end);
+            // RTL `infos` descend in logical byte offset, so the logically next cluster precedes `gs`.
+            const c_end = if (gs > 0) infos[gs - 1].cluster else item_end_rel;
             try emitRange(
                 gpa,
                 atoms,
@@ -1078,7 +1078,7 @@ fn shapeHbRunIntoAtoms(
                 infos[gs..ge],
                 positions[gs..ge],
                 c_start,
-                c_end,
+                @max(c_start, c_end),
                 slots,
                 st,
                 safe_size,
@@ -1086,7 +1086,6 @@ fn shapeHbRunIntoAtoms(
                 &first.font,
                 first.bidi_level,
             );
-            next_cluster_end = c_start;
             ge = gs;
         }
     }
@@ -1608,8 +1607,9 @@ pub fn reshapeTruncatedCursiveTail(
 /// Post-wrap UAX #9 L1/L2 visual reordering of a line's `ShapedAtom` slice.
 /// Preserves intra-cluster glyph order (HarfBuzz already orders multiple glyphs
 /// inside one RTL cluster visually L->R) while reversing cluster order for L2.
-pub fn reorderLineVisual(gpa: std.mem.Allocator, line_atoms: []types.ShapedAtom, base_dir: ir.TextDirection) !void {
-    if (line_atoms.len <= 1) return;
+/// Returns `true` when any atom on the line carries a non-zero BiDi level.
+pub fn reorderLineVisual(gpa: std.mem.Allocator, line_atoms: []types.ShapedAtom, base_dir: ir.TextDirection) !bool {
+    if (line_atoms.len == 0) return false;
     var has_rtl = false;
     var max_level: u8 = 0;
     var min_odd: u8 = 255;
@@ -1618,7 +1618,8 @@ pub fn reorderLineVisual(gpa: std.mem.Allocator, line_atoms: []types.ShapedAtom,
         if (a.bidi_level > max_level) max_level = a.bidi_level;
         if ((a.bidi_level & 1) != 0 and a.bidi_level < min_odd) min_odd = a.bidi_level;
     }
-    if (!has_rtl or min_odd == 255) return;
+    if (!has_rtl or min_odd == 255) return false;
+    if (line_atoms.len == 1) return true;
 
     const base_lvl: u8 = if (base_dir == .rtl) 1 else 0;
     // L1: Reset trailing whitespace at the logical end of the wrapped line to base paragraph level.
@@ -1635,7 +1636,7 @@ pub fn reorderLineVisual(gpa: std.mem.Allocator, line_atoms: []types.ShapedAtom,
         if (a.bidi_level > max_level) max_level = a.bidi_level;
         if ((a.bidi_level & 1) != 0 and a.bidi_level < min_odd) min_odd = a.bidi_level;
     }
-    if (min_odd == 255) return;
+    if (min_odd == 255) return true;
 
     const ClusterSpan = struct { start: usize, end: usize };
     var c_spans: std.ArrayListUnmanaged(ClusterSpan) = .empty;
@@ -1680,6 +1681,178 @@ pub fn reorderLineVisual(gpa: std.mem.Allocator, line_atoms: []types.ShapedAtom,
             i = j;
         }
         if (lvl == 0) break;
+    }
+    return true;
+}
+
+fn findClusterForByteBinary(gclusters: []const unicode.GraphemeCluster, byte_off: u32) ?usize {
+    if (gclusters.len == 0) return null;
+    var lo: usize = 0;
+    var hi: usize = gclusters.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (gclusters[mid].end <= byte_off) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo < gclusters.len and byte_off >= gclusters[lo].start and byte_off < gclusters[lo].end) {
+        return lo;
+    }
+    return null;
+}
+
+/// Converts a visually reordered BiDi line into `ClusterRecord`s with each record's
+/// `visual_x` computed from visual order, while sorting the emitted line slice by
+/// `utf8_start` ascending so `ir.zig` binary search queries remain exact.
+pub fn appendVisualLineClusters(
+    gpa: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(ir.ClusterRecord),
+    gclusters: []const unicode.GraphemeCluster,
+    line_idx: u32,
+    line_left: f32,
+    visible_atoms: []const types.ShapedAtom,
+    trailing_ws_atoms: []const types.ShapedAtom,
+    hard_break_atom: ?types.ShapedAtom,
+) !void {
+    var line_clusters: std.ArrayListUnmanaged(ir.ClusterRecord) = .empty;
+    defer line_clusters.deinit(gpa);
+
+    var pen_x = line_left;
+    var ai: usize = 0;
+    while (ai < visible_atoms.len) {
+        const first = visible_atoms[ai];
+        const atom_x = pen_x;
+        const first_gc = findClusterForByteBinary(gclusters, first.utf8_start);
+
+        if (first_gc) |gc_start_idx| {
+            var gc_end_idx = gc_start_idx + 1;
+            while (gc_end_idx < gclusters.len and gclusters[gc_end_idx].start < first.utf8_end) {
+                gc_end_idx += 1;
+            }
+            if (gc_end_idx - gc_start_idx > 1) {
+                pen_x += first.advance;
+                ai += 1;
+                try layout.emitLigatureSubClusters(
+                    gpa,
+                    &line_clusters,
+                    gclusters[gc_start_idx..gc_end_idx],
+                    line_idx,
+                    atom_x,
+                    first.advance,
+                    first.ascent,
+                    first.descent,
+                    first.bidi_level,
+                );
+                continue;
+            }
+
+            const gc = gclusters[gc_start_idx];
+            var total_adv = first.advance;
+            var max_asc = first.ascent;
+            var max_desc = first.descent;
+            const bidi_level = first.bidi_level;
+            pen_x += first.advance;
+            ai += 1;
+
+            // Both bounds are required because reversed RTL clusters satisfy `nxt.utf8_start < gc.start`.
+            while (ai < visible_atoms.len) {
+                const nxt = visible_atoms[ai];
+                if (nxt.utf8_start < gc.start or nxt.utf8_start >= gc.end) break;
+                total_adv += nxt.advance;
+                max_asc = @max(max_asc, nxt.ascent);
+                max_desc = @max(max_desc, nxt.descent);
+                pen_x += nxt.advance;
+                ai += 1;
+            }
+
+            try line_clusters.append(gpa, .{
+                .utf8_start = gc.start,
+                .utf8_end = gc.end,
+                .line_idx = line_idx,
+                .visual_x = atom_x,
+                .advance = total_adv,
+                .ascent = max_asc,
+                .descent = max_desc,
+                .bidi_level = bidi_level,
+                .flags = .{ .is_placeholder = gc.is_placeholder },
+                .placeholder_idx = if (gc.is_placeholder) first.placeholder_idx else 0,
+            });
+        } else {
+            pen_x += first.advance;
+            ai += 1;
+            if (first.utf8_end > first.utf8_start) {
+                try line_clusters.append(gpa, .{
+                    .utf8_start = first.utf8_start,
+                    .utf8_end = first.utf8_end,
+                    .line_idx = line_idx,
+                    .visual_x = atom_x,
+                    .advance = first.advance,
+                    .ascent = first.ascent,
+                    .descent = first.descent,
+                    .bidi_level = first.bidi_level,
+                });
+            }
+        }
+    }
+
+    std.mem.sort(ir.ClusterRecord, line_clusters.items, {}, struct {
+        fn lessThan(_: void, a: ir.ClusterRecord, b: ir.ClusterRecord) bool {
+            if (a.utf8_start != b.utf8_start) return a.utf8_start < b.utf8_start;
+            return a.utf8_end < b.utf8_end;
+        }
+    }.lessThan);
+    try out.appendSlice(gpa, line_clusters.items);
+
+    var tw_i: usize = 0;
+    while (tw_i < trailing_ws_atoms.len) {
+        const tw = trailing_ws_atoms[tw_i];
+        const gc_idx = findClusterForByteBinary(gclusters, tw.utf8_start);
+        if (gc_idx) |gi| {
+            const gc = gclusters[gi];
+            while (tw_i < trailing_ws_atoms.len and trailing_ws_atoms[tw_i].utf8_start >= gc.start and trailing_ws_atoms[tw_i].utf8_start < gc.end) {
+                tw_i += 1;
+            }
+            try out.append(gpa, .{
+                .utf8_start = gc.start,
+                .utf8_end = gc.end,
+                .line_idx = line_idx,
+                .visual_x = pen_x,
+                .advance = 0,
+                .ascent = tw.ascent,
+                .descent = tw.descent,
+                .bidi_level = tw.bidi_level,
+                .flags = .{ .is_trailing_ws = true },
+            });
+        } else {
+            tw_i += 1;
+            try out.append(gpa, .{
+                .utf8_start = tw.utf8_start,
+                .utf8_end = tw.utf8_end,
+                .line_idx = line_idx,
+                .visual_x = pen_x,
+                .advance = 0,
+                .ascent = tw.ascent,
+                .descent = tw.descent,
+                .bidi_level = tw.bidi_level,
+                .flags = .{ .is_trailing_ws = true },
+            });
+        }
+    }
+
+    if (hard_break_atom) |hb| {
+        try out.append(gpa, .{
+            .utf8_start = hb.utf8_start,
+            .utf8_end = hb.utf8_end,
+            .line_idx = line_idx,
+            .visual_x = pen_x,
+            .advance = 0,
+            .ascent = hb.ascent,
+            .descent = hb.descent,
+            .bidi_level = hb.bidi_level,
+            .flags = .{ .is_hard_break = true },
+        });
     }
 }
 
@@ -1760,7 +1933,7 @@ test "PR-3: reorderLineVisual UAX #9 L1 trailing ws reset and L2 multi-glyph clu
         },
     };
 
-    try reorderLineVisual(gpa, &line, .ltr);
+    _ = try reorderLineVisual(gpa, &line, .ltr);
 
     // L1 resets trailing space(14..15) to base level 0; L2 reverses RTL run [10..12, 12..14] -> [12..14, 10..12]
     // while keeping multi-glyph cluster (101, 102) in its intra-cluster visual order!
