@@ -684,3 +684,310 @@ test "Impeller OpenGL ES 3.0 + EGL (ANGLE): GlBacking + GlesVideoCompositor NV12
     try expectColorNear(pixelAt(gl_rgba, 320, 266, 200 - 1 - 36), .{ 0, 128, 255, 255 }, 6);
     try expectColorNear(pixelAt(gl_rgba, 320, 100, 200 - 1 - 80), .{ 255, 0, 0, 255 }, 8);
 }
+
+test "Impeller Metal GPU P4: clipPath, 6 BlendModes, strokePathStyled (cap/join/dash), SweepGradient, ColorFilter & ImageFilter" {
+    if (comptime !is_apple_metal) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const W: u32 = 320;
+    const H: u32 = 240;
+
+    var engine = try Engine.init(gpa, io, .metal);
+    defer engine.deinit();
+    var offscreen = try OffscreenTarget.initMetal(W, H);
+    defer offscreen.deinit();
+
+    const makeDiamond = struct {
+        fn build(alloc: std.mem.Allocator, cx: f32, cy: f32, r: f32) !canvas.Path {
+            var b = canvas.PathBuilder.init(alloc);
+            defer b.deinit();
+            try b.moveTo(.{ .x = cx, .y = cy - r });
+            try b.lineTo(.{ .x = cx + r, .y = cy });
+            try b.lineTo(.{ .x = cx, .y = cy + r });
+            try b.lineTo(.{ .x = cx - r, .y = cy });
+            try b.close();
+            return b.build();
+        }
+    }.build;
+
+    var diamond1 = try makeDiamond(gpa, 36, 36, 22);
+    defer diamond1.release();
+    var diamond2 = try makeDiamond(gpa, 96, 36, 22);
+    defer diamond2.release();
+    var diamond3 = try makeDiamond(gpa, 156, 36, 22);
+    defer diamond3.release();
+    var diamond_dl = try makeDiamond(gpa, 202, 36, 13);
+    defer diamond_dl.release();
+    var diamond4 = try makeDiamond(gpa, 298, 36, 15);
+    defer diamond4.release();
+
+    var child_rec = canvas.Recorder.init(gpa, .{ .x = 0, .y = 0, .w = 28, .h = 48 });
+    defer child_rec.deinit();
+    try child_rec.fillRect(.{ .x = 0, .y = 6, .w = 28, .h = 36 }, geom.Color.rgba(0.7, 0.4, 0.1, 1.0));
+    var child_dl = try child_rec.finish();
+    defer child_dl.release();
+
+    var diamond_sl_over = try makeDiamond(gpa, 246, 138, 15);
+    defer diamond_sl_over.release();
+    var diamond_dl_cf = try makeDiamond(gpa, 294, 138, 15);
+    defer diamond_dl_cf.release();
+
+    var cf_child_rec = canvas.Recorder.init(gpa, .{ .x = 0, .y = 0, .w = 36, .h = 36 });
+    defer cf_child_rec.deinit();
+    try cf_child_rec.fillRect(.{ .x = 0, .y = 0, .w = 36, .h = 36 }, geom.Color.rgba(0.2, 0.8, 0.1, 1.0));
+    var cf_child_dl = try cf_child_rec.finish();
+    defer cf_child_dl.release();
+
+    const makeHLine = struct {
+        fn build(alloc: std.mem.Allocator, x0: f32, x1: f32, y: f32) !canvas.Path {
+            var b = canvas.PathBuilder.init(alloc);
+            defer b.deinit();
+            try b.moveTo(.{ .x = x0, .y = y });
+            try b.lineTo(.{ .x = x1, .y = y });
+            return b.build();
+        }
+    }.build;
+
+    var cap_butt_p = try makeHLine(gpa, 18, 48, 134);
+    defer cap_butt_p.release();
+    var cap_sq_p = try makeHLine(gpa, 18, 48, 154);
+    defer cap_sq_p.release();
+    var cap_rnd_p = try makeHLine(gpa, 18, 48, 174);
+    defer cap_rnd_p.release();
+    var dash_p = try makeHLine(gpa, 224, 312, 176);
+    defer dash_p.release();
+
+    const makeCorner = struct {
+        fn build(alloc: std.mem.Allocator, cx: f32, cy: f32) !canvas.Path {
+            var b = canvas.PathBuilder.init(alloc);
+            defer b.deinit();
+            try b.moveTo(.{ .x = cx - 18, .y = cy });
+            try b.lineTo(.{ .x = cx, .y = cy });
+            try b.lineTo(.{ .x = cx, .y = cy + 18 });
+            return b.build();
+        }
+    }.build;
+
+    var join_miter_p = try makeCorner(gpa, 92, 154);
+    defer join_miter_p.release();
+    var join_round_p = try makeCorner(gpa, 144, 154);
+    defer join_round_p.release();
+    var join_bevel_p = try makeCorner(gpa, 196, 154);
+    defer join_bevel_p.release();
+
+    var red_tex_px: [4 * 4 * 4]u8 = undefined;
+    {
+        var i: usize = 0;
+        while (i < red_tex_px.len) : (i += 4) {
+            red_tex_px[i + 0] = 255;
+            red_tex_px[i + 1] = 0;
+            red_tex_px[i + 2] = 0;
+            red_tex_px[i + 3] = 255;
+        }
+    }
+    var red_tex = engine.createTextureRgba(&red_tex_px, 4, 4).?;
+    defer red_tex.release();
+
+    const vp = geom.Rect{ .x = 0, .y = 0, .w = W, .h = H };
+    var rec = canvas.Recorder.init(gpa, vp);
+    defer rec.deinit();
+    try rec.fillRect(vp, geom.Color.rgba(0.05, 0.06, 0.08, 1.0));
+
+    try rec.fillRect(.{ .x = 10, .y = 10, .w = 52, .h = 52 }, geom.Color.rgba(0.1, 0.2, 0.5, 1.0));
+    try rec.save();
+    try rec.clipPath(diamond1);
+    try rec.fillRect(.{ .x = 10, .y = 10, .w = 52, .h = 52 }, geom.Color.rgba(0.9, 0.2, 0.1, 1.0));
+    try rec.restore();
+
+    try rec.fillRect(.{ .x = 70, .y = 10, .w = 52, .h = 52 }, geom.Color.rgba(0.1, 0.6, 0.2, 1.0));
+    try rec.save();
+    try rec.clipPath(diamond2);
+    try rec.setBlendMode(.plus);
+    try rec.fillRect(.{ .x = 70, .y = 10, .w = 52, .h = 52 }, geom.Color.rgba(0.7, 0.2, 0.3, 1.0));
+    try rec.restore();
+
+    try rec.fillRect(.{ .x = 130, .y = 10, .w = 52, .h = 52 }, geom.Color.rgba(0.9, 0.5, 0.1, 1.0));
+    try rec.save();
+    try rec.clipPath(diamond3);
+    try rec.setBlendMode(.source);
+    try rec.fillRect(.{ .x = 130, .y = 10, .w = 52, .h = 52 }, geom.Color.rgba(0.0, 0.8, 1.0, 0.5));
+    try rec.restore();
+
+    try rec.fillRect(.{ .x = 188, .y = 12, .w = 28, .h = 48 }, geom.Color.rgba(0.1, 0.2, 0.6, 1.0));
+    try rec.save();
+    try rec.clipPath(diamond_dl);
+    try rec.setBlendMode(.plus);
+    try rec.setImageFilter(geom.ImageFilter.blurUniform(3.0));
+    try rec.drawDisplayList(child_dl, .{ .x = 188, .y = 12 }, 1.0);
+    try rec.restore();
+
+    try rec.fillSweepGradient(.{ .x = 220, .y = 8, .w = 56, .h = 56 }, geom.CornerRadii.all(28), .{
+        .center = .{ .x = 248, .y = 36 },
+        .start_deg = 0,
+        .end_deg = 360,
+        .stops = &.{
+            .{ .offset = 0.00, .color = geom.Color.rgba(1, 0, 0, 1) },
+            .{ .offset = 0.25, .color = geom.Color.rgba(0, 1, 0, 1) },
+            .{ .offset = 0.50, .color = geom.Color.rgba(0, 0, 1, 1) },
+            .{ .offset = 0.75, .color = geom.Color.rgba(1, 1, 0, 1) },
+            .{ .offset = 1.00, .color = geom.Color.rgba(1, 0, 0, 1) },
+        },
+    });
+
+    try rec.fillRect(.{ .x = 280, .y = 10, .w = 36, .h = 52 }, geom.Color.rgba(0.1, 0.5, 0.2, 1.0));
+    try rec.save();
+    try rec.clipPath(diamond4);
+    try rec.saveLayer(.{ .x = 280, .y = 10, .w = 36, .h = 52 }, .{
+        .blend_mode = .plus,
+        .image_filter = geom.ImageFilter.blurUniform(3.0),
+    });
+    try rec.fillRect(.{ .x = 282, .y = 18, .w = 32, .h = 36 }, geom.Color.rgba(0.8, 0.2, 0.3, 1.0));
+    try rec.restore();
+    try rec.restore();
+
+    const modes = [_]geom.BlendMode{ .clear, .source, .source_over, .destination_out, .plus, .multiply };
+    for (modes, 0..) |m, idx| {
+        const tx: f32 = 10.0 + @as(f32, @floatFromInt(idx)) * 50.0;
+        try rec.save();
+        try rec.setBlendMode(.source);
+        try rec.fillRect(.{ .x = tx, .y = 74, .w = 42, .h = 38 }, geom.Color.rgba(0.4, 0.8, 1.0, 0.5));
+        try rec.setBlendMode(m);
+        try rec.fillRect(.{ .x = tx + 7, .y = 81, .w = 28, .h = 24 }, geom.Color.rgba(0.8, 0.5, 0.2, 0.5));
+        try rec.restore();
+    }
+
+    const stroke_col = geom.Color.rgba(0.95, 0.85, 0.2, 1.0);
+    try rec.strokePathStyled(cap_butt_p, stroke_col, .{ .width = 16.0, .cap = .butt });
+    try rec.strokePathStyled(cap_sq_p, stroke_col, .{ .width = 16.0, .cap = .square });
+    try rec.strokePathStyled(cap_rnd_p, stroke_col, .{ .width = 16.0, .cap = .round });
+
+    try rec.strokePathStyled(join_miter_p, geom.Color.rgba(0.2, 0.9, 0.6, 1.0), .{ .width = 32.0, .join = .miter, .miter_limit = 4.0 });
+    try rec.strokePathStyled(join_round_p, geom.Color.rgba(0.2, 0.9, 0.6, 1.0), .{ .width = 32.0, .join = .round });
+    try rec.strokePathStyled(join_bevel_p, geom.Color.rgba(0.2, 0.9, 0.6, 1.0), .{ .width = 32.0, .join = .bevel });
+
+    try rec.fillRect(.{ .x = 226, .y = 118, .w = 40, .h = 40 }, geom.Color.rgba(0.1, 0.4, 0.5, 1.0));
+    try rec.save();
+    try rec.clipPath(diamond_sl_over);
+    try rec.fillRect(.{ .x = 226, .y = 118, .w = 40, .h = 6 }, geom.Color.rgba(0.9, 0.2, 0.2, 1.0));
+    try rec.saveLayer(.{ .x = 228, .y = 120, .w = 36, .h = 36 }, .{
+        .blend_mode = .source_over,
+        .image_filter = geom.ImageFilter.blurUniform(3.0),
+    });
+    try rec.fillRect(.{ .x = 230, .y = 122, .w = 32, .h = 32 }, geom.Color.rgba(0.9, 0.2, 0.2, 1.0));
+    try rec.restore();
+    try rec.restore();
+
+    try rec.fillRect(.{ .x = 274, .y = 118, .w = 40, .h = 40 }, geom.Color.rgba(0.4, 0.1, 0.5, 1.0));
+    try rec.save();
+    try rec.clipPath(diamond_dl_cf);
+    try rec.setColorFilter(geom.ColorFilter.invert());
+    try rec.drawDisplayList(cf_child_dl, .{ .x = 276, .y = 120 }, 1.0);
+    try rec.restore();
+
+    try rec.strokePathStyled(dash_p, geom.Color.rgba(1.0, 0.4, 0.8, 1.0), .{
+        .width = 12.0,
+        .cap = .butt,
+        .dash = &.{ 16.0, 12.0 },
+        .dash_offset = 4.0,
+    });
+
+    try rec.save();
+    try rec.setColorFilter(geom.ColorFilter.invert());
+    try rec.fillRect(.{ .x = 10, .y = 192, .w = 34, .h = 34 }, geom.Color.rgba(0.2, 0.6, 0.9, 1.0));
+    try rec.setColorFilter(geom.ColorFilter.grayscale());
+    try rec.drawTextureRect(.{ .x = 0, .y = 0, .w = 4, .h = 4 }, .{ .x = 52, .y = 192, .w = 34, .h = 34 }, red_tex, .nearest);
+    try rec.restore();
+
+    try rec.saveLayer(.{ .x = 94, .y = 192, .w = 40, .h = 34 }, .{
+        .opacity = 0.8,
+        .color_filter = geom.ColorFilter.tint(geom.Color.rgba(0.0, 1.0, 0.5, 1.0), .multiply),
+    });
+    try rec.fillRect(.{ .x = 94, .y = 192, .w = 40, .h = 34 }, geom.Color.rgba(1.0, 0.5, 0.5, 1.0));
+    try rec.restore();
+
+    try rec.save();
+    try rec.setImageFilter(geom.ImageFilter.blurUniform(4.0));
+    try rec.fillRect(.{ .x = 158, .y = 198, .w = 32, .h = 24 }, geom.Color.rgba(1.0, 1.0, 1.0, 1.0));
+    try rec.restore();
+
+    try rec.saveLayer(.{ .x = 216, .y = 188, .w = 96, .h = 46 }, .{
+        .image_filter = geom.ImageFilter.blurXY(6.0, 0.0),
+    });
+    try rec.fillRect(.{ .x = 248, .y = 198, .w = 32, .h = 24 }, geom.Color.rgba(0.0, 1.0, 1.0, 1.0));
+    try rec.restore();
+
+    var dl = try rec.finish();
+    defer dl.release();
+
+    var tree: compositor.LayerTree = .{};
+    defer tree.deinit(gpa);
+    const root = try tree.addRoot(gpa);
+    _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = dl, .local_bounds = vp, .dl_gen = 1 });
+
+    var tracker: compositor.DamageTracker = .{};
+    defer tracker.deinit(gpa);
+    var ext_reg = ext.ExternalTextureRegistry.init(gpa, io);
+    defer ext_reg.deinit();
+
+    const dmg = try tracker.compute(gpa, &tree, vp);
+    var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
+    defer plan.deinit(gpa);
+
+    try std.testing.expect(engine.presentPlan(1, offscreen.presentTarget(), W, H, 1, &plan, &ext_reg));
+    const rb = try gpa.alloc(u8, W * H * 4);
+    defer gpa.free(rb);
+    try std.testing.expect(offscreen.readRgba(rb));
+
+    try expectColorNear(pixelAt(rb, W, 36, 36), .{ 230, 51, 26, 255 }, 4);
+    try expectColorNear(pixelAt(rb, W, 14, 14), .{ 26, 51, 128, 255 }, 4);
+    try expectColorNear(pixelAt(rb, W, 96, 36), .{ 204, 204, 128, 255 }, 4);
+    try expectColorNear(pixelAt(rb, W, 74, 14), .{ 26, 153, 51, 255 }, 4);
+    try expectColorNear(pixelAt(rb, W, 156, 36), .{ 0, 102, 128, 128 }, 4);
+    try expectColorNear(pixelAt(rb, W, 134, 14), .{ 230, 128, 26, 255 }, 4);
+    try expectColorNear(pixelAt(rb, W, 202, 36), .{ 204, 153, 179, 255 }, 5);
+    try expectColorNear(pixelAt(rb, W, 191, 22), .{ 26, 51, 153, 255 }, 4);
+    try expectColorNear(pixelAt(rb, W, 298, 36), .{ 230, 179, 128, 255 }, 5);
+    try expectColorNear(pixelAt(rb, W, 285, 22), .{ 26, 128, 51, 255 }, 4);
+
+    try expectColorNear(pixelAt(rb, W, 266, 36), .{ 255, 0, 0, 255 }, 6);
+    try expectColorNear(pixelAt(rb, W, 248, 54), .{ 0, 255, 0, 255 }, 6);
+    try expectColorNear(pixelAt(rb, W, 230, 36), .{ 0, 0, 255, 255 }, 6);
+    try expectColorNear(pixelAt(rb, W, 248, 18), .{ 255, 255, 0, 255 }, 6);
+
+    try expectColorNear(pixelAt(rb, W, 31, 93), .{ 0, 0, 0, 0 }, 3);
+    try expectColorNear(pixelAt(rb, W, 81, 93), .{ 102, 64, 26, 128 }, 4);
+    try expectColorNear(pixelAt(rb, W, 131, 93), .{ 128, 115, 89, 191 }, 4);
+    try expectColorNear(pixelAt(rb, W, 181, 93), .{ 26, 51, 64, 64 }, 4);
+    try expectColorNear(pixelAt(rb, W, 231, 93), .{ 153, 166, 153, 255 }, 4);
+    try expectColorNear(pixelAt(rb, W, 281, 93), .{ 97, 108, 89, 191 }, 4);
+
+    try expectColorNear(pixelAt(rb, W, 53, 134), .{ 13, 15, 20, 255 }, 4);
+    try expectColorNear(pixelAt(rb, W, 53, 154), .{ 242, 217, 51, 255 }, 4);
+    try expectColorNear(pixelAt(rb, W, 53, 148), .{ 242, 217, 51, 255 }, 4);
+    try expectColorNear(pixelAt(rb, W, 53, 174), .{ 242, 217, 51, 255 }, 4);
+    try expectColorNear(pixelAt(rb, W, 54, 167), .{ 13, 15, 20, 255 }, 4);
+
+    try expectColorNear(pixelAt(rb, W, 92 + 14, 154 - 14), .{ 51, 230, 153, 255 }, 4);
+    try expectColorNear(pixelAt(rb, W, 144 + 14, 154 - 14), .{ 13, 15, 20, 255 }, 4);
+    try expectColorNear(pixelAt(rb, W, 144 + 10, 154 - 9), .{ 51, 230, 153, 255 }, 4);
+    try expectColorNear(pixelAt(rb, W, 196 + 10, 154 - 9), .{ 13, 15, 20, 255 }, 4);
+
+    try expectColorNear(pixelAt(rb, W, 246, 138), .{ 230, 51, 51, 255 }, 4);
+    try expectColorNear(pixelAt(rb, W, 233, 125), .{ 26, 102, 128, 255 }, 4);
+    try expectColorNear(pixelAt(rb, W, 294, 138), .{ 204, 51, 230, 255 }, 4);
+    try expectColorNear(pixelAt(rb, W, 281, 125), .{ 102, 26, 128, 255 }, 4);
+
+    try expectColorNear(pixelAt(rb, W, 230, 176), .{ 255, 102, 204, 255 }, 4);
+    try expectColorNear(pixelAt(rb, W, 242, 176), .{ 13, 15, 20, 255 }, 4);
+    try expectColorNear(pixelAt(rb, W, 256, 176), .{ 255, 102, 204, 255 }, 4);
+
+    try expectColorNear(pixelAt(rb, W, 27, 209), .{ 204, 102, 26, 255 }, 4);
+    try expectColorNear(pixelAt(rb, W, 69, 209), .{ 54, 54, 54, 255 }, 4);
+    try expectColorNear(pixelAt(rb, W, 114, 209), .{ 3, 105, 55, 255 }, 5);
+
+    const blur_uni_halo = pixelAt(rb, W, 155, 210);
+    try std.testing.expect(blur_uni_halo[0] > 40 and blur_uni_halo[0] < 170);
+    const blur_x_halo = pixelAt(rb, W, 244, 210);
+    try std.testing.expect(blur_x_halo[1] > 40 and blur_x_halo[2] > 40);
+    try expectColorNear(pixelAt(rb, W, 264, 194), .{ 13, 15, 20, 255 }, 4);
+}

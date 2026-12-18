@@ -124,6 +124,37 @@ float zrEvalClips(vec2 root_px, int clip_idx) {
     return cov;
 }
 
+vec4 zrApplyColorFilter(vec4 pm, int flags, vec4 r0, vec4 r1, vec4 r2, vec4 r3, vec4 aux) {
+    int cf_kind = (flags >> 2) & 3;
+    if (cf_kind == 0) return pm;
+    if (cf_kind == 1) {
+        float a = clamp(pm.a, 0.0, 1.0);
+        vec3 u = (a > 1e-5) ? clamp(pm.rgb / a, vec3(0.0), vec3(1.0)) : vec3(0.0);
+        vec4 rgba = vec4(u, a);
+        vec4 out_u = clamp(vec4(
+            dot(r0, rgba) + aux.x,
+            dot(r1, rgba) + aux.y,
+            dot(r2, rgba) + aux.z,
+            dot(r3, rgba) + aux.w
+        ), vec4(0.0), vec4(1.0));
+        return vec4(out_u.rgb * out_u.a, out_u.a);
+    }
+    vec4 fg = clamp(aux, vec4(0.0), vec4(1.0));
+    vec4 bg = clamp(pm, vec4(0.0), vec4(1.0));
+    int bmode = (flags >> 4) & 7;
+    if (bmode == 0) return vec4(0.0);
+    if (bmode == 1) return fg;
+    if (bmode == 2) return clamp(fg + bg * (1.0 - fg.a), vec4(0.0), vec4(1.0));
+    if (bmode == 3) return bg * (1.0 - fg.a);
+    if (bmode == 4) return min(vec4(1.0), fg + bg);
+    if (bmode == 5) {
+        vec3 rgb = fg.rgb * (1.0 - bg.a) + bg.rgb * (1.0 - fg.a) + fg.rgb * bg.rgb;
+        float oa = fg.a + bg.a * (1.0 - fg.a);
+        return clamp(vec4(rgb, oa), vec4(0.0), vec4(1.0));
+    }
+    return pm;
+}
+
 void main() {
     GpuPrim pr = prims[v_prim_idx];
     vec2 root_px = gl_FragCoord.xy + pc.target_origin;
@@ -135,19 +166,29 @@ void main() {
 
     float sc = max(pr.px_scale, 1e-4);
     vec4 out_col = vec4(0.0);
+    float geom_cov = 0.0;
 
     if (pr.kind == 0) {
-        out_col = v_color;
+        if (pr.flags == 1) {
+            geom_cov = clamp(v_color.a, 0.0, 1.0);
+            out_col = pr.color0 * geom_cov;
+        } else {
+            geom_cov = 1.0;
+            out_col = v_color;
+        }
     } else if (pr.kind == 1) {
         float cov = clamp(0.5 - zrRRectSdf(v_uv, pr.rect, pr.radii) / sc, 0.0, 1.0);
+        geom_cov = cov;
         out_col = pr.color0 * cov;
     } else if (pr.kind == 2) {
         float hw = max(pr.p0.x * 0.5, 0.0);
         float d = zrRRectSdf(v_uv, pr.rect, pr.radii);
         float cov = clamp(0.5 - (abs(d) - hw) / sc, 0.0, 1.0);
+        geom_cov = cov;
         out_col = pr.color0 * cov;
     } else if (pr.kind == 3) {
         float cov = clamp(0.5 - zrRRectSdf(v_uv, pr.rect, pr.radii) / sc, 0.0, 1.0);
+        geom_cov = cov;
         if (cov > 0.0) {
             vec2 ab = pr.p0.zw - pr.p0.xy;
             float t = clamp(dot(v_uv - pr.p0.xy, ab) / max(dot(ab, ab), 1e-6), 0.0, 1.0);
@@ -155,12 +196,14 @@ void main() {
         }
     } else if (pr.kind == 4) {
         float cov = clamp(0.5 - zrRRectSdf(v_uv, pr.rect, pr.radii) / sc, 0.0, 1.0);
+        geom_cov = cov;
         if (cov > 0.0) {
             float t = clamp(length(v_uv - pr.p0.xy) / max(pr.p0.z, 1e-6), 0.0, 1.0);
             out_col = texture(u_tex0, vec2((t * 255.0 + 0.5) / 256.0, pr.p1.y)) * (pr.p1.x * cov);
         }
     } else if (pr.kind == 5) {
         float cov = zrBoxShadowCov(v_uv, pr.px_scale, pr.flags, pr.rect, pr.radii, pr.p0.x, pr.aux_rect, pr.aux_radii);
+        geom_cov = cov;
         out_col = pr.color0 * cov;
     } else if (pr.kind == 6) {
         vec2 pa = v_uv - pr.p0.xy;
@@ -169,26 +212,50 @@ void main() {
         float h = (denom > 1e-6) ? clamp(dot(pa, ba) / denom, 0.0, 1.0) : 0.0;
         float dist = length(pa - ba * h) - pr.p1.x;
         float cov = clamp(0.5 - dist / sc, 0.0, 1.0);
+        geom_cov = cov;
         out_col = pr.color0 * cov;
     } else if (pr.kind == 7) {
-        if (pr.flags == 2) {
+        int base_mode = pr.flags & 3;
+        if (base_mode == 2) {
             float cov = clamp(0.5 - zrRRectSdf(v_uv, pr.rect, pr.radii) / sc, 0.0, 1.0);
+            geom_cov = cov;
             if (cov > 0.0) {
                 vec2 half_texel = pr.p0.zw * 0.5;
                 vec2 norm_uv = clamp((root_px - pr.p0.xy) * pr.p0.zw, half_texel, 1.0 - half_texel);
                 out_col = texture(u_tex0, norm_uv * pc.tex_uv_scale) * (pr.color0.a * cov);
             }
-        } else if (pr.flags == 1) {
-            out_col = texture(u_tex0, v_uv * pc.tex_uv_scale) * pr.color0.a;
-        } else {
+        } else if (base_mode == 1) {
+            geom_cov = 1.0;
             vec4 c = texture(u_tex0, v_uv * pc.tex_uv_scale);
-            float a = c.a * pr.color0.a;
-            out_col = vec4(c.rgb * a, a);
+            c = zrApplyColorFilter(c, pr.flags, pr.rect, pr.radii, pr.p0, pr.p1, pr.aux_rect);
+            out_col = c * pr.color0.a;
+        } else {
+            geom_cov = 1.0;
+            vec4 raw = texture(u_tex0, v_uv * pc.tex_uv_scale);
+            vec4 c = vec4(raw.rgb * raw.a, raw.a);
+            c = zrApplyColorFilter(c, pr.flags, pr.rect, pr.radii, pr.p0, pr.p1, pr.aux_rect);
+            out_col = c * pr.color0.a;
         }
     } else if (pr.kind == 8) {
         vec4 s = texture(u_tex0, v_uv);
-        out_col = (pr.flags != 0) ? (s * v_color.a) : (v_color * s.a);
+        geom_cov = s.a;
+        if ((pr.flags & 1) != 0) {
+            vec4 c = zrApplyColorFilter(s, pr.flags, pr.rect, pr.radii, pr.p0, pr.p1, pr.aux_rect);
+            out_col = c * v_color.a;
+        } else {
+            out_col = v_color * s.a;
+        }
+    } else if (pr.kind == 9) {
+        float cov = clamp(0.5 - zrRRectSdf(v_uv, pr.rect, pr.radii) / sc, 0.0, 1.0);
+        geom_cov = cov;
+        if (cov > 0.0) {
+            vec2 rel = v_uv - pr.p0.xy;
+            float turn = (abs(rel.x) + abs(rel.y) > 1e-6) ? (atan(rel.y, rel.x) * 0.159154943) : 0.0;
+            if (turn < 0.0) turn += 1.0;
+            float t = clamp((turn - pr.p0.z) * pr.p0.w, 0.0, 1.0);
+            out_col = texture(u_tex0, vec2((t * 255.0 + 0.5) / 256.0, pr.p1.y)) * (pr.p1.x * cov);
+        }
     }
 
-    out_color = out_col * clip_cov;
+    out_color = (pc._pad0.x > 0.5) ? vec4(0.0, 0.0, 0.0, geom_cov * clip_cov) : (out_col * clip_cov);
 }

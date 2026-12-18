@@ -66,6 +66,11 @@ enum {
 enum {
   ZR_BLEND_SRC_OVER = 0,
   ZR_BLEND_DST_OUT = 1,
+  ZR_BLEND_CLEAR = 2,
+  ZR_BLEND_SOURCE = 3,
+  ZR_BLEND_PLUS = 4,
+  ZR_BLEND_MULTIPLY = 5,
+  ZR_BLEND_MASK_OVER = 6,
 };
 
 typedef struct ZrGpuCmdC {
@@ -251,6 +256,38 @@ static NSString* const kZrNative2DMslSource = @
     "  return cov;\n"
     "}\n"
     "\n"
+    "static float4 zrApplyColorFilter(\n"
+    "    float4 pm, int flags, float4 r0, float4 r1, float4 r2, float4 r3, float4 aux) {\n"
+    "  int cf_kind = (flags >> 2) & 3;\n"
+    "  if (cf_kind == 0) return pm;\n"
+    "  if (cf_kind == 1) {\n"
+    "    float a = clamp(pm.a, 0.0, 1.0);\n"
+    "    float3 u = (a > 1e-5) ? clamp(pm.rgb / a, float3(0.0), float3(1.0)) : float3(0.0);\n"
+    "    float4 rgba = float4(u, a);\n"
+    "    float4 out_u = clamp(float4(\n"
+    "      dot(r0, rgba) + aux.x,\n"
+    "      dot(r1, rgba) + aux.y,\n"
+    "      dot(r2, rgba) + aux.z,\n"
+    "      dot(r3, rgba) + aux.w\n"
+    "    ), float4(0.0), float4(1.0));\n"
+    "    return float4(out_u.rgb * out_u.a, out_u.a);\n"
+    "  }\n"
+    "  float4 fg = clamp(aux, float4(0.0), float4(1.0));\n"
+    "  float4 bg = clamp(pm, float4(0.0), float4(1.0));\n"
+    "  int bmode = (flags >> 4) & 7;\n"
+    "  if (bmode == 0) return float4(0.0);\n"
+    "  if (bmode == 1) return fg;\n"
+    "  if (bmode == 2) return clamp(fg + bg * (1.0 - fg.a), float4(0.0), float4(1.0));\n"
+    "  if (bmode == 3) return bg * (1.0 - fg.a);\n"
+    "  if (bmode == 4) return min(float4(1.0), fg + bg);\n"
+    "  if (bmode == 5) {\n"
+    "    float3 rgb = fg.rgb * (1.0 - bg.a) + bg.rgb * (1.0 - fg.a) + fg.rgb * bg.rgb;\n"
+    "    float oa = fg.a + bg.a * (1.0 - fg.a);\n"
+    "    return clamp(float4(rgb, oa), float4(0.0), float4(1.0));\n"
+    "  }\n"
+    "  return pm;\n"
+    "}\n"
+    "\n"
     "vertex VS2DOut zr2dVS(\n"
     "    uint vid [[vertex_id]],\n"
     "    constant Zr2DUniforms& u [[buffer(0)]],\n"
@@ -283,25 +320,31 @@ static NSString* const kZrNative2DMslSource = @
     "\n"
     "  float sc = max(prim.px_scale, 1e-4);\n"
     "  float4 out_col = float4(0.0);\n"
+    "  float geom_cov = 0.0;\n"
     "\n"
     "  if (prim.kind == 0) {\n"
-    "    // solid_tri (premultiplied vertex color)\n"
-    "    out_col = in.color;\n"
+    "    if (prim.flags == 1) {\n"
+    "      geom_cov = clamp(in.color.a, 0.0, 1.0);\n"
+    "      out_col = prim.color0 * geom_cov;\n"
+    "    } else {\n"
+    "      geom_cov = 1.0;\n"
+    "      out_col = in.color;\n"
+    "    }\n"
     "  } else if (prim.kind == 1) {\n"
-    "    // rrect_fill\n"
     "    float d = zrRRectSdf(in.uv, prim.rect, prim.radii);\n"
     "    float cov = clamp(0.5 - d / sc, 0.0, 1.0);\n"
+    "    geom_cov = cov;\n"
     "    out_col = prim.color0 * cov;\n"
     "  } else if (prim.kind == 2) {\n"
-    "    // rrect_stroke\n"
     "    float hw = max(prim.p0.x * 0.5, 0.0);\n"
     "    float d = zrRRectSdf(in.uv, prim.rect, prim.radii);\n"
     "    float cov = clamp(0.5 - (abs(d) - hw) / sc, 0.0, 1.0);\n"
+    "    geom_cov = cov;\n"
     "    out_col = prim.color0 * cov;\n"
     "  } else if (prim.kind == 3) {\n"
-    "    // linear_grad\n"
     "    float d = zrRRectSdf(in.uv, prim.rect, prim.radii);\n"
     "    float cov = clamp(0.5 - d / sc, 0.0, 1.0);\n"
+    "    geom_cov = cov;\n"
     "    if (cov > 0.0) {\n"
     "      float2 ab = prim.p0.zw - prim.p0.xy;\n"
     "      float denom = max(dot(ab, ab), 1e-6);\n"
@@ -310,57 +353,75 @@ static NSString* const kZrNative2DMslSource = @
     "      out_col = tex0.sample(samp, float2(u_coord, prim.p1.y)) * (prim.p1.x * cov);\n"
     "    }\n"
     "  } else if (prim.kind == 4) {\n"
-    "    // radial_grad\n"
     "    float d = zrRRectSdf(in.uv, prim.rect, prim.radii);\n"
     "    float cov = clamp(0.5 - d / sc, 0.0, 1.0);\n"
+    "    geom_cov = cov;\n"
     "    if (cov > 0.0) {\n"
     "      float t = clamp(length(in.uv - prim.p0.xy) / max(prim.p0.z, 1e-6), 0.0, 1.0);\n"
     "      float u_coord = (t * 255.0 + 0.5) / 256.0;\n"
     "      out_col = tex0.sample(samp, float2(u_coord, prim.p1.y)) * (prim.p1.x * cov);\n"
     "    }\n"
     "  } else if (prim.kind == 5) {\n"
-    "    // box_shadow\n"
     "    float cov = zrBoxShadowCov(in.uv, prim);\n"
+    "    geom_cov = cov;\n"
     "    out_col = prim.color0 * cov;\n"
     "  } else if (prim.kind == 6) {\n"
-    "    // line_capsule\n"
     "    float2 pa = in.uv - prim.p0.xy;\n"
     "    float2 ba = prim.p0.zw - prim.p0.xy;\n"
     "    float denom = dot(ba, ba);\n"
     "    float h = (denom > 1e-6) ? clamp(dot(pa, ba) / denom, 0.0, 1.0) : 0.0;\n"
     "    float dist = length(pa - ba * h) - prim.p1.x;\n"
     "    float cov = clamp(0.5 - dist / sc, 0.0, 1.0);\n"
+    "    geom_cov = cov;\n"
     "    out_col = prim.color0 * cov;\n"
     "  } else if (prim.kind == 7) {\n"
-    "    // tex_rgba: flags==0 straight RGBA texture, flags==1 premul layer tex, flags==2 premul screen-space backdrop blur\n"
-    "    if (prim.flags == 2) {\n"
+    "    int base_mode = prim.flags & 3;\n"
+    "    if (base_mode == 2) {\n"
     "      float d = zrRRectSdf(in.uv, prim.rect, prim.radii);\n"
     "      float cov = clamp(0.5 - d / sc, 0.0, 1.0);\n"
+    "      geom_cov = cov;\n"
     "      if (cov > 0.0) {\n"
     "        float2 half_texel = prim.p0.zw * 0.5;\n"
     "        float2 norm_uv = clamp((root_px - prim.p0.xy) * prim.p0.zw, half_texel, 1.0 - half_texel);\n"
     "        float2 tuv = norm_uv * u.tex_uv_scale;\n"
     "        out_col = tex0.sample(samp, tuv) * (prim.color0.a * cov);\n"
     "      }\n"
-    "    } else if (prim.flags == 1) {\n"
+    "    } else if (base_mode == 1) {\n"
+    "      geom_cov = 1.0;\n"
     "      float4 c = tex0.sample(samp, in.uv * u.tex_uv_scale);\n"
+    "      c = zrApplyColorFilter(c, prim.flags, prim.rect, prim.radii, prim.p0, prim.p1, prim.aux_rect);\n"
     "      out_col = c * prim.color0.a;\n"
     "    } else {\n"
-    "      float4 c = tex0.sample(samp, in.uv * u.tex_uv_scale);\n"
-    "      float a = c.a * prim.color0.a;\n"
-    "      out_col = float4(c.rgb * a, a);\n"
+    "      geom_cov = 1.0;\n"
+    "      float4 raw = tex0.sample(samp, in.uv * u.tex_uv_scale);\n"
+    "      float4 c = float4(raw.rgb * raw.a, raw.a);\n"
+    "      c = zrApplyColorFilter(c, prim.flags, prim.rect, prim.radii, prim.p0, prim.p1, prim.aux_rect);\n"
+    "      out_col = c * prim.color0.a;\n"
     "    }\n"
     "  } else if (prim.kind == 8) {\n"
-    "    // glyph_mask: flags==0 monochrome coverage in .a, flags==1 premultiplied color emoji\n"
     "    float4 s = tex0.sample(samp, in.uv);\n"
-    "    if (prim.flags != 0) {\n"
-    "      out_col = s * in.color.a;\n"
+    "    geom_cov = s.a;\n"
+    "    if ((prim.flags & 1) != 0) {\n"
+    "      float4 c = zrApplyColorFilter(s, prim.flags, prim.rect, prim.radii, prim.p0, prim.p1, prim.aux_rect);\n"
+    "      out_col = c * in.color.a;\n"
     "    } else {\n"
     "      out_col = in.color * s.a;\n"
     "    }\n"
+    "  } else if (prim.kind == 9) {\n"
+    "    float d = zrRRectSdf(in.uv, prim.rect, prim.radii);\n"
+    "    float cov = clamp(0.5 - d / sc, 0.0, 1.0);\n"
+    "    geom_cov = cov;\n"
+    "    if (cov > 0.0) {\n"
+    "      float2 rel = in.uv - prim.p0.xy;\n"
+    "      float turn = (abs(rel.x) + abs(rel.y) > 1e-6) ? (atan2(rel.y, rel.x) * 0.159154943) : 0.0;\n"
+    "      if (turn < 0.0) turn += 1.0;\n"
+    "      float t = clamp((turn - prim.p0.z) * prim.p0.w, 0.0, 1.0);\n"
+    "      float u_coord = (t * 255.0 + 0.5) / 256.0;\n"
+    "      out_col = tex0.sample(samp, float2(u_coord, prim.p1.y)) * (prim.p1.x * cov);\n"
+    "    }\n"
     "  }\n"
     "\n"
-    "  return out_col * clip_cov;\n"
+    "  return (u._pad.x > 0.5) ? float4(0.0, 0.0, 0.0, geom_cov * clip_cov) : (out_col * clip_cov);\n"
     "}\n"
     "\n"
     "struct ZrBlurUniforms {\n"
@@ -428,6 +489,9 @@ static NSString* const kZrNative2DMslSource = @
 @property(nonatomic, strong, nullable) id<MTLDevice> device;
 @property(nonatomic, strong, nullable) id<MTLRenderPipelineState> srcOverPso;
 @property(nonatomic, strong, nullable) id<MTLRenderPipelineState> dstOutPso;
+@property(nonatomic, strong, nullable) id<MTLRenderPipelineState> plusPso;
+@property(nonatomic, strong, nullable) id<MTLRenderPipelineState> mulP1Pso;
+@property(nonatomic, strong, nullable) id<MTLRenderPipelineState> mulP2Pso;
 @property(nonatomic, strong, nullable) id<MTLRenderPipelineState> blurPso;
 @property(nonatomic, strong, nullable) id<MTLSamplerState> linearSampler;
 @property(nonatomic, strong, nullable) id<MTLSamplerState> nearestSampler;
@@ -445,6 +509,7 @@ static NSString* const kZrNative2DMslSource = @
 - (BOOL)ensurePipelinesForDevice:(id<MTLDevice>)dev format:(MTLPixelFormat)fmt {
   if (dev == nil) return NO;
   if (_device == dev && _psoFormat == fmt && _srcOverPso != nil && _dstOutPso != nil &&
+      _plusPso != nil && _mulP1Pso != nil && _mulP2Pso != nil &&
       _blurPso != nil && _linearSampler != nil && _nearestSampler != nil && _whiteTex != nil) {
     return YES;
   }
@@ -516,6 +581,30 @@ static NSString* const kZrNative2DMslSource = @
   id<MTLRenderPipelineState> dstOut = [dev newRenderPipelineStateWithDescriptor:pdesc error:&err];
   if (dstOut == nil) return NO;
 
+  // Premultiplied Plus: out = min(1, src + dst)
+  att.sourceRGBBlendFactor = MTLBlendFactorOne;
+  att.destinationRGBBlendFactor = MTLBlendFactorOne;
+  att.sourceAlphaBlendFactor = MTLBlendFactorOne;
+  att.destinationAlphaBlendFactor = MTLBlendFactorOne;
+  id<MTLRenderPipelineState> plusPso = [dev newRenderPipelineStateWithDescriptor:pdesc error:&err];
+  if (plusPso == nil) return NO;
+
+  // Premultiplied Multiply Pass 1: rgb = src.rgb * dst.rgb + dst.rgb * (1 - src.a), a = dst.a
+  att.sourceRGBBlendFactor = MTLBlendFactorDestinationColor;
+  att.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+  att.sourceAlphaBlendFactor = MTLBlendFactorZero;
+  att.destinationAlphaBlendFactor = MTLBlendFactorOne;
+  id<MTLRenderPipelineState> mulP1 = [dev newRenderPipelineStateWithDescriptor:pdesc error:&err];
+  if (mulP1 == nil) return NO;
+
+  // Premultiplied Multiply Pass 2: rgb += src.rgb * (1 - dst.a), a = src.a + dst.a * (1 - src.a)
+  att.sourceRGBBlendFactor = MTLBlendFactorOneMinusDestinationAlpha;
+  att.destinationRGBBlendFactor = MTLBlendFactorOne;
+  att.sourceAlphaBlendFactor = MTLBlendFactorOne;
+  att.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+  id<MTLRenderPipelineState> mulP2 = [dev newRenderPipelineStateWithDescriptor:pdesc error:&err];
+  if (mulP2 == nil) return NO;
+
   MTLRenderPipelineDescriptor* bdesc = [[MTLRenderPipelineDescriptor alloc] init];
   bdesc.vertexFunction = vsBlur;
   bdesc.fragmentFunction = fsBlur;
@@ -528,6 +617,9 @@ static NSString* const kZrNative2DMslSource = @
   _psoFormat = fmt;
   _srcOverPso = srcOver;
   _dstOutPso = dstOut;
+  _plusPso = plusPso;
+  _mulP1Pso = mulP1;
+  _mulP2Pso = mulP2;
   _blurPso = blurPso;
   return _linearSampler != nil && _nearestSampler != nil && _whiteTex != nil;
 }
@@ -653,6 +745,9 @@ void zrMetalNative2DReset(void* renderer_ptr) {
     ZrMetalNative2D* r = (__bridge ZrMetalNative2D*)renderer_ptr;
     r.srcOverPso = nil;
     r.dstOutPso = nil;
+    r.plusPso = nil;
+    r.mulP1Pso = nil;
+    r.mulP2Pso = nil;
     r.blurPso = nil;
     r.linearSampler = nil;
     r.nearestSampler = nil;
@@ -975,8 +1070,6 @@ int zrMetalNative2DRender(
           continue;
         }
 
-        [enc setRenderPipelineState:(cmd->blend == ZR_BLEND_DST_OUT) ? r.dstOutPso : r.srcOverPso];
-
         Zr2DUniforms u;
         u.target_origin[0] = (float)cur.origin_x;
         u.target_origin[1] = (float)cur.origin_y;
@@ -987,7 +1080,6 @@ int zrMetalNative2DRender(
         u._pad[0] = 0.0f;
         u._pad[1] = 0.0f;
         [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
-        [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
 
         id<MTLTexture> bindTex = r.whiteTex;
         if (cmd->tex_kind == ZR_TEX_GLYPH_ATLAS && r.glyphTex != nil) {
@@ -1004,9 +1096,45 @@ int zrMetalNative2DRender(
         [enc setFragmentTexture:bindTex atIndex:0];
         [enc setFragmentSamplerState:(cmd->sampling_nearest ? r.nearestSampler : r.linearSampler)
                              atIndex:0];
-        [enc drawPrimitives:MTLPrimitiveTypeTriangle
-                vertexStart:cmd->first_vertex
-                vertexCount:cmd->vertex_count];
+
+        if (cmd->blend == ZR_BLEND_SOURCE) {
+          u._pad[0] = 1.0f;
+          [enc setRenderPipelineState:r.dstOutPso];
+          [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+          [enc drawPrimitives:MTLPrimitiveTypeTriangle
+                  vertexStart:cmd->first_vertex
+                  vertexCount:cmd->vertex_count];
+          u._pad[0] = 0.0f;
+          [enc setRenderPipelineState:r.plusPso];
+          [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+          [enc drawPrimitives:MTLPrimitiveTypeTriangle
+                  vertexStart:cmd->first_vertex
+                  vertexCount:cmd->vertex_count];
+        } else if (cmd->blend == ZR_BLEND_MULTIPLY) {
+          u._pad[0] = 0.0f;
+          [enc setRenderPipelineState:r.mulP1Pso];
+          [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+          [enc drawPrimitives:MTLPrimitiveTypeTriangle
+                  vertexStart:cmd->first_vertex
+                  vertexCount:cmd->vertex_count];
+          [enc setRenderPipelineState:r.mulP2Pso];
+          [enc drawPrimitives:MTLPrimitiveTypeTriangle
+                  vertexStart:cmd->first_vertex
+                  vertexCount:cmd->vertex_count];
+        } else {
+          id<MTLRenderPipelineState> pso = r.srcOverPso;
+          if (cmd->blend == ZR_BLEND_DST_OUT || cmd->blend == ZR_BLEND_CLEAR) {
+            pso = r.dstOutPso;
+          } else if (cmd->blend == ZR_BLEND_PLUS) {
+            pso = r.plusPso;
+          }
+          u._pad[0] = (cmd->blend == ZR_BLEND_CLEAR || cmd->blend == ZR_BLEND_MASK_OVER) ? 1.0f : 0.0f;
+          [enc setRenderPipelineState:pso];
+          [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+          [enc drawPrimitives:MTLPrimitiveTypeTriangle
+                  vertexStart:cmd->first_vertex
+                  vertexCount:cmd->vertex_count];
+        }
       } else if (cmd->kind == ZR_CMD_PUSH_LAYER) {
         if (skipped_layers > 0 || sp >= ZR_MAX_LAYER_STACK) {
           skipped_layers += 1;
@@ -1042,6 +1170,93 @@ int zrMetalNative2DRender(
         sp -= 1;
         TargetStackEntry parent = stack[sp];
         [enc endEncoding];
+
+        id<MTLTexture> compTex = child.tex;
+        int compTexW = (int)child.tex.width;
+        int compTexH = (int)child.tex.height;
+        float raw_sx = cmd->params[0];
+        float raw_sy = cmd->params[1];
+        float sig_x = (isfinite(raw_sx) && raw_sx > 0.0f) ? (raw_sx > 16.0f ? 16.0f : raw_sx) : 0.0f;
+        float sig_y = (isfinite(raw_sy) && raw_sy > 0.0f) ? (raw_sy > 16.0f ? 16.0f : raw_sy) : 0.0f;
+        if ((sig_x > 0.05f || sig_y > 0.05f) && child.logic_w > 0 && child.logic_h > 0 &&
+            [r ensureBlurTexturesWidth:child.logic_w height:child.logic_h format:fmt]) {
+          int lw = child.logic_w;
+          int lh = child.logic_h;
+          int rad_x = (sig_x > 0.1f) ? (int)ceilf(sig_x * 3.0f) : 0;
+          int rad_y = (sig_y > 0.1f) ? (int)ceilf(sig_y * 3.0f) : 0;
+          {
+            MTLRenderPassDescriptor* brp = [MTLRenderPassDescriptor renderPassDescriptor];
+            brp.colorAttachments[0].texture = r.blurPing;
+            brp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+            brp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> benc = [cb renderCommandEncoderWithDescriptor:brp];
+            if (benc == nil) return 0;
+            [benc setRenderPipelineState:r.blurPso];
+            MTLViewport bvp = {0.0, 0.0, (double)lw, (double)lh, 0.0, 1.0};
+            [benc setViewport:bvp];
+
+            ZrBlurUniforms bu;
+            memset(&bu, 0, sizeof(bu));
+            bu.dst_size[0] = (float)lw;
+            bu.dst_size[1] = (float)lh;
+            bu.inv_src_size[0] = 1.0f / (float)child.tex.width;
+            bu.inv_src_size[1] = 1.0f / (float)child.tex.height;
+            bu.src_offset[0] = 0.0f;
+            bu.src_offset[1] = 0.0f;
+            bu.src_min[0] = 0.5f;
+            bu.src_min[1] = 0.5f;
+            bu.src_max[0] = (float)lw - 0.5f;
+            bu.src_max[1] = (float)lh - 0.5f;
+            bu.dir[0] = 1.0f;
+            bu.dir[1] = 0.0f;
+            bu.sigma = sig_x;
+            bu.radius = rad_x;
+            [benc setVertexBytes:&bu length:sizeof(bu) atIndex:0];
+            [benc setFragmentBytes:&bu length:sizeof(bu) atIndex:0];
+            [benc setFragmentTexture:child.tex atIndex:0];
+            [benc setFragmentSamplerState:r.linearSampler atIndex:0];
+            [benc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+            [benc endEncoding];
+          }
+          {
+            MTLRenderPassDescriptor* brp = [MTLRenderPassDescriptor renderPassDescriptor];
+            brp.colorAttachments[0].texture = r.blurPong;
+            brp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+            brp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> benc = [cb renderCommandEncoderWithDescriptor:brp];
+            if (benc == nil) return 0;
+            [benc setRenderPipelineState:r.blurPso];
+            MTLViewport bvp = {0.0, 0.0, (double)lw, (double)lh, 0.0, 1.0};
+            [benc setViewport:bvp];
+
+            ZrBlurUniforms bu;
+            memset(&bu, 0, sizeof(bu));
+            bu.dst_size[0] = (float)lw;
+            bu.dst_size[1] = (float)lh;
+            bu.inv_src_size[0] = 1.0f / (float)r.blurPing.width;
+            bu.inv_src_size[1] = 1.0f / (float)r.blurPing.height;
+            bu.src_offset[0] = 0.0f;
+            bu.src_offset[1] = 0.0f;
+            bu.src_min[0] = 0.5f;
+            bu.src_min[1] = 0.5f;
+            bu.src_max[0] = (float)lw - 0.5f;
+            bu.src_max[1] = (float)lh - 0.5f;
+            bu.dir[0] = 0.0f;
+            bu.dir[1] = 1.0f;
+            bu.sigma = sig_y;
+            bu.radius = rad_y;
+            [benc setVertexBytes:&bu length:sizeof(bu) atIndex:0];
+            [benc setFragmentBytes:&bu length:sizeof(bu) atIndex:0];
+            [benc setFragmentTexture:r.blurPing atIndex:0];
+            [benc setFragmentSamplerState:r.linearSampler atIndex:0];
+            [benc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+            [benc endEncoding];
+          }
+          compTex = r.blurPong;
+          compTexW = (int)r.blurPong.width;
+          compTexH = (int)r.blurPong.height;
+        }
+
         enc = zrOpen2DEncoder(cb, parent.tex, NO, vertBuf, primBuf, clipBuf);
         if (enc == nil) return 0;
 
@@ -1051,24 +1266,57 @@ int zrMetalNative2DRender(
           MTLViewport vp = {0.0, 0.0, (double)texW, (double)texH, 0.0, 1.0};
           [enc setViewport:vp];
           if (zrApplyScissor(enc, cmd->scissor, parent.origin_x, parent.origin_y, parent.logic_w, parent.logic_h)) {
-            [enc setRenderPipelineState:r.srcOverPso];
-
             Zr2DUniforms u;
             u.target_origin[0] = (float)parent.origin_x;
             u.target_origin[1] = (float)parent.origin_y;
             u.target_size[0] = (float)texW;
             u.target_size[1] = (float)texH;
-            u.tex_uv_scale[0] = (float)child.logic_w / (float)child.tex.width;
-            u.tex_uv_scale[1] = (float)child.logic_h / (float)child.tex.height;
+            u.tex_uv_scale[0] = (float)child.logic_w / (float)compTexW;
+            u.tex_uv_scale[1] = (float)child.logic_h / (float)compTexH;
             u._pad[0] = 0.0f;
             u._pad[1] = 0.0f;
             [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
-            [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
-            [enc setFragmentTexture:child.tex atIndex:0];
+            [enc setFragmentTexture:compTex atIndex:0];
             [enc setFragmentSamplerState:r.linearSampler atIndex:0];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangle
-                    vertexStart:cmd->aux_prim_first_vert
-                    vertexCount:6];
+
+            if (cmd->blend == ZR_BLEND_SOURCE) {
+              u._pad[0] = 1.0f;
+              [enc setRenderPipelineState:r.dstOutPso];
+              [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+              [enc drawPrimitives:MTLPrimitiveTypeTriangle
+                      vertexStart:cmd->aux_prim_first_vert
+                      vertexCount:6];
+              u._pad[0] = 0.0f;
+              [enc setRenderPipelineState:r.plusPso];
+              [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+              [enc drawPrimitives:MTLPrimitiveTypeTriangle
+                      vertexStart:cmd->aux_prim_first_vert
+                      vertexCount:6];
+            } else if (cmd->blend == ZR_BLEND_MULTIPLY) {
+              u._pad[0] = 0.0f;
+              [enc setRenderPipelineState:r.mulP1Pso];
+              [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+              [enc drawPrimitives:MTLPrimitiveTypeTriangle
+                      vertexStart:cmd->aux_prim_first_vert
+                      vertexCount:6];
+              [enc setRenderPipelineState:r.mulP2Pso];
+              [enc drawPrimitives:MTLPrimitiveTypeTriangle
+                      vertexStart:cmd->aux_prim_first_vert
+                      vertexCount:6];
+            } else {
+              id<MTLRenderPipelineState> pso = r.srcOverPso;
+              if (cmd->blend == ZR_BLEND_DST_OUT || cmd->blend == ZR_BLEND_CLEAR) {
+                pso = r.dstOutPso;
+              } else if (cmd->blend == ZR_BLEND_PLUS) {
+                pso = r.plusPso;
+              }
+              u._pad[0] = (cmd->blend == ZR_BLEND_CLEAR || cmd->blend == ZR_BLEND_MASK_OVER) ? 1.0f : 0.0f;
+              [enc setRenderPipelineState:pso];
+              [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+              [enc drawPrimitives:MTLPrimitiveTypeTriangle
+                      vertexStart:cmd->aux_prim_first_vert
+                      vertexCount:6];
+            }
           }
         }
       } else if (cmd->kind == ZR_CMD_BACKDROP_BLUR) {

@@ -257,6 +257,34 @@ pub const RadialGradient = struct {
     stops: []const GradientStop,
 };
 
+pub const SweepGradient = struct {
+    center: Point,
+    start_deg: f32 = 0.0,
+    end_deg: f32 = 360.0,
+    stops: []const GradientStop,
+};
+
+pub const StrokeCap = enum(u8) {
+    butt,
+    round,
+    square,
+};
+
+pub const StrokeJoin = enum(u8) {
+    miter,
+    round,
+    bevel,
+};
+
+pub const StrokeStyle = struct {
+    width: f32 = 1.0,
+    cap: StrokeCap = .round,
+    join: StrokeJoin = .round,
+    miter_limit: f32 = 4.0,
+    dash: []const f32 = &.{},
+    dash_offset: f32 = 0.0,
+};
+
 pub const BlendMode = enum(u8) {
     clear,
     source,
@@ -264,6 +292,172 @@ pub const BlendMode = enum(u8) {
     destination_out,
     plus,
     multiply,
+};
+
+/// Exact premultiplied W3C / Porter-Duff blend evaluation on normalized `[0..1]` RGBA.
+pub fn blendPremul(src: [4]f32, dst: [4]f32, mode: BlendMode) [4]f32 {
+    const s = [4]f32{
+        std.math.clamp(src[0], 0.0, 1.0),
+        std.math.clamp(src[1], 0.0, 1.0),
+        std.math.clamp(src[2], 0.0, 1.0),
+        std.math.clamp(src[3], 0.0, 1.0),
+    };
+    const d = [4]f32{
+        std.math.clamp(dst[0], 0.0, 1.0),
+        std.math.clamp(dst[1], 0.0, 1.0),
+        std.math.clamp(dst[2], 0.0, 1.0),
+        std.math.clamp(dst[3], 0.0, 1.0),
+    };
+    return switch (mode) {
+        .clear => .{ 0, 0, 0, 0 },
+        .source => s,
+        .source_over => .{
+            std.math.clamp(s[0] + d[0] * (1.0 - s[3]), 0.0, 1.0),
+            std.math.clamp(s[1] + d[1] * (1.0 - s[3]), 0.0, 1.0),
+            std.math.clamp(s[2] + d[2] * (1.0 - s[3]), 0.0, 1.0),
+            std.math.clamp(s[3] + d[3] * (1.0 - s[3]), 0.0, 1.0),
+        },
+        .destination_out => .{
+            d[0] * (1.0 - s[3]),
+            d[1] * (1.0 - s[3]),
+            d[2] * (1.0 - s[3]),
+            d[3] * (1.0 - s[3]),
+        },
+        .plus => .{
+            @min(1.0, s[0] + d[0]),
+            @min(1.0, s[1] + d[1]),
+            @min(1.0, s[2] + d[2]),
+            @min(1.0, s[3] + d[3]),
+        },
+        .multiply => .{
+            std.math.clamp(s[0] * (1.0 - d[3]) + d[0] * (1.0 - s[3]) + s[0] * d[0], 0.0, 1.0),
+            std.math.clamp(s[1] * (1.0 - d[3]) + d[1] * (1.0 - s[3]) + s[1] * d[1], 0.0, 1.0),
+            std.math.clamp(s[2] * (1.0 - d[3]) + d[2] * (1.0 - s[3]) + s[2] * d[2], 0.0, 1.0),
+            std.math.clamp(s[3] + d[3] * (1.0 - s[3]), 0.0, 1.0),
+        },
+    };
+}
+
+/// 4x5 row-major RGBA color matrix (normalized `[0..1]` coefficients and bias column `[4,9,14,19]`)
+/// or foreground Porter-Duff / separable blend filter.
+pub const ColorFilter = union(enum) {
+    matrix: [20]f32,
+    blend: struct {
+        color: Color,
+        mode: BlendMode = .source_over,
+    },
+
+    pub fn identity() ColorFilter {
+        return .{ .matrix = .{
+            1, 0, 0, 0, 0,
+            0, 1, 0, 0, 0,
+            0, 0, 1, 0, 0,
+            0, 0, 0, 1, 0,
+        } };
+    }
+
+    pub fn grayscale() ColorFilter {
+        return .{ .matrix = .{
+            0.2126, 0.7152, 0.0722, 0, 0,
+            0.2126, 0.7152, 0.0722, 0, 0,
+            0.2126, 0.7152, 0.0722, 0, 0,
+            0,      0,      0,      1, 0,
+        } };
+    }
+
+    pub fn sepia() ColorFilter {
+        return .{ .matrix = .{
+            0.393, 0.769, 0.189, 0, 0,
+            0.349, 0.686, 0.168, 0, 0,
+            0.272, 0.534, 0.131, 0, 0,
+            0,     0,     0,     1, 0,
+        } };
+    }
+
+    pub fn invert() ColorFilter {
+        return .{ .matrix = .{
+            -1, 0,  0,  0, 1,
+            0,  -1, 0,  0, 1,
+            0,  0,  -1, 0, 1,
+            0,  0,  0,  1, 0,
+        } };
+    }
+
+    pub fn tint(color: Color, mode: BlendMode) ColorFilter {
+        return .{ .blend = .{ .color = color, .mode = mode } };
+    }
+
+    pub fn evalPremul(self: ColorFilter, pm: [4]f32) [4]f32 {
+        return switch (self) {
+            .matrix => |m| {
+                const a = std.math.clamp(pm[3], 0.0, 1.0);
+                const inv_a: f32 = if (a > 1e-5) 1.0 / a else 0.0;
+                const ur = std.math.clamp(pm[0] * inv_a, 0.0, 1.0);
+                const ug = std.math.clamp(pm[1] * inv_a, 0.0, 1.0);
+                const ub = std.math.clamp(pm[2] * inv_a, 0.0, 1.0);
+                const nr = std.math.clamp(m[0] * ur + m[1] * ug + m[2] * ub + m[3] * a + m[4], 0.0, 1.0);
+                const ng = std.math.clamp(m[5] * ur + m[6] * ug + m[7] * ub + m[8] * a + m[9], 0.0, 1.0);
+                const nb = std.math.clamp(m[10] * ur + m[11] * ug + m[12] * ub + m[13] * a + m[14], 0.0, 1.0);
+                const na = std.math.clamp(m[15] * ur + m[16] * ug + m[17] * ub + m[18] * a + m[19], 0.0, 1.0);
+                return .{ nr * na, ng * na, nb * na, na };
+            },
+            .blend => |b| {
+                const fa = std.math.clamp(b.color.a, 0.0, 1.0);
+                const fg = [4]f32{
+                    std.math.clamp(b.color.r, 0.0, 1.0) * fa,
+                    std.math.clamp(b.color.g, 0.0, 1.0) * fa,
+                    std.math.clamp(b.color.b, 0.0, 1.0) * fa,
+                    fa,
+                };
+                return blendPremul(fg, pm, b.mode);
+            },
+        };
+    }
+
+    pub fn evalColor(self: ColorFilter, c: Color) Color {
+        const a = std.math.clamp(c.a, 0.0, 1.0);
+        const pm = [4]f32{
+            std.math.clamp(c.r, 0.0, 1.0) * a,
+            std.math.clamp(c.g, 0.0, 1.0) * a,
+            std.math.clamp(c.b, 0.0, 1.0) * a,
+            a,
+        };
+        const out_pm = self.evalPremul(pm);
+        if (out_pm[3] <= 1e-5) return .{ .r = 0, .g = 0, .b = 0, .a = 0 };
+        const inv_a = 1.0 / out_pm[3];
+        return .{
+            .r = std.math.clamp(out_pm[0] * inv_a, 0.0, 1.0),
+            .g = std.math.clamp(out_pm[1] * inv_a, 0.0, 1.0),
+            .b = std.math.clamp(out_pm[2] * inv_a, 0.0, 1.0),
+            .a = out_pm[3],
+        };
+    }
+};
+
+pub const ImageFilter = union(enum) {
+    blur: struct {
+        sigma_x: f32,
+        sigma_y: f32,
+    },
+
+    pub fn blurUniform(sigma: f32) ImageFilter {
+        const s = if (std.math.isFinite(sigma) and sigma > 0) sigma else 0;
+        return .{ .blur = .{ .sigma_x = s, .sigma_y = s } };
+    }
+
+    pub fn blurXY(sigma_x: f32, sigma_y: f32) ImageFilter {
+        return .{ .blur = .{
+            .sigma_x = if (std.math.isFinite(sigma_x) and sigma_x > 0) sigma_x else 0,
+            .sigma_y = if (std.math.isFinite(sigma_y) and sigma_y > 0) sigma_y else 0,
+        } };
+    }
+};
+
+pub const LayerOptions = struct {
+    opacity: f32 = 1.0,
+    blend_mode: BlendMode = .source_over,
+    color_filter: ?ColorFilter = null,
+    image_filter: ?ImageFilter = null,
 };
 
 pub const Sampling = enum(u8) {
@@ -325,4 +519,73 @@ test "Rect intersection, union, and Mat2D hash stability" {
     const mapped = rot.mapRect(.{ .x = 0, .y = 0, .w = 40, .h = 20 });
     try std.testing.expectApproxEqAbs(@as(f32, 20), mapped.w, 1e-4);
     try std.testing.expectApproxEqAbs(@as(f32, 40), mapped.h, 1e-4);
+}
+
+test "blendPremul 6 modes, ColorFilter matrix/blend presets, and ImageFilter blur sanitization" {
+    const src = [4]f32{ 0.4, 0.25, 0.1, 0.5 };
+    const dst = [4]f32{ 0.2, 0.4, 0.5, 0.5 };
+
+    const out_clear = blendPremul(src, dst, .clear);
+    try std.testing.expectEqual([4]f32{ 0, 0, 0, 0 }, out_clear);
+
+    const out_src = blendPremul(src, dst, .source);
+    try std.testing.expectEqual(src, out_src);
+
+    const out_over = blendPremul(src, dst, .source_over);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.50), out_over[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.45), out_over[1], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.35), out_over[2], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.75), out_over[3], 1e-5);
+
+    const out_dout = blendPremul(src, dst, .destination_out);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.10), out_dout[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.20), out_dout[1], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), out_dout[2], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), out_dout[3], 1e-5);
+
+    const out_plus = blendPremul(src, dst, .plus);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.60), out_plus[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.65), out_plus[1], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.60), out_plus[2], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.00), out_plus[3], 1e-5);
+
+    const out_mul = blendPremul(src, dst, .multiply);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.38), out_mul[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.425), out_mul[1], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.35), out_mul[2], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.75), out_mul[3], 1e-5);
+
+    const id_c = ColorFilter.identity().evalColor(Color.rgba(0.2, 0.5, 0.8, 0.5));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.2), id_c.r, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), id_c.g, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.8), id_c.b, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), id_c.a, 1e-4);
+
+    const inv_c = ColorFilter.invert().evalColor(Color.rgba(0.2, 0.6, 0.9, 0.5));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.8), inv_c.r, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.4), inv_c.g, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.1), inv_c.b, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), inv_c.a, 1e-4);
+
+    const gray_c = ColorFilter.grayscale().evalColor(Color.rgba(1.0, 0.0, 0.0, 1.0));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.2126), gray_c.r, 1e-4);
+    try std.testing.expectApproxEqAbs(gray_c.r, gray_c.g, 1e-5);
+    try std.testing.expectApproxEqAbs(gray_c.r, gray_c.b, 1e-5);
+
+    const sepia_c = ColorFilter.sepia().evalColor(Color.rgba(1.0, 1.0, 1.0, 1.0));
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), sepia_c.r, 1e-4);
+    try std.testing.expect(sepia_c.g > sepia_c.b);
+
+    const tint_pm = ColorFilter.tint(Color.rgba(0.0, 1.0, 0.5, 1.0), .multiply).evalPremul(.{ 1.0, 0.5, 0.5, 1.0 });
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), tint_pm[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), tint_pm[1], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), tint_pm[2], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), tint_pm[3], 1e-5);
+
+    const bu = ImageFilter.blurUniform(-3.0);
+    try std.testing.expectEqual(@as(f32, 0.0), bu.blur.sigma_x);
+    try std.testing.expectEqual(@as(f32, 0.0), bu.blur.sigma_y);
+    const bxy = ImageFilter.blurXY(4.5, std.math.nan(f32));
+    try std.testing.expectEqual(@as(f32, 4.5), bxy.blur.sigma_x);
+    try std.testing.expectEqual(@as(f32, 0.0), bxy.blur.sigma_y);
 }
