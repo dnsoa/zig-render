@@ -238,6 +238,63 @@ pub const Color = struct {
         const bf: f32 = @floatFromInt(rgb & 0xFF);
         return .{ .r = rf / 255.0, .g = gf / 255.0, .b = bf / 255.0, .a = a };
     }
+
+    /// Construct a `Color` (stored in canonical extended-sRGB) from linear-light Rec.709/sRGB
+    /// components (`> 1.0` preserves HDR headroom; `< 0.0` preserves wide-gamut excursions).
+    pub fn fromLinearRgba(lr: f32, lg: f32, lb: f32, a: f32) Color {
+        return .{
+            .r = linearToSrgb(lr),
+            .g = linearToSrgb(lg),
+            .b = linearToSrgb(lb),
+            .a = a,
+        };
+    }
+
+    /// Convert extended-sRGB `Color` to linear-light Rec.709/sRGB `[r, g, b, a]`.
+    pub fn toLinearRgba(self: Color) [4]f32 {
+        return .{
+            srgbToLinear(self.r),
+            srgbToLinear(self.g),
+            srgbToLinear(self.b),
+            self.a,
+        };
+    }
+
+    /// Construct a Display P3 (sRGB transfer, SMPTE EG 432-1 D65 primaries) color in canonical extended-sRGB.
+    pub fn displayP3(r: f32, g: f32, b: f32, a: f32) Color {
+        const lin_p3 = [3]f32{ srgbToLinear(r), srgbToLinear(g), srgbToLinear(b) };
+        const lin_709 = convertLinearGamut(lin_p3, .display_p3, .bt709);
+        return fromLinearRgba(lin_709[0], lin_709[1], lin_709[2], a);
+    }
+
+    /// Construct an ITU-R BT.2020 (sRGB transfer, D65 primaries) wide-gamut color in canonical extended-sRGB.
+    pub fn rec2020(r: f32, g: f32, b: f32, a: f32) Color {
+        const lin_2020 = [3]f32{ srgbToLinear(r), srgbToLinear(g), srgbToLinear(b) };
+        const lin_709 = convertLinearGamut(lin_2020, .bt2020, .bt709);
+        return fromLinearRgba(lin_709[0], lin_709[1], lin_709[2], a);
+    }
+
+    /// Construct a `Color` from arbitrary `(primaries, transfer)` encoded components (`sdr_white_nits` anchors PQ/HLG).
+    pub fn fromColorSpace(r: f32, g: f32, b: f32, a: f32, cs: ColorSpace, sdr_white_nits: f32) Color {
+        const lin_src = decodeTransferToLinear(.{ r, g, b }, cs.transfer, sdr_white_nits);
+        const lin_709 = convertLinearGamut(lin_src, cs.primaries, .bt709);
+        return fromLinearRgba(lin_709[0], lin_709[1], lin_709[2], a);
+    }
+
+    /// Convert `Color` into target `cs` `(primaries, transfer)` `[r, g, b, a]`.
+    pub fn toColorSpace(self: Color, cs: ColorSpace, sdr_white_nits: f32) [4]f32 {
+        const lin_709 = [3]f32{ srgbToLinear(self.r), srgbToLinear(self.g), srgbToLinear(self.b) };
+        const lin_dst = convertLinearGamut(lin_709, .bt709, cs.primaries);
+        const enc = encodeLinearToTransfer(lin_dst, cs.transfer, sdr_white_nits);
+        return .{ enc[0], enc[1], enc[2], self.a };
+    }
+
+    /// True when any RGB channel lies outside standard `[0..1]` sRGB (wide-gamut or HDR > 1.0).
+    pub fn isExtended(self: Color) bool {
+        return self.r < 0.0 or self.r > 1.0 or
+            self.g < 0.0 or self.g > 1.0 or
+            self.b < 0.0 or self.b > 1.0;
+    }
 };
 
 pub const GradientStop = struct {
@@ -294,27 +351,28 @@ pub const BlendMode = enum(u8) {
     multiply,
 };
 
-/// Exact premultiplied W3C / Porter-Duff blend evaluation on normalized `[0..1]` RGBA.
-pub fn blendPremul(src: [4]f32, dst: [4]f32, mode: BlendMode) [4]f32 {
+/// Exact premultiplied W3C / Porter-Duff blend evaluation on `[0..max_val]` RGBA.
+pub fn blendPremulWithHeadroom(src: [4]f32, dst: [4]f32, mode: BlendMode, max_val: f32) [4]f32 {
+    const hi = @max(max_val, 1.0);
     const s = [4]f32{
-        std.math.clamp(src[0], 0.0, 1.0),
-        std.math.clamp(src[1], 0.0, 1.0),
-        std.math.clamp(src[2], 0.0, 1.0),
+        std.math.clamp(src[0], 0.0, hi),
+        std.math.clamp(src[1], 0.0, hi),
+        std.math.clamp(src[2], 0.0, hi),
         std.math.clamp(src[3], 0.0, 1.0),
     };
     const d = [4]f32{
-        std.math.clamp(dst[0], 0.0, 1.0),
-        std.math.clamp(dst[1], 0.0, 1.0),
-        std.math.clamp(dst[2], 0.0, 1.0),
+        std.math.clamp(dst[0], 0.0, hi),
+        std.math.clamp(dst[1], 0.0, hi),
+        std.math.clamp(dst[2], 0.0, hi),
         std.math.clamp(dst[3], 0.0, 1.0),
     };
     return switch (mode) {
         .clear => .{ 0, 0, 0, 0 },
         .source => s,
         .source_over => .{
-            std.math.clamp(s[0] + d[0] * (1.0 - s[3]), 0.0, 1.0),
-            std.math.clamp(s[1] + d[1] * (1.0 - s[3]), 0.0, 1.0),
-            std.math.clamp(s[2] + d[2] * (1.0 - s[3]), 0.0, 1.0),
+            std.math.clamp(s[0] + d[0] * (1.0 - s[3]), 0.0, hi),
+            std.math.clamp(s[1] + d[1] * (1.0 - s[3]), 0.0, hi),
+            std.math.clamp(s[2] + d[2] * (1.0 - s[3]), 0.0, hi),
             std.math.clamp(s[3] + d[3] * (1.0 - s[3]), 0.0, 1.0),
         },
         .destination_out => .{
@@ -324,18 +382,47 @@ pub fn blendPremul(src: [4]f32, dst: [4]f32, mode: BlendMode) [4]f32 {
             d[3] * (1.0 - s[3]),
         },
         .plus => .{
-            @min(1.0, s[0] + d[0]),
-            @min(1.0, s[1] + d[1]),
-            @min(1.0, s[2] + d[2]),
+            @min(hi, s[0] + d[0]),
+            @min(hi, s[1] + d[1]),
+            @min(hi, s[2] + d[2]),
             @min(1.0, s[3] + d[3]),
         },
         .multiply => .{
-            std.math.clamp(s[0] * (1.0 - d[3]) + d[0] * (1.0 - s[3]) + s[0] * d[0], 0.0, 1.0),
-            std.math.clamp(s[1] * (1.0 - d[3]) + d[1] * (1.0 - s[3]) + s[1] * d[1], 0.0, 1.0),
-            std.math.clamp(s[2] * (1.0 - d[3]) + d[2] * (1.0 - s[3]) + s[2] * d[2], 0.0, 1.0),
+            std.math.clamp(s[0] * (1.0 - d[3]) + d[0] * (1.0 - s[3]) + s[0] * d[0], 0.0, hi),
+            std.math.clamp(s[1] * (1.0 - d[3]) + d[1] * (1.0 - s[3]) + s[1] * d[1], 0.0, hi),
+            std.math.clamp(s[2] * (1.0 - d[3]) + d[2] * (1.0 - s[3]) + s[2] * d[2], 0.0, hi),
             std.math.clamp(s[3] + d[3] * (1.0 - s[3]), 0.0, 1.0),
         },
     };
+}
+
+/// Exact premultiplied W3C / Porter-Duff blend evaluation on normalized `[0..1]` RGBA.
+pub fn blendPremul(src: [4]f32, dst: [4]f32, mode: BlendMode) [4]f32 {
+    return blendPremulWithHeadroom(src, dst, mode, 1.0);
+}
+
+/// Evaluate Porter-Duff blend in physical linear light from straight sRGB/extended-sRGB `Color`s,
+/// returning the resulting `Color` in extended-sRGB.
+pub fn blendColorsLinear(src: Color, dst: Color, mode: BlendMode, max_headroom: f32) Color {
+    const hi = @max(max_headroom, 1.0);
+    const sa = std.math.clamp(src.a, 0.0, 1.0);
+    const da = std.math.clamp(dst.a, 0.0, 1.0);
+    const sl = [4]f32{
+        std.math.clamp(srgbToLinear(src.r), 0.0, hi) * sa,
+        std.math.clamp(srgbToLinear(src.g), 0.0, hi) * sa,
+        std.math.clamp(srgbToLinear(src.b), 0.0, hi) * sa,
+        sa,
+    };
+    const dl = [4]f32{
+        std.math.clamp(srgbToLinear(dst.r), 0.0, hi) * da,
+        std.math.clamp(srgbToLinear(dst.g), 0.0, hi) * da,
+        std.math.clamp(srgbToLinear(dst.b), 0.0, hi) * da,
+        da,
+    };
+    const out = blendPremulWithHeadroom(sl, dl, mode, hi);
+    if (out[3] <= 1e-5) return .{ .r = 0, .g = 0, .b = 0, .a = 0 };
+    const inv_a = 1.0 / out[3];
+    return Color.fromLinearRgba(out[0] * inv_a, out[1] * inv_a, out[2] * inv_a, out[3]);
 }
 
 /// 4x5 row-major RGBA color matrix (normalized `[0..1]` coefficients and bias column `[4,9,14,19]`)
@@ -414,6 +501,40 @@ pub const ColorFilter = union(enum) {
         };
     }
 
+    pub fn evalPremulPipeline(self: ColorFilter, pm: [4]f32, pipeline: ColorPipeline) [4]f32 {
+        if (!pipeline.useLinearBacking()) return self.evalPremul(pm);
+        const hi = pipeline.effectiveHeadroom();
+        return switch (self) {
+            .matrix => |m| {
+                const a = std.math.clamp(pm[3], 0.0, 1.0);
+                const inv_a: f32 = if (a > 1e-5) 1.0 / a else 0.0;
+                const ur = std.math.clamp(pm[0] * inv_a, 0.0, hi);
+                const ug = std.math.clamp(pm[1] * inv_a, 0.0, hi);
+                const ub = std.math.clamp(pm[2] * inv_a, 0.0, hi);
+                const nr = std.math.clamp(m[0] * ur + m[1] * ug + m[2] * ub + m[3] * a + m[4], 0.0, hi);
+                const ng = std.math.clamp(m[5] * ur + m[6] * ug + m[7] * ub + m[8] * a + m[9], 0.0, hi);
+                const nb = std.math.clamp(m[10] * ur + m[11] * ug + m[12] * ub + m[13] * a + m[14], 0.0, hi);
+                const na = std.math.clamp(m[15] * ur + m[16] * ug + m[17] * ub + m[18] * a + m[19], 0.0, 1.0);
+                return .{ nr * na, ng * na, nb * na, na };
+            },
+            .blend => |b| {
+                const fa = std.math.clamp(b.color.a, 0.0, 1.0);
+                var lin = [3]f32{ srgbToLinear(b.color.r), srgbToLinear(b.color.g), srgbToLinear(b.color.b) };
+                if (hi <= 1.001 and @max(@max(lin[0], lin[1]), lin[2]) > 1.001) {
+                    lin = toneMapHdrToSdr(lin);
+                }
+                const dst_lin = convertLinearGamut(lin, .bt709, pipeline.primaries);
+                const fg = [4]f32{
+                    std.math.clamp(dst_lin[0], 0.0, hi) * fa,
+                    std.math.clamp(dst_lin[1], 0.0, hi) * fa,
+                    std.math.clamp(dst_lin[2], 0.0, hi) * fa,
+                    fa,
+                };
+                return blendPremulWithHeadroom(fg, pm, b.mode, hi);
+            },
+        };
+    }
+
     pub fn evalColor(self: ColorFilter, c: Color) Color {
         const a = std.math.clamp(c.a, 0.0, 1.0);
         const pm = [4]f32{
@@ -480,19 +601,279 @@ pub const Rotation = enum(u16) {
 };
 
 pub const ColorMatrix = enum(u8) {
-    bt709,
-    bt601,
+    bt709 = 0,
+    bt601 = 1,
+    bt2020_ncl = 2,
 };
 
 pub const ColorRange = enum(u8) {
-    limited,
-    full,
+    limited = 0,
+    full = 1,
+};
+
+pub const ColorPrimaries = enum(u8) {
+    bt709 = 0,
+    bt601 = 1,
+    display_p3 = 2,
+    bt2020 = 3,
+};
+
+pub const ColorTransfer = enum(u8) {
+    srgb = 0,
+    linear = 1,
+    /// SMPTE ST 2084 Perceptual Quantizer (10,000 cd/m^2 reference peak).
+    pq = 2,
+    /// ITU-R BT.2100 / ARIB STD-B67 Hybrid Log-Gamma (1,000 cd/m^2 nominal display peak, gamma 1.2).
+    hlg = 3,
 };
 
 pub const ColorSpace = struct {
     matrix: ColorMatrix = .bt709,
     range: ColorRange = .limited,
+    primaries: ColorPrimaries = .bt709,
+    transfer: ColorTransfer = .srgb,
+
+    pub const srgb: ColorSpace = .{ .matrix = .bt709, .range = .full, .primaries = .bt709, .transfer = .srgb };
+    pub const bt709: ColorSpace = .{ .matrix = .bt709, .range = .limited, .primaries = .bt709, .transfer = .srgb };
+    pub const bt601: ColorSpace = .{ .matrix = .bt601, .range = .limited, .primaries = .bt601, .transfer = .srgb };
+    pub const display_p3: ColorSpace = .{ .matrix = .bt709, .range = .full, .primaries = .display_p3, .transfer = .srgb };
+    pub const display_p3_linear: ColorSpace = .{ .matrix = .bt709, .range = .full, .primaries = .display_p3, .transfer = .linear };
+    pub const extended_srgb_linear: ColorSpace = .{ .matrix = .bt709, .range = .full, .primaries = .bt709, .transfer = .linear };
+    pub const bt2020_srgb: ColorSpace = .{ .matrix = .bt2020_ncl, .range = .limited, .primaries = .bt2020, .transfer = .srgb };
+    pub const bt2020_pq: ColorSpace = .{ .matrix = .bt2020_ncl, .range = .limited, .primaries = .bt2020, .transfer = .pq };
+    pub const bt2020_hlg: ColorSpace = .{ .matrix = .bt2020_ncl, .range = .limited, .primaries = .bt2020, .transfer = .hlg };
 };
+
+/// Surface / window output color space, HDR headroom, and linear-light blending configuration.
+pub const ColorPipeline = struct {
+    primaries: ColorPrimaries = .bt709,
+    transfer: ColorTransfer = .srgb,
+    /// Composite 2D primitives, gradients, blurs, and translucent video overlays in linear light (`RGBA16Float`).
+    linear_blending: bool = false,
+    /// ITU-R BT.2408 SDR diffuse reference white luminance in cd/m^2 (`nits`), anchoring linear `1.0` for PQ/HLG.
+    sdr_white_nits: f32 = 203.0,
+    /// Peak linear headroom relative to SDR white (`1.0` = SDR clamped/tone-mapped; `> 1.0` = direct HDR output).
+    max_headroom: f32 = 1.0,
+
+    pub const srgb: ColorPipeline = .{};
+    pub const srgb_linear: ColorPipeline = .{ .linear_blending = true };
+    pub const display_p3: ColorPipeline = .{ .primaries = .display_p3, .transfer = .srgb };
+    pub const display_p3_linear: ColorPipeline = .{ .primaries = .display_p3, .transfer = .srgb, .linear_blending = true };
+    pub const extended_linear_srgb: ColorPipeline = .{ .primaries = .bt709, .transfer = .linear, .linear_blending = true, .max_headroom = 16.0 };
+    pub const extended_linear_display_p3: ColorPipeline = .{ .primaries = .display_p3, .transfer = .linear, .linear_blending = true, .max_headroom = 16.0 };
+    pub const bt2020_pq: ColorPipeline = .{ .primaries = .bt2020, .transfer = .pq, .linear_blending = true, .sdr_white_nits = 203.0, .max_headroom = 10000.0 / 203.0 };
+    pub const bt2020_hlg: ColorPipeline = .{ .primaries = .bt2020, .transfer = .hlg, .linear_blending = true, .sdr_white_nits = 203.0, .max_headroom = 1000.0 / 203.0 };
+
+    pub fn isDefaultSrgb(self: ColorPipeline) bool {
+        return (self.primaries == .bt709 or self.primaries == .bt601) and
+            self.transfer == .srgb and
+            !self.linear_blending and
+            self.max_headroom <= 1.001;
+    }
+
+    pub fn useLinearBacking(self: ColorPipeline) bool {
+        return !self.isDefaultSrgb();
+    }
+
+    pub fn effectiveSdrWhiteNits(self: ColorPipeline) f32 {
+        return if (std.math.isFinite(self.sdr_white_nits) and self.sdr_white_nits > 1.0) self.sdr_white_nits else 203.0;
+    }
+
+    pub fn effectiveHeadroom(self: ColorPipeline) f32 {
+        return if (std.math.isFinite(self.max_headroom) and self.max_headroom > 1.0) self.max_headroom else 1.0;
+    }
+
+    pub fn approxEq(a: ColorPipeline, b: ColorPipeline) bool {
+        return a.primaries == b.primaries and
+            a.transfer == b.transfer and
+            a.linear_blending == b.linear_blending and
+            @abs(a.effectiveSdrWhiteNits() - b.effectiveSdrWhiteNits()) <= 0.5 and
+            @abs(a.effectiveHeadroom() - b.effectiveHeadroom()) <= 1e-3;
+    }
+
+    pub fn eql(self: ColorPipeline, other: ColorPipeline) bool {
+        return approxEq(self, other);
+    }
+};
+
+/// Sign-preserving extended-sRGB EOTF (`sRGB -> linear`).
+pub fn srgbToLinear(v: f32) f32 {
+    if (!std.math.isFinite(v)) return 0.0;
+    const av = @abs(v);
+    const lin = if (av <= 0.04045)
+        av / 12.92
+    else
+        std.math.pow(f32, (av + 0.055) / 1.055, 2.4);
+    return if (v < 0.0) -lin else lin;
+}
+
+/// Sign-preserving extended-sRGB OETF (`linear -> sRGB`).
+pub fn linearToSrgb(v: f32) f32 {
+    if (!std.math.isFinite(v)) return 0.0;
+    const av = @abs(v);
+    const enc = if (av <= 0.0031308)
+        av * 12.92
+    else
+        1.055 * std.math.pow(f32, av, 1.0 / 2.4) - 0.055;
+    return if (v < 0.0) -enc else enc;
+}
+
+/// SMPTE ST 2084 PQ EOTF returning display-linear luminance relative to `sdr_white_nits` (`1.0` = SDR white).
+pub fn pqToLinear(e: f32, sdr_white_nits: f32) f32 {
+    if (!std.math.isFinite(e) or e <= 0.0) return 0.0;
+    const m1: f32 = 2610.0 / 16384.0;
+    const m2: f32 = 2523.0 / 32.0;
+    const c1: f32 = 3424.0 / 4096.0;
+    const c2: f32 = 2413.0 / 128.0;
+    const c3: f32 = 2392.0 / 128.0;
+    const ep = std.math.pow(f32, std.math.clamp(e, 0.0, 1.0), 1.0 / m2);
+    const num = @max(ep - c1, 0.0);
+    const den = @max(c2 - c3 * ep, 1e-6);
+    const y = std.math.pow(f32, num / den, 1.0 / m1);
+    const white = if (std.math.isFinite(sdr_white_nits) and sdr_white_nits > 1.0) sdr_white_nits else 203.0;
+    return (y * 10000.0) / white;
+}
+
+/// SMPTE ST 2084 PQ inverse EOTF encoding display-linear luminance relative to `sdr_white_nits` into `[0..1]`.
+pub fn linearToPq(l_rel: f32, sdr_white_nits: f32) f32 {
+    if (!std.math.isFinite(l_rel) or l_rel <= 0.0) return 0.0;
+    const m1: f32 = 2610.0 / 16384.0;
+    const m2: f32 = 2523.0 / 32.0;
+    const c1: f32 = 3424.0 / 4096.0;
+    const c2: f32 = 2413.0 / 128.0;
+    const c3: f32 = 2392.0 / 128.0;
+    const white = if (std.math.isFinite(sdr_white_nits) and sdr_white_nits > 1.0) sdr_white_nits else 203.0;
+    const y = std.math.clamp((l_rel * white) / 10000.0, 0.0, 1.0);
+    const ym = std.math.pow(f32, y, m1);
+    return std.math.pow(f32, (c1 + c2 * ym) / (1.0 + c3 * ym), m2);
+}
+
+fn hlgInvOetfScalar(e: f32) f32 {
+    if (!std.math.isFinite(e) or e <= 0.0) return 0.0;
+    const a: f32 = 0.17883277;
+    const b: f32 = 0.28466892;
+    const c: f32 = 0.55991073;
+    const ec = std.math.clamp(e, 0.0, 1.0);
+    return if (ec <= 0.5) (ec * ec) / 3.0 else (@exp((ec - c) / a) + b) / 12.0;
+}
+
+fn hlgOetfScalar(s: f32) f32 {
+    if (!std.math.isFinite(s) or s <= 0.0) return 0.0;
+    const a: f32 = 0.17883277;
+    const b: f32 = 0.28466892;
+    const c: f32 = 0.55991073;
+    const sc = std.math.clamp(s, 0.0, 1.0);
+    return if (sc <= (1.0 / 12.0)) @sqrt(3.0 * sc) else a * @log(12.0 * sc - b) + c;
+}
+
+/// ITU-R BT.2100 HLG EOTF (inverse OETF + 1000-nit gamma-1.2 OOTF) normalized to `sdr_white_nits`.
+pub fn hlgToLinear(rgb: [3]f32, sdr_white_nits: f32) [3]f32 {
+    const rs = hlgInvOetfScalar(rgb[0]);
+    const gs = hlgInvOetfScalar(rgb[1]);
+    const bs = hlgInvOetfScalar(rgb[2]);
+    const ys = @max(0.2627 * rs + 0.6780 * gs + 0.0593 * bs, 0.0);
+    const ootf = if (ys > 1e-7) std.math.pow(f32, ys, 0.2) else 0.0;
+    const white = if (std.math.isFinite(sdr_white_nits) and sdr_white_nits > 1.0) sdr_white_nits else 203.0;
+    const gain = (1000.0 / white) * ootf;
+    return .{ rs * gain, gs * gain, bs * gain };
+}
+
+/// ITU-R BT.2100 HLG inverse EOTF (inverse 1000-nit gamma-1.2 OOTF + HLG OETF).
+pub fn linearToHlg(rgb_rel: [3]f32, sdr_white_nits: f32) [3]f32 {
+    const white = if (std.math.isFinite(sdr_white_nits) and sdr_white_nits > 1.0) sdr_white_nits else 203.0;
+    const inv_peak = white / 1000.0;
+    const rd = if (std.math.isFinite(rgb_rel[0])) std.math.clamp(rgb_rel[0] * inv_peak, 0.0, 1.0) else 0.0;
+    const gd = if (std.math.isFinite(rgb_rel[1])) std.math.clamp(rgb_rel[1] * inv_peak, 0.0, 1.0) else 0.0;
+    const bd = if (std.math.isFinite(rgb_rel[2])) std.math.clamp(rgb_rel[2] * inv_peak, 0.0, 1.0) else 0.0;
+    const yd = @max(0.2627 * rd + 0.6780 * gd + 0.0593 * bd, 0.0);
+    const inv_ootf = if (yd > 1e-7) std.math.pow(f32, yd, -0.2 / 1.2) else 0.0;
+    return .{
+        hlgOetfScalar(rd * inv_ootf),
+        hlgOetfScalar(gd * inv_ootf),
+        hlgOetfScalar(bd * inv_ootf),
+    };
+}
+
+pub fn decodeTransferToLinear(rgb: [3]f32, transfer: ColorTransfer, sdr_white_nits: f32) [3]f32 {
+    return switch (transfer) {
+        .srgb => .{ srgbToLinear(rgb[0]), srgbToLinear(rgb[1]), srgbToLinear(rgb[2]) },
+        .linear => .{
+            if (std.math.isFinite(rgb[0])) rgb[0] else 0.0,
+            if (std.math.isFinite(rgb[1])) rgb[1] else 0.0,
+            if (std.math.isFinite(rgb[2])) rgb[2] else 0.0,
+        },
+        .pq => .{
+            pqToLinear(rgb[0], sdr_white_nits),
+            pqToLinear(rgb[1], sdr_white_nits),
+            pqToLinear(rgb[2], sdr_white_nits),
+        },
+        .hlg => hlgToLinear(rgb, sdr_white_nits),
+    };
+}
+
+pub fn encodeLinearToTransfer(rgb: [3]f32, transfer: ColorTransfer, sdr_white_nits: f32) [3]f32 {
+    return switch (transfer) {
+        .srgb => .{ linearToSrgb(rgb[0]), linearToSrgb(rgb[1]), linearToSrgb(rgb[2]) },
+        .linear => rgb,
+        .pq => .{
+            linearToPq(rgb[0], sdr_white_nits),
+            linearToPq(rgb[1], sdr_white_nits),
+            linearToPq(rgb[2], sdr_white_nits),
+        },
+        .hlg => linearToHlg(rgb, sdr_white_nits),
+    };
+}
+
+/// Convert linear-light D65 RGB between `BT.709/sRGB`, `Display P3`, and `ITU-R BT.2020`.
+pub fn convertLinearGamut(rgb: [3]f32, src: ColorPrimaries, dst: ColorPrimaries) [3]f32 {
+    const s_norm: ColorPrimaries = if (src == .bt601) .bt709 else src;
+    const d_norm: ColorPrimaries = if (dst == .bt601) .bt709 else dst;
+    if (s_norm == d_norm) return rgb;
+
+    const r709: [3]f32 = switch (s_norm) {
+        .bt709, .bt601 => rgb,
+        .display_p3 => .{
+            1.2249401 * rgb[0] - 0.2249402 * rgb[1],
+            -0.0420569 * rgb[0] + 1.0420571 * rgb[1],
+            -0.0196376 * rgb[0] - 0.0786361 * rgb[1] + 1.0982735 * rgb[2],
+        },
+        .bt2020 => .{
+            1.6604910 * rgb[0] - 0.5876411 * rgb[1] - 0.0728499 * rgb[2],
+            -0.1245505 * rgb[0] + 1.1328999 * rgb[1] - 0.0083494 * rgb[2],
+            -0.0181508 * rgb[0] - 0.1005789 * rgb[1] + 1.1187297 * rgb[2],
+        },
+    };
+
+    return switch (d_norm) {
+        .bt709, .bt601 => r709,
+        .display_p3 => .{
+            0.8224621 * r709[0] + 0.1775380 * r709[1],
+            0.0331941 * r709[0] + 0.9668058 * r709[1],
+            0.0170827 * r709[0] + 0.0723974 * r709[1] + 0.9105199 * r709[2],
+        },
+        .bt2020 => .{
+            0.6274039 * r709[0] + 0.3292830 * r709[1] + 0.0433131 * r709[2],
+            0.0690973 * r709[0] + 0.9195404 * r709[1] + 0.0113623 * r709[2],
+            0.0163914 * r709[0] + 0.0880133 * r709[1] + 0.8955953 * r709[2],
+        },
+    };
+}
+
+/// Hue-preserving C1 rational shoulder HDR -> SDR tone map (`[0..0.75]` linear 1:1, `(0.75..inf)` -> `(0.75..1.0)`).
+pub fn toneMapHdrToSdr(rgb: [3]f32) [3]f32 {
+    const r = @max(rgb[0], 0.0);
+    const g = @max(rgb[1], 0.0);
+    const b = @max(rgb[2], 0.0);
+    const m = @max(@max(r, g), b);
+    if (m <= 0.75) return .{ r, g, b };
+    const mapped = 0.75 + (0.25 * (m - 0.75)) / (m - 0.5);
+    const gain = mapped / m;
+    return .{
+        std.math.clamp(r * gain, 0.0, 1.0),
+        std.math.clamp(g * gain, 0.0, 1.0),
+        std.math.clamp(b * gain, 0.0, 1.0),
+    };
+}
 
 pub const BackdropFilter = struct {
     rect: Rect,
@@ -588,4 +969,61 @@ test "blendPremul 6 modes, ColorFilter matrix/blend presets, and ImageFilter blu
     const bxy = ImageFilter.blurXY(4.5, std.math.nan(f32));
     try std.testing.expectEqual(@as(f32, 4.5), bxy.blur.sigma_x);
     try std.testing.expectEqual(@as(f32, 0.0), bxy.blur.sigma_y);
+}
+
+test "Display P3 / Rec.2020 gamut round-trip, PQ/HLG EOTF-OETF invertibility, HDR tone map, and linear-light blending" {
+    // 1. Display P3 pure red is outside sRGB gamut (extended-sRGB R > 1, G < 0, B < 0) and round-trips to (1,0,0).
+    const p3_red = Color.displayP3(1.0, 0.0, 0.0, 1.0);
+    try std.testing.expect(p3_red.isExtended());
+    try std.testing.expect(p3_red.r > 1.05 and p3_red.g < -0.1);
+    const back_p3 = p3_red.toColorSpace(ColorSpace.display_p3, 203.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), back_p3[0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), back_p3[1], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), back_p3[2], 1e-4);
+
+    // 2. Rec.2020 pure green round-trips and preserves D65 white (1,1,1) across all 3 gamuts.
+    const r2020_green = Color.rec2020(0.0, 1.0, 0.0, 0.8);
+    try std.testing.expect(r2020_green.isExtended());
+    const back_2020 = r2020_green.toColorSpace(ColorSpace.bt2020_srgb, 203.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), back_2020[0], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), back_2020[1], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), back_2020[2], 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.8), back_2020[3], 1e-5);
+
+    const w_p3_2020 = convertLinearGamut(.{ 1.0, 1.0, 1.0 }, .display_p3, .bt2020);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), w_p3_2020[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), w_p3_2020[1], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), w_p3_2020[2], 1e-5);
+
+    // 3. SMPTE ST 2084 PQ: 203 nits <-> 1.0 linear (PQ ~ 0.5807), 1000 nits <-> 4.9261 linear (PQ ~ 0.7518).
+    const pq_203 = linearToPq(1.0, 203.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5807), pq_203, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), pqToLinear(pq_203, 203.0), 1e-3);
+    const pq_1000 = linearToPq(1000.0 / 203.0, 203.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.7518), pq_1000, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 1000.0 / 203.0), pqToLinear(pq_1000, 203.0), 1e-2);
+
+    // 4. ITU-R BT.2100 HLG: 75% signal corresponds to 203 nits (1.0 relative linear), and round-trips.
+    const hlg_75 = hlgToLinear(.{ 0.75, 0.75, 0.75 }, 203.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), hlg_75[0], 2e-3);
+    const hlg_enc = linearToHlg(.{ 2.5, 1.2, 0.4 }, 203.0);
+    const hlg_dec = hlgToLinear(hlg_enc, 203.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.5), hlg_dec[0], 1e-2);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.2), hlg_dec[1], 1e-2);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.4), hlg_dec[2], 1e-2);
+
+    // 5. C1 shoulder HDR->SDR tone map preserves [0..0.75] 1:1 and compresses 10,000 nits into <= 1.0 preserving hue.
+    const tm_sdr = toneMapHdrToSdr(.{ 0.6, 0.3, 0.15 });
+    try std.testing.expectApproxEqAbs(@as(f32, 0.6), tm_sdr[0], 1e-6);
+    const tm_hdr = toneMapHdrToSdr(.{ 10.0, 5.0, 2.5 });
+    try std.testing.expect(tm_hdr[0] > 0.95 and tm_hdr[0] <= 1.0);
+    try std.testing.expectApproxEqAbs(tm_hdr[0] * 0.5, tm_hdr[1], 1e-5);
+    try std.testing.expectApproxEqAbs(tm_hdr[0] * 0.25, tm_hdr[2], 1e-5);
+
+    // 6. Linear-light 50% red over opaque green produces sRGB ~0.7354 (188/255), brighter than gamma-blended 0.5.
+    const lin_mix = blendColorsLinear(Color.rgba(1.0, 0.0, 0.0, 0.5), Color.rgba(0.0, 1.0, 0.0, 1.0), .source_over, 1.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.73536), lin_mix.r, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.73536), lin_mix.g, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), lin_mix.b, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), lin_mix.a, 1e-5);
 }

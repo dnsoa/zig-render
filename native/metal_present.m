@@ -1,4 +1,4 @@
-// Metal PartialPresenter + Zero-Copy IOSurface (NV12 / BGRA / RGBA) VideoPresentCompositor.
+// Metal PartialPresenter + Zero-Copy IOSurface (NV12 / P010 / BGRA / RGBA / RGBA16F) VideoPresentCompositor.
 // Shared across macOS and iOS without AppKit/UIKit dependencies; compiled with -fobjc-arc.
 
 #import <Accelerate/Accelerate.h>
@@ -16,20 +16,28 @@
 extern void* objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void* pool);
 
-// Uniform layout passed directly to setVertexBytes / setFragmentBytes (16-byte SIMD aligned).
 typedef struct ZrShaderQuadParams {
   float viewport[2];
-  float _pad_vp[2];
+  float sdr_white_nits;
+  float max_headroom;
   float dst_rect[4];
   float clip_rect[4];
   float radii[4];
-  int32_t mode; // 0 = rgba/bgra tex0, 1 = nv12 (tex0=Y, tex1=UV), 2 = premul backing fullscreen
-  int32_t color_matrix;
+  int32_t mode; // 0 = rgba/bgra/rgba16f tex0, 1 = nv12, 2 = premul backing fullscreen, 3 = p010
+  int32_t color_matrix; // 0 = bt709, 1 = bt601, 2 = bt2020_ncl
   int32_t full_range;
   int32_t rotation;
   int32_t mirror_x;
-  int32_t _pad[3];
+  int32_t src_primaries;
+  int32_t src_transfer;
+  int32_t dst_primaries;
+  int32_t dst_transfer;
+  int32_t backing_is_linear;
+  int32_t _pad[2];
 } ZrShaderQuadParams;
+
+_Static_assert(sizeof(ZrShaderQuadParams) == 112, "ZrShaderQuadParams must be 112 bytes");
+_Static_assert(sizeof(ZrMetalVideoQuad) == 136, "ZrMetalVideoQuad must be 136 bytes");
 
 static NSString* const kZrCompositorMslSource = @
     "#include <metal_stdlib>\n"
@@ -37,7 +45,8 @@ static NSString* const kZrCompositorMslSource = @
     "\n"
     "struct QuadParams {\n"
     "  float2 viewport;\n"
-    "  float2 _pad_vp;\n"
+    "  float sdr_white_nits;\n"
+    "  float max_headroom;\n"
     "  float4 dst_rect;\n"
     "  float4 clip_rect;\n"
     "  float4 radii;\n"
@@ -46,7 +55,12 @@ static NSString* const kZrCompositorMslSource = @
     "  int full_range;\n"
     "  int rotation;\n"
     "  int mirror_x;\n"
-    "  int _pad0; int _pad1; int _pad2;\n"
+    "  int src_primaries;\n"
+    "  int src_transfer;\n"
+    "  int dst_primaries;\n"
+    "  int dst_transfer;\n"
+    "  int backing_is_linear;\n"
+    "  int _pad0; int _pad1;\n"
     "};\n"
     "\n"
     "struct VSOut {\n"
@@ -68,6 +82,128 @@ static NSString* const kZrCompositorMslSource = @
     "  return out;\n"
     "}\n"
     "\n"
+    "static float zrSrgbToLinear1(float c) {\n"
+    "  float a = abs(c);\n"
+    "  float lin = (a <= 0.04045) ? (a / 12.92) : pow((a + 0.055) / 1.055, 2.4);\n"
+    "  return (c < 0.0) ? -lin : lin;\n"
+    "}\n"
+    "static float zrLinearToSrgb1(float l) {\n"
+    "  float a = abs(l);\n"
+    "  float enc = (a <= 0.0031308) ? (a * 12.92) : (1.055 * pow(a, 1.0 / 2.4) - 0.055);\n"
+    "  return (l < 0.0) ? -enc : enc;\n"
+    "}\n"
+    "static float zrPqToLinear1(float e, float white_nits) {\n"
+    "  float v = clamp(e, 0.0, 1.0);\n"
+    "  if (v <= 0.0) return 0.0;\n"
+    "  float vp = pow(v, 1.0 / 78.84375);\n"
+    "  float num = max(vp - 0.8359375, 0.0);\n"
+    "  float den = max(18.8515625 - 18.6875 * vp, 1e-6);\n"
+    "  float l_norm = pow(num / den, 1.0 / 0.1593017578125);\n"
+    "  return (l_norm * 10000.0) / max(white_nits, 80.0);\n"
+    "}\n"
+    "static float zrLinearToPq1(float l, float white_nits) {\n"
+    "  if (l <= 0.0) return 0.0;\n"
+    "  float y = clamp((l * max(white_nits, 80.0)) / 10000.0, 0.0, 1.0);\n"
+    "  float ym = pow(y, 0.1593017578125);\n"
+    "  return pow((0.8359375 + 18.8515625 * ym) / (1.0 + 18.6875 * ym), 78.84375);\n"
+    "}\n"
+    "static float zrHlgInvOetf1(float e) {\n"
+    "  float v = clamp(e, 0.0, 1.0);\n"
+    "  return (v <= 0.5) ? ((v * v) / 3.0) : ((exp((v - 0.55991073) / 0.17883277) + 0.28466892) / 12.0);\n"
+    "}\n"
+    "static float zrHlgOetf1(float s) {\n"
+    "  float v = clamp(s, 0.0, 1.0);\n"
+    "  return (v <= (1.0 / 12.0)) ? sqrt(3.0 * v) : (0.17883277 * log(12.0 * v - 0.28466892) + 0.55991073);\n"
+    "}\n"
+    "static float3 zrDecodeTransfer(float3 v, int xfer, float white_nits) {\n"
+    "  if (xfer == 1) return v;\n"
+    "  if (xfer == 2) {\n"
+    "    return float3(zrPqToLinear1(v.r, white_nits), zrPqToLinear1(v.g, white_nits), zrPqToLinear1(v.b, white_nits));\n"
+    "  }\n"
+    "  if (xfer == 3) {\n"
+    "    float3 s = float3(zrHlgInvOetf1(v.r), zrHlgInvOetf1(v.g), zrHlgInvOetf1(v.b));\n"
+    "    float ys = max(0.2627 * s.r + 0.6780 * s.g + 0.0593 * s.b, 1e-6);\n"
+    "    float ootf = pow(ys, 0.2) * (1000.0 / max(white_nits, 80.0));\n"
+    "    return s * ootf;\n"
+    "  }\n"
+    "  return float3(zrSrgbToLinear1(v.r), zrSrgbToLinear1(v.g), zrSrgbToLinear1(v.b));\n"
+    "}\n"
+    "static float3 zrEncodeTransfer(float3 lin, int xfer, float white_nits) {\n"
+    "  if (xfer == 1) return lin;\n"
+    "  if (xfer == 2) {\n"
+    "    return float3(zrLinearToPq1(lin.r, white_nits), zrLinearToPq1(lin.g, white_nits), zrLinearToPq1(lin.b, white_nits));\n"
+    "  }\n"
+    "  if (xfer == 3) {\n"
+    "    float scale = max(white_nits, 80.0) / 1000.0;\n"
+    "    float3 d = max(lin * scale, float3(0.0));\n"
+    "    float yd = 0.2627 * d.r + 0.6780 * d.g + 0.0593 * d.b;\n"
+    "    if (yd <= 1e-7) return float3(0.0);\n"
+    "    float inv_ootf = pow(yd, -0.2 / 1.2);\n"
+    "    return float3(zrHlgOetf1(d.r * inv_ootf), zrHlgOetf1(d.g * inv_ootf), zrHlgOetf1(d.b * inv_ootf));\n"
+    "  }\n"
+    "  return float3(zrLinearToSrgb1(lin.r), zrLinearToSrgb1(lin.g), zrLinearToSrgb1(lin.b));\n"
+    "}\n"
+    "static float3 zrToneMapHdrToSdr(float3 rgb) {\n"
+    "  float3 c = max(rgb, float3(0.0));\n"
+    "  float m = max(c.r, max(c.g, c.b));\n"
+    "  if (m <= 0.75) return c;\n"
+    "  float mapped = 0.75 + 0.25 * ((m - 0.75) / (m - 0.5));\n"
+    "  return c * (mapped / m);\n"
+    "}\n"
+    "static float3 zrConvertGamut(float3 c, int src_p, int dst_p) {\n"
+    "  int s = (src_p == 1) ? 0 : src_p;\n"
+    "  int d = (dst_p == 1) ? 0 : dst_p;\n"
+    "  if (s == d) return c;\n"
+    "  float3 b = c;\n"
+    "  if (s == 2) {\n"
+    "    b = float3(\n"
+    "      1.2249401 * c.r - 0.2249402 * c.g,\n"
+    "     -0.0420569 * c.r + 1.0420571 * c.g,\n"
+    "     -0.0196376 * c.r - 0.0786361 * c.g + 1.0982735 * c.b\n"
+    "    );\n"
+    "  } else if (s == 3) {\n"
+    "    b = float3(\n"
+    "      1.6604910 * c.r - 0.5876411 * c.g - 0.0728499 * c.b,\n"
+    "     -0.1245505 * c.r + 1.1328999 * c.g - 0.0083494 * c.b,\n"
+    "     -0.0181508 * c.r - 0.1005789 * c.g + 1.1187297 * c.b\n"
+    "    );\n"
+    "  }\n"
+    "  if (d == 2) {\n"
+    "    return float3(\n"
+    "      0.8224621 * b.r + 0.1775380 * b.g,\n"
+    "      0.0331941 * b.r + 0.9668058 * b.g,\n"
+    "      0.0170827 * b.r + 0.0723974 * b.g + 0.9105199 * b.b\n"
+    "    );\n"
+    "  }\n"
+    "  if (d == 3) {\n"
+    "    return float3(\n"
+    "      0.6274040 * b.r + 0.3292820 * b.g + 0.0433136 * b.b,\n"
+    "      0.0690970 * b.r + 0.9195400 * b.g + 0.0113612 * b.b,\n"
+    "      0.0163916 * b.r + 0.0880132 * b.g + 0.8955950 * b.b\n"
+    "    );\n"
+    "  }\n"
+    "  return b;\n"
+    "}\n"
+    "static float3 zrMapVideoColor(float3 rgb_enc, constant QuadParams& p) {\n"
+    "  float wn = (p.sdr_white_nits > 1.0) ? p.sdr_white_nits : 203.0;\n"
+    "  float hr = (p.max_headroom > 0.01) ? p.max_headroom : 1.0;\n"
+    "  if (p.src_primaries <= 1 && p.dst_primaries <= 1 && p.src_transfer == 0 && p.dst_transfer == 0 && hr <= 1.001 &&\n"
+    "      rgb_enc.r >= 0.0 && rgb_enc.r <= 1.0 &&\n"
+    "      rgb_enc.g >= 0.0 && rgb_enc.g <= 1.0 &&\n"
+    "      rgb_enc.b >= 0.0 && rgb_enc.b <= 1.0) {\n"
+    "    return rgb_enc;\n"
+    "  }\n"
+    "  float3 in_c = (p.src_transfer == 2 || p.src_transfer == 3) ? clamp(rgb_enc, float3(0.0), float3(1.0)) : rgb_enc;\n"
+    "  float3 lin = zrDecodeTransfer(in_c, p.src_transfer, wn);\n"
+    "  float3 dst_lin = zrConvertGamut(lin, p.src_primaries, p.dst_primaries);\n"
+    "  if (hr <= 1.001 && (p.src_transfer == 2 || p.src_transfer == 3 || (p.src_transfer == 1 && max(dst_lin.r, max(dst_lin.g, dst_lin.b)) > 1.01))) {\n"
+    "    dst_lin = zrToneMapHdrToSdr(dst_lin);\n"
+    "  }\n"
+    "  dst_lin = clamp(dst_lin, float3(0.0), float3(max(hr, 1.0)));\n"
+    "  if (p.dst_transfer == 1) return dst_lin;\n"
+    "  return clamp(zrEncodeTransfer(dst_lin, p.dst_transfer, wn), float3(0.0), float3(1.0));\n"
+    "}\n"
+    "\n"
     "static float rrectSdf(float2 p, float4 clip_rect, float4 radii) {\n"
     "  float2 half_sz = clip_rect.zw * 0.5;\n"
     "  float2 center = clip_rect.xy + half_sz;\n"
@@ -87,7 +223,17 @@ static NSString* const kZrCompositorMslSource = @
     "    texture2d<float> tex1 [[texture(1)]],\n"
     "    sampler samp [[sampler(0)]]) {\n"
     "  if (p.mode == 2) {\n"
-    "    return tex0.sample(samp, in.uv);\n"
+    "    float4 c = tex0.sample(samp, in.uv);\n"
+    "    if (p.backing_is_linear != 0 && p.dst_transfer != 1) {\n"
+    "      float a = clamp(c.a, 0.0, 1.0);\n"
+    "      if (a <= 1e-5) return float4(0.0);\n"
+    "      float wn = (p.sdr_white_nits > 1.0) ? p.sdr_white_nits : 203.0;\n"
+    "      float hr = max(p.max_headroom, 1.0);\n"
+    "      float3 s_lin = clamp(c.rgb / a, float3(0.0), float3(hr));\n"
+    "      float3 enc = clamp(zrEncodeTransfer(s_lin, p.dst_transfer, wn), float3(0.0), float3(1.0));\n"
+    "      return float4(enc * a, a);\n"
+    "    }\n"
+    "    return c;\n"
     "  }\n"
     "  float cov = clamp(0.5 - rrectSdf(in.pos.xy, p.clip_rect, p.radii), 0.0, 1.0);\n"
     "  if (cov <= 0.0) {\n"
@@ -98,46 +244,57 @@ static NSString* const kZrCompositorMslSource = @
     "    u0.x = 1.0 - u0.x;\n"
     "  }\n"
     "  float2 uv = u0;\n"
-    "  if (p.rotation == 90) {\n"
+    "  if (p.rotation == 1 || p.rotation == 90) {\n"
     "    uv = float2(u0.y, 1.0 - u0.x);\n"
-    "  } else if (p.rotation == 180) {\n"
+    "  } else if (p.rotation == 2 || p.rotation == 180) {\n"
     "    uv = float2(1.0 - u0.x, 1.0 - u0.y);\n"
-    "  } else if (p.rotation == 270) {\n"
+    "  } else if (p.rotation == 3 || p.rotation == 270) {\n"
     "    uv = float2(1.0 - u0.y, u0.x);\n"
     "  }\n"
     "  if (p.mode == 0) {\n"
     "    float4 c = tex0.sample(samp, uv);\n"
-    "    float a = c.a * cov;\n"
-    "    return float4(c.rgb * a, a);\n"
+    "    float3 mapped = zrMapVideoColor(c.rgb, p);\n"
+    "    float a = clamp(c.a, 0.0, 1.0) * cov;\n"
+    "    return float4(mapped * a, a);\n"
     "  }\n"
-    "  float y_raw = tex0.sample(samp, uv).r;\n"
-    "  float2 uv_raw = tex1.sample(samp, uv).rg;\n"
     "  float y, cb, cr;\n"
-    "  if (p.full_range == 0) {\n"
-    "    y = (y_raw - (16.0 / 255.0)) * (255.0 / 219.0);\n"
-    "    cb = (uv_raw.x - (128.0 / 255.0)) * (255.0 / 224.0);\n"
-    "    cr = (uv_raw.y - (128.0 / 255.0)) * (255.0 / 224.0);\n"
+    "  if (p.mode == 3) {\n"
+    "    const float kP010Scale = 65535.0 / 64.0;\n"
+    "    float y10 = tex0.sample(samp, uv).r * kP010Scale;\n"
+    "    float2 uv10 = tex1.sample(samp, uv).rg * kP010Scale;\n"
+    "    if (p.full_range == 0) {\n"
+    "      y = (y10 - 64.0) / 876.0;\n"
+    "      cb = (uv10.x - 512.0) / 896.0;\n"
+    "      cr = (uv10.y - 512.0) / 896.0;\n"
+    "    } else {\n"
+    "      y = y10 / 1023.0;\n"
+    "      cb = (uv10.x - 512.0) / 1023.0;\n"
+    "      cr = (uv10.y - 512.0) / 1023.0;\n"
+    "    }\n"
     "  } else {\n"
-    "    y = y_raw;\n"
-    "    cb = uv_raw.x - (128.0 / 255.0);\n"
-    "    cr = uv_raw.y - (128.0 / 255.0);\n"
+    "    float y_raw = tex0.sample(samp, uv).r;\n"
+    "    float2 uv_raw = tex1.sample(samp, uv).rg;\n"
+    "    if (p.full_range == 0) {\n"
+    "      y = (y_raw - (16.0 / 255.0)) * (255.0 / 219.0);\n"
+    "      cb = (uv_raw.x - (128.0 / 255.0)) * (255.0 / 224.0);\n"
+    "      cr = (uv_raw.y - (128.0 / 255.0)) * (255.0 / 224.0);\n"
+    "    } else {\n"
+    "      y = y_raw;\n"
+    "      cb = uv_raw.x - (128.0 / 255.0);\n"
+    "      cr = uv_raw.y - (128.0 / 255.0);\n"
+    "    }\n"
     "  }\n"
     "  float3 rgb;\n"
     "  if (p.color_matrix == 1) {\n"
-    "    rgb = float3(\n"
-    "      y + 1.402 * cr,\n"
-    "      y - 0.344136 * cb - 0.714136 * cr,\n"
-    "      y + 1.772 * cb\n"
-    "    );\n"
+    "    rgb = float3(y + 1.402 * cr, y - 0.344136 * cb - 0.714136 * cr, y + 1.772 * cb);\n"
+    "  } else if (p.color_matrix == 2) {\n"
+    "    rgb = float3(y + 1.4746 * cr, y - 0.164553 * cb - 0.571353 * cr, y + 1.8814 * cb);\n"
     "  } else {\n"
-    "    rgb = float3(\n"
-    "      y + 1.5748 * cr,\n"
-    "      y - 0.187324 * cb - 0.468124 * cr,\n"
-    "      y + 1.8556 * cb\n"
-    "    );\n"
+    "    rgb = float3(y + 1.5748 * cr, y - 0.187324 * cb - 0.468124 * cr, y + 1.8556 * cb);\n"
     "  }\n"
     "  rgb = clamp(rgb, 0.0, 1.0);\n"
-    "  return float4(rgb * cov, cov);\n"
+    "  float3 mapped = zrMapVideoColor(rgb, p);\n"
+    "  return float4(mapped * cov, cov);\n"
     "}\n";
 
 static BOOL zrIsFlutterDrawableProtocol(Protocol* proto) {
@@ -151,19 +308,30 @@ static BOOL zrIsFlutterDrawableProtocol(Protocol* proto) {
 @synthesize layer = _layer;
 @synthesize drawableID = _drawableID;
 @synthesize presentedTime = _presentedTime;
+@synthesize outFormat = _outFormat;
 
 - (BOOL)conformsToProtocol:(Protocol*)aProtocol {
   return zrIsFlutterDrawableProtocol(aProtocol) || [super conformsToProtocol:aProtocol];
 }
 
 - (nullable instancetype)initWithWidth:(int)width height:(int)height {
+  return [self initWithWidth:width height:height format:ZR_OUT_BGRA8];
+}
+
+- (nullable instancetype)initWithWidth:(int)width height:(int)height format:(int)outFmt {
   if (width <= 0 || height <= 0) return nil;
   self = [super init];
   if (!self) return nil;
   id<MTLDevice> device = MTLCreateSystemDefaultDevice();
   if (device == nil) return nil;
+  MTLPixelFormat mfmt = MTLPixelFormatBGRA8Unorm;
+  if (outFmt == ZR_OUT_RGB10A2) {
+    mfmt = MTLPixelFormatRGB10A2Unorm;
+  } else if (outFmt == ZR_OUT_RGBA16F) {
+    mfmt = MTLPixelFormatRGBA16Float;
+  }
   MTLTextureDescriptor* desc =
-      [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+      [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:mfmt
                                                          width:(NSUInteger)width
                                                         height:(NSUInteger)height
                                                      mipmapped:NO];
@@ -175,6 +343,7 @@ static BOOL zrIsFlutterDrawableProtocol(Protocol* proto) {
 #endif
   _texture = [device newTextureWithDescriptor:desc];
   if (_texture == nil) return nil;
+  _outFormat = outFmt;
   return self;
 }
 
@@ -221,17 +390,22 @@ static BOOL zrIsFlutterDrawableProtocol(Protocol* proto) {
   desc.storageMode = MTLStorageModePrivate;
   id<MTLTexture> tex = [dev newTextureWithDescriptor:desc];
   if (tex == nil) return NO;
-  if (_device != dev || _pixelFormat != fmt) {
-    if (_device != dev) {
-      _commandQueue = [dev newCommandQueue];
-      _linearSampler = nil;
-      _nearestSampler = nil;
-    }
+  if (_device != dev) {
+    _commandQueue = [dev newCommandQueue];
+    _linearSampler = nil;
+    _nearestSampler = nil;
     _compositePipeline = nil;
+    _linearCompositePipeline = nil;
+    _linearCompTexture = nil;
+  }
+  if (_device != dev || _pixelFormat != fmt) {
     _tileTexture = nil;
     _tileWidth = 0;
     _tileHeight = 0;
     _tileShrinkStreak = 0;
+  }
+  if (_fullWidth != w || _fullHeight != h) {
+    _linearCompTexture = nil;
   }
   _device = dev;
   _pixelFormat = fmt;
@@ -240,6 +414,23 @@ static BOOL zrIsFlutterDrawableProtocol(Protocol* proto) {
   _fullHeight = h;
   _backingValid = NO;
   return YES;
+}
+
+- (BOOL)ensureLinearCompForDevice:(id<MTLDevice>)dev width:(int)w height:(int)h {
+  if (dev == nil || w <= 0 || h <= 0) return NO;
+  if (_linearCompTexture != nil && _linearCompTexture.device == dev &&
+      (int)_linearCompTexture.width == w && (int)_linearCompTexture.height == h) {
+    return YES;
+  }
+  MTLTextureDescriptor* desc =
+      [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                         width:(NSUInteger)w
+                                                        height:(NSUInteger)h
+                                                     mipmapped:NO];
+  desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+  desc.storageMode = MTLStorageModePrivate;
+  _linearCompTexture = [dev newTextureWithDescriptor:desc];
+  return _linearCompTexture != nil;
 }
 
 - (BOOL)ensureTileForDevice:(id<MTLDevice>)dev format:(MTLPixelFormat)fmt width:(int)w height:(int)h {
@@ -281,19 +472,14 @@ static BOOL zrIsFlutterDrawableProtocol(Protocol* proto) {
   return YES;
 }
 
-- (BOOL)ensurePipelineForDevice:(id<MTLDevice>)dev format:(MTLPixelFormat)fmt {
-  if (dev == nil) return NO;
-  if (_compositePipeline != nil && _device == dev && _pipelineFormat == fmt &&
-      _linearSampler != nil && _nearestSampler != nil) {
-    return YES;
-  }
+static id<MTLRenderPipelineState> zrBuildCompositePso(id<MTLDevice> dev, MTLPixelFormat fmt) {
   NSError* err = nil;
   MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
   id<MTLLibrary> lib = [dev newLibraryWithSource:kZrCompositorMslSource options:opts error:&err];
-  if (lib == nil) return NO;
+  if (lib == nil) return nil;
   id<MTLFunction> vs = [lib newFunctionWithName:@"zrQuadVS"];
   id<MTLFunction> fs = [lib newFunctionWithName:@"zrQuadFS"];
-  if (vs == nil || fs == nil) return NO;
+  if (vs == nil || fs == nil) return nil;
 
   MTLRenderPipelineDescriptor* pdesc = [[MTLRenderPipelineDescriptor alloc] init];
   pdesc.vertexFunction = vs;
@@ -307,27 +493,44 @@ static BOOL zrIsFlutterDrawableProtocol(Protocol* proto) {
   att.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
   att.sourceAlphaBlendFactor = MTLBlendFactorOne;
   att.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+  return [dev newRenderPipelineStateWithDescriptor:pdesc error:&err];
+}
 
-  id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:pdesc error:&err];
+- (BOOL)ensurePipelineForDevice:(id<MTLDevice>)dev format:(MTLPixelFormat)fmt {
+  if (dev == nil) return NO;
+  if (_compositePipeline != nil && _device == dev && _pipelineFormat == fmt &&
+      _linearSampler != nil && _nearestSampler != nil) {
+    return YES;
+  }
+  id<MTLRenderPipelineState> pso = zrBuildCompositePso(dev, fmt);
   if (pso == nil) return NO;
 
-  MTLSamplerDescriptor* sdesc = [[MTLSamplerDescriptor alloc] init];
-  sdesc.sAddressMode = MTLSamplerAddressModeClampToEdge;
-  sdesc.tAddressMode = MTLSamplerAddressModeClampToEdge;
-  sdesc.minFilter = MTLSamplerMinMagFilterLinear;
-  sdesc.magFilter = MTLSamplerMinMagFilterLinear;
-  id<MTLSamplerState> lin = [dev newSamplerStateWithDescriptor:sdesc];
+  if (_linearSampler == nil || _nearestSampler == nil) {
+    MTLSamplerDescriptor* sdesc = [[MTLSamplerDescriptor alloc] init];
+    sdesc.sAddressMode = MTLSamplerAddressModeClampToEdge;
+    sdesc.tAddressMode = MTLSamplerAddressModeClampToEdge;
+    sdesc.minFilter = MTLSamplerMinMagFilterLinear;
+    sdesc.magFilter = MTLSamplerMinMagFilterLinear;
+    id<MTLSamplerState> lin = [dev newSamplerStateWithDescriptor:sdesc];
 
-  sdesc.minFilter = MTLSamplerMinMagFilterNearest;
-  sdesc.magFilter = MTLSamplerMinMagFilterNearest;
-  id<MTLSamplerState> near = [dev newSamplerStateWithDescriptor:sdesc];
-  if (lin == nil || near == nil) return NO;
+    sdesc.minFilter = MTLSamplerMinMagFilterNearest;
+    sdesc.magFilter = MTLSamplerMinMagFilterNearest;
+    id<MTLSamplerState> near = [dev newSamplerStateWithDescriptor:sdesc];
+    if (lin == nil || near == nil) return NO;
+    _linearSampler = lin;
+    _nearestSampler = near;
+  }
 
   _compositePipeline = pso;
-  _linearSampler = lin;
-  _nearestSampler = near;
   _pipelineFormat = fmt;
   return YES;
+}
+
+- (BOOL)ensureLinearPipelineForDevice:(id<MTLDevice>)dev {
+  if (dev == nil) return NO;
+  if (_linearCompositePipeline != nil && _device == dev) return YES;
+  _linearCompositePipeline = zrBuildCompositePso(dev, MTLPixelFormatRGBA16Float);
+  return _linearCompositePipeline != nil;
 }
 
 static BOOL zrBindQuadTextures(id<MTLDevice> dev,
@@ -337,21 +540,22 @@ static BOOL zrBindQuadTextures(id<MTLDevice> dev,
                                int32_t* outMode) {
   if (q->iosurface != NULL) {
     IOSurfaceRef surf = (IOSurfaceRef)q->iosurface;
-    if (q->format == ZR_FMT_NV12 && IOSurfaceGetPlaneCount(surf) >= 2) {
+    if ((q->format == ZR_FMT_NV12 || q->format == ZR_FMT_P010) && IOSurfaceGetPlaneCount(surf) >= 2) {
       size_t yW = IOSurfaceGetWidthOfPlane(surf, 0);
       size_t yH = IOSurfaceGetHeightOfPlane(surf, 0);
       size_t uvW = IOSurfaceGetWidthOfPlane(surf, 1);
       size_t uvH = IOSurfaceGetHeightOfPlane(surf, 1);
       if (yW == 0 || yH == 0 || uvW == 0 || uvH == 0) return NO;
 
+      BOOL isP010 = (q->format == ZR_FMT_P010);
       MTLTextureDescriptor* yDesc =
-          [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+          [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(isP010 ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm)
                                                              width:yW
                                                             height:yH
                                                          mipmapped:NO];
       yDesc.usage = MTLTextureUsageShaderRead;
       MTLTextureDescriptor* uvDesc =
-          [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG8Unorm
+          [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(isP010 ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm)
                                                              width:uvW
                                                             height:uvH
                                                          mipmapped:NO];
@@ -362,15 +566,19 @@ static BOOL zrBindQuadTextures(id<MTLDevice> dev,
       if (yTex == nil || uvTex == nil) return NO;
       *outTex0 = yTex;
       *outTex1 = uvTex;
-      *outMode = 1;
+      *outMode = isP010 ? 3 : 1;
       return YES;
     }
 
     size_t w = IOSurfaceGetWidth(surf);
     size_t h = IOSurfaceGetHeight(surf);
     if (w == 0 || h == 0) return NO;
-    MTLPixelFormat mfmt =
-        (q->format == ZR_FMT_RGBA8) ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatBGRA8Unorm;
+    MTLPixelFormat mfmt = MTLPixelFormatBGRA8Unorm;
+    if (q->format == ZR_FMT_RGBA8) {
+      mfmt = MTLPixelFormatRGBA8Unorm;
+    } else if (q->format == ZR_FMT_RGBA16F) {
+      mfmt = MTLPixelFormatRGBA16Float;
+    }
     MTLTextureDescriptor* desc =
         [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:mfmt
                                                            width:w
@@ -385,17 +593,17 @@ static BOOL zrBindQuadTextures(id<MTLDevice> dev,
     return YES;
   }
 
-  // CPU fallback planes (CI / software codecs).
   if (q->cpu_plane0 == NULL || q->tex_w == 0 || q->tex_h == 0) return NO;
-  if (q->format == ZR_FMT_NV12) {
+  if (q->format == ZR_FMT_NV12 || q->format == ZR_FMT_P010) {
     if (q->cpu_plane1 == NULL || q->tex_w < 2 || q->tex_h < 2) return NO;
+    BOOL isP010 = (q->format == ZR_FMT_P010);
     NSUInteger yW = (NSUInteger)q->tex_w;
     NSUInteger yH = (NSUInteger)q->tex_h;
     NSUInteger uvW = (yW + 1) / 2;
     NSUInteger uvH = (yH + 1) / 2;
 
     MTLTextureDescriptor* yDesc =
-        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(isP010 ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm)
                                                            width:yW
                                                           height:yH
                                                        mipmapped:NO];
@@ -403,7 +611,7 @@ static BOOL zrBindQuadTextures(id<MTLDevice> dev,
     id<MTLTexture> yTex = [dev newTextureWithDescriptor:yDesc];
 
     MTLTextureDescriptor* uvDesc =
-        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG8Unorm
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(isP010 ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm)
                                                            width:uvW
                                                           height:uvH
                                                        mipmapped:NO];
@@ -411,8 +619,10 @@ static BOOL zrBindQuadTextures(id<MTLDevice> dev,
     id<MTLTexture> uvTex = [dev newTextureWithDescriptor:uvDesc];
     if (yTex == nil || uvTex == nil) return NO;
 
-    NSUInteger s0 = q->stride0 >= yW ? (NSUInteger)q->stride0 : yW;
-    NSUInteger s1 = q->stride1 >= uvW * 2 ? (NSUInteger)q->stride1 : uvW * 2;
+    NSUInteger minS0 = isP010 ? (yW * 2u) : yW;
+    NSUInteger minS1 = isP010 ? (uvW * 4u) : (uvW * 2u);
+    NSUInteger s0 = q->stride0 >= minS0 ? (NSUInteger)q->stride0 : minS0;
+    NSUInteger s1 = q->stride1 >= minS1 ? (NSUInteger)q->stride1 : minS1;
     [yTex replaceRegion:MTLRegionMake2D(0, 0, yW, yH)
             mipmapLevel:0
               withBytes:q->cpu_plane0
@@ -423,20 +633,26 @@ static BOOL zrBindQuadTextures(id<MTLDevice> dev,
              bytesPerRow:s1];
     *outTex0 = yTex;
     *outTex1 = uvTex;
-    *outMode = 1;
+    *outMode = isP010 ? 3 : 1;
     return YES;
   }
 
   NSUInteger w = (NSUInteger)q->tex_w;
   NSUInteger h = (NSUInteger)q->tex_h;
-  MTLPixelFormat mfmt =
-      (q->format == ZR_FMT_BGRA8) ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatRGBA8Unorm;
+  MTLPixelFormat mfmt = MTLPixelFormatRGBA8Unorm;
+  NSUInteger minBpr = w * 4u;
+  if (q->format == ZR_FMT_BGRA8) {
+    mfmt = MTLPixelFormatBGRA8Unorm;
+  } else if (q->format == ZR_FMT_RGBA16F) {
+    mfmt = MTLPixelFormatRGBA16Float;
+    minBpr = w * 8u;
+  }
   MTLTextureDescriptor* desc =
       [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:mfmt width:w height:h mipmapped:NO];
   desc.usage = MTLTextureUsageShaderRead;
   id<MTLTexture> tex = [dev newTextureWithDescriptor:desc];
   if (tex == nil) return NO;
-  NSUInteger s0 = q->stride0 >= w * 4 ? (NSUInteger)q->stride0 : w * 4;
+  NSUInteger s0 = q->stride0 >= minBpr ? (NSUInteger)q->stride0 : minBpr;
   [tex replaceRegion:MTLRegionMake2D(0, 0, w, h)
          mipmapLevel:0
            withBytes:q->cpu_plane0
@@ -447,27 +663,22 @@ static BOOL zrBindQuadTextures(id<MTLDevice> dev,
   return YES;
 }
 
-- (BOOL)encodeVideoAndBackingComposite:(id<MTLCommandBuffer>)cb
-                                dstTex:(id<MTLTexture>)dstTex
-                                 quads:(const ZrMetalVideoQuad*)quads
-                             quadCount:(int)quadCount {
-  if (cb == nil || dstTex == nil || _backingTexture == nil || !_backingValid) return NO;
-  if (![self ensurePipelineForDevice:dstTex.device format:dstTex.pixelFormat]) return NO;
-
-  MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
-  rp.colorAttachments[0].texture = dstTex;
-  rp.colorAttachments[0].loadAction = MTLLoadActionClear;
-  rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-  rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
-
-  id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
-  if (enc == nil) return NO;
-
-  [enc setRenderPipelineState:_compositePipeline];
+- (void)encodeQuadsAndUiPass:(id<MTLRenderCommandEncoder>)enc
+                         pso:(id<MTLRenderPipelineState>)pso
+                         dev:(id<MTLDevice>)dev
+                       quads:(const ZrMetalVideoQuad*)quads
+                   quadCount:(int)quadCount
+              forceLinearDst:(BOOL)forceLinearDst
+                       uiTex:(id<MTLTexture>)uiTex
+                  uiIsLinear:(BOOL)uiIsLinear
+               uiDstTransfer:(int)uiDstTransfer {
+  [enc setRenderPipelineState:pso];
   MTLViewport vp = {0.0, 0.0, (double)_fullWidth, (double)_fullHeight, 0.0, 1.0};
   [enc setViewport:vp];
 
-  int n = quadCount > ZR_MAX_VIDEO_QUADS ? ZR_MAX_VIDEO_QUADS : quadCount;
+  int n = (quads != NULL && quadCount > 0)
+              ? (quadCount > ZR_MAX_VIDEO_QUADS ? ZR_MAX_VIDEO_QUADS : quadCount)
+              : 0;
   for (int i = 0; i < n; ++i) {
     const ZrMetalVideoQuad* q = &quads[i];
     if (q->dst_w <= 0.0f || q->dst_h <= 0.0f || q->clip_w <= 0.0f || q->clip_h <= 0.0f) continue;
@@ -475,12 +686,14 @@ static BOOL zrBindQuadTextures(id<MTLDevice> dev,
     id<MTLTexture> t0 = nil;
     id<MTLTexture> t1 = nil;
     int32_t mode = 0;
-    if (!zrBindQuadTextures(dstTex.device, q, &t0, &t1, &mode)) continue;
+    if (!zrBindQuadTextures(dev, q, &t0, &t1, &mode)) continue;
 
     ZrShaderQuadParams p;
     memset(&p, 0, sizeof(p));
     p.viewport[0] = (float)_fullWidth;
     p.viewport[1] = (float)_fullHeight;
+    p.sdr_white_nits = q->sdr_white_nits > 1.0f ? q->sdr_white_nits : 203.0f;
+    p.max_headroom = q->max_headroom > 0.01f ? q->max_headroom : 1.0f;
     p.dst_rect[0] = q->dst_x;
     p.dst_rect[1] = q->dst_y;
     p.dst_rect[2] = q->dst_w;
@@ -495,6 +708,10 @@ static BOOL zrBindQuadTextures(id<MTLDevice> dev,
     p.full_range = q->full_range;
     p.rotation = q->rotation;
     p.mirror_x = q->mirror_x;
+    p.src_primaries = q->src_primaries;
+    p.src_transfer = q->src_transfer;
+    p.dst_primaries = q->dst_primaries;
+    p.dst_transfer = forceLinearDst ? 1 : q->dst_transfer;
 
     [enc setVertexBytes:&p length:sizeof(p) atIndex:0];
     [enc setFragmentBytes:&p length:sizeof(p) atIndex:0];
@@ -505,24 +722,98 @@ static BOOL zrBindQuadTextures(id<MTLDevice> dev,
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
   }
 
-  // Overlay persistent 1x UI backing texture (premultiplied SrcOver over video Holes).
   ZrShaderQuadParams uiP;
   memset(&uiP, 0, sizeof(uiP));
   uiP.viewport[0] = (float)_fullWidth;
   uiP.viewport[1] = (float)_fullHeight;
+  uiP.sdr_white_nits = _sdrWhiteNits > 1.0f ? _sdrWhiteNits : 203.0f;
+  uiP.max_headroom = _maxHeadroom > 0.01f ? _maxHeadroom : 1.0f;
   uiP.dst_rect[0] = 0.0f;
   uiP.dst_rect[1] = 0.0f;
   uiP.dst_rect[2] = (float)_fullWidth;
   uiP.dst_rect[3] = (float)_fullHeight;
   uiP.mode = 2;
+  uiP.dst_transfer = uiDstTransfer;
+  uiP.backing_is_linear = uiIsLinear ? 1 : 0;
 
   [enc setVertexBytes:&uiP length:sizeof(uiP) atIndex:0];
   [enc setFragmentBytes:&uiP length:sizeof(uiP) atIndex:0];
-  [enc setFragmentTexture:_backingTexture atIndex:0];
-  [enc setFragmentTexture:_backingTexture atIndex:1];
+  [enc setFragmentTexture:uiTex atIndex:0];
+  [enc setFragmentTexture:uiTex atIndex:1];
   [enc setFragmentSamplerState:_nearestSampler atIndex:0];
   [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+}
 
+- (BOOL)encodeVideoAndBackingComposite:(id<MTLCommandBuffer>)cb
+                                dstTex:(id<MTLTexture>)dstTex
+                                 quads:(const ZrMetalVideoQuad*)quads
+                             quadCount:(int)quadCount {
+  if (cb == nil || dstTex == nil || _backingTexture == nil || !_backingValid) return NO;
+  if (![self ensurePipelineForDevice:dstTex.device format:dstTex.pixelFormat]) return NO;
+
+  BOOL hasQuads = (quads != NULL && quadCount > 0);
+  BOOL twoStepLinear = hasQuads && (_backingLinearMode != 0) && (_dstTransfer != 1);
+
+  if (twoStepLinear) {
+    if (![self ensureLinearCompForDevice:dstTex.device width:_fullWidth height:_fullHeight]) return NO;
+    if (![self ensureLinearPipelineForDevice:dstTex.device]) return NO;
+
+    MTLRenderPassDescriptor* rpLin = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpLin.colorAttachments[0].texture = _linearCompTexture;
+    rpLin.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rpLin.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rpLin.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+    id<MTLRenderCommandEncoder> encLin = [cb renderCommandEncoderWithDescriptor:rpLin];
+    if (encLin == nil) return NO;
+    [self encodeQuadsAndUiPass:encLin
+                           pso:_linearCompositePipeline
+                           dev:dstTex.device
+                         quads:quads
+                     quadCount:quadCount
+                forceLinearDst:YES
+                         uiTex:_backingTexture
+                    uiIsLinear:YES
+                 uiDstTransfer:1];
+    [encLin endEncoding];
+
+    MTLRenderPassDescriptor* rpOut = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpOut.colorAttachments[0].texture = dstTex;
+    rpOut.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rpOut.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rpOut.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+    id<MTLRenderCommandEncoder> encOut = [cb renderCommandEncoderWithDescriptor:rpOut];
+    if (encOut == nil) return NO;
+    [self encodeQuadsAndUiPass:encOut
+                           pso:_compositePipeline
+                           dev:dstTex.device
+                         quads:NULL
+                     quadCount:0
+                forceLinearDst:NO
+                         uiTex:_linearCompTexture
+                    uiIsLinear:YES
+                 uiDstTransfer:_dstTransfer];
+    [encOut endEncoding];
+    return YES;
+  }
+
+  MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+  rp.colorAttachments[0].texture = dstTex;
+  rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+  rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+  rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+
+  id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+  if (enc == nil) return NO;
+
+  [self encodeQuadsAndUiPass:enc
+                         pso:_compositePipeline
+                         dev:dstTex.device
+                       quads:quads
+                   quadCount:quadCount
+              forceLinearDst:NO
+                       uiTex:_backingTexture
+                  uiIsLinear:(_backingLinearMode != 0)
+               uiDstTransfer:_dstTransfer];
   [enc endEncoding];
   return YES;
 }
@@ -620,7 +911,7 @@ static BOOL zrBindQuadTextures(id<MTLDevice> dev,
           ZrMetalCopyRegion r = _regions[i];
           if (r.copy_w > 0 && r.copy_h > 0 &&
               r.src_x >= 0 && r.src_y >= 0 && r.src_x + r.copy_w <= tw &&
-              r.src_y >= 0 && r.src_y + r.copy_h <= th &&
+              r.src_y + r.copy_h <= th &&
               r.dst_x >= 0 && r.dst_y >= 0 && r.dst_x + r.copy_w <= _fullW &&
               r.dst_y + r.copy_h <= _fullH) {
             [blit copyFromTexture:tile
@@ -643,7 +934,7 @@ static BOOL zrBindQuadTextures(id<MTLDevice> dev,
 
   if (dstTex != nil && _backing.backingValid) {
     BOOL composited = NO;
-    if (_quadCount > 0) {
+    if (_quadCount > 0 || _backing.dstTransfer != 0 || _backing.backingTexture.pixelFormat != dstTex.pixelFormat) {
       composited = [_backing encodeVideoAndBackingComposite:commandBuffer
                                                      dstTex:dstTex
                                                       quads:_quads
@@ -713,74 +1004,126 @@ void zrMetalPoolPop(void* pool) {
   objc_autoreleasePoolPop(pool);
 }
 
-void* zrMetalOffscreenCreate(int width, int height) {
+void* zrMetalOffscreenCreateWithFormat(int width, int height, int out_fmt) {
   void* result = NULL;
   @autoreleasepool {
     ZrOffscreenMetalDrawable* d =
-        [[ZrOffscreenMetalDrawable alloc] initWithWidth:width height:height];
+        [[ZrOffscreenMetalDrawable alloc] initWithWidth:width height:height format:out_fmt];
     if (d != nil) result = (__bridge_retained void*)d;
   }
   return result;
+}
+
+void* zrMetalOffscreenCreate(int width, int height) {
+  return zrMetalOffscreenCreateWithFormat(width, height, ZR_OUT_BGRA8);
 }
 
 void zrMetalOffscreenRelease(void* drawable_ptr) {
   if (drawable_ptr != NULL) CFRelease(drawable_ptr);
 }
 
-int zrMetalOffscreenReadRgba(void* drawable_ptr, uint8_t* out_rgba, int width, int height) {
-  if (drawable_ptr == NULL || out_rgba == NULL || width <= 0 || height <= 0) return 0;
+static BOOL zrWaitOffscreenCompleted(ZrOffscreenMetalDrawable* d, id<MTLTexture> tex) {
+  id<MTLCommandBuffer> wait_cb = d.waitCommandBuffer;
+  if (wait_cb != nil) {
+    [wait_cb waitUntilCompleted];
+    if (wait_cb.status == MTLCommandBufferStatusError) {
+      d.waitCommandBuffer = nil;
+      return NO;
+    }
+    d.waitCommandBuffer = nil;
+  } else {
+    id<MTLCommandQueue> q = [tex.device newCommandQueue];
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+#if TARGET_OS_OSX
+    if (tex.storageMode == MTLStorageModeManaged && cb != nil) {
+      id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+      if (blit != nil) {
+        [blit synchronizeResource:tex];
+        [blit endEncoding];
+      }
+    }
+#endif
+    [cb commit];
+    [cb waitUntilCompleted];
+  }
+  return YES;
+}
+
+int zrMetalOffscreenReadRaw(void* drawable_ptr, uint8_t* out_bytes, int width, int height) {
+  if (drawable_ptr == NULL || out_bytes == NULL || width <= 0 || height <= 0) return 0;
   int ok = 0;
   @autoreleasepool {
     ZrOffscreenMetalDrawable* d = (__bridge ZrOffscreenMetalDrawable*)drawable_ptr;
     id<MTLTexture> tex = d.texture;
     if (tex == nil || (int)tex.width != width || (int)tex.height != height) return 0;
+    if (!zrWaitOffscreenCompleted(d, tex)) return 0;
 
-    id<MTLCommandBuffer> wait_cb = d.waitCommandBuffer;
-    if (wait_cb != nil) {
-      [wait_cb waitUntilCompleted];
-      if (wait_cb.status == MTLCommandBufferStatusError) {
-        d.waitCommandBuffer = nil;
-        return 0;
-      }
-      d.waitCommandBuffer = nil;
-    } else {
-      id<MTLCommandQueue> q = [tex.device newCommandQueue];
-      id<MTLCommandBuffer> cb = [q commandBuffer];
-#if TARGET_OS_OSX
-      if (tex.storageMode == MTLStorageModeManaged && cb != nil) {
-        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-        if (blit != nil) {
-          [blit synchronizeResource:tex];
-          [blit endEncoding];
-        }
-      }
-#endif
-      [cb commit];
-      [cb waitUntilCompleted];
-    }
-
-    NSUInteger row_bytes = (NSUInteger)width * 4u;
-    [tex getBytes:out_rgba
+    NSUInteger bpp = (tex.pixelFormat == MTLPixelFormatRGBA16Float) ? 8u : 4u;
+    NSUInteger row_bytes = (NSUInteger)width * bpp;
+    [tex getBytes:out_bytes
       bytesPerRow:row_bytes
        fromRegion:MTLRegionMake2D(0, 0, (NSUInteger)width, (NSUInteger)height)
       mipmapLevel:0];
 
-    size_t total = (size_t)width * (size_t)height * 4u;
-    for (size_t i = 0; i + 3 < total; i += 4) {
-      uint8_t b = out_rgba[i];
-      out_rgba[i] = out_rgba[i + 2];
-      out_rgba[i + 2] = b;
+    if (tex.pixelFormat == MTLPixelFormatBGRA8Unorm) {
+      size_t total = (size_t)width * (size_t)height * 4u;
+      for (size_t i = 0; i + 3 < total; i += 4) {
+        uint8_t b = out_bytes[i];
+        out_bytes[i] = out_bytes[i + 2];
+        out_bytes[i + 2] = b;
+      }
+    } else if (tex.pixelFormat == MTLPixelFormatBGR10A2Unorm) {
+      size_t px_count = (size_t)width * (size_t)height;
+      uint32_t* words = (uint32_t*)out_bytes;
+      for (size_t i = 0; i < px_count; ++i) {
+        uint32_t w = words[i];
+        uint32_t b10 = w & 0x3FFu;
+        uint32_t g10 = (w >> 10) & 0x3FFu;
+        uint32_t r10 = (w >> 20) & 0x3FFu;
+        uint32_t a2 = (w >> 30) & 0x3u;
+        words[i] = r10 | (g10 << 10) | (b10 << 20) | (a2 << 30);
+      }
     }
     ok = 1;
   }
   return ok;
 }
 
+int zrMetalOffscreenReadRgba(void* drawable_ptr, uint8_t* out_rgba, int width, int height) {
+  if (drawable_ptr == NULL || out_rgba == NULL || width <= 0 || height <= 0) return 0;
+  @autoreleasepool {
+    ZrOffscreenMetalDrawable* d = (__bridge ZrOffscreenMetalDrawable*)drawable_ptr;
+    if (d.texture == nil || d.texture.pixelFormat == MTLPixelFormatRGBA16Float) return 0;
+    if (!zrMetalOffscreenReadRaw(drawable_ptr, out_rgba, width, height)) return 0;
+    if (d.texture.pixelFormat == MTLPixelFormatRGB10A2Unorm ||
+        d.texture.pixelFormat == MTLPixelFormatBGR10A2Unorm) {
+      size_t px_count = (size_t)width * (size_t)height;
+      const uint32_t* words = (const uint32_t*)out_rgba;
+      for (size_t i = 0; i < px_count; ++i) {
+        uint32_t w = words[i];
+        uint8_t r = (uint8_t)(((w & 0x3FFu) * 255u + 511u) / 1023u);
+        uint8_t g = (uint8_t)((((w >> 10) & 0x3FFu) * 255u + 511u) / 1023u);
+        uint8_t b = (uint8_t)((((w >> 20) & 0x3FFu) * 255u + 511u) / 1023u);
+        uint8_t a = (uint8_t)((((w >> 30) & 0x3u) * 255u + 1u) / 3u);
+        out_rgba[i * 4 + 0] = r;
+        out_rgba[i * 4 + 1] = g;
+        out_rgba[i * 4 + 2] = b;
+        out_rgba[i * 4 + 3] = a;
+      }
+    }
+    return 1;
+  }
+}
+
 void* zrMetalBackingCreate(void) {
   void* result = NULL;
   @autoreleasepool {
     ZrMetalPartialBacking* b = [[ZrMetalPartialBacking alloc] init];
-    if (b != nil) result = (__bridge_retained void*)b;
+    if (b != nil) {
+      b.sdrWhiteNits = 203.0f;
+      b.maxHeadroom = 1.0f;
+      result = (__bridge_retained void*)b;
+    }
   }
   return result;
 }
@@ -797,6 +1140,7 @@ void zrMetalBackingInvalidate(void* backing_ptr, int keep_w, int keep_h) {
     if (keep_w <= 0 || keep_h <= 0 || b.fullWidth != keep_w || b.fullHeight != keep_h) {
       b.backingTexture = nil;
       b.tileTexture = nil;
+      b.linearCompTexture = nil;
       b.fullWidth = 0;
       b.fullHeight = 0;
       b.tileWidth = 0;
@@ -811,6 +1155,16 @@ int zrMetalBackingIsValid(void* backing_ptr, int full_w, int full_h) {
   ZrMetalPartialBacking* b = (__bridge ZrMetalPartialBacking*)backing_ptr;
   return (b.backingValid && b.backingTexture != nil &&
           b.fullWidth == full_w && b.fullHeight == full_h)
+             ? 1
+             : 0;
+}
+
+int zrMetalBackingIsValidForMode(void* backing_ptr, int full_w, int full_h, int linear_mode) {
+  if (backing_ptr == NULL || full_w <= 0 || full_h <= 0) return 0;
+  ZrMetalPartialBacking* b = (__bridge ZrMetalPartialBacking*)backing_ptr;
+  return (b.backingValid && b.backingTexture != nil &&
+          b.fullWidth == full_w && b.fullHeight == full_h &&
+          b.backingLinearMode == linear_mode)
              ? 1
              : 0;
 }
@@ -849,13 +1203,17 @@ void zrResolveTarget(void* layer_ptr,
   *out_fmt = fmt;
 }
 
-void* zrMetalSeedDrawableCreate(void* backing_ptr,
-                                void* layer_ptr,
-                                void* test_dest_ptr,
-                                int full_w,
-                                int full_h,
-                                const ZrMetalVideoQuad* quads,
-                                int quad_count) {
+void* zrMetalSeedDrawableCreateWithPipeline(void* backing_ptr,
+                                            void* layer_ptr,
+                                            void* test_dest_ptr,
+                                            int full_w,
+                                            int full_h,
+                                            const ZrMetalVideoQuad* quads,
+                                            int quad_count,
+                                            int dst_primaries,
+                                            int dst_transfer,
+                                            float sdr_white_nits,
+                                            float max_headroom) {
   if (backing_ptr == NULL || (layer_ptr == NULL && test_dest_ptr == NULL) ||
       full_w <= 0 || full_h <= 0) {
     return NULL;
@@ -864,9 +1222,16 @@ void* zrMetalSeedDrawableCreate(void* backing_ptr,
   @autoreleasepool {
     ZrMetalPartialBacking* b = (__bridge ZrMetalPartialBacking*)backing_ptr;
     id<MTLDevice> dev = nil;
-    MTLPixelFormat fmt = MTLPixelFormatBGRA8Unorm;
-    zrResolveTarget(layer_ptr, test_dest_ptr, full_w, full_h, &dev, &fmt);
-    if (![b ensureBackingForDevice:dev format:fmt width:full_w height:full_h]) return NULL;
+    MTLPixelFormat dstFmt = MTLPixelFormatBGRA8Unorm;
+    zrResolveTarget(layer_ptr, test_dest_ptr, full_w, full_h, &dev, &dstFmt);
+    MTLPixelFormat backingFmt =
+        (dstFmt == MTLPixelFormatRGBA8Unorm) ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatBGRA8Unorm;
+    if (![b ensureBackingForDevice:dev format:backingFmt width:full_w height:full_h]) return NULL;
+    b.backingLinearMode = 0;
+    b.dstPrimaries = dst_primaries;
+    b.dstTransfer = dst_transfer;
+    b.sdrWhiteNits = sdr_white_nits;
+    b.maxHeadroom = max_headroom;
     b.backingValid = NO;
 
     ZrMetalPresentDrawable* d =
@@ -886,17 +1251,33 @@ void* zrMetalSeedDrawableCreate(void* backing_ptr,
   return result;
 }
 
-void* zrMetalTileDrawableCreate(void* backing_ptr,
+void* zrMetalSeedDrawableCreate(void* backing_ptr,
                                 void* layer_ptr,
                                 void* test_dest_ptr,
                                 int full_w,
                                 int full_h,
-                                int tile_w,
-                                int tile_h,
-                                const ZrMetalCopyRegion* regions,
-                                int region_count,
                                 const ZrMetalVideoQuad* quads,
                                 int quad_count) {
+  return zrMetalSeedDrawableCreateWithPipeline(
+      backing_ptr, layer_ptr, test_dest_ptr, full_w, full_h,
+      quads, quad_count, 0, 0, 203.0f, 1.0f);
+}
+
+void* zrMetalTileDrawableCreateWithPipeline(void* backing_ptr,
+                                            void* layer_ptr,
+                                            void* test_dest_ptr,
+                                            int full_w,
+                                            int full_h,
+                                            int tile_w,
+                                            int tile_h,
+                                            const ZrMetalCopyRegion* regions,
+                                            int region_count,
+                                            const ZrMetalVideoQuad* quads,
+                                            int quad_count,
+                                            int dst_primaries,
+                                            int dst_transfer,
+                                            float sdr_white_nits,
+                                            float max_headroom) {
   if (backing_ptr == NULL || (layer_ptr == NULL && test_dest_ptr == NULL) ||
       full_w <= 0 || full_h <= 0 || tile_w <= 0 || tile_h <= 0 ||
       regions == NULL || region_count <= 0 || region_count > ZR_MAX_PARTIAL_REGIONS) {
@@ -910,13 +1291,19 @@ void* zrMetalTileDrawableCreate(void* backing_ptr,
       return NULL;
     }
     id<MTLDevice> dev = nil;
-    MTLPixelFormat fmt = MTLPixelFormatBGRA8Unorm;
-    zrResolveTarget(layer_ptr, test_dest_ptr, full_w, full_h, &dev, &fmt);
-    if (b.device != dev || b.pixelFormat != fmt) {
+    MTLPixelFormat dstFmt = MTLPixelFormatBGRA8Unorm;
+    zrResolveTarget(layer_ptr, test_dest_ptr, full_w, full_h, &dev, &dstFmt);
+    MTLPixelFormat backingFmt =
+        (dstFmt == MTLPixelFormatRGBA8Unorm) ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatBGRA8Unorm;
+    if (b.device != dev || b.pixelFormat != backingFmt) {
       b.backingValid = NO;
       return NULL;
     }
-    if (![b ensureTileForDevice:dev format:fmt width:tile_w height:tile_h]) return NULL;
+    if (![b ensureTileForDevice:dev format:backingFmt width:tile_w height:tile_h]) return NULL;
+    b.dstPrimaries = dst_primaries;
+    b.dstTransfer = dst_transfer;
+    b.sdrWhiteNits = sdr_white_nits;
+    b.maxHeadroom = max_headroom;
 
     ZrMetalPresentDrawable* d =
         [[ZrMetalPresentDrawable alloc] initWithTexture:b.tileTexture];
@@ -936,8 +1323,23 @@ void* zrMetalTileDrawableCreate(void* backing_ptr,
   return result;
 }
 
-/// Fast path when `CompositePlan.canSkipUiRaster()` is true: bypasses Impeller
-/// completely (0 DisplayList draws) and composites new video quads + cached UI backing.
+void* zrMetalTileDrawableCreate(void* backing_ptr,
+                                void* layer_ptr,
+                                void* test_dest_ptr,
+                                int full_w,
+                                int full_h,
+                                int tile_w,
+                                int tile_h,
+                                const ZrMetalCopyRegion* regions,
+                                int region_count,
+                                const ZrMetalVideoQuad* quads,
+                                int quad_count) {
+  return zrMetalTileDrawableCreateWithPipeline(
+      backing_ptr, layer_ptr, test_dest_ptr, full_w, full_h,
+      tile_w, tile_h, regions, region_count, quads, quad_count,
+      0, 0, 203.0f, 1.0f);
+}
+
 int zrMetalPresentVideoOnly(void* backing_ptr,
                             void* layer_ptr,
                             void* test_dest_ptr,
@@ -982,7 +1384,10 @@ int zrMetalPresentVideoOnly(void* backing_ptr,
       dstTex = td.texture;
     }
 
-    if (b.device != dstTex.device || b.pixelFormat != dstTex.pixelFormat) {
+    BOOL fmtOk = (b.backingLinearMode != 0)
+        ? (b.pixelFormat == MTLPixelFormatRGBA16Float)
+        : (b.pixelFormat == dstTex.pixelFormat || b.pixelFormat == MTLPixelFormatBGRA8Unorm);
+    if (b.device != dstTex.device || !fmtOk) {
       b.backingValid = NO;
       b.lastStatus = 1;
       return 0;
@@ -1015,8 +1420,36 @@ int zrMetalPresentVideoOnly(void* backing_ptr,
   return ok;
 }
 
-/// SIMD stage an IOSurface (BGRA8 / RGBA8 / NV12) into caller-provided RGBA8 buffer
-/// for the 1% `.inline_dl` optical fallback path (BackdropFilter / fractional opacity).
+int zrIosurfaceLockPlanes(void* iosurface_ptr, ZrLockedIosurface* out_info) {
+  if (iosurface_ptr == NULL || out_info == NULL) return 0;
+  IOSurfaceRef surf = (IOSurfaceRef)iosurface_ptr;
+  if (IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) return 0;
+  memset(out_info, 0, sizeof(*out_info));
+  out_info->width = (uint32_t)IOSurfaceGetWidth(surf);
+  out_info->height = (uint32_t)IOSurfaceGetHeight(surf);
+  size_t pc = IOSurfaceGetPlaneCount(surf);
+  out_info->plane_count = (uint32_t)pc;
+  if (pc >= 2) {
+    out_info->plane0 = (const uint8_t*)IOSurfaceGetBaseAddressOfPlane(surf, 0);
+    out_info->stride0 = (uint32_t)IOSurfaceGetBytesPerRowOfPlane(surf, 0);
+    out_info->plane1 = (const uint8_t*)IOSurfaceGetBaseAddressOfPlane(surf, 1);
+    out_info->stride1 = (uint32_t)IOSurfaceGetBytesPerRowOfPlane(surf, 1);
+  } else {
+    out_info->plane0 = (const uint8_t*)IOSurfaceGetBaseAddress(surf);
+    out_info->stride0 = (uint32_t)IOSurfaceGetBytesPerRow(surf);
+  }
+  if (out_info->plane0 == NULL || out_info->width == 0 || out_info->height == 0) {
+    IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+    return 0;
+  }
+  return 1;
+}
+
+void zrIosurfaceUnlockPlanes(void* iosurface_ptr) {
+  if (iosurface_ptr == NULL) return;
+  IOSurfaceUnlock((IOSurfaceRef)iosurface_ptr, kIOSurfaceLockReadOnly, NULL);
+}
+
 int zrMetalStageIosurfaceToRgba(void* iosurface_ptr,
                                 int format,
                                 int color_matrix,
@@ -1029,7 +1462,7 @@ int zrMetalStageIosurfaceToRgba(void* iosurface_ptr,
   if (IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) return 0;
 
   int ok = 0;
-  if (format == ZR_FMT_NV12 && IOSurfaceGetPlaneCount(surf) >= 2) {
+  if (format == ZR_FMT_NV12 && IOSurfaceGetPlaneCount(surf) >= 2 && color_matrix <= 1) {
     vImage_Buffer srcY = {
       .data = IOSurfaceGetBaseAddressOfPlane(surf, 0),
       .height = (vImagePixelCount)dst_h,
@@ -1062,14 +1495,13 @@ int zrMetalStageIosurfaceToRgba(void* iosurface_ptr,
             kvImage420Yp8_CbCr8,
             kvImageARGB8888,
             kvImageNoFlags) == kvImageNoError) {
-      // Permute ARGB -> RGBA via permuteMap {1, 2, 3, 0}.
       const uint8_t permute[4] = {1, 2, 3, 0};
       if (vImageConvert_420Yp8_CbCr8ToARGB8888(&srcY, &srcUV, &dst, &info, permute, 255, kvImageNoFlags) ==
           kvImageNoError) {
         ok = 1;
       }
     }
-  } else {
+  } else if (format == ZR_FMT_RGBA8 || format == ZR_FMT_BGRA8) {
     void* base = IOSurfaceGetBaseAddress(surf);
     size_t stride = IOSurfaceGetBytesPerRow(surf);
     if (base != NULL && stride >= (size_t)dst_w * 4u) {
@@ -1092,7 +1524,7 @@ int zrMetalStageIosurfaceToRgba(void* iosurface_ptr,
           .width = (vImagePixelCount)dst_w,
           .rowBytes = (size_t)dst_w * 4u,
         };
-        const uint8_t permute[4] = {2, 1, 0, 3}; // BGRA -> RGBA
+        const uint8_t permute[4] = {2, 1, 0, 3};
         if (vImagePermuteChannels_ARGB8888(&src, &dst, permute, kvImageNoFlags) == kvImageNoError) {
           ok = 1;
         }
@@ -1104,7 +1536,7 @@ int zrMetalStageIosurfaceToRgba(void* iosurface_ptr,
   return ok;
 }
 
-// ---- Test & Producer Helpers for Creating Bi-Planar NV12 / BGRA IOSurfaces --
+// ---- Test & Producer Helpers for Creating NV12 / P010 / BGRA / RGBA16F IOSurfaces --
 
 void* zrIosurfaceCreateNv12(uint32_t width,
                             uint32_t height,
@@ -1163,6 +1595,64 @@ void* zrIosurfaceCreateNv12(uint32_t width,
   return (void*)surf;
 }
 
+void* zrIosurfaceCreateP010(uint32_t width,
+                            uint32_t height,
+                            const uint8_t* y_src,
+                            uint32_t y_stride,
+                            const uint8_t* uv_src,
+                            uint32_t uv_stride) {
+  if (width < 2 || height < 2 || (width & 1) != 0 || (height & 1) != 0) return NULL;
+  uint32_t row_bytes = width * 2u;
+  uint32_t y_bpr = (row_bytes + 63u) & ~63u;
+  uint32_t uv_bpr = (row_bytes + 63u) & ~63u;
+  uint32_t uv_h = height / 2u;
+  size_t total_alloc = (size_t)y_bpr * height + (size_t)uv_bpr * uv_h;
+
+  NSDictionary* plane0 = @{
+    (id)kIOSurfacePlaneWidth : @(width),
+    (id)kIOSurfacePlaneHeight : @(height),
+    (id)kIOSurfacePlaneBytesPerElement : @(2),
+    (id)kIOSurfacePlaneBytesPerRow : @(y_bpr),
+    (id)kIOSurfacePlaneSize : @((size_t)y_bpr * height),
+    (id)kIOSurfacePlaneOffset : @(0),
+  };
+  NSDictionary* plane1 = @{
+    (id)kIOSurfacePlaneWidth : @(width / 2u),
+    (id)kIOSurfacePlaneHeight : @(uv_h),
+    (id)kIOSurfacePlaneBytesPerElement : @(4),
+    (id)kIOSurfacePlaneBytesPerRow : @(uv_bpr),
+    (id)kIOSurfacePlaneSize : @((size_t)uv_bpr * uv_h),
+    (id)kIOSurfacePlaneOffset : @((size_t)y_bpr * height),
+  };
+  NSDictionary* props = @{
+    (id)kIOSurfaceWidth : @(width),
+    (id)kIOSurfaceHeight : @(height),
+    (id)kIOSurfacePixelFormat : @((uint32_t)'x420'),
+    (id)kIOSurfaceAllocSize : @(total_alloc),
+    (id)kIOSurfacePlaneInfo : @[ plane0, plane1 ],
+  };
+
+  IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+  if (surf == NULL) return NULL;
+
+  if (y_src != NULL && uv_src != NULL) {
+    if (IOSurfaceLock(surf, 0, NULL) == kIOReturnSuccess) {
+      uint8_t* dstY = (uint8_t*)IOSurfaceGetBaseAddressOfPlane(surf, 0);
+      size_t dstYStride = IOSurfaceGetBytesPerRowOfPlane(surf, 0);
+      for (uint32_t r = 0; r < height; ++r) {
+        memcpy(dstY + r * dstYStride, y_src + (size_t)r * y_stride, row_bytes);
+      }
+      uint8_t* dstUV = (uint8_t*)IOSurfaceGetBaseAddressOfPlane(surf, 1);
+      size_t dstUVStride = IOSurfaceGetBytesPerRowOfPlane(surf, 1);
+      for (uint32_t r = 0; r < uv_h; ++r) {
+        memcpy(dstUV + r * dstUVStride, uv_src + (size_t)r * uv_stride, row_bytes);
+      }
+      IOSurfaceUnlock(surf, 0, NULL);
+    }
+  }
+  return (void*)surf;
+}
+
 void* zrIosurfaceCreateBgra(uint32_t width,
                             uint32_t height,
                             const uint8_t* bgra_src,
@@ -1186,6 +1676,36 @@ void* zrIosurfaceCreateBgra(uint32_t width,
       size_t dstStride = IOSurfaceGetBytesPerRow(surf);
       for (uint32_t r = 0; r < height; ++r) {
         memcpy(dst + r * dstStride, bgra_src + (size_t)r * src_stride, (size_t)width * 4u);
+      }
+      IOSurfaceUnlock(surf, 0, NULL);
+    }
+  }
+  return (void*)surf;
+}
+
+void* zrIosurfaceCreateRgba16f(uint32_t width,
+                               uint32_t height,
+                               const uint8_t* rgba16f_src,
+                               uint32_t src_stride) {
+  if (width == 0 || height == 0) return NULL;
+  uint32_t bpr = ((width * 8u) + 63u) & ~63u;
+  NSDictionary* props = @{
+    (id)kIOSurfaceWidth : @(width),
+    (id)kIOSurfaceHeight : @(height),
+    (id)kIOSurfaceBytesPerElement : @(8),
+    (id)kIOSurfaceBytesPerRow : @(bpr),
+    (id)kIOSurfaceAllocSize : @((size_t)bpr * height),
+    (id)kIOSurfacePixelFormat : @((uint32_t)'RGhA'),
+  };
+  IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+  if (surf == NULL) return NULL;
+
+  if (rgba16f_src != NULL) {
+    if (IOSurfaceLock(surf, 0, NULL) == kIOReturnSuccess) {
+      uint8_t* dst = (uint8_t*)IOSurfaceGetBaseAddress(surf);
+      size_t dstStride = IOSurfaceGetBytesPerRow(surf);
+      for (uint32_t r = 0; r < height; ++r) {
+        memcpy(dst + r * dstStride, rgba16f_src + (size_t)r * src_stride, (size_t)width * 8u);
       }
       IOSurfaceUnlock(surf, 0, NULL);
     }

@@ -4106,3 +4106,760 @@ test "P4 R1-H1: clipPath + saveLayer (blur + source/clear & MAX_LAYER_DEPTH-1 fa
         }
     }
 }
+
+test "P4 Item 3: Cross-Backend Wide-Gamut (Display P3 / Rec.2020), Linear-Light RGBA16F Blending, and 10-bit P010 / 16-bit RGBA16F HDR (PQ & HLG -> SDR + Direct RGB10A2 & RGBA16F Headroom)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const W: u32 = 320;
+    const H: u32 = 160;
+
+    var sw_engine = try Engine.init(gpa, io, .software);
+    defer sw_engine.deinit();
+    var sw_out = try nsw.SwOffscreenTarget.init(gpa, W, H);
+    defer sw_out.deinit();
+
+    var metal_engine: ?Engine = null;
+    var metal_out: OffscreenTarget = .{};
+    defer {
+        metal_out.deinit();
+        if (metal_engine) |*e| e.deinit();
+    }
+    if (comptime is_apple_metal) {
+        metal_engine = try Engine.init(gpa, io, .metal);
+        try std.testing.expect(metal_engine.?.importCaps().p010);
+        try std.testing.expect(metal_engine.?.importCaps().rgba16f);
+        metal_out = try OffscreenTarget.initMetal(W, H);
+    }
+
+    const angle_ctx: ?*AngleTestContext = try AngleTestContext.initPbuffer(gpa, W, H);
+    var gles_engine: ?Engine = null;
+    defer {
+        if (gles_engine) |*e| e.deinit();
+        if (angle_ctx) |a| a.deinit();
+    }
+    if (angle_ctx) |a| {
+        gles_engine = try Engine.init(gpa, io, a.backendDesc());
+        try std.testing.expect(gles_engine.?.importCaps().p010);
+        try std.testing.expect(gles_engine.?.importCaps().rgba16f);
+    }
+
+    var d3d_engine: ?Engine = null;
+    var d3d_out: ?nd3d.D3d11OffscreenTarget = null;
+    defer {
+        if (d3d_out) |*o| o.deinit();
+        if (d3d_engine) |*e| e.deinit();
+    }
+    if (comptime is_windows_d3d11) {
+        d3d_engine = try Engine.init(gpa, io, .{ .d3d11 = .{ .prefer_warp = true } });
+        d3d_out = try nd3d.D3d11OffscreenTarget.init(d3d_engine.?.rawD3d11Device().?, W, H);
+    }
+
+    var vk_engine: ?Engine = if (comptime build_options.native_vulkan)
+        Engine.init(gpa, io, .{ .vulkan = .{} }) catch |err| switch (err) {
+            error.VulkanLoaderUnavailable, error.VulkanNoPhysicalDevice, error.VulkanInstanceCreateFailed => null,
+            else => return err,
+        }
+    else
+        null;
+    var vk_out: ?nvk.VkOffscreenTarget = null;
+    defer {
+        if (vk_out) |*o| o.deinit();
+        if (vk_engine) |*e| e.deinit();
+    }
+    if (vk_engine) |*ve| {
+        try std.testing.expect(ve.importCaps().p010);
+        try std.testing.expect(ve.importCaps().rgba16f);
+        vk_out = try nvk.VkOffscreenTarget.init(ve.vulkanRenderer().?, W, H);
+    }
+
+    // Build a 64x48 10-bit P010 (MSB-aligned u16) BT.2020 NCL PQ frame:
+    // Left half (x < 32): 100-nit SDR region (PQ signal ~0.5081 -> full-range Y10 ~520, linear ~0.493).
+    // Right half (x >= 32): 1000-nit HDR highlight (PQ signal ~0.7518 -> full-range Y10 ~769, linear ~4.92), neutral chroma (512).
+    const VW: u32 = 64;
+    const VH: u32 = 48;
+    const p010_y = try gpa.alloc(u8, VW * VH * 2);
+    defer gpa.free(p010_y);
+    const p010_uv = try gpa.alloc(u8, VW * (VH / 2) * 2);
+    defer gpa.free(p010_uv);
+    for (0..VH) |y| {
+        for (0..VW) |x| {
+            const y10: u16 = if (x < 32) 520 else 769;
+            std.mem.writeInt(u16, p010_y[(y * VW + x) * 2 ..][0..2], y10 << 6, .little);
+        }
+    }
+    for (0..(VH / 2)) |y| {
+        for (0..(VW / 2)) |x| {
+            const off = (y * VW + x * 2) * 2;
+            std.mem.writeInt(u16, p010_uv[off + 0 ..][0..2], 512 << 6, .little);
+            std.mem.writeInt(u16, p010_uv[off + 2 ..][0..2], 512 << 6, .little);
+        }
+    }
+
+    // Build a 32x48 10-bit P010 BT.2020 HLG frame (Y10 = 860, neutral chroma 512).
+    const HW: u32 = 32;
+    const hlg_y = try gpa.alloc(u8, HW * VH * 2);
+    defer gpa.free(hlg_y);
+    const hlg_uv = try gpa.alloc(u8, HW * (VH / 2) * 2);
+    defer gpa.free(hlg_uv);
+    for (0..(HW * VH)) |i| std.mem.writeInt(u16, hlg_y[i * 2 ..][0..2], 860 << 6, .little);
+    for (0..(HW * (VH / 2))) |i| std.mem.writeInt(u16, hlg_uv[i * 2 ..][0..2], 512 << 6, .little);
+
+    // Build a 32x48 16-bit RGBA16F linear Display P3 HDR frame (R=2.5, G=0.4, B=0.1, A=1.0).
+    const f16_buf = try gpa.alloc(u8, HW * VH * 8);
+    defer gpa.free(f16_buf);
+    for (0..(HW * VH)) |i| {
+        std.mem.writeInt(u16, f16_buf[i * 8 + 0 ..][0..2], @bitCast(@as(f16, 2.5)), .little);
+        std.mem.writeInt(u16, f16_buf[i * 8 + 2 ..][0..2], @bitCast(@as(f16, 0.4)), .little);
+        std.mem.writeInt(u16, f16_buf[i * 8 + 4 ..][0..2], @bitCast(@as(f16, 0.1)), .little);
+        std.mem.writeInt(u16, f16_buf[i * 8 + 6 ..][0..2], @bitCast(@as(f16, 1.0)), .little);
+    }
+
+    var ext_reg = ext.ExternalTextureRegistry.init(gpa, io);
+    defer ext_reg.deinit();
+    const pq_stream = try ext_reg.register();
+    defer ext_reg.unregister(pq_stream);
+    const hlg_stream = try ext_reg.register();
+    defer ext_reg.unregister(hlg_stream);
+    const f16_stream = try ext_reg.register();
+    defer ext_reg.unregister(f16_stream);
+
+    const pq_cs = geom.ColorSpace{ .primaries = .bt2020, .transfer = .pq, .matrix = .bt2020_ncl, .range = .full };
+    const hlg_cs = geom.ColorSpace{ .primaries = .bt2020, .transfer = .hlg, .matrix = .bt2020_ncl, .range = .full };
+    const f16_cs = geom.ColorSpace{ .primaries = .display_p3, .transfer = .linear };
+
+    _ = ext_reg.publish(pq_stream, .{
+        .width = VW,
+        .height = VH,
+        .color_space = pq_cs,
+        .buffer = .{ .cpu = .{ .format = .p010, .planes = .{ p010_y, p010_uv }, .strides = .{ VW * 2, VW * 2 } } },
+    });
+    _ = ext_reg.publish(hlg_stream, .{
+        .width = HW,
+        .height = VH,
+        .color_space = hlg_cs,
+        .buffer = .{ .cpu = .{ .format = .p010, .planes = .{ hlg_y, hlg_uv }, .strides = .{ HW * 2, HW * 2 } } },
+    });
+    _ = ext_reg.publish(f16_stream, .{
+        .width = HW,
+        .height = VH,
+        .color_space = f16_cs,
+        .buffer = .{ .cpu = .{ .format = .rgba16f, .planes = .{ f16_buf, &.{} }, .strides = .{ HW * 8, 0 } } },
+    });
+
+    const vp = geom.Rect{ .x = 0, .y = 0, .w = W, .h = H };
+    var rec = canvas.Recorder.init(gpa, vp);
+    defer rec.deinit();
+    try rec.fillRect(vp, geom.Color.rgba(0.06, 0.07, 0.10, 1.0));
+    // Leave transparent holes at (16, 88, 64, 48), (96, 88, 32, 48), (144, 88, 32, 48) for underlays,
+    // plus a 50% translucent linear-blended UI bar across the bottom of the PQ video (y = 116..136).
+    try rec.clearRoundedRect(.{ .x = 16, .y = 88, .w = 64, .h = 48 }, .{});
+    try rec.clearRoundedRect(.{ .x = 96, .y = 88, .w = 32, .h = 48 }, .{});
+    try rec.clearRoundedRect(.{ .x = 144, .y = 88, .w = 32, .h = 48 }, .{});
+    try rec.fillRect(.{ .x = 16, .y = 116, .w = 64, .h = 20 }, geom.Color.displayP3(0.0, 0.4, 1.0, 0.5));
+
+    // Zone 1: sRGB primary red vs wide-gamut Display P3 primary red vs Rec.2020 green
+    try rec.fillRect(.{ .x = 16, .y = 16, .w = 48, .h = 48 }, geom.Color.rgba(1.0, 0.0, 0.0, 1.0));
+    try rec.fillRect(.{ .x = 76, .y = 16, .w = 48, .h = 48 }, geom.Color.displayP3(1.0, 0.0, 0.0, 1.0));
+    try rec.fillRect(.{ .x = 136, .y = 16, .w = 48, .h = 48 }, geom.Color.rec2020(0.0, 1.0, 0.0, 1.0));
+
+    // Zone 2: Linear-light alpha blend (50% Display P3 red over opaque Display P3 green) + RGBA16F linear gradient
+    try rec.fillRect(.{ .x = 196, .y = 16, .w = 48, .h = 48 }, geom.Color.displayP3(0.0, 1.0, 0.0, 1.0));
+    try rec.fillRect(.{ .x = 196, .y = 16, .w = 48, .h = 48 }, geom.Color.displayP3(1.0, 0.0, 0.0, 0.5));
+    try rec.fillLinearGradient(
+        .{ .x = 256, .y = 16, .w = 48, .h = 48 },
+        .{},
+        .{
+            .start = .{ .x = 256, .y = 16 },
+            .end = .{ .x = 304, .y = 16 },
+            .stops = &.{
+                .{ .offset = 0.0, .color = geom.Color.displayP3(1.0, 0.0, 0.0, 1.0) },
+                .{ .offset = 1.0, .color = geom.Color.displayP3(0.0, 1.0, 0.0, 1.0) },
+            },
+        },
+    );
+
+    var ui_dl = try rec.finish();
+    defer ui_dl.release();
+
+    // Pass 1: Display P3 SDR with linear-light RGBA16F backing across all 5 drivers.
+    var tree: compositor.LayerTree = .{ .color_pipeline = geom.ColorPipeline.display_p3_linear };
+    defer tree.deinit(gpa);
+    const root = try tree.addRoot(gpa);
+    _ = try tree.addExternalTexture(gpa, root, 10, .{
+        .cmd = .{ .stream = pq_stream, .dst = .{ .x = 16, .y = 88, .w = 64, .h = 48 } },
+        .frame_gen = 1,
+    });
+    _ = try tree.addExternalTexture(gpa, root, 11, .{
+        .cmd = .{ .stream = hlg_stream, .dst = .{ .x = 96, .y = 88, .w = 32, .h = 48 } },
+        .frame_gen = 1,
+    });
+    _ = try tree.addExternalTexture(gpa, root, 12, .{
+        .cmd = .{ .stream = f16_stream, .dst = .{ .x = 144, .y = 88, .w = 32, .h = 48 } },
+        .frame_gen = 1,
+    });
+    _ = try tree.addDisplayList(gpa, root, 20, .{ .dl = ui_dl, .local_bounds = vp, .dl_gen = 1 });
+
+    var tracker: compositor.DamageTracker = .{};
+    defer tracker.deinit(gpa);
+    const dmg = try tracker.compute(gpa, &tree, vp);
+    var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
+    defer plan.deinit(gpa);
+
+    try std.testing.expect(sw_engine.presentPlan(41, sw_out.presentTarget(), W, H, 1, &plan, &ext_reg));
+    const sw_px = sw_out.pixels();
+
+    // Verify sRGB red maps inside Display P3 (~234, 51, 35), while Display P3 red hits full (255, 0, 0).
+    const p_srgb_red = pixelAt(sw_px, W, 40, 40);
+    const p_p3_red = pixelAt(sw_px, W, 100, 40);
+    try expectColorNear(p_srgb_red, .{ 234, 51, 35, 255 }, 3);
+    try expectColorNear(p_p3_red, .{ 255, 0, 0, 255 }, 2);
+    try std.testing.expect(p_p3_red[0] > p_srgb_red[0] + 15 and p_srgb_red[1] > 40);
+
+    // Verify linear-light 50% blend (0.5 linear -> ~188 sRGB, NOT 128 gamma blend!) and linear gradient midpoint.
+    try expectColorNear(pixelAt(sw_px, W, 220, 40), .{ 188, 188, 0, 255 }, 3);
+    try expectColorNear(pixelAt(sw_px, W, 280, 40), .{ 188, 188, 0, 255 }, 5);
+
+    // Verify SDR tone-mapped PQ 203-nit (~Reinhard 1/(1+1)=0.5 linear or tone-mapped highlight monotonic > left half).
+    const p_pq_100 = pixelAt(sw_px, W, 32, 98);
+    const p_pq_1000 = pixelAt(sw_px, W, 64, 98);
+    try std.testing.expect(@as(u16, p_pq_1000[0]) > @as(u16, p_pq_100[0]) + 40);
+
+    const Probe = struct { x: u32, y: u32, name: []const u8 };
+    const probes = [_]Probe{
+        .{ .x = 40, .y = 40, .name = "srgb_red_in_p3" },
+        .{ .x = 100, .y = 40, .name = "p3_pure_red" },
+        .{ .x = 160, .y = 40, .name = "bt2020_green_in_p3" },
+        .{ .x = 220, .y = 40, .name = "linear_alpha_blend_50" },
+        .{ .x = 280, .y = 40, .name = "linear_grad_mid" },
+        .{ .x = 32, .y = 98, .name = "p010_pq_203nits_tonemap" },
+        .{ .x = 64, .y = 98, .name = "p010_pq_1000nits_tonemap" },
+        .{ .x = 64, .y = 126, .name = "p010_pq_linear_ui_overlay" },
+        .{ .x = 112, .y = 108, .name = "p010_hlg_tonemap" },
+        .{ .x = 160, .y = 108, .name = "rgba16f_hdr_tonemap" },
+    };
+
+    const rb = try gpa.alloc(u8, W * H * 4);
+    defer gpa.free(rb);
+
+    if (metal_engine) |*me| {
+        // Also test zero-copy P010 ('x420') and RGBA16F ('RGhA') IOSurface hardware import on Metal!
+        var ios_p010 = try native_eng.TestIosurface.initP010(VW, VH, p010_y, VW * 2, p010_uv, VW * 2);
+        defer ios_p010.deinit();
+        var ios_f16 = try native_eng.TestIosurface.initRgba16f(HW, VH, f16_buf, HW * 8);
+        defer ios_f16.deinit();
+        _ = ext_reg.publish(pq_stream, .{
+            .width = VW,
+            .height = VH,
+            .color_space = pq_cs,
+            .buffer = .{ .iosurface = .{ .surface = ios_p010.handle.?, .format = .p010 } },
+        });
+        _ = ext_reg.publish(f16_stream, .{
+            .width = HW,
+            .height = VH,
+            .color_space = f16_cs,
+            .buffer = .{ .iosurface = .{ .surface = ios_f16.handle.?, .format = .rgba16f } },
+        });
+
+        try std.testing.expect(me.presentPlan(42, metal_out.presentTarget(), W, H, 2, &plan, &ext_reg));
+        try std.testing.expect(metal_out.readRgba(rb));
+        for (probes) |p| {
+            try expectGoldenBackendParity("Apple Metal", "Item3-P3", p.name, p.x, p.y, pixelAt(sw_px, W, p.x, p.y), pixelAt(rb, W, p.x, p.y), 4);
+        }
+
+        // Restore CPU frames for remaining non-IOSurface drivers.
+        _ = ext_reg.publish(pq_stream, .{
+            .width = VW,
+            .height = VH,
+            .color_space = pq_cs,
+            .buffer = .{ .cpu = .{ .format = .p010, .planes = .{ p010_y, p010_uv }, .strides = .{ VW * 2, VW * 2 } } },
+        });
+        _ = ext_reg.publish(f16_stream, .{
+            .width = HW,
+            .height = VH,
+            .color_space = f16_cs,
+            .buffer = .{ .cpu = .{ .format = .rgba16f, .planes = .{ f16_buf, &.{} }, .strides = .{ HW * 8, 0 } } },
+        });
+    }
+    if (gles_engine) |*ge| {
+        try std.testing.expect(ge.presentPlan(43, .{ .gl_fbo = 0 }, W, H, 3, &plan, &ext_reg));
+        try angle_ctx.?.readTopDownRgba(rb);
+        for (probes) |p| {
+            try expectGoldenBackendParity("GLES 3.0 (ANGLE)", "Item3-P3", p.name, p.x, p.y, pixelAt(sw_px, W, p.x, p.y), pixelAt(rb, W, p.x, p.y), 4);
+        }
+    }
+    if (d3d_engine) |*de| {
+        const dt = &d3d_out.?;
+        try std.testing.expect(de.presentPlan(44, dt.presentTarget(), W, H, 4, &plan, &ext_reg));
+        try std.testing.expect(dt.readRgba(rb));
+        for (probes) |p| {
+            try expectGoldenBackendParity("Direct3D 11 (WARP)", "Item3-P3", p.name, p.x, p.y, pixelAt(sw_px, W, p.x, p.y), pixelAt(rb, W, p.x, p.y), 4);
+        }
+    }
+    if (vk_engine) |*ve| {
+        const vt = &vk_out.?;
+        try std.testing.expect(ve.presentPlan(45, vt.presentTarget(), W, H, 5, &plan, &ext_reg));
+        try std.testing.expect(vt.readRgba(rb));
+        for (probes) |p| {
+            try expectGoldenBackendParity("Vulkan 1.1+", "Item3-P3", p.name, p.x, p.y, pixelAt(sw_px, W, p.x, p.y), pixelAt(rb, W, p.x, p.y), 4);
+        }
+    }
+
+    // Pass 2: Direct 10-bit RGB10A2 (BT.2020 PQ) & 16-bit RGBA16F (Extended Linear Display P3 EDR) headroom preservation!
+    tree.color_pipeline = geom.ColorPipeline.bt2020_pq;
+    const dmg_pq = try tracker.compute(gpa, &tree, vp);
+    var plan_pq = try compositor.CompositePlan.build(gpa, &tree, dmg_pq, vp, 1.0);
+    defer plan_pq.deinit(gpa);
+
+    var sw_10a2 = try nsw.SwOffscreenTarget.initWithFormat(gpa, W, H, .rgb10a2_unorm);
+    defer sw_10a2.deinit();
+    try std.testing.expect(sw_engine.presentPlan(51, sw_10a2.presentTarget(), W, H, 6, &plan_pq, &ext_reg));
+    const sw_pq_203 = sw_10a2.pixelAt10a2(32, 98);
+    const sw_pq_1000 = sw_10a2.pixelAt10a2(64, 98);
+    // 100 nits PQ (~0.5081 * 1023 = 520) vs 1000 nits PQ (~0.7518 * 1023 = 769): zero SDR clamping!
+    try std.testing.expect(@abs(@as(i32, sw_pq_203[0]) - 520) <= 10);
+    try std.testing.expect(@abs(@as(i32, sw_pq_1000[0]) - 769) <= 10);
+    try std.testing.expect(sw_pq_1000[0] > sw_pq_203[0] + 200);
+
+    if (metal_engine) |*me| {
+        var mtl_10a2 = try OffscreenTarget.initMetalWithFormat(W, H, .rgb10a2_unorm);
+        defer mtl_10a2.deinit();
+        try std.testing.expect(me.presentPlan(52, mtl_10a2.presentTarget(), W, H, 7, &plan_pq, &ext_reg));
+        try std.testing.expect(mtl_10a2.readRaw(rb));
+        const m_203 = OffscreenTarget.pixelAt10a2(rb, W, 32, 98);
+        const m_1000 = OffscreenTarget.pixelAt10a2(rb, W, 64, 98);
+        try std.testing.expect(@abs(@as(i32, m_203[0]) - @as(i32, sw_pq_203[0])) <= 16);
+        try std.testing.expect(@abs(@as(i32, m_1000[0]) - @as(i32, sw_pq_1000[0])) <= 16);
+    }
+    if (vk_engine) |*ve| {
+        var vk_10a2 = try nvk.VkOffscreenTarget.initWithFormat(ve.vulkanRenderer().?, W, H, nvk.VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+        defer vk_10a2.deinit();
+        try std.testing.expect(ve.presentPlan(53, vk_10a2.presentTarget(), W, H, 8, &plan_pq, &ext_reg));
+        try std.testing.expect(vk_10a2.readBytes(rb));
+        const v_203 = OffscreenTarget.pixelAt10a2(rb, W, 32, 98);
+        const v_1000 = OffscreenTarget.pixelAt10a2(rb, W, 64, 98);
+        try std.testing.expect(@abs(@as(i32, v_203[0]) - @as(i32, sw_pq_203[0])) <= 16);
+        try std.testing.expect(@abs(@as(i32, v_1000[0]) - @as(i32, sw_pq_1000[0])) <= 16);
+    }
+
+    // Extended Linear Display P3 RGBA16F (> 1.0 float headroom): 1000 nits / 203 nits ~= 4.92x linear headroom!
+    tree.color_pipeline = geom.ColorPipeline.extended_linear_display_p3;
+    const dmg_edr = try tracker.compute(gpa, &tree, vp);
+    var plan_edr = try compositor.CompositePlan.build(gpa, &tree, dmg_edr, vp, 1.0);
+    defer plan_edr.deinit(gpa);
+
+    var sw_16f = try nsw.SwOffscreenTarget.initWithFormat(gpa, W, H, .rgba16f_premul);
+    defer sw_16f.deinit();
+    try std.testing.expect(sw_engine.presentPlan(54, sw_16f.presentTarget(), W, H, 9, &plan_edr, &ext_reg));
+    const sw_edr_100 = sw_16f.pixelAt16f(32, 98);
+    const sw_edr_1000 = sw_16f.pixelAt16f(64, 98);
+    const sw_edr_f16 = sw_16f.pixelAt16f(160, 108);
+    try std.testing.expect(@abs(sw_edr_100[0] - 0.493) <= 0.05);
+    try std.testing.expect(sw_edr_1000[0] > 4.5 and sw_edr_1000[0] < 5.3);
+    try std.testing.expect(@abs(sw_edr_f16[0] - 2.5) <= 0.05);
+
+    const rb16 = try gpa.alloc(u8, W * H * 8);
+    defer gpa.free(rb16);
+    if (metal_engine) |*me| {
+        var mtl_16f = try OffscreenTarget.initMetalWithFormat(W, H, .rgba16f_premul);
+        defer mtl_16f.deinit();
+        try std.testing.expect(me.presentPlan(55, mtl_16f.presentTarget(), W, H, 10, &plan_edr, &ext_reg));
+        try std.testing.expect(mtl_16f.readRaw(rb16));
+        const m_edr_1000 = OffscreenTarget.pixelAt16f(rb16, W, 64, 98);
+        const m_edr_f16 = OffscreenTarget.pixelAt16f(rb16, W, 160, 108);
+        try std.testing.expect(@abs(m_edr_1000[0] - sw_edr_1000[0]) <= 0.08);
+        try std.testing.expect(@abs(m_edr_f16[0] - 2.5) <= 0.05);
+    }
+    if (vk_engine) |*ve| {
+        var vk_16f = try nvk.VkOffscreenTarget.initWithFormat(ve.vulkanRenderer().?, W, H, nvk.VK_FORMAT_R16G16B16A16_SFLOAT);
+        defer vk_16f.deinit();
+        try std.testing.expect(ve.presentPlan(56, vk_16f.presentTarget(), W, H, 11, &plan_edr, &ext_reg));
+        try std.testing.expect(vk_16f.readBytes(rb16));
+        const v_edr_1000 = OffscreenTarget.pixelAt16f(rb16, W, 64, 98);
+        const v_edr_f16 = OffscreenTarget.pixelAt16f(rb16, W, 160, 108);
+        try std.testing.expect(@abs(v_edr_1000[0] - sw_edr_1000[0]) <= 0.08);
+        try std.testing.expect(@abs(v_edr_f16[0] - 2.5) <= 0.05);
+    }
+}
+
+test "P4 Item 4: Cross-Backend 12-Scattered-Rect PartialPlan.atlas (>4 dirty rects) & BackdropFilter-over-Video 4-Strip Zero-Copy Underlay Split" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const W: u32 = 480;
+    const H: u32 = 320;
+
+    var sw_engine = try Engine.init(gpa, io, .software);
+    defer sw_engine.deinit();
+    var sw_out = try nsw.SwOffscreenTarget.init(gpa, W, H);
+    defer sw_out.deinit();
+    var sw_ref_out = try nsw.SwOffscreenTarget.init(gpa, W, H);
+    defer sw_ref_out.deinit();
+
+    var metal_engine: ?Engine = null;
+    var metal_out: OffscreenTarget = .{};
+    defer {
+        metal_out.deinit();
+        if (metal_engine) |*e| e.deinit();
+    }
+    if (comptime is_apple_metal) {
+        metal_engine = try Engine.init(gpa, io, .metal);
+        metal_out = try OffscreenTarget.initMetal(W, H);
+    }
+
+    const angle_ctx: ?*AngleTestContext = try AngleTestContext.initPbuffer(gpa, W, H);
+    var gles_engine: ?Engine = null;
+    defer {
+        if (gles_engine) |*e| e.deinit();
+        if (angle_ctx) |a| a.deinit();
+    }
+    if (angle_ctx) |a| {
+        gles_engine = try Engine.init(gpa, io, a.backendDesc());
+    }
+
+    var d3d_engine: ?Engine = null;
+    var d3d_out: ?nd3d.D3d11OffscreenTarget = null;
+    defer {
+        if (d3d_out) |*o| o.deinit();
+        if (d3d_engine) |*e| e.deinit();
+    }
+    if (comptime is_windows_d3d11) {
+        d3d_engine = try Engine.init(gpa, io, .{ .d3d11 = .{ .prefer_warp = true } });
+        d3d_out = try nd3d.D3d11OffscreenTarget.init(d3d_engine.?.rawD3d11Device().?, W, H);
+    }
+
+    var vk_engine: ?Engine = if (comptime build_options.native_vulkan)
+        Engine.init(gpa, io, .{ .vulkan = .{} }) catch |err| switch (err) {
+            error.VulkanLoaderUnavailable, error.VulkanNoPhysicalDevice, error.VulkanInstanceCreateFailed => null,
+            else => return err,
+        }
+    else
+        null;
+    var vk_out: ?nvk.VkOffscreenTarget = null;
+    defer {
+        if (vk_out) |*o| o.deinit();
+        if (vk_engine) |*e| e.deinit();
+    }
+    if (vk_engine) |*ve| {
+        vk_out = try nvk.VkOffscreenTarget.init(ve.vulkanRenderer().?, W, H);
+    }
+
+    var ext_reg = ext.ExternalTextureRegistry.init(gpa, io);
+    defer ext_reg.deinit();
+
+    // ---- Part A: 12 simultaneous scattered animated badges (> old MAX_DAMAGE_RECTS = 4) ----
+    const vp = geom.Rect{ .x = 0, .y = 0, .w = W, .h = H };
+    var bg_rec = canvas.Recorder.init(gpa, vp);
+    defer bg_rec.deinit();
+    try bg_rec.fillLinearGradient(
+        vp,
+        .{},
+        .{
+            .start = .{ .x = 0, .y = 0 },
+            .end = .{ .x = W, .y = H },
+            .stops = &.{
+                .{ .offset = 0.0, .color = geom.Color.rgba(0.08, 0.12, 0.22, 1.0) },
+                .{ .offset = 1.0, .color = geom.Color.rgba(0.18, 0.08, 0.24, 1.0) },
+            },
+        },
+    );
+    var bg_dl = try bg_rec.finish();
+    defer bg_dl.release();
+
+    const badge_pos = [12][2]f32{
+        .{ 8, 8 },   .{ 136, 8 },   .{ 264, 8 },   .{ 392, 8 },
+        .{ 8, 136 }, .{ 136, 136 }, .{ 264, 136 }, .{ 392, 136 },
+        .{ 8, 264 }, .{ 136, 264 }, .{ 264, 264 }, .{ 392, 264 },
+    };
+
+    const makeBadge = struct {
+        fn build(alloc: std.mem.Allocator, col: geom.Color) !canvas.DisplayList {
+            const r = geom.Rect{ .x = 0, .y = 0, .w = 24, .h = 24 };
+            var rec = canvas.Recorder.init(alloc, r);
+            defer rec.deinit();
+            try rec.fillRect(r, col);
+            return rec.finish();
+        }
+    }.build;
+
+    var badge_f1 = try makeBadge(gpa, geom.Color.rgba(0.2, 0.6, 0.9, 1.0));
+    defer badge_f1.release();
+    var badge_f2 = try makeBadge(gpa, geom.Color.rgba(0.95, 0.35, 0.15, 1.0));
+    defer badge_f2.release();
+
+    var tracker: compositor.DamageTracker = .{};
+    defer tracker.deinit(gpa);
+    var tree1: compositor.LayerTree = .{};
+    defer tree1.deinit(gpa);
+    {
+        const r1 = try tree1.addRoot(gpa);
+        _ = try tree1.addDisplayList(gpa, r1, 1, .{ .dl = bg_dl, .local_bounds = vp, .dl_gen = 1 });
+        for (badge_pos, 0..) |pos, idx| {
+            const off_node = try tree1.addOffset(gpa, r1, @intCast(100 + idx), .{ .x = pos[0], .y = pos[1] });
+            _ = try tree1.addDisplayList(gpa, off_node, @intCast(200 + idx), .{
+                .dl = badge_f1,
+                .local_bounds = .{ .x = 0, .y = 0, .w = 24, .h = 24 },
+                .dl_gen = 1,
+            });
+        }
+    }
+    const dmg1 = try tracker.compute(gpa, &tree1, vp);
+    var plan1 = try compositor.CompositePlan.build(gpa, &tree1, dmg1, vp, 1.0);
+    defer plan1.deinit(gpa);
+
+    try std.testing.expectEqual(scheduler.PresentOutcome.seed, try sw_engine.presentPlanDetailed(61, sw_out.presentTarget(), W, H, 1, &plan1, &ext_reg, 1));
+    if (metal_engine) |*me| {
+        try std.testing.expectEqual(scheduler.PresentOutcome.seed, try me.presentPlanDetailed(62, metal_out.presentTarget(), W, H, 1, &plan1, &ext_reg, 1));
+    }
+    if (gles_engine) |*ge| {
+        try std.testing.expectEqual(scheduler.PresentOutcome.seed, try ge.presentPlanDetailed(63, .{ .gl_fbo = 0 }, W, H, 1, &plan1, &ext_reg, 1));
+    }
+    if (d3d_engine) |*de| {
+        try std.testing.expectEqual(scheduler.PresentOutcome.seed, try de.presentPlanDetailed(64, d3d_out.?.presentTarget(), W, H, 1, &plan1, &ext_reg, 1));
+    }
+    if (vk_engine) |*ve| {
+        try std.testing.expectEqual(scheduler.PresentOutcome.seed, try ve.presentPlanDetailed(65, vk_out.?.presentTarget(), W, H, 1, &plan1, &ext_reg, 1));
+    }
+
+    // Frame 2: Mutate ALL 12 scattered badges simultaneously -> MUST stay on .partial_tile (0 full-frame fallback)!
+    var tree2: compositor.LayerTree = .{};
+    defer tree2.deinit(gpa);
+    {
+        const r2 = try tree2.addRoot(gpa);
+        _ = try tree2.addDisplayList(gpa, r2, 1, .{ .dl = bg_dl, .local_bounds = vp, .dl_gen = 1 });
+        for (badge_pos, 0..) |pos, idx| {
+            const off_node = try tree2.addOffset(gpa, r2, @intCast(100 + idx), .{ .x = pos[0], .y = pos[1] });
+            _ = try tree2.addDisplayList(gpa, off_node, @intCast(200 + idx), .{
+                .dl = badge_f2,
+                .local_bounds = .{ .x = 0, .y = 0, .w = 24, .h = 24 },
+                .dl_gen = 2,
+            });
+        }
+    }
+    const dmg2 = try tracker.compute(gpa, &tree2, vp);
+    var plan2 = try compositor.CompositePlan.build(gpa, &tree2, dmg2, vp, 1.0);
+    defer plan2.deinit(gpa);
+    try std.testing.expect(!plan2.full_repaint);
+    try std.testing.expect(plan2.damage.len == 12);
+    try std.testing.expect(compositor.computePartialPlanForComposite(W, H, &plan2) == .atlas);
+
+    try std.testing.expectEqual(scheduler.PresentOutcome.partial_tile, try sw_engine.presentPlanDetailed(61, sw_out.presentTarget(), W, H, 2, &plan2, &ext_reg, 1));
+
+    var ref_tracker: compositor.DamageTracker = .{};
+    defer ref_tracker.deinit(gpa);
+    const dmg_ref = try ref_tracker.compute(gpa, &tree2, vp);
+    var plan_ref = try compositor.CompositePlan.build(gpa, &tree2, dmg_ref, vp, 1.0);
+    defer plan_ref.deinit(gpa);
+    try std.testing.expectEqual(scheduler.PresentOutcome.seed, try sw_engine.presentPlanDetailed(69, sw_ref_out.presentTarget(), W, H, 2, &plan_ref, &ext_reg, 1));
+
+    const sw_px = sw_out.pixels();
+    const ref_px = sw_ref_out.pixels();
+    for (badge_pos) |pos| {
+        const bx: u32 = @as(u32, @intFromFloat(pos[0])) + 6;
+        const by: u32 = @as(u32, @intFromFloat(pos[1])) + 6;
+        try expectColorNear(pixelAt(sw_px, W, bx, by), .{ 242, 89, 38, 255 }, 2);
+        try expectColorNear(pixelAt(sw_px, W, bx, by), pixelAt(ref_px, W, bx, by), 1);
+    }
+    const bg_gaps = [_][2]u32{ .{ 80, 80 }, .{ 210, 80 }, .{ 340, 200 }, .{ 80, 200 } };
+    for (bg_gaps) |g| {
+        try expectColorNear(pixelAt(sw_px, W, g[0], g[1]), pixelAt(ref_px, W, g[0], g[1]), 1);
+    }
+
+    const rb = try gpa.alloc(u8, W * H * 4);
+    defer gpa.free(rb);
+
+    if (metal_engine) |*me| {
+        try std.testing.expectEqual(scheduler.PresentOutcome.partial_tile, try me.presentPlanDetailed(62, metal_out.presentTarget(), W, H, 2, &plan2, &ext_reg, 1));
+        try std.testing.expect(metal_out.readRgba(rb));
+        for (badge_pos) |pos| {
+            const bx: u32 = @as(u32, @intFromFloat(pos[0])) + 6;
+            const by: u32 = @as(u32, @intFromFloat(pos[1])) + 6;
+            try expectGoldenBackendParity("Apple Metal", "Item4-12Tile", "badge", bx, by, pixelAt(sw_px, W, bx, by), pixelAt(rb, W, bx, by), 4);
+        }
+        for (bg_gaps) |g| {
+            try expectGoldenBackendParity("Apple Metal", "Item4-12Tile", "gap", g[0], g[1], pixelAt(sw_px, W, g[0], g[1]), pixelAt(rb, W, g[0], g[1]), 4);
+        }
+    }
+    if (gles_engine) |*ge| {
+        try std.testing.expectEqual(scheduler.PresentOutcome.partial_tile, try ge.presentPlanDetailed(63, .{ .gl_fbo = 0 }, W, H, 2, &plan2, &ext_reg, 1));
+        try angle_ctx.?.readTopDownRgba(rb);
+        for (badge_pos) |pos| {
+            const bx: u32 = @as(u32, @intFromFloat(pos[0])) + 6;
+            const by: u32 = @as(u32, @intFromFloat(pos[1])) + 6;
+            try expectGoldenBackendParity("GLES 3.0 (ANGLE)", "Item4-12Tile", "badge", bx, by, pixelAt(sw_px, W, bx, by), pixelAt(rb, W, bx, by), 4);
+        }
+    }
+    if (d3d_engine) |*de| {
+        const dt = &d3d_out.?;
+        try std.testing.expectEqual(scheduler.PresentOutcome.partial_tile, try de.presentPlanDetailed(64, dt.presentTarget(), W, H, 2, &plan2, &ext_reg, 1));
+        try std.testing.expect(dt.readRgba(rb));
+        for (badge_pos) |pos| {
+            const bx: u32 = @as(u32, @intFromFloat(pos[0])) + 6;
+            const by: u32 = @as(u32, @intFromFloat(pos[1])) + 6;
+            try expectGoldenBackendParity("Direct3D 11", "Item4-12Tile", "badge", bx, by, pixelAt(sw_px, W, bx, by), pixelAt(rb, W, bx, by), 4);
+        }
+    }
+    if (vk_engine) |*ve| {
+        const vt = &vk_out.?;
+        try std.testing.expectEqual(scheduler.PresentOutcome.partial_tile, try ve.presentPlanDetailed(65, vt.presentTarget(), W, H, 2, &plan2, &ext_reg, 1));
+        try std.testing.expect(vt.readRgba(rb));
+        for (badge_pos) |pos| {
+            const bx: u32 = @as(u32, @intFromFloat(pos[0])) + 6;
+            const by: u32 = @as(u32, @intFromFloat(pos[1])) + 6;
+            try expectGoldenBackendParity("Vulkan 1.1+", "Item4-12Tile", "badge", bx, by, pixelAt(sw_px, W, bx, by), pixelAt(rb, W, bx, by), 4);
+        }
+    }
+
+    // ---- Part B: BackdropFilter-over-Video 4-Strip Zero-Copy Underlay Split ----
+    const vstream = try ext_reg.register();
+    defer ext_reg.unregister(vstream);
+
+    const VW: u32 = 160;
+    const VH: u32 = 120;
+    const vid_rgba1 = try gpa.alloc(u8, VW * VH * 4);
+    defer gpa.free(vid_rgba1);
+    const vid_rgba2 = try gpa.alloc(u8, VW * VH * 4);
+    defer gpa.free(vid_rgba2);
+    for (0..VH) |y| {
+        for (0..VW) |x| {
+            const off = (y * VW + x) * 4;
+            if (x < 80) {
+                vid_rgba1[off + 0] = 240;
+                vid_rgba1[off + 1] = 20;
+                vid_rgba1[off + 2] = 20;
+            } else {
+                vid_rgba1[off + 0] = 20;
+                vid_rgba1[off + 1] = 60;
+                vid_rgba1[off + 2] = 240;
+            }
+            vid_rgba1[off + 3] = 255;
+
+            if (x < 80) {
+                vid_rgba2[off + 0] = 20;
+                vid_rgba2[off + 1] = 230;
+                vid_rgba2[off + 2] = 50;
+            } else {
+                vid_rgba2[off + 0] = 230;
+                vid_rgba2[off + 1] = 20;
+                vid_rgba2[off + 2] = 220;
+            }
+            vid_rgba2[off + 3] = 255;
+        }
+    }
+
+    try std.testing.expect(ext_reg.publish(vstream, .{
+        .width = VW,
+        .height = VH,
+        .color_space = geom.ColorSpace.srgb,
+        .buffer = .{ .cpu = .{ .format = .rgba8, .planes = .{ vid_rgba1, &.{} }, .strides = .{ VW * 4, 0 } } },
+    }));
+
+    const video_box = geom.Rect{ .x = 40, .y = 30, .w = 400, .h = 260 };
+    const glass_box = geom.Rect{ .x = 200, .y = 120, .w = 80, .h = 60 };
+
+    var bf_tracker: compositor.DamageTracker = .{};
+    defer bf_tracker.deinit(gpa);
+
+    var vtree1: compositor.LayerTree = .{};
+    defer vtree1.deinit(gpa);
+    {
+        const vr = try vtree1.addRoot(gpa);
+        _ = try vtree1.addExternalTexture(gpa, vr, 1, .{
+            .cmd = .{ .stream = vstream, .dst = video_box },
+            .frame_gen = ext_reg.frameGen(vstream),
+        });
+        _ = try vtree1.addBackdropFilter(gpa, vr, 2, .{
+            .filter = .{ .rect = glass_box, .radii = geom.CornerRadii.all(8), .blur_sigma = 8.0 },
+            .dl_gen = 1,
+        });
+    }
+    const vdmg1 = try bf_tracker.compute(gpa, &vtree1, vp);
+    var vplan1 = try compositor.CompositePlan.build(gpa, &vtree1, vdmg1, vp, 1.0);
+    defer vplan1.deinit(gpa);
+
+    try std.testing.expect(vplan1.external_slots[0].backdrop_region != null);
+    try std.testing.expectEqual(@as(usize, 4), vplan1.external_slots[0].underlayClips().len);
+    try std.testing.expect(vplan1.hasAnyUnderlayQuads());
+
+    try std.testing.expectEqual(scheduler.PresentOutcome.seed, try sw_engine.presentPlanDetailed(71, sw_out.presentTarget(), W, H, 10, &vplan1, &ext_reg, 1));
+    try expectColorNear(pixelAt(sw_out.pixels(), W, 100, 150), .{ 240, 20, 20, 255 }, 3);
+    try expectColorNear(pixelAt(sw_out.pixels(), W, 380, 150), .{ 20, 60, 240, 255 }, 3);
+    const blur_mid1 = pixelAt(sw_out.pixels(), W, 240, 150);
+    try std.testing.expect(blur_mid1[0] > 90 and blur_mid1[0] < 175 and blur_mid1[2] > 90 and blur_mid1[2] < 175);
+
+    if (metal_engine) |*me| {
+        try std.testing.expectEqual(scheduler.PresentOutcome.seed, try me.presentPlanDetailed(72, metal_out.presentTarget(), W, H, 10, &vplan1, &ext_reg, 1));
+    }
+    if (gles_engine) |*ge| {
+        try std.testing.expectEqual(scheduler.PresentOutcome.seed, try ge.presentPlanDetailed(73, .{ .gl_fbo = 0 }, W, H, 10, &vplan1, &ext_reg, 1));
+    }
+    if (d3d_engine) |*de| {
+        try std.testing.expectEqual(scheduler.PresentOutcome.seed, try de.presentPlanDetailed(74, d3d_out.?.presentTarget(), W, H, 10, &vplan1, &ext_reg, 1));
+    }
+    if (vk_engine) |*ve| {
+        try std.testing.expectEqual(scheduler.PresentOutcome.seed, try ve.presentPlanDetailed(75, vk_out.?.presentTarget(), W, H, 10, &vplan1, &ext_reg, 1));
+    }
+
+    // Advance ONLY video stream -> UI damage narrows strictly to backdrop_region & runs .partial_tile!
+    try std.testing.expect(ext_reg.publish(vstream, .{
+        .width = VW,
+        .height = VH,
+        .color_space = geom.ColorSpace.srgb,
+        .buffer = .{ .cpu = .{ .format = .rgba8, .planes = .{ vid_rgba2, &.{} }, .strides = .{ VW * 4, 0 } } },
+    }));
+
+    var vtree2: compositor.LayerTree = .{};
+    defer vtree2.deinit(gpa);
+    {
+        const vr = try vtree2.addRoot(gpa);
+        _ = try vtree2.addExternalTexture(gpa, vr, 1, .{
+            .cmd = .{ .stream = vstream, .dst = video_box },
+            .frame_gen = ext_reg.frameGen(vstream),
+        });
+        _ = try vtree2.addBackdropFilter(gpa, vr, 2, .{
+            .filter = .{ .rect = glass_box, .radii = geom.CornerRadii.all(8), .blur_sigma = 8.0 },
+            .dl_gen = 1,
+        });
+    }
+    const vdmg2 = try bf_tracker.compute(gpa, &vtree2, vp);
+    var vplan2 = try compositor.CompositePlan.build(gpa, &vtree2, vdmg2, vp, 1.0);
+    defer vplan2.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), vplan2.damage.len);
+    try std.testing.expect(vplan2.damage.rects[0].area() < video_box.area() * 0.25);
+
+    try std.testing.expectEqual(scheduler.PresentOutcome.partial_tile, try sw_engine.presentPlanDetailed(71, sw_out.presentTarget(), W, H, 11, &vplan2, &ext_reg, 1));
+    try expectColorNear(pixelAt(sw_out.pixels(), W, 100, 150), .{ 20, 230, 50, 255 }, 3);
+    try expectColorNear(pixelAt(sw_out.pixels(), W, 380, 150), .{ 230, 20, 220, 255 }, 3);
+    const blur_mid2 = pixelAt(sw_out.pixels(), W, 240, 150);
+    try std.testing.expect(blur_mid2[0] > 90 and blur_mid2[1] > 90 and blur_mid2[2] > 90);
+
+    const bf_pts = [_][2]u32{ .{ 100, 150 }, .{ 380, 150 }, .{ 240, 60 }, .{ 240, 250 }, .{ 240, 150 } };
+    if (metal_engine) |*me| {
+        try std.testing.expectEqual(scheduler.PresentOutcome.partial_tile, try me.presentPlanDetailed(72, metal_out.presentTarget(), W, H, 11, &vplan2, &ext_reg, 1));
+        try std.testing.expect(metal_out.readRgba(rb));
+        for (bf_pts) |pt| {
+            try expectGoldenBackendParity("Apple Metal", "Item4-VideoSplit", "probe", pt[0], pt[1], pixelAt(sw_out.pixels(), W, pt[0], pt[1]), pixelAt(rb, W, pt[0], pt[1]), 4);
+        }
+    }
+    if (gles_engine) |*ge| {
+        try std.testing.expectEqual(scheduler.PresentOutcome.partial_tile, try ge.presentPlanDetailed(73, .{ .gl_fbo = 0 }, W, H, 11, &vplan2, &ext_reg, 1));
+        try angle_ctx.?.readTopDownRgba(rb);
+        for (bf_pts) |pt| {
+            try expectGoldenBackendParity("GLES 3.0 (ANGLE)", "Item4-VideoSplit", "probe", pt[0], pt[1], pixelAt(sw_out.pixels(), W, pt[0], pt[1]), pixelAt(rb, W, pt[0], pt[1]), 4);
+        }
+    }
+    if (d3d_engine) |*de| {
+        const dt = &d3d_out.?;
+        try std.testing.expectEqual(scheduler.PresentOutcome.partial_tile, try de.presentPlanDetailed(74, dt.presentTarget(), W, H, 11, &vplan2, &ext_reg, 1));
+        try std.testing.expect(dt.readRgba(rb));
+        for (bf_pts) |pt| {
+            try expectGoldenBackendParity("Direct3D 11", "Item4-VideoSplit", "probe", pt[0], pt[1], pixelAt(sw_out.pixels(), W, pt[0], pt[1]), pixelAt(rb, W, pt[0], pt[1]), 4);
+        }
+    }
+    if (vk_engine) |*ve| {
+        const vt = &vk_out.?;
+        try std.testing.expectEqual(scheduler.PresentOutcome.partial_tile, try ve.presentPlanDetailed(75, vt.presentTarget(), W, H, 11, &vplan2, &ext_reg, 1));
+        try std.testing.expect(vt.readRgba(rb));
+        for (bf_pts) |pt| {
+            try expectGoldenBackendParity("Vulkan 1.1+", "Item4-VideoSplit", "probe", pt[0], pt[1], pixelAt(sw_out.pixels(), W, pt[0], pt[1]), pixelAt(rb, W, pt[0], pt[1]), 4);
+        }
+    }
+}

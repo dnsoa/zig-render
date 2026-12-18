@@ -9,13 +9,21 @@
 #import <QuartzCore/QuartzCore.h>
 #include <stdint.h>
 
-#define ZR_MAX_PARTIAL_REGIONS 4
-#define ZR_MAX_VIDEO_QUADS 16
+#define ZR_MAX_PARTIAL_REGIONS 16
+#define ZR_MAX_VIDEO_QUADS 64
 
 enum {
   ZR_FMT_RGBA8 = 0,
   ZR_FMT_BGRA8 = 1,
   ZR_FMT_NV12 = 2,
+  ZR_FMT_P010 = 3,
+  ZR_FMT_RGBA16F = 4,
+};
+
+enum {
+  ZR_OUT_BGRA8 = 0,
+  ZR_OUT_RGB10A2 = 1,
+  ZR_OUT_RGBA16F = 2,
 };
 
 typedef struct ZrMetalCopyRegion {
@@ -27,6 +35,16 @@ typedef struct ZrMetalCopyRegion {
   int copy_h;
 } ZrMetalCopyRegion;
 
+typedef struct ZrLockedIosurface {
+  const uint8_t* plane0;
+  const uint8_t* plane1;
+  uint32_t stride0;
+  uint32_t stride1;
+  uint32_t width;
+  uint32_t height;
+  uint32_t plane_count;
+} ZrLockedIosurface;
+
 typedef struct ZrMetalVideoQuad {
   void* iosurface;
   const uint8_t* cpu_plane0;
@@ -36,11 +54,17 @@ typedef struct ZrMetalVideoQuad {
   uint32_t tex_w;
   uint32_t tex_h;
   int format;
-  int color_matrix; // 0 = bt709, 1 = bt601
+  int color_matrix; // 0 = bt709, 1 = bt601, 2 = bt2020_ncl
   int full_range;   // 0 = limited, 1 = full
-  int rotation;     // 0, 90, 180, 270
+  int rotation;     // 0..3 or 0, 90, 180, 270
   int mirror_x;
   int sampling_nearest;
+  int src_primaries; // 0 = bt709, 1 = bt601, 2 = display_p3, 3 = bt2020
+  int src_transfer;  // 0 = srgb, 1 = linear, 2 = pq, 3 = hlg
+  int dst_primaries;
+  int dst_transfer;
+  float sdr_white_nits;
+  float max_headroom;
   float dst_x;
   float dst_y;
   float dst_w;
@@ -61,8 +85,10 @@ typedef struct ZrMetalVideoQuad {
 @property(nonatomic, strong, readonly) CAMetalLayer* layer;
 @property(nonatomic, assign, readonly) NSUInteger drawableID;
 @property(nonatomic, assign, readonly) CFTimeInterval presentedTime;
+@property(nonatomic, assign, readonly) int outFormat;
 @property(nonatomic, strong, nullable) id<MTLCommandBuffer> waitCommandBuffer;
 - (nullable instancetype)initWithWidth:(int)width height:(int)height;
+- (nullable instancetype)initWithWidth:(int)width height:(int)height format:(int)outFmt;
 - (void)flutterPrepareForPresent:(id<MTLCommandBuffer>)commandBuffer;
 @end
 
@@ -71,11 +97,18 @@ typedef struct ZrMetalVideoQuad {
 @property(nonatomic, strong, nullable) id<MTLCommandQueue> commandQueue;
 @property(nonatomic, strong, nullable) id<MTLTexture> backingTexture;
 @property(nonatomic, strong, nullable) id<MTLTexture> tileTexture;
+@property(nonatomic, strong, nullable) id<MTLTexture> linearCompTexture;
 @property(nonatomic, strong, nullable) id<MTLRenderPipelineState> compositePipeline;
+@property(nonatomic, strong, nullable) id<MTLRenderPipelineState> linearCompositePipeline;
 @property(nonatomic, strong, nullable) id<MTLSamplerState> linearSampler;
 @property(nonatomic, strong, nullable) id<MTLSamplerState> nearestSampler;
 @property(nonatomic, assign) MTLPixelFormat pixelFormat;
 @property(nonatomic, assign) MTLPixelFormat pipelineFormat;
+@property(nonatomic, assign) int backingLinearMode;
+@property(nonatomic, assign) int dstPrimaries;
+@property(nonatomic, assign) int dstTransfer;
+@property(nonatomic, assign) float sdrWhiteNits;
+@property(nonatomic, assign) float maxHeadroom;
 @property(nonatomic, assign) int fullWidth;
 @property(nonatomic, assign) int fullHeight;
 @property(nonatomic, assign) int tileWidth;
@@ -85,7 +118,9 @@ typedef struct ZrMetalVideoQuad {
 @property(nonatomic, assign) BOOL backingValid;
 - (BOOL)ensureBackingForDevice:(id<MTLDevice>)dev format:(MTLPixelFormat)fmt width:(int)w height:(int)h;
 - (BOOL)ensureTileForDevice:(id<MTLDevice>)dev format:(MTLPixelFormat)fmt width:(int)w height:(int)h;
+- (BOOL)ensureLinearCompForDevice:(id<MTLDevice>)dev width:(int)w height:(int)h;
 - (BOOL)ensurePipelineForDevice:(id<MTLDevice>)dev format:(MTLPixelFormat)fmt;
+- (BOOL)ensureLinearPipelineForDevice:(id<MTLDevice>)dev;
 - (BOOL)encodeVideoAndBackingComposite:(id<MTLCommandBuffer>)cb
                                 dstTex:(id<MTLTexture>)dstTex
                                  quads:(const ZrMetalVideoQuad*)quads

@@ -110,6 +110,46 @@ extern fn zrMetalNative2DRender(
     transients: ?[*]const n2d.TransientTexDesc,
     transient_count: u32,
 ) c_int;
+extern fn zrMetalNative2DRenderWithPipeline(
+    renderer: ?*anyopaque,
+    backing: ?*anyopaque,
+    layer: ?*anyopaque,
+    test_dest: ?*anyopaque,
+    full_w: c_int,
+    full_h: c_int,
+    is_tile: c_int,
+    tile_w: c_int,
+    tile_h: c_int,
+    regions: ?[*]const ZrMetalCopyRegion,
+    region_count: c_int,
+    quads: ?[*]const ZrMetalVideoQuad,
+    quad_count: c_int,
+    verts: ?[*]const n2d.GpuVertex,
+    vert_count: u32,
+    prims: ?[*]const n2d.GpuPrim,
+    prim_count: u32,
+    clips: ?[*]const n2d.GpuClip,
+    clip_count: u32,
+    cmds: ?[*]const n2d.GpuCmdC,
+    cmd_count: u32,
+    glyph_rgba: ?[*]const u8,
+    glyph_w: u32,
+    glyph_h: u32,
+    glyph_dirty_y0: u32,
+    glyph_dirty_y1: u32,
+    grad_rgba: ?[*]const u8,
+    grad_w: u32,
+    grad_h: u32,
+    grad_dirty_rows: u32,
+    grad_is_f16: c_int,
+    transients: ?[*]const n2d.TransientTexDesc,
+    transient_count: u32,
+    backing_linear_mode: c_int,
+    dst_primaries: c_int,
+    dst_transfer: c_int,
+    sdr_white_nits: f32,
+    max_headroom: f32,
+) c_int;
 
 // ---- Deferred Cross-Thread GPU Texture Destruction Queues -------------------
 
@@ -304,13 +344,27 @@ const WindowSlot = struct {
     last_paint_scale: f32 = 0,
     last_phys_w: i32 = 0,
     last_phys_h: i32 = 0,
+    last_color_pipeline: geom.ColorPipeline = .{},
+    has_last_pipeline: bool = false,
 };
 
-fn hasUnderlaySlots(plan: *const compositor.CompositePlan) bool {
-    for (plan.external_slots) |es| {
-        if (es.mode == .present_underlay) return true;
-    }
-    return false;
+const StagedSubCacheEntry = struct {
+    buf_key: usize,
+    width: u32,
+    height: u32,
+    sub: color_conv.SubRect,
+    want_f16: bool,
+    slice: n2d.StagedExternalSlice,
+};
+
+fn externalBufferKey(buf: ext.PlatformBuffer) usize {
+    return switch (buf) {
+        .iosurface => |ios| @intFromPtr(ios.surface),
+        .dxgi_shared => |dx| @intFromPtr(dx.handle),
+        .ahardware_buffer => |ahb| @intFromPtr(ahb.buffer),
+        .cpu => |cpu| if (cpu.planes[0].len > 0) @intFromPtr(cpu.planes[0].ptr) else 0,
+        .dmabuf => |dm| if (dm.plane_count > 0 and dm.planes[0].fd >= 0) @as(usize, @intCast(dm.planes[0].fd)) ^ (@as(usize, dm.fourcc) << 16) else 0,
+    };
 }
 
 // ---- Unified Native Engine --------------------------------------------------
@@ -328,6 +382,7 @@ pub const Engine = struct {
     grad_atlas: n2d.GradientAtlas,
     compiler: n2d.FrameCompiler,
     staged_blobs: std.ArrayListUnmanaged([]u8) = .empty,
+    staged_sub_cache: std.ArrayListUnmanaged(StagedSubCacheEntry) = .empty,
 
     mu: std.Io.Mutex = .init,
     slots: std.ArrayListUnmanaged(WindowSlot) = .empty,
@@ -351,13 +406,13 @@ pub const Engine = struct {
             .software => {
                 if (comptime !enable_sw) return error.UnsupportedBackend;
                 driver = .{ .software = .{} };
-                caps = .{ .nv12 = true };
+                caps = .{ .nv12 = true, .p010 = true, .rgba16f = true };
             },
             .metal => {
                 if (comptime !enable_metal) return error.UnsupportedBackend;
                 const mr = zrMetalNative2DCreate() orelse return error.MetalRendererInitFailed;
                 driver = .{ .metal = mr };
-                caps = .{ .iosurface = true, .nv12 = true };
+                caps = .{ .iosurface = true, .nv12 = true, .p010 = true, .rgba16f = true };
             },
             .gles => |g| {
                 if (comptime !enable_gles) return error.UnsupportedBackend;
@@ -385,7 +440,7 @@ pub const Engine = struct {
                 if (comptime !enable_d3d11) return error.UnsupportedBackend;
                 const dr = try nd3d.NativeD3d112D.initDevice(d.device, d.prefer_warp);
                 driver = .{ .d3d11 = dr };
-                caps = .{ .dxgi_shared = true, .nv12 = true };
+                caps = .{ .dxgi_shared = true, .nv12 = true, .p010 = true, .rgba16f = true };
             },
             .vulkan => |v| {
                 if (comptime !enable_vulkan) return error.UnsupportedBackend;
@@ -423,6 +478,7 @@ pub const Engine = struct {
             s.last_paint_scale = 0;
             s.last_phys_w = 0;
             s.last_phys_h = 0;
+            s.has_last_pipeline = false;
         }
 
         switch (self.driver) {
@@ -478,6 +534,7 @@ pub const Engine = struct {
         self.slots = .empty;
 
         self.clearStagedBlobsLocked();
+        self.staged_sub_cache.deinit(self.gpa);
         self.staged_blobs.deinit(self.gpa);
         self.compiler.deinit();
         self.grad_atlas.deinit();
@@ -517,6 +574,7 @@ pub const Engine = struct {
                     s.last_paint_scale = 0;
                     s.last_phys_w = 0;
                     s.last_phys_h = 0;
+                    s.has_last_pipeline = false;
                     break;
                 }
             }
@@ -559,6 +617,7 @@ pub const Engine = struct {
     fn clearStagedBlobsLocked(self: *Engine) void {
         for (self.staged_blobs.items) |b| self.gpa.free(b);
         self.staged_blobs.clearRetainingCapacity();
+        self.staged_sub_cache.clearRetainingCapacity();
     }
 
     pub fn importCaps(self: *const Engine) ext.ImportCaps {
@@ -895,7 +954,7 @@ pub const Engine = struct {
                 self.video_only_frames +|= 1;
                 return .video_only;
             } else if (!plan.full_repaint and plan.damage.hasAny() and
-                compositor.computePartialPlan(phys_w, phys_h, plan.paint_scale, plan.damage.slice(), plan.backdrop_halo_px) == .atlas)
+                compositor.computePartialPlanForComposite(phys_w, phys_h, plan) == .atlas)
             {
                 self.partial_tile_frames +|= 1;
                 return .partial_tile;
@@ -1103,6 +1162,168 @@ pub const Engine = struct {
         return null;
     }
 
+    fn stageExternalSubHook(
+        raw: *anyopaque,
+        frame: ext.ExternalFrame,
+        raw_sub: color_conv.SubRect,
+        pipeline: geom.ColorPipeline,
+    ) ?n2d.StagedExternalSlice {
+        const self: *Engine = @ptrCast(@alignCast(raw));
+        if (frame.width == 0 or frame.height == 0) return null;
+        const sub = raw_sub.clampTo(frame.width, frame.height);
+        if (sub.w == 0 or sub.h == 0) return null;
+
+        const want_f16 = pipeline.useLinearBacking();
+        const bkey = externalBufferKey(frame.buffer);
+        if (bkey != 0) {
+            for (self.staged_sub_cache.items) |entry| {
+                if (entry.buf_key == bkey and
+                    entry.width == frame.width and
+                    entry.height == frame.height and
+                    entry.sub.x == sub.x and entry.sub.y == sub.y and
+                    entry.sub.w == sub.w and entry.sub.h == sub.h and
+                    entry.want_f16 == want_f16)
+                {
+                    return entry.slice;
+                }
+            }
+        }
+
+        const bpp: usize = if (want_f16) 8 else 4;
+        const px = std.math.mul(usize, sub.w, sub.h) catch return null;
+        const byte_len = std.math.mul(usize, px, bpp) catch return null;
+        const dst = self.gpa.alloc(u8, byte_len) catch return null;
+
+        var ok = false;
+        switch (frame.buffer) {
+            .iosurface => |ios| {
+                if (comptime enable_metal) {
+                    if (want_f16) {
+                        ok = metal_ffi.stageIosurfaceSubRect16f(
+                            ios.surface,
+                            ios.format,
+                            frame.color_space,
+                            pipeline,
+                            sub,
+                            dst,
+                        );
+                    } else {
+                        ok = metal_ffi.stageIosurfaceSubRect(
+                            ios.surface,
+                            ios.format,
+                            frame.color_space,
+                            pipeline,
+                            sub,
+                            dst,
+                        );
+                        if (!ok and sub.x == 0 and sub.y == 0 and sub.w == frame.width and sub.h == frame.height) {
+                            ok = metal_ffi.zrMetalStageIosurfaceToRgba(
+                                ios.surface,
+                                formatToMetalCode(ios.format),
+                                if (frame.color_space.matrix == .bt601) 1 else 0,
+                                if (frame.color_space.range == .full) 1 else 0,
+                                dst.ptr,
+                                frame.width,
+                                frame.height,
+                            ) != 0;
+                        }
+                    }
+                }
+            },
+            .dxgi_shared => |dx| {
+                if (self.driver == .d3d11) {
+                    if (comptime enable_d3d11) {
+                        ok = self.driver.d3d11.stageDxgiSharedSubRect(
+                            dx,
+                            frame.color_space,
+                            pipeline,
+                            frame.width,
+                            frame.height,
+                            sub,
+                            want_f16,
+                            dst,
+                        );
+                    }
+                } else if (self.driver == .gles) {
+                    ok = self.driver.gles.video.stageExternalSubRect(
+                        self.driver.gles.gl_procs,
+                        self.driver.gles.egl_procs,
+                        self.driver.gles.egl_display,
+                        frame,
+                        sub,
+                        pipeline,
+                        want_f16,
+                        dst,
+                    );
+                } else if (self.driver == .vulkan) {
+                    ok = self.driver.vulkan.renderer.stageExternalSubRect(
+                        self.gpa,
+                        frame,
+                        pipeline,
+                        sub,
+                        want_f16,
+                        dst,
+                    );
+                }
+            },
+            .dmabuf, .ahardware_buffer => {
+                if (self.driver == .gles) {
+                    ok = self.driver.gles.video.stageExternalSubRect(
+                        self.driver.gles.gl_procs,
+                        self.driver.gles.egl_procs,
+                        self.driver.gles.egl_display,
+                        frame,
+                        sub,
+                        pipeline,
+                        want_f16,
+                        dst,
+                    );
+                } else if (self.driver == .vulkan) {
+                    ok = self.driver.vulkan.renderer.stageExternalSubRect(
+                        self.gpa,
+                        frame,
+                        pipeline,
+                        sub,
+                        want_f16,
+                        dst,
+                    );
+                }
+            },
+            .cpu => |cpu| {
+                ok = if (want_f16)
+                    color_conv.stageCpuSubRectToRgba16f(cpu, frame.color_space, pipeline, frame.width, frame.height, sub, dst)
+                else
+                    color_conv.stageCpuSubRectToRgba(cpu, frame.color_space, pipeline, frame.width, frame.height, sub, dst);
+            },
+        }
+
+        if (!ok) {
+            self.gpa.free(dst);
+            return null;
+        }
+        self.staged_blobs.append(self.gpa, dst) catch {
+            self.gpa.free(dst);
+            return null;
+        };
+        const res = n2d.StagedExternalSlice{
+            .bytes = dst,
+            .width = sub.w,
+            .height = sub.h,
+            .format = if (want_f16) 1 else 0,
+        };
+        if (bkey != 0) {
+            self.staged_sub_cache.append(self.gpa, .{
+                .buf_key = bkey,
+                .width = frame.width,
+                .height = frame.height,
+                .sub = sub,
+                .want_f16 = want_f16,
+                .slice = res,
+            }) catch {};
+        }
+        return res;
+    }
+
     fn stageExternalHook(raw: *anyopaque, frame: ext.ExternalFrame) ?[]const u8 {
         const self: *Engine = @ptrCast(@alignCast(raw));
         if (frame.width == 0 or frame.height == 0) return null;
@@ -1208,7 +1429,10 @@ pub const Engine = struct {
         target: scheduler.PresentTarget,
         phys_w: i32,
         phys_h: i32,
+        pipeline: geom.ColorPipeline,
     ) scheduler.PresentError!bool {
+        const want_f16 = pipeline.useLinearBacking();
+        const lin_mode: c_int = @intCast(n2d.linearBackingMode(pipeline));
         switch (self.driver) {
             .metal => |mr| {
                 if (comptime !enable_metal) return error.UnsupportedBackend;
@@ -1219,26 +1443,27 @@ pub const Engine = struct {
                     const mb = metal_ffi.zrMetalBackingCreate() orelse return error.OutOfMemory;
                     slot.backing = .{ .metal = mb };
                 }
-                return metal_ffi.zrMetalBackingIsValid(slot.backing.metal, phys_w, phys_h) != 0;
+                return metal_ffi.zrMetalBackingIsValidForMode(slot.backing.metal, phys_w, phys_h, lin_mode) != 0;
             },
             .gles => |*g| {
                 g.graveyard.drainDead(@as(?gles_comp.GlProcs, g.gl_procs), destroyGlTexItem);
                 if (slot.backing == .none) slot.backing = .{ .gles = .{} };
-                return slot.backing.gles.isValidFor(phys_w, phys_h);
+                return slot.backing.gles.isValidForFormat(phys_w, phys_h, want_f16);
             },
             .d3d11 => {
                 if (slot.backing == .none) slot.backing = .{ .d3d11 = .{} };
-                return slot.backing.d3d11.isValidFor(phys_w, phys_h);
+                const fmt: u32 = if (want_f16) nd3d.DXGI_FORMAT_R16G16B16A16_FLOAT else nd3d.DXGI_FORMAT_R8G8B8A8_UNORM;
+                return slot.backing.d3d11.isValidForFormat(phys_w, phys_h, fmt);
             },
             .vulkan => |*v| {
                 const vdev = v.renderer.dev orelse return error.DeviceLost;
                 v.graveyard.drainDead(VkDestroyCtx{ .dev = vdev, .fns = &v.renderer.dfns }, destroyVkTexItem);
                 if (slot.backing == .none) slot.backing = .{ .vulkan = .{} };
-                return slot.backing.vulkan.isValidFor(phys_w, phys_h);
+                return slot.backing.vulkan.isValidForFormat(phys_w, phys_h, want_f16);
             },
             .software => {
                 if (slot.backing == .none) slot.backing = .{ .software = .{} };
-                return slot.backing.software.isValidFor(phys_w, phys_h);
+                return slot.backing.software.isValidForFormat(phys_w, phys_h, want_f16);
             },
             .headless => return error.UnsupportedBackend,
         }
@@ -1280,11 +1505,12 @@ pub const Engine = struct {
         };
         defer self.clearStagedBlobsLocked();
 
-        var backing_valid = try self.prepareBackingLocked(slot, target, phys_w, phys_h);
+        var backing_valid = try self.prepareBackingLocked(slot, target, phys_w, phys_h, plan.color_pipeline);
         const scale_changed = slot.last_paint_scale > 0 and @abs(slot.last_paint_scale - plan.paint_scale) > 1e-3;
         const size_changed = slot.last_phys_w > 0 and (slot.last_phys_w != phys_w or slot.last_phys_h != phys_h);
-        if (scale_changed or size_changed) {
-            self.invalidateBackingLocked(slot, if (size_changed) 0 else phys_w, if (size_changed) 0 else phys_h);
+        const pipeline_changed = slot.has_last_pipeline and !slot.last_color_pipeline.eql(plan.color_pipeline);
+        if (scale_changed or size_changed or pipeline_changed) {
+            self.invalidateBackingLocked(slot, if (size_changed or pipeline_changed) 0 else phys_w, if (size_changed or pipeline_changed) 0 else phys_h);
             backing_valid = false;
         }
 
@@ -1305,12 +1531,13 @@ pub const Engine = struct {
         }
 
         // Metal collects underlay quads once up front (shared between video_only and render+present).
-        var metal_quads: [compositor.MAX_PRESENT_UNDERLAY_SLOTS]ZrMetalVideoQuad = undefined;
+        var metal_quads: [metal_ffi.MAX_VIDEO_QUADS]ZrMetalVideoQuad = undefined;
         var metal_quad_count: usize = 0;
         if (self.driver == .metal) {
-            metal_quad_count = metal_ffi.collectMetalQuads(
+            metal_quad_count = metal_ffi.collectMetalQuadsWithPipeline(
                 plan.external_slots,
                 plan.paint_scale,
+                plan.color_pipeline,
                 slot.window_id,
                 frame_seq,
                 ext_reg,
@@ -1335,6 +1562,8 @@ pub const Engine = struct {
                 slot.last_paint_scale = plan.paint_scale;
                 slot.last_phys_w = phys_w;
                 slot.last_phys_h = phys_h;
+                slot.last_color_pipeline = plan.color_pipeline;
+                slot.has_last_pipeline = true;
                 self.video_only_frames +|= 1;
                 return .video_only;
             }
@@ -1351,6 +1580,7 @@ pub const Engine = struct {
             .ctx = self,
             .ensureTexture = Engine.ensureTextureHook,
             .stageExternalRgba = Engine.stageExternalHook,
+            .stageExternalSubRect = Engine.stageExternalSubHook,
         };
 
         if (self.glyph_atlas.full_hit) {
@@ -1361,7 +1591,7 @@ pub const Engine = struct {
         const partial: compositor.PartialPlan = if (!backing_valid or plan.full_repaint or !plan.damage.hasAny())
             .full
         else
-            compositor.computePartialPlan(phys_w, phys_h, plan.paint_scale, plan.damage.slice(), plan.backdrop_halo_px);
+            compositor.computePartialPlanForComposite(phys_w, phys_h, plan);
 
         // 2. Localized 64px dirty-tile atlas pass.
         switch (partial) {
@@ -1393,6 +1623,8 @@ pub const Engine = struct {
                         slot.last_paint_scale = plan.paint_scale;
                         slot.last_phys_w = phys_w;
                         slot.last_phys_h = phys_h;
+                        slot.last_color_pipeline = plan.color_pipeline;
+                        slot.has_last_pipeline = true;
                         self.partial_tile_frames +|= 1;
                         return .partial_tile;
                     }
@@ -1454,6 +1686,8 @@ pub const Engine = struct {
             slot.last_paint_scale = plan.paint_scale;
             slot.last_phys_w = phys_w;
             slot.last_phys_h = phys_h;
+            slot.last_color_pipeline = plan.color_pipeline;
+            slot.has_last_pipeline = true;
             self.seed_frames +|= 1;
             return .seed;
         }
@@ -1496,7 +1730,7 @@ pub const Engine = struct {
         swap_interval: i32,
         plan: *const compositor.CompositePlan,
         ext_reg: ?*ext.ExternalTextureRegistry,
-        metal_quads: *const [compositor.MAX_PRESENT_UNDERLAY_SLOTS]ZrMetalVideoQuad,
+        metal_quads: *const [metal_ffi.MAX_VIDEO_QUADS]ZrMetalVideoQuad,
         metal_quad_count: usize,
     ) bool {
         switch (self.driver) {
@@ -1517,8 +1751,8 @@ pub const Engine = struct {
             },
             .gles => |*g| {
                 const reg = ext_reg orelse return false;
-                if (!hasUnderlaySlots(plan)) return false;
-                return g.video.compositePresent(
+                if (!plan.hasAnyUnderlayQuads()) return false;
+                return g.video.compositePresentWithPipeline(
                     g.gl_procs,
                     g.egl_procs,
                     g.egl_display,
@@ -1527,7 +1761,9 @@ pub const Engine = struct {
                     frame_seq,
                     plan.external_slots,
                     plan.paint_scale,
+                    plan.color_pipeline,
                     slot.backing.gles.backing_tex,
+                    slot.backing.gles.backing_is_f16,
                     target.gl_fbo,
                     phys_w,
                     phys_h,
@@ -1535,15 +1771,18 @@ pub const Engine = struct {
             },
             .d3d11 => |*dr| {
                 const reg = ext_reg orelse return false;
-                if (!hasUnderlaySlots(plan)) return false;
+                if (!plan.hasAnyUnderlayQuads()) return false;
                 const bsrv = slot.backing.d3d11.backing.srv orelse return false;
-                return dr.compositePresent(
+                const is_f16 = slot.backing.d3d11.backing.fmt == nd3d.DXGI_FORMAT_R16G16B16A16_FLOAT;
+                return dr.compositePresentWithPipeline(
                     reg,
                     slot.window_id,
                     frame_seq,
                     plan.external_slots,
                     plan.paint_scale,
                     bsrv,
+                    is_f16,
+                    plan.color_pipeline,
                     target,
                     phys_w,
                     phys_h,
@@ -1552,8 +1791,8 @@ pub const Engine = struct {
             },
             .vulkan => |*v| {
                 const reg = ext_reg orelse return false;
-                if (!hasUnderlaySlots(plan)) return false;
-                return v.renderer.compositePresent(
+                if (!plan.hasAnyUnderlayQuads()) return false;
+                return v.renderer.compositePresentWithPipeline(
                     self.gpa,
                     reg,
                     slot.window_id,
@@ -1561,6 +1800,8 @@ pub const Engine = struct {
                     plan.external_slots,
                     plan.paint_scale,
                     slot.backing.vulkan.backing.view,
+                    slot.backing.vulkan.is_f16,
+                    plan.color_pipeline,
                     target,
                     phys_w,
                     phys_h,
@@ -1568,13 +1809,14 @@ pub const Engine = struct {
             },
             .software => |*sw| {
                 const reg = ext_reg orelse return false;
-                if (!hasUnderlaySlots(plan)) return false;
-                return sw.compositePresent(
+                if (!plan.hasAnyUnderlayQuads()) return false;
+                return sw.compositePresentWithPipeline(
                     reg,
                     slot.window_id,
                     frame_seq,
                     plan.external_slots,
                     plan.paint_scale,
+                    plan.color_pipeline,
                     &slot.backing.software,
                     target,
                     phys_w,
@@ -1599,12 +1841,13 @@ pub const Engine = struct {
         swap_interval: i32,
         plan: *const compositor.CompositePlan,
         ext_reg: ?*ext.ExternalTextureRegistry,
-        metal_quads: *const [compositor.MAX_PRESENT_UNDERLAY_SLOTS]ZrMetalVideoQuad,
+        metal_quads: *const [metal_ffi.MAX_VIDEO_QUADS]ZrMetalVideoQuad,
         metal_quad_count: usize,
     ) bool {
         const g_dirty_y0 = if (self.glyph_atlas.hasDirty()) self.glyph_atlas.dirty_y0 else 0;
         const g_dirty_y1 = if (self.glyph_atlas.hasDirty()) self.glyph_atlas.dirty_y1 else 0;
         const grad_pixels: []const u8 = if (self.grad_atlas.row_count > 0) self.grad_atlas.pixels else &.{};
+        const pipe = plan.color_pipeline;
 
         switch (self.driver) {
             .metal => |mr| {
@@ -1625,7 +1868,7 @@ pub const Engine = struct {
                     }
                 }
                 const quads_ptr: ?[*]const ZrMetalVideoQuad = if (metal_quad_count > 0) metal_quads else null;
-                const rc = zrMetalNative2DRender(
+                const rc = zrMetalNative2DRenderWithPipeline(
                     mr,
                     slot.backing.metal,
                     layer_ptr,
@@ -1656,8 +1899,14 @@ pub const Engine = struct {
                     n2d.GRAD_RAMP_WIDTH,
                     self.grad_atlas.height,
                     self.grad_atlas.row_count,
+                    if (self.grad_atlas.is_float16) 1 else 0,
                     if (self.compiler.transients.items.len > 0) self.compiler.transients.items.ptr else null,
                     @intCast(self.compiler.transients.items.len),
+                    @intCast(n2d.linearBackingMode(pipe)),
+                    @intCast(@backingInt(pipe.primaries)),
+                    @intCast(@backingInt(pipe.transfer)),
+                    pipe.sdr_white_nits,
+                    pipe.max_headroom,
                 );
                 if (rc == 0) return false;
                 self.glyph_atlas.clearDirty();
@@ -1665,7 +1914,7 @@ pub const Engine = struct {
             },
             .gles => |*g| {
                 const glb = &slot.backing.gles;
-                if (!g.renderer.render(
+                if (!g.renderer.renderWithPipeline(
                     self.gpa,
                     g.gl_procs,
                     glb,
@@ -1689,11 +1938,12 @@ pub const Engine = struct {
                     self.grad_atlas.height,
                     self.grad_atlas.row_count,
                     self.compiler.transients.items,
+                    pipe,
                 )) return false;
                 self.glyph_atlas.clearDirty();
 
-                if (ext_reg != null and hasUnderlaySlots(plan)) {
-                    return g.video.compositePresent(
+                if (ext_reg != null and plan.hasAnyUnderlayQuads()) {
+                    return g.video.compositePresentWithPipeline(
                         g.gl_procs,
                         g.egl_procs,
                         g.egl_display,
@@ -1702,17 +1952,27 @@ pub const Engine = struct {
                         frame_seq,
                         plan.external_slots,
                         plan.paint_scale,
+                        pipe,
                         glb.backing_tex,
+                        glb.backing_is_f16,
                         target.gl_fbo,
                         phys_w,
                         phys_h,
                     );
                 }
-                return g.video.presentBackingOnly(g.gl_procs, glb.backing_tex, target.gl_fbo, phys_w, phys_h);
+                return g.video.presentBackingOnlyWithPipeline(
+                    g.gl_procs,
+                    glb.backing_tex,
+                    glb.backing_is_f16,
+                    pipe,
+                    target.gl_fbo,
+                    phys_w,
+                    phys_h,
+                );
             },
             .d3d11 => |*dr| {
                 const d3b = &slot.backing.d3d11;
-                if (!dr.render(
+                if (!dr.renderWithPipeline(
                     self.gpa,
                     d3b,
                     is_tile,
@@ -1735,29 +1995,33 @@ pub const Engine = struct {
                     self.grad_atlas.height,
                     self.grad_atlas.row_count,
                     self.compiler.transients.items,
+                    pipe,
                 )) return false;
                 self.glyph_atlas.clearDirty();
 
                 const backing_srv = d3b.backing.srv orelse return false;
-                if (ext_reg != null and hasUnderlaySlots(plan)) {
-                    return dr.compositePresent(
+                const is_f16 = d3b.backing.fmt == nd3d.DXGI_FORMAT_R16G16B16A16_FLOAT;
+                if (ext_reg != null and plan.hasAnyUnderlayQuads()) {
+                    return dr.compositePresentWithPipeline(
                         ext_reg.?,
                         slot.window_id,
                         frame_seq,
                         plan.external_slots,
                         plan.paint_scale,
                         backing_srv,
+                        is_f16,
+                        pipe,
                         target,
                         phys_w,
                         phys_h,
                         swap_interval,
                     );
                 }
-                return dr.presentBackingOnly(backing_srv, target, phys_w, phys_h, swap_interval);
+                return dr.presentBackingOnlyWithPipeline(backing_srv, is_f16, pipe, target, phys_w, phys_h, swap_interval);
             },
             .vulkan => |*v| {
                 const vkb = &slot.backing.vulkan;
-                if (!v.renderer.render(
+                if (!v.renderer.renderWithPipeline(
                     self.gpa,
                     vkb,
                     is_tile,
@@ -1779,14 +2043,16 @@ pub const Engine = struct {
                     n2d.GRAD_RAMP_WIDTH,
                     self.grad_atlas.height,
                     self.grad_atlas.row_count,
+                    self.grad_atlas.is_float16,
                     self.compiler.transients.items,
+                    pipe,
                 )) return false;
                 self.glyph_atlas.clearDirty();
 
                 const bview = vkb.backing.view;
                 if (bview == 0) return false;
-                if (ext_reg != null and hasUnderlaySlots(plan)) {
-                    return v.renderer.compositePresent(
+                if (ext_reg != null and plan.hasAnyUnderlayQuads()) {
+                    return v.renderer.compositePresentWithPipeline(
                         self.gpa,
                         ext_reg.?,
                         slot.window_id,
@@ -1794,16 +2060,18 @@ pub const Engine = struct {
                         plan.external_slots,
                         plan.paint_scale,
                         bview,
+                        vkb.is_f16,
+                        pipe,
                         target,
                         phys_w,
                         phys_h,
                     );
                 }
-                return v.renderer.presentBackingOnly(self.gpa, bview, target, phys_w, phys_h);
+                return v.renderer.presentBackingOnlyWithPipeline(self.gpa, bview, vkb.is_f16, pipe, target, phys_w, phys_h);
             },
             .software => |*sw| {
                 const swb = &slot.backing.software;
-                if (!sw.render(
+                if (!sw.renderWithPipeline(
                     self.gpa,
                     swb,
                     is_tile,
@@ -1812,6 +2080,7 @@ pub const Engine = struct {
                     tile_w,
                     tile_h,
                     tiles,
+                    pipe,
                     self.compiler.verts.items,
                     self.compiler.prims.items,
                     self.compiler.clips.items,
@@ -1822,24 +2091,26 @@ pub const Engine = struct {
                     grad_pixels,
                     n2d.GRAD_RAMP_WIDTH,
                     self.grad_atlas.height,
+                    self.grad_atlas.is_float16,
                     self.compiler.transients.items,
                 )) return false;
                 self.glyph_atlas.clearDirty();
 
-                if (ext_reg != null and hasUnderlaySlots(plan)) {
-                    return sw.compositePresent(
+                if (ext_reg != null and plan.hasAnyUnderlayQuads()) {
+                    return sw.compositePresentWithPipeline(
                         ext_reg.?,
                         slot.window_id,
                         frame_seq,
                         plan.external_slots,
                         plan.paint_scale,
+                        pipe,
                         swb,
                         target,
                         phys_w,
                         phys_h,
                     );
                 }
-                return sw.presentBackingOnly(swb, target, phys_w, phys_h);
+                return sw.presentBackingOnlyWithPipeline(pipe, swb, target, phys_w, phys_h);
             },
             .headless => return false,
         }

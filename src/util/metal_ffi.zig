@@ -5,12 +5,14 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const geom = @import("../core/geom.zig");
 const ext = @import("../core/external_texture.zig");
 const compositor = @import("../core/compositor.zig");
 const scheduler = @import("../core/scheduler.zig");
 const color = @import("../core/color.zig");
 
 pub const is_apple_metal = builtin.target.os.tag == .macos or builtin.target.os.tag == .ios;
+pub const MAX_VIDEO_QUADS: usize = compositor.MAX_PRESENT_UNDERLAY_SLOTS * compositor.MAX_UNDERLAY_CLIPS;
 
 pub const ZrMetalCopyRegion = extern struct {
     src_x: c_int = 0,
@@ -19,6 +21,16 @@ pub const ZrMetalCopyRegion = extern struct {
     dst_y: c_int = 0,
     copy_w: c_int = 0,
     copy_h: c_int = 0,
+};
+
+pub const ZrLockedIosurface = extern struct {
+    plane0: ?[*]const u8 = null,
+    plane1: ?[*]const u8 = null,
+    stride0: u32 = 0,
+    stride1: u32 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+    plane_count: u32 = 0,
 };
 
 pub const ZrMetalVideoQuad = extern struct {
@@ -35,6 +47,12 @@ pub const ZrMetalVideoQuad = extern struct {
     rotation: c_int = 0,
     mirror_x: c_int = 0,
     sampling_nearest: c_int = 0,
+    src_primaries: c_int = 0,
+    src_transfer: c_int = 0,
+    dst_primaries: c_int = 0,
+    dst_transfer: c_int = 0,
+    sdr_white_nits: f32 = 203.0,
+    max_headroom: f32 = 1.0,
     dst_x: f32 = 0,
     dst_y: f32 = 0,
     dst_w: f32 = 0,
@@ -46,15 +64,24 @@ pub const ZrMetalVideoQuad = extern struct {
     radii: [4]f32 = .{ 0, 0, 0, 0 },
 };
 
+comptime {
+    if (@sizeOf(*anyopaque) == 8) {
+        std.debug.assert(@sizeOf(ZrMetalVideoQuad) == 136);
+    }
+}
+
 pub extern fn zrMetalPoolPush() ?*anyopaque;
 pub extern fn zrMetalPoolPop(pool: ?*anyopaque) void;
 pub extern fn zrMetalOffscreenCreate(width: c_int, height: c_int) ?*anyopaque;
+pub extern fn zrMetalOffscreenCreateWithFormat(width: c_int, height: c_int, out_fmt: c_int) ?*anyopaque;
 pub extern fn zrMetalOffscreenRelease(drawable: ?*anyopaque) void;
 pub extern fn zrMetalOffscreenReadRgba(drawable: ?*anyopaque, out_rgba: [*]u8, width: c_int, height: c_int) c_int;
+pub extern fn zrMetalOffscreenReadRaw(drawable: ?*anyopaque, out_bytes: [*]u8, width: c_int, height: c_int) c_int;
 pub extern fn zrMetalBackingCreate() ?*anyopaque;
 pub extern fn zrMetalBackingDestroy(backing: ?*anyopaque) void;
 pub extern fn zrMetalBackingInvalidate(backing: ?*anyopaque, keep_w: c_int, keep_h: c_int) void;
 pub extern fn zrMetalBackingIsValid(backing: ?*anyopaque, full_w: c_int, full_h: c_int) c_int;
+pub extern fn zrMetalBackingIsValidForMode(backing: ?*anyopaque, full_w: c_int, full_h: c_int, linear_mode: c_int) c_int;
 pub extern fn zrMetalBackingLastStatus(backing: ?*anyopaque) c_int;
 pub extern fn zrMetalSeedDrawableCreate(
     backing: ?*anyopaque,
@@ -64,6 +91,19 @@ pub extern fn zrMetalSeedDrawableCreate(
     full_h: c_int,
     quads: ?[*]const ZrMetalVideoQuad,
     quad_count: c_int,
+) ?*anyopaque;
+pub extern fn zrMetalSeedDrawableCreateWithPipeline(
+    backing: ?*anyopaque,
+    layer: ?*anyopaque,
+    test_dest: ?*anyopaque,
+    full_w: c_int,
+    full_h: c_int,
+    quads: ?[*]const ZrMetalVideoQuad,
+    quad_count: c_int,
+    dst_primaries: c_int,
+    dst_transfer: c_int,
+    sdr_white_nits: f32,
+    max_headroom: f32,
 ) ?*anyopaque;
 pub extern fn zrMetalTileDrawableCreate(
     backing: ?*anyopaque,
@@ -77,6 +117,23 @@ pub extern fn zrMetalTileDrawableCreate(
     region_count: c_int,
     quads: ?[*]const ZrMetalVideoQuad,
     quad_count: c_int,
+) ?*anyopaque;
+pub extern fn zrMetalTileDrawableCreateWithPipeline(
+    backing: ?*anyopaque,
+    layer: ?*anyopaque,
+    test_dest: ?*anyopaque,
+    full_w: c_int,
+    full_h: c_int,
+    tile_w: c_int,
+    tile_h: c_int,
+    regions: [*]const ZrMetalCopyRegion,
+    region_count: c_int,
+    quads: ?[*]const ZrMetalVideoQuad,
+    quad_count: c_int,
+    dst_primaries: c_int,
+    dst_transfer: c_int,
+    sdr_white_nits: f32,
+    max_headroom: f32,
 ) ?*anyopaque;
 pub extern fn zrMetalPresentVideoOnly(
     backing: ?*anyopaque,
@@ -96,7 +153,17 @@ pub extern fn zrMetalStageIosurfaceToRgba(
     dst_w: u32,
     dst_h: u32,
 ) c_int;
+pub extern fn zrIosurfaceLockPlanes(iosurface: *anyopaque, out_info: *ZrLockedIosurface) c_int;
+pub extern fn zrIosurfaceUnlockPlanes(iosurface: *anyopaque) void;
 pub extern fn zrIosurfaceCreateNv12(
+    width: u32,
+    height: u32,
+    y_src: ?[*]const u8,
+    y_stride: u32,
+    uv_src: ?[*]const u8,
+    uv_stride: u32,
+) ?*anyopaque;
+pub extern fn zrIosurfaceCreateP010(
     width: u32,
     height: u32,
     y_src: ?[*]const u8,
@@ -110,6 +177,12 @@ pub extern fn zrIosurfaceCreateBgra(
     bgra_src: ?[*]const u8,
     src_stride: u32,
 ) ?*anyopaque;
+pub extern fn zrIosurfaceCreateRgba16f(
+    width: u32,
+    height: u32,
+    rgba16f_src: ?[*]const u8,
+    src_stride: u32,
+) ?*anyopaque;
 pub extern fn zrIosurfaceRelease(iosurface: ?*anyopaque) void;
 
 pub fn formatToMetalCode(fmt: ext.BufferFormat) c_int {
@@ -117,7 +190,141 @@ pub fn formatToMetalCode(fmt: ext.BufferFormat) c_int {
         .rgba8 => 0,
         .bgra8 => 1,
         .nv12 => 2,
+        .p010 => 3,
+        .rgba16f => 4,
     };
+}
+
+pub fn stageIosurfaceSubRect(
+    iosurface: *anyopaque,
+    fmt: ext.BufferFormat,
+    cs: geom.ColorSpace,
+    pipeline: geom.ColorPipeline,
+    sub: color.SubRect,
+    dst_rgba: []u8,
+) bool {
+    if (comptime !is_apple_metal) return false;
+    var locked: ZrLockedIosurface = .{};
+    if (zrIosurfaceLockPlanes(iosurface, &locked) == 0) return false;
+    defer zrIosurfaceUnlockPlanes(iosurface);
+    const p0 = locked.plane0 orelse return false;
+    const len0 = @as(usize, locked.stride0) * @as(usize, locked.height);
+    var planes: [2][]const u8 = .{ p0[0..len0], &.{} };
+    if (locked.plane_count >= 2) {
+        const p1 = locked.plane1 orelse return false;
+        const uv_h = (locked.height + 1) / 2;
+        planes[1] = p1[0 .. @as(usize, locked.stride1) * @as(usize, uv_h)];
+    }
+    const cpu = ext.CpuPlanes{
+        .format = fmt,
+        .planes = planes,
+        .strides = .{ locked.stride0, locked.stride1 },
+    };
+    return color.stageCpuSubRectToRgba(cpu, cs, pipeline, locked.width, locked.height, sub, dst_rgba);
+}
+
+pub fn stageIosurfaceSubRect16f(
+    iosurface: *anyopaque,
+    fmt: ext.BufferFormat,
+    cs: geom.ColorSpace,
+    pipeline: geom.ColorPipeline,
+    sub: color.SubRect,
+    dst_f16_bytes: []u8,
+) bool {
+    if (comptime !is_apple_metal) return false;
+    var locked: ZrLockedIosurface = .{};
+    if (zrIosurfaceLockPlanes(iosurface, &locked) == 0) return false;
+    defer zrIosurfaceUnlockPlanes(iosurface);
+    const p0 = locked.plane0 orelse return false;
+    const len0 = @as(usize, locked.stride0) * @as(usize, locked.height);
+    var planes: [2][]const u8 = .{ p0[0..len0], &.{} };
+    if (locked.plane_count >= 2) {
+        const p1 = locked.plane1 orelse return false;
+        const uv_h = (locked.height + 1) / 2;
+        planes[1] = p1[0 .. @as(usize, locked.stride1) * @as(usize, uv_h)];
+    }
+    const cpu = ext.CpuPlanes{
+        .format = fmt,
+        .planes = planes,
+        .strides = .{ locked.stride0, locked.stride1 },
+    };
+    return color.stageCpuSubRectToRgba16f(cpu, cs, pipeline, locked.width, locked.height, sub, dst_f16_bytes);
+}
+
+pub fn collectMetalQuadsWithPipeline(
+    slots: []const compositor.PlannedExternalSlot,
+    paint_scale: f32,
+    pipeline: geom.ColorPipeline,
+    window_id: u32,
+    frame_seq: u64,
+    ext_reg: ?*ext.ExternalTextureRegistry,
+    out_quads: []ZrMetalVideoQuad,
+) usize {
+    const reg = ext_reg orelse return 0;
+    const scale = if (std.math.isFinite(paint_scale) and paint_scale > 0) paint_scale else 1.0;
+    var count: usize = 0;
+
+    for (slots) |*es| {
+        const uclips = es.underlayClips();
+        if (uclips.len == 0) continue;
+        if (count >= out_quads.len) break;
+        const acq = reg.acquireForPresent(es.cmd.stream, window_id, frame_seq) orelse continue;
+        const frame = acq.frame;
+
+        var base = ZrMetalVideoQuad{
+            .tex_w = frame.width,
+            .tex_h = frame.height,
+            .color_matrix = @intCast(@backingInt(frame.color_space.matrix)),
+            .full_range = if (frame.color_space.range == .full) 1 else 0,
+            .rotation = @intCast(@backingInt(es.cmd.rotation)),
+            .mirror_x = if (es.cmd.mirror_x) 1 else 0,
+            .sampling_nearest = if (es.cmd.sampling == .nearest) 1 else 0,
+            .src_primaries = @intCast(@backingInt(frame.color_space.primaries)),
+            .src_transfer = @intCast(@backingInt(frame.color_space.transfer)),
+            .dst_primaries = @intCast(@backingInt(pipeline.primaries)),
+            .dst_transfer = @intCast(@backingInt(pipeline.transfer)),
+            .sdr_white_nits = pipeline.sdr_white_nits,
+            .max_headroom = pipeline.max_headroom,
+            .dst_x = es.world_rect.x * scale,
+            .dst_y = es.world_rect.y * scale,
+            .dst_w = es.world_rect.w * scale,
+            .dst_h = es.world_rect.h * scale,
+        };
+
+        switch (frame.buffer) {
+            .iosurface => |ios| {
+                base.iosurface = ios.surface;
+                base.format = formatToMetalCode(ios.format);
+            },
+            .cpu => |cpu| {
+                if (cpu.planes[0].len == 0) continue;
+                base.cpu_plane0 = cpu.planes[0].ptr;
+                base.cpu_plane1 = if (cpu.planes[1].len > 0) cpu.planes[1].ptr else null;
+                base.stride0 = cpu.strides[0];
+                base.stride1 = cpu.strides[1];
+                base.format = formatToMetalCode(cpu.format);
+            },
+            else => continue,
+        }
+
+        for (uclips) |uclip| {
+            if (count >= out_quads.len) break;
+            var q = base;
+            q.clip_x = uclip.rect.x * scale;
+            q.clip_y = uclip.rect.y * scale;
+            q.clip_w = uclip.rect.w * scale;
+            q.clip_h = uclip.rect.h * scale;
+            q.radii = .{
+                uclip.radii.top_left * scale,
+                uclip.radii.top_right * scale,
+                uclip.radii.bottom_right * scale,
+                uclip.radii.bottom_left * scale,
+            };
+            out_quads[count] = q;
+            count += 1;
+        }
+    }
+    return count;
 }
 
 pub fn collectMetalQuads(
@@ -126,73 +333,32 @@ pub fn collectMetalQuads(
     window_id: u32,
     frame_seq: u64,
     ext_reg: ?*ext.ExternalTextureRegistry,
-    out_quads: *[compositor.MAX_PRESENT_UNDERLAY_SLOTS]ZrMetalVideoQuad,
+    out_quads: []ZrMetalVideoQuad,
 ) usize {
-    const reg = ext_reg orelse return 0;
-    const scale = if (std.math.isFinite(paint_scale) and paint_scale > 0) paint_scale else 1.0;
-    var count: usize = 0;
-
-    for (slots) |es| {
-        if (es.mode != .present_underlay) continue;
-        if (count >= out_quads.len) break;
-        const acq = reg.acquireForPresent(es.cmd.stream, window_id, frame_seq) orelse continue;
-        const frame = acq.frame;
-
-        var q = ZrMetalVideoQuad{
-            .tex_w = frame.width,
-            .tex_h = frame.height,
-            .color_matrix = if (frame.color_space.matrix == .bt601) 1 else 0,
-            .full_range = if (frame.color_space.range == .full) 1 else 0,
-            .rotation = @intCast(@backingInt(es.cmd.rotation)),
-            .mirror_x = if (es.cmd.mirror_x) 1 else 0,
-            .sampling_nearest = if (es.cmd.sampling == .nearest) 1 else 0,
-            .dst_x = es.world_rect.x * scale,
-            .dst_y = es.world_rect.y * scale,
-            .dst_w = es.world_rect.w * scale,
-            .dst_h = es.world_rect.h * scale,
-            .clip_x = es.clip_rrect.rect.x * scale,
-            .clip_y = es.clip_rrect.rect.y * scale,
-            .clip_w = es.clip_rrect.rect.w * scale,
-            .clip_h = es.clip_rrect.rect.h * scale,
-            .radii = .{
-                es.clip_rrect.radii.top_left * scale,
-                es.clip_rrect.radii.top_right * scale,
-                es.clip_rrect.radii.bottom_right * scale,
-                es.clip_rrect.radii.bottom_left * scale,
-            },
-        };
-
-        switch (frame.buffer) {
-            .iosurface => |ios| {
-                q.iosurface = ios.surface;
-                q.format = formatToMetalCode(ios.format);
-            },
-            .cpu => |cpu| {
-                if (cpu.planes[0].len == 0) continue;
-                q.cpu_plane0 = cpu.planes[0].ptr;
-                q.cpu_plane1 = if (cpu.planes[1].len > 0) cpu.planes[1].ptr else null;
-                q.stride0 = cpu.strides[0];
-                q.stride1 = cpu.strides[1];
-                q.format = formatToMetalCode(cpu.format);
-            },
-            else => continue,
-        }
-        out_quads[count] = q;
-        count += 1;
-    }
-    return count;
+    return collectMetalQuadsWithPipeline(slots, paint_scale, .{}, window_id, frame_seq, ext_reg, out_quads);
 }
 
 pub const OffscreenTarget = struct {
     handle: ?*anyopaque = null,
     width: u32 = 0,
     height: u32 = 0,
+    format: scheduler.CpuRgbaFormat = .rgba8_premul,
 
     pub fn initMetal(width: u32, height: u32) !OffscreenTarget {
+        return initMetalWithFormat(width, height, .rgba8_premul);
+    }
+
+    pub fn initMetalWithFormat(width: u32, height: u32, format: scheduler.CpuRgbaFormat) !OffscreenTarget {
         if (comptime !is_apple_metal) return error.UnsupportedBackend;
         if (width == 0 or height == 0) return error.InvalidDimensions;
-        const h = zrMetalOffscreenCreate(@intCast(width), @intCast(height)) orelse return error.MetalOffscreenInitFailed;
-        return .{ .handle = h, .width = width, .height = height };
+        const out_code: c_int = switch (format) {
+            .rgba8_premul, .rgba8_straight => 0,
+            .rgb10a2_unorm => 1,
+            .rgba16f_premul => 2,
+        };
+        const h = zrMetalOffscreenCreateWithFormat(@intCast(width), @intCast(height), out_code) orelse
+            return error.MetalOffscreenInitFailed;
+        return .{ .handle = h, .width = width, .height = height, .format = format };
     }
 
     pub fn deinit(self: *OffscreenTarget) void {
@@ -213,6 +379,36 @@ pub const OffscreenTarget = struct {
         if (out_rgba.len < need) return false;
         return zrMetalOffscreenReadRgba(h, out_rgba.ptr, @intCast(self.width), @intCast(self.height)) != 0;
     }
+
+    pub fn readRaw(self: *const OffscreenTarget, out_bytes: []u8) bool {
+        if (comptime !is_apple_metal) return false;
+        const h = self.handle orelse return false;
+        const bpp = self.format.bytesPerPixel();
+        const need = @as(usize, self.width) * @as(usize, self.height) * bpp;
+        if (out_bytes.len < need) return false;
+        return zrMetalOffscreenReadRaw(h, out_bytes.ptr, @intCast(self.width), @intCast(self.height)) != 0;
+    }
+
+    pub fn pixelAt10a2(buf: []const u8, width: u32, x: u32, y: u32) [4]u16 {
+        const off = (@as(usize, y) * @as(usize, width) + @as(usize, x)) * 4;
+        const w = std.mem.readInt(u32, buf[off..][0..4], .little);
+        return .{
+            @intCast(w & 0x3FF),
+            @intCast((w >> 10) & 0x3FF),
+            @intCast((w >> 20) & 0x3FF),
+            @intCast((w >> 30) & 0x3),
+        };
+    }
+
+    pub fn pixelAt16f(buf: []const u8, width: u32, x: u32, y: u32) [4]f32 {
+        const off = (@as(usize, y) * @as(usize, width) + @as(usize, x)) * 8;
+        return .{
+            @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, buf[off + 0 ..][0..2], .little)))),
+            @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, buf[off + 2 ..][0..2], .little)))),
+            @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, buf[off + 4 ..][0..2], .little)))),
+            @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, buf[off + 6 ..][0..2], .little)))),
+        };
+    }
 };
 
 pub const TestIosurface = struct {
@@ -225,9 +421,23 @@ pub const TestIosurface = struct {
         return .{ .handle = h };
     }
 
+    pub fn initP010(width: u32, height: u32, y_plane: []const u8, y_stride: u32, uv_plane: []const u8, uv_stride: u32) !TestIosurface {
+        if (comptime !is_apple_metal) return error.UnsupportedBackend;
+        const h = zrIosurfaceCreateP010(width, height, y_plane.ptr, y_stride, uv_plane.ptr, uv_stride) orelse
+            return error.IosurfaceCreateFailed;
+        return .{ .handle = h };
+    }
+
     pub fn initBgra(width: u32, height: u32, bgra: []const u8, stride: u32) !TestIosurface {
         if (comptime !is_apple_metal) return error.UnsupportedBackend;
         const h = zrIosurfaceCreateBgra(width, height, bgra.ptr, stride) orelse
+            return error.IosurfaceCreateFailed;
+        return .{ .handle = h };
+    }
+
+    pub fn initRgba16f(width: u32, height: u32, rgba16f: []const u8, stride: u32) !TestIosurface {
+        if (comptime !is_apple_metal) return error.UnsupportedBackend;
+        const h = zrIosurfaceCreateRgba16f(width, height, rgba16f.ptr, stride) orelse
             return error.IosurfaceCreateFailed;
         return .{ .handle = h };
     }
@@ -245,19 +455,26 @@ pub const VideoQuad = ZrMetalVideoQuad;
 pub const poolPush = zrMetalPoolPush;
 pub const poolPop = zrMetalPoolPop;
 pub const offscreenCreate = zrMetalOffscreenCreate;
+pub const offscreenCreateWithFormat = zrMetalOffscreenCreateWithFormat;
 pub const offscreenRelease = zrMetalOffscreenRelease;
 pub const offscreenReadRgba = zrMetalOffscreenReadRgba;
+pub const offscreenReadRaw = zrMetalOffscreenReadRaw;
 pub const backingCreate = zrMetalBackingCreate;
 pub const backingDestroy = zrMetalBackingDestroy;
 pub const backingInvalidate = zrMetalBackingInvalidate;
 pub const backingIsValid = zrMetalBackingIsValid;
+pub const backingIsValidForMode = zrMetalBackingIsValidForMode;
 pub const seedDrawableCreate = zrMetalSeedDrawableCreate;
 pub const tileDrawableCreate = zrMetalTileDrawableCreate;
 pub const presentVideoOnly = zrMetalPresentVideoOnly;
 pub const stageIosurfaceToRgba = zrMetalStageIosurfaceToRgba;
 pub const iosurfaceCreateNv12 = zrIosurfaceCreateNv12;
+pub const iosurfaceCreateP010 = zrIosurfaceCreateP010;
 pub const iosurfaceCreateBgra = zrIosurfaceCreateBgra;
+pub const iosurfaceCreateRgba16f = zrIosurfaceCreateRgba16f;
 pub const iosurfaceRelease = zrIosurfaceRelease;
 pub const formatCode = formatToMetalCode;
 pub const convertNv12Cpu = color.convertNv12ToRgbaCpu;
+pub const convertP010Cpu = color.convertP010ToRgbaCpu;
 pub const collectQuads = collectMetalQuads;
+pub const collectQuadsWithPipeline = collectMetalQuadsWithPipeline;

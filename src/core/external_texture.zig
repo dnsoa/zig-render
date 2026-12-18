@@ -33,10 +33,14 @@ pub const ExternalStreamId = enum(u64) {
 };
 
 pub const BufferFormat = enum(u8) {
-    rgba8,
-    bgra8,
-    /// Bi-planar 4:2:0 (plane 0: Y R8, plane 1: UV RG8).
-    nv12,
+    rgba8 = 0,
+    bgra8 = 1,
+    /// Bi-planar 4:2:0 8-bit (plane 0: Y R8, plane 1: UV RG8).
+    nv12 = 2,
+    /// Bi-planar 4:2:0 10-bit in high 10 bits of little-endian `u16` (plane 0: Y R16, plane 1: UV RG16).
+    p010 = 3,
+    /// Packed 64-bit IEEE-754 half-float `[4]f16` (`R16G16B16A16_SFLOAT`, 8 bytes/pixel).
+    rgba16f = 4,
 };
 
 pub const DmabufPlane = struct {
@@ -87,7 +91,9 @@ pub const ImportCaps = packed struct(u8) {
     dmabuf: bool = false,
     ahardware_buffer: bool = false,
     nv12: bool = false,
-    _pad: u3 = 0,
+    p010: bool = false,
+    rgba16f: bool = false,
+    _pad: u1 = 0,
 
     pub const headless: ImportCaps = .{};
 };

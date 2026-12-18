@@ -41,6 +41,33 @@ layout(set = 0, binding = 0) uniform sampler2D u_tex0;
 layout(std430, set = 0, binding = 1) readonly buffer PrimBuf { GpuPrim prims[]; };
 layout(std430, set = 0, binding = 2) readonly buffer ClipBuf { GpuClip clips[]; };
 
+float zrSrgbToLinear1(float c) {
+    float s = (c < 0.0) ? -1.0 : 1.0;
+    float a = abs(c);
+    float lin = (a <= 0.04045) ? (a / 12.92) : pow((a + 0.055) / 1.055, 2.4);
+    return s * lin;
+}
+
+vec3 zrDecodeSrgbToBacking(vec3 srgb, int linear_mode) {
+    if (linear_mode <= 0) return srgb;
+    vec3 lin = vec3(zrSrgbToLinear1(srgb.r), zrSrgbToLinear1(srgb.g), zrSrgbToLinear1(srgb.b));
+    if (linear_mode == 2) {
+        return vec3(
+            0.8224621 * lin.r + 0.1775380 * lin.g,
+            0.0331941 * lin.r + 0.9668058 * lin.g,
+            0.0170827 * lin.r + 0.0723974 * lin.g + 0.9105199 * lin.b
+        );
+    }
+    if (linear_mode == 3) {
+        return vec3(
+            0.6274039 * lin.r + 0.3292830 * lin.g + 0.0433131 * lin.b,
+            0.0690973 * lin.r + 0.9195404 * lin.g + 0.0113623 * lin.b,
+            0.0163914 * lin.r + 0.0880133 * lin.g + 0.8955953 * lin.b
+        );
+    }
+    return lin;
+}
+
 float zrRRectSdf(vec2 p, vec4 rect, vec4 radii) {
     vec2 half_sz = max(rect.zw * 0.5, vec2(0.0));
     vec2 center = rect.xy + half_sz;
@@ -124,39 +151,42 @@ float zrEvalClips(vec2 root_px, int clip_idx) {
     return cov;
 }
 
-vec4 zrApplyColorFilter(vec4 pm, int flags, vec4 r0, vec4 r1, vec4 r2, vec4 r3, vec4 aux) {
+vec4 zrApplyColorFilter(vec4 pm, int flags, vec4 r0, vec4 r1, vec4 r2, vec4 r3, vec4 aux, int linear_mode) {
     int cf_kind = (flags >> 2) & 3;
     if (cf_kind == 0) return pm;
+    float min_rgb = (linear_mode > 0) ? -65504.0 : 0.0;
+    float max_rgb = (linear_mode > 0) ? 65504.0 : 1.0;
     if (cf_kind == 1) {
         float a = clamp(pm.a, 0.0, 1.0);
-        vec3 u = (a > 1e-5) ? clamp(pm.rgb / a, vec3(0.0), vec3(1.0)) : vec3(0.0);
+        vec3 u = (a > 1e-5) ? clamp(pm.rgb / a, vec3(min_rgb), vec3(max_rgb)) : vec3(0.0);
         vec4 rgba = vec4(u, a);
-        vec4 out_u = clamp(vec4(
+        vec3 out_rgb = clamp(vec3(
             dot(r0, rgba) + aux.x,
             dot(r1, rgba) + aux.y,
-            dot(r2, rgba) + aux.z,
-            dot(r3, rgba) + aux.w
-        ), vec4(0.0), vec4(1.0));
-        return vec4(out_u.rgb * out_u.a, out_u.a);
+            dot(r2, rgba) + aux.z
+        ), vec3(min_rgb), vec3(max_rgb));
+        float out_a = clamp(dot(r3, rgba) + aux.w, 0.0, 1.0);
+        return vec4(out_rgb * out_a, out_a);
     }
-    vec4 fg = clamp(aux, vec4(0.0), vec4(1.0));
-    vec4 bg = clamp(pm, vec4(0.0), vec4(1.0));
+    vec4 fg = vec4(clamp(aux.rgb, vec3(min_rgb), vec3(max_rgb)), clamp(aux.a, 0.0, 1.0));
+    vec4 bg = vec4(clamp(pm.rgb, vec3(min_rgb), vec3(max_rgb)), clamp(pm.a, 0.0, 1.0));
     int bmode = (flags >> 4) & 7;
     if (bmode == 0) return vec4(0.0);
     if (bmode == 1) return fg;
-    if (bmode == 2) return clamp(fg + bg * (1.0 - fg.a), vec4(0.0), vec4(1.0));
+    if (bmode == 2) return vec4(clamp(fg.rgb + bg.rgb * (1.0 - fg.a), vec3(min_rgb), vec3(max_rgb)), clamp(fg.a + bg.a * (1.0 - fg.a), 0.0, 1.0));
     if (bmode == 3) return bg * (1.0 - fg.a);
-    if (bmode == 4) return min(vec4(1.0), fg + bg);
+    if (bmode == 4) return vec4(clamp(fg.rgb + bg.rgb, vec3(min_rgb), vec3(max_rgb)), min(1.0, fg.a + bg.a));
     if (bmode == 5) {
         vec3 rgb = fg.rgb * (1.0 - bg.a) + bg.rgb * (1.0 - fg.a) + fg.rgb * bg.rgb;
-        float oa = fg.a + bg.a * (1.0 - fg.a);
-        return clamp(vec4(rgb, oa), vec4(0.0), vec4(1.0));
+        float oa = clamp(fg.a + bg.a * (1.0 - fg.a), 0.0, 1.0);
+        return vec4(clamp(rgb, vec3(min_rgb), vec3(max_rgb)), oa);
     }
     return pm;
 }
 
 void main() {
     GpuPrim pr = prims[v_prim_idx];
+    int linear_mode = int(pc._pad0.y + 0.5);
     vec2 root_px = gl_FragCoord.xy + pc.target_origin;
     float clip_cov = zrEvalClips(root_px, pr.clip_idx);
     if (clip_cov <= 0.0) {
@@ -227,20 +257,32 @@ void main() {
         } else if (base_mode == 1) {
             geom_cov = 1.0;
             vec4 c = texture(u_tex0, v_uv * pc.tex_uv_scale);
-            c = zrApplyColorFilter(c, pr.flags, pr.rect, pr.radii, pr.p0, pr.p1, pr.aux_rect);
+            if ((pr.flags & 128) != 0 && linear_mode > 0) {
+                float a = clamp(c.a, 0.0, 1.0);
+                vec3 u = (a > 1e-5) ? zrDecodeSrgbToBacking(clamp(c.rgb / a, vec3(0.0), vec3(1.0)), linear_mode) : vec3(0.0);
+                c = vec4(u * a, a);
+            }
+            c = zrApplyColorFilter(c, pr.flags, pr.rect, pr.radii, pr.p0, pr.p1, pr.aux_rect, linear_mode);
             out_col = c * pr.color0.a;
         } else {
             geom_cov = 1.0;
             vec4 raw = texture(u_tex0, v_uv * pc.tex_uv_scale);
-            vec4 c = vec4(raw.rgb * raw.a, raw.a);
-            c = zrApplyColorFilter(c, pr.flags, pr.rect, pr.radii, pr.p0, pr.p1, pr.aux_rect);
+            vec3 rgb = ((pr.flags & 128) != 0) ? zrDecodeSrgbToBacking(raw.rgb, linear_mode) : raw.rgb;
+            vec4 c = vec4(rgb * raw.a, raw.a);
+            c = zrApplyColorFilter(c, pr.flags, pr.rect, pr.radii, pr.p0, pr.p1, pr.aux_rect, linear_mode);
             out_col = c * pr.color0.a;
         }
     } else if (pr.kind == 8) {
         vec4 s = texture(u_tex0, v_uv);
         geom_cov = s.a;
         if ((pr.flags & 1) != 0) {
-            vec4 c = zrApplyColorFilter(s, pr.flags, pr.rect, pr.radii, pr.p0, pr.p1, pr.aux_rect);
+            vec4 s_col = s;
+            if ((pr.flags & 128) != 0 && linear_mode > 0) {
+                float a = clamp(s.a, 0.0, 1.0);
+                vec3 u = (a > 1e-5) ? zrDecodeSrgbToBacking(clamp(s.rgb / a, vec3(0.0), vec3(1.0)), linear_mode) : vec3(0.0);
+                s_col = vec4(u * a, a);
+            }
+            vec4 c = zrApplyColorFilter(s_col, pr.flags, pr.rect, pr.radii, pr.p0, pr.p1, pr.aux_rect, linear_mode);
             out_col = c * v_color.a;
         } else {
             out_col = v_color * s.a;
