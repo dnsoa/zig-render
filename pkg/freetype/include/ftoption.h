@@ -8,7 +8,7 @@ FT_BEGIN_HEADER
 #define FT_CONFIG_OPTION_ENVIRONMENT_PROPERTIES
 #undef FT_CONFIG_OPTION_FORCE_INT64
 #define FT_CONFIG_OPTION_INLINE_MULFIX
-#define FT_CONFIG_OPTION_USE_LZW
+#undef FT_CONFIG_OPTION_USE_LZW
 /* PNG CBDT color emoji is decoded via libpng + zlib; FreeType gzip (ftgzip) is omitted in the 17-TU build. */
 #undef FT_CONFIG_OPTION_USE_ZLIB
 #undef FT_CONFIG_OPTION_USE_BZIP2

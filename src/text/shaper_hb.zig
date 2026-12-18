@@ -92,10 +92,13 @@ const hb_c = if (types.use_harfbuzz) struct {
     extern fn hb_buffer_destroy(buffer: ?*anyopaque) void;
     extern fn hb_buffer_reset(buffer: ?*anyopaque) void;
     extern fn hb_buffer_set_direction(buffer: ?*anyopaque, direction: c_uint) void;
+    extern fn hb_buffer_set_script(buffer: ?*anyopaque, script: u32) void;
     extern fn hb_buffer_set_language(buffer: ?*anyopaque, language: ?*anyopaque) void;
     extern fn hb_buffer_set_flags(buffer: ?*anyopaque, flags: c_uint) void;
     extern fn hb_buffer_set_cluster_level(buffer: ?*anyopaque, cluster_level: c_uint) void;
     extern fn hb_buffer_guess_segment_properties(buffer: ?*anyopaque) void;
+    extern fn hb_unicode_funcs_get_default() ?*anyopaque;
+    extern fn hb_unicode_script(ufuncs: ?*anyopaque, unicode: u32) u32;
     extern fn hb_buffer_add_utf8(
         buffer: ?*anyopaque,
         text: [*]const u8,
@@ -123,6 +126,7 @@ const hb_c = if (types.use_harfbuzz) struct {
 } else struct {};
 
 pub const MemoryFontRef = struct {
+    stable_id: u64,
     alias: []const u8,
     shared_ttf: ?*ttf.SharedFontBlob,
     apple_cgfont: ?*anyopaque,
@@ -144,6 +148,11 @@ pub const HbFaceCacheEntry = struct {
     hb_face: *anyopaque,
 };
 
+pub const StyleFallbackBucket = struct {
+    indices: [16]usize = undefined,
+    len: usize = 0,
+};
+
 pub const TypoBridge = struct {
     gpa: std.mem.Allocator,
     mu: *types.AtomicSpinLock,
@@ -151,6 +160,8 @@ pub const TypoBridge = struct {
     mem_fonts: *std.ArrayListUnmanaged(MemoryFontRef),
     sys_ft_cache: *std.ArrayListUnmanaged(SysFtCacheEntry),
     hb_face_cache: *std.ArrayListUnmanaged(HbFaceCacheEntry),
+    sys_match_cache: *std.AutoHashMapUnmanaged(u64, ?sys_fc.MatchedFontPath),
+    sys_style_fb_cache: *std.AutoHashMapUnmanaged(u64, StyleFallbackBucket),
 };
 
 pub fn hbTag(name: *const [4]u8) u32 {
@@ -319,19 +330,20 @@ fn getOrCreateDwHbFace(bridge: *const TypoBridge, dw_face: *anyopaque, key_hash:
 }
 
 fn resolveCachedFtFace(bridge: *const TypoBridge, path: []const u8, face_index: u32) ?struct {
+    idx: usize,
     face: *ft.FtFace,
     hb_face: ?*anyopaque,
 } {
     if (comptime !types.use_freetype) return null;
     bridge.mu.lock();
-    for (bridge.sys_ft_cache.items) |entry| {
+    for (bridge.sys_ft_cache.items, 0..) |entry, idx| {
         if (entry.face_index == face_index and std.mem.eql(u8, entry.path, path)) {
             const f = entry.face;
             const hb = entry.hb_face;
             const out_f = if (f) |ff| ff.retain() else null;
             const out_hb = if (hb) |hf| hb_c.hb_face_reference(hf) else null;
             bridge.mu.unlock();
-            return if (out_f) |ff| .{ .face = ff, .hb_face = out_hb } else null;
+            return if (out_f) |ff| .{ .idx = idx, .face = ff, .hb_face = out_hb } else null;
         }
     }
     bridge.mu.unlock();
@@ -341,12 +353,13 @@ fn resolveCachedFtFace(bridge: *const TypoBridge, path: []const u8, face_index: 
 
     bridge.mu.lock();
     defer bridge.mu.unlock();
-    for (bridge.sys_ft_cache.items) |entry| {
+    for (bridge.sys_ft_cache.items, 0..) |entry, idx| {
         if (entry.face_index == face_index and std.mem.eql(u8, entry.path, path)) {
             if (loaded) |ff| ff.release();
             if (hb) |hf| hb_c.hb_face_destroy(hf);
             const f = entry.face orelse return null;
             return .{
+                .idx = idx,
                 .face = f.retain(),
                 .hb_face = if (entry.hb_face) |hf| hb_c.hb_face_reference(hf) else null,
             };
@@ -358,6 +371,7 @@ fn resolveCachedFtFace(bridge: *const TypoBridge, path: []const u8, face_index: 
         if (hb) |hf| hb_c.hb_face_destroy(hf);
         return null;
     };
+    const new_idx = bridge.sys_ft_cache.items.len;
     bridge.sys_ft_cache.append(bridge.gpa, .{
         .path = owned_path,
         .face_index = face_index,
@@ -372,9 +386,121 @@ fn resolveCachedFtFace(bridge: *const TypoBridge, path: []const u8, face_index: 
 
     const ff = loaded orelse return null;
     return .{
+        .idx = new_idx,
         .face = ff.retain(),
         .hb_face = if (hb) |hf| hb_c.hb_face_reference(hf) else null,
     };
+}
+
+const CachedFallbackHit = struct {
+    face: *ft.FtFace,
+    hb_face: ?*anyopaque,
+};
+
+fn lookupOrMatchSystemFont(
+    bridge: *const TypoBridge,
+    family: []const u8,
+    weight: ir.FontWeight,
+    italic: bool,
+    locale: []const u8,
+    cluster_cp: ?u21,
+    prefer_emoji: bool,
+) ?sys_fc.MatchedFontPath {
+    const key = sys_fc.computeMatchCacheKey(family, weight, italic, locale, cluster_cp, prefer_emoji);
+
+    bridge.mu.lock();
+    if (bridge.sys_match_cache.get(key)) |cached| {
+        if (cached) |m| {
+            const duped = bridge.gpa.dupe(u8, m.path) catch {
+                bridge.mu.unlock();
+                return null;
+            };
+            const f_idx = m.face_index;
+            bridge.mu.unlock();
+            return .{ .path = duped, .face_index = f_idx };
+        }
+        bridge.mu.unlock();
+        return null;
+    }
+    bridge.mu.unlock();
+
+    const matched = sys_fc.matchSystemFontPath(bridge.gpa, family, weight, italic, locale, cluster_cp, prefer_emoji);
+
+    bridge.mu.lock();
+    defer bridge.mu.unlock();
+    if (!bridge.sys_match_cache.contains(key) and bridge.sys_match_cache.count() < 4096) {
+        if (matched) |m| {
+            if (bridge.gpa.dupe(u8, m.path)) |cached_path| {
+                bridge.sys_match_cache.put(bridge.gpa, key, .{ .path = cached_path, .face_index = m.face_index }) catch {
+                    bridge.gpa.free(cached_path);
+                };
+            } else |_| {}
+        } else {
+            bridge.sys_match_cache.put(bridge.gpa, key, null) catch {};
+        }
+    }
+    return matched;
+}
+
+fn tryStyleFallbackCache(
+    bridge: *const TypoBridge,
+    style_key: u64,
+    base_cp: u21,
+    prefer_emoji: bool,
+) ?CachedFallbackHit {
+    if (comptime !types.use_freetype) return null;
+    var snap: [16]CachedFallbackHit = undefined;
+    var snap_len: usize = 0;
+
+    bridge.mu.lock();
+    if (bridge.sys_style_fb_cache.get(style_key)) |bucket| {
+        for (bucket.indices[0..bucket.len]) |cache_idx| {
+            if (cache_idx >= bridge.sys_ft_cache.items.len) continue;
+            const entry = bridge.sys_ft_cache.items[cache_idx];
+            if (entry.face) |ff| {
+                if (prefer_emoji and !ff.has_color) continue;
+                snap[snap_len] = .{
+                    .face = ff.retain(),
+                    .hb_face = if (entry.hb_face) |hf| hb_c.hb_face_reference(hf) else null,
+                };
+                snap_len += 1;
+                if (snap_len == snap.len) break;
+            }
+        }
+    }
+    bridge.mu.unlock();
+
+    // Release bridge.mu before acquiring FtFace.mu inside hasGlyph.
+    var winner_idx: ?usize = null;
+    for (snap[0..snap_len], 0..) |cand, i| {
+        if (cand.face.hasGlyph(base_cp)) {
+            winner_idx = i;
+            break;
+        }
+    }
+    for (snap[0..snap_len], 0..) |cand, i| {
+        if (winner_idx != null and winner_idx.? == i) continue;
+        cand.face.release();
+        if (cand.hb_face) |hf| hb_c.hb_face_destroy(hf);
+    }
+    return if (winner_idx) |wi| snap[wi] else null;
+}
+
+fn recordStyleFallbackIdx(bridge: *const TypoBridge, style_key: u64, ft_cache_idx: usize) void {
+    bridge.mu.lock();
+    defer bridge.mu.unlock();
+    if (!bridge.sys_style_fb_cache.contains(style_key) and bridge.sys_style_fb_cache.count() >= 512) return;
+    const gop = bridge.sys_style_fb_cache.getOrPut(bridge.gpa, style_key) catch return;
+    if (!gop.found_existing) {
+        gop.value_ptr.* = .{};
+    }
+    for (gop.value_ptr.indices[0..gop.value_ptr.len]) |existing| {
+        if (existing == ft_cache_idx) return;
+    }
+    if (gop.value_ptr.len < gop.value_ptr.indices.len) {
+        gop.value_ptr.indices[gop.value_ptr.len] = ft_cache_idx;
+        gop.value_ptr.len += 1;
+    }
 }
 
 fn retainUniqueFtInst(list: *std.ArrayListUnmanaged(*ft.FtFaceInstance), gpa: std.mem.Allocator, inst: *ft.FtFaceInstance) !void {
@@ -525,9 +651,16 @@ fn buildCtPrimaryFont(st: ir.TextStyle, mem_cg: ?*anyopaque, safe_size: f32) ?*a
     );
 }
 
-fn fillCtResolved(bridge: *const TypoBridge, ct_font: *anyopaque, safe_size: f32, line_mult: f32, is_emoji: bool) ?ResolvedClusterFont {
+fn fillCtResolved(
+    bridge: *const TypoBridge,
+    ct_font: *anyopaque,
+    safe_size: f32,
+    line_mult: f32,
+    is_emoji: bool,
+    mem_stable_id: ?u64,
+    is_italic: bool,
+) ?ResolvedClusterFont {
     if (comptime !types.is_apple_ct) return null;
-    const fhash = types.zrCtFontGetHashFn(ct_font);
     var asc: f32 = 0;
     var desc: f32 = 0;
     var lead: f32 = 0;
@@ -538,13 +671,14 @@ fn fillCtResolved(bridge: *const TypoBridge, ct_font: *anyopaque, safe_size: f32
 
     var ct_axes: [32]types.ZrCtVariationAxis = undefined;
     const n_axes = types.zrCtFontCopyVariationsFn(ct_font, &ct_axes);
-    const hb_face = getOrCreateCtHbFace(bridge, ct_font, fhash) orelse return null;
+    const face_key = mem_stable_id orelse types.zrCtFontGetFaceKeyFn(ct_font);
+    const hb_face = getOrCreateCtHbFace(bridge, ct_font, face_key) orelse return null;
 
     var res = ResolvedClusterFont{
         .kind = .ct,
         .ct_ptr = ct_font,
         .hb_face = hb_face,
-        .font_hash = fhash,
+        .font_hash = 1,
         .is_color = is_emoji or types.zrCtFontHasColorTablesFn(ct_font),
         .ascent = asc,
         .descent = desc,
@@ -558,12 +692,20 @@ fn fillCtResolved(bridge: *const TypoBridge, ct_font: *anyopaque, safe_size: f32
         std.mem.writeInt(u32, &tag_bytes, ct_axes[i].tag, .big);
         res.variations[i] = .{ .tag = tag_bytes, .value = ct_axes[i].value };
     }
+    if (mem_stable_id) |sid| {
+        var fhash = types.computeFontHash(sid, 0, res.variations[0..n_axes]);
+        if (is_italic) fhash = std.hash.Wyhash.hash(fhash, "ital") | 1;
+        res.font_hash = fhash;
+    } else {
+        res.font_hash = types.zrCtFontGetHashFn(ct_font);
+    }
     return res;
 }
 
 fn resolveClusterFont(
     bridge: *const TypoBridge,
     st: ir.TextStyle,
+    para_locale: []const u8,
     mem_opt: ?MemoryFontRef,
     primary_ft_cache: *?ResolvedClusterFont,
     safe_size: f32,
@@ -572,13 +714,14 @@ fn resolveClusterFont(
     cf: ClusterFlags,
 ) !ResolvedClusterFont {
     const oblique: f32 = if (st.style == .italic) 0.21 else 0.0;
-    const eff_locale = st.locale;
+    const eff_locale = if (st.locale.len > 0) st.locale else para_locale;
 
     if (comptime types.is_apple_ct) {
         if (primary_ft_cache.* == null) {
             const mem_cg = if (mem_opt) |m| m.apple_cgfont else null;
+            const mem_sid = if (mem_opt) |m| (if (m.apple_cgfont != null) m.stable_id else null) else null;
             if (buildCtPrimaryFont(st, mem_cg, safe_size)) |pct| {
-                if (fillCtResolved(bridge, pct, safe_size, line_mult, false)) |r| {
+                if (fillCtResolved(bridge, pct, safe_size, line_mult, false, mem_sid, st.style == .italic)) |r| {
                     primary_ft_cache.* = r;
                 } else {
                     types.zrCtReleaseRefFn(pct);
@@ -604,7 +747,7 @@ fn resolveClusterFont(
                 };
             }
             if (types.zrCtFontCreateFallbackForStringFn(p.ct_ptr, cluster_slice, eff_locale, cf.prefer_emoji)) |fb_ct| {
-                if (fillCtResolved(bridge, fb_ct, safe_size, line_mult, cf.prefer_emoji)) |r| {
+                if (fillCtResolved(bridge, fb_ct, safe_size, line_mult, cf.prefer_emoji, null, st.style == .italic)) |r| {
                     return r;
                 }
                 types.zrCtReleaseRefFn(fb_ct);
@@ -618,9 +761,12 @@ fn resolveClusterFont(
             const mem_db = if (mem_opt) |m| m.dw_blob else null;
             if (win_dwrite.createPrimaryFontFace(mem_df, st.family, st.weight, st.style == .italic)) |pf| {
                 defer win_dwrite.comRelease(pf.face);
-                const varied = win_dwrite.createVariedFontFace(pf.face, if (pf.from_mem) mem_db else null, st.variations);
+                var eff_var_buf: [32]ir.FontVariation = undefined;
+                const eff_vars = types.buildEffectiveVariations(st, safe_size, &eff_var_buf);
+                const varied = win_dwrite.createVariedFontFace(pf.face, if (pf.from_mem) mem_db else null, eff_vars);
                 const m = win_dwrite.faceMetricsAndDecorations(varied.face, safe_size, line_mult);
-                if (getOrCreateDwHbFace(bridge, @ptrCast(varied.face), varied.font_hash)) |hf| {
+                const face_key = win_dwrite.computeFaceHash(@ptrCast(varied.face), if (pf.from_mem) mem_db else null, &.{});
+                if (getOrCreateDwHbFace(bridge, @ptrCast(varied.face), face_key)) |hf| {
                     var res = ResolvedClusterFont{
                         .kind = .dw,
                         .dw_ptr = @ptrCast(varied.face),
@@ -634,9 +780,9 @@ fn resolveClusterFont(
                         .dec = m.dec,
                         .variations_applied = varied.variations_applied,
                     };
-                    if (varied.variations_applied) {
-                        res.var_count = @min(st.variations.len, 32);
-                        @memcpy(res.variations[0..res.var_count], st.variations[0..res.var_count]);
+                    if (varied.variations_applied and varied.norm_count > 0) {
+                        res.var_count = @min(varied.norm_count, 32);
+                        @memcpy(res.variations[0..res.var_count], varied.norm_vars[0..res.var_count]);
                     }
                     primary_ft_cache.* = res;
                 } else {
@@ -696,7 +842,7 @@ fn resolveClusterFont(
                 }
             }
             if (p_face == null) {
-                if (sys_fc.matchSystemFontPath(bridge.gpa, st.family, st.weight, st.style == .italic, eff_locale, null, false)) |matched| {
+                if (lookupOrMatchSystemFont(bridge, st.family, st.weight, st.style == .italic, eff_locale, null, false)) |matched| {
                     defer bridge.gpa.free(matched.path);
                     if (resolveCachedFtFace(bridge, matched.path, matched.face_index)) |cf_res| {
                         p_face = cf_res.face;
@@ -706,7 +852,9 @@ fn resolveClusterFont(
             }
             if (p_face) |pf| {
                 defer pf.release();
-                if (ft.FtFaceInstance.create(bridge.gpa, pf, st.variations, oblique)) |inst| {
+                var eff_var_buf: [32]ir.FontVariation = undefined;
+                const eff_vars = types.buildEffectiveVariations(st, safe_size, &eff_var_buf);
+                if (ft.FtFaceInstance.create(bridge.gpa, pf, eff_vars, oblique)) |inst| {
                     const m = pf.getMetrics(safe_size);
                     const lh = @ceil(@max(@max(safe_size, m.ascent + m.descent + m.leading), safe_size * line_mult));
                     const n_v = @min(inst.variations.len, 32);
@@ -750,31 +898,50 @@ fn resolveClusterFont(
                     .variations_applied = p.variations_applied,
                 };
             }
-            if (sys_fc.matchSystemFontPath(bridge.gpa, st.family, st.weight, st.style == .italic, eff_locale, cf.base_cp, cf.prefer_emoji)) |fb_m| {
-                defer bridge.gpa.free(fb_m.path);
-                if (resolveCachedFtFace(bridge, fb_m.path, fb_m.face_index)) |fb_cf| {
-                    defer fb_cf.face.release();
-                    if (fb_cf.face.hasGlyph(cf.base_cp)) {
-                        if (ft.FtFaceInstance.create(bridge.gpa, fb_cf.face, &.{}, oblique)) |fb_inst| {
-                            const m = fb_cf.face.getMetrics(safe_size);
-                            const lh = @ceil(@max(@max(safe_size, m.ascent + m.descent + m.leading), safe_size * line_mult));
-                            return ResolvedClusterFont{
-                                .kind = .ft,
-                                .ft_inst = fb_inst,
-                                .hb_face = fb_cf.hb_face,
-                                .font_hash = fb_inst.font_hash,
-                                .is_color = fb_cf.face.has_color,
-                                .ascent = m.ascent,
-                                .descent = m.descent,
-                                .line_height = lh,
-                                .dec = m.dec,
-                            };
-                        } else |_| {
+            const fb_style_key = sys_fc.computeStyleFallbackKey(st.family, st.weight, st.style == .italic, eff_locale, cf.prefer_emoji);
+            var fb_hit: ?CachedFallbackHit = tryStyleFallbackCache(bridge, fb_style_key, cf.base_cp, cf.prefer_emoji);
+            if (fb_hit == null) {
+                if (lookupOrMatchSystemFont(bridge, st.family, st.weight, st.style == .italic, eff_locale, cf.base_cp, cf.prefer_emoji)) |fb_m| {
+                    defer bridge.gpa.free(fb_m.path);
+                    if (resolveCachedFtFace(bridge, fb_m.path, fb_m.face_index)) |fb_cf| {
+                        if (fb_cf.face.hasGlyph(cf.base_cp)) {
+                            recordStyleFallbackIdx(bridge, fb_style_key, fb_cf.idx);
+                            fb_hit = .{ .face = fb_cf.face, .hb_face = fb_cf.hb_face };
+                        } else {
+                            fb_cf.face.release();
                             if (fb_cf.hb_face) |hf| hb_c.hb_face_destroy(hf);
                         }
-                    } else {
-                        if (fb_cf.hb_face) |hf| hb_c.hb_face_destroy(hf);
                     }
+                }
+            }
+            if (fb_hit) |hit| {
+                defer hit.face.release();
+                var fb_var_buf: [32]ir.FontVariation = undefined;
+                const fb_vars: []const ir.FontVariation = if (cf.prefer_emoji)
+                    &.{}
+                else
+                    types.buildEffectiveVariations(st, safe_size, &fb_var_buf);
+                if (ft.FtFaceInstance.create(bridge.gpa, hit.face, fb_vars, oblique)) |fb_inst| {
+                    const m = hit.face.getMetrics(safe_size);
+                    const lh = @ceil(@max(@max(safe_size, m.ascent + m.descent + m.leading), safe_size * line_mult));
+                    const n_v = @min(fb_inst.variations.len, 32);
+                    var res = ResolvedClusterFont{
+                        .kind = .ft,
+                        .ft_inst = fb_inst,
+                        .hb_face = hit.hb_face,
+                        .font_hash = fb_inst.font_hash,
+                        .is_color = hit.face.has_color,
+                        .ascent = m.ascent,
+                        .descent = m.descent,
+                        .line_height = lh,
+                        .dec = m.dec,
+                        .var_count = n_v,
+                        .variations_applied = hit.face.has_var and n_v > 0,
+                    };
+                    if (n_v > 0) @memcpy(res.variations[0..n_v], fb_inst.variations[0..n_v]);
+                    return res;
+                } else |_| {
+                    if (hit.hb_face) |hf| hb_c.hb_face_destroy(hf);
                 }
             }
         }
@@ -792,13 +959,57 @@ fn resolveClusterFont(
     };
 }
 
+const HB_SCRIPT_COMMON: u32 = 0x5A797979; // 'Zyyy'
+const HB_SCRIPT_INHERITED: u32 = 0x5A696E68; // 'Zinh'
+const HB_SCRIPT_UNKNOWN: u32 = 0x5A7A7A7A; // 'Zzzz'
+const HB_SCRIPT_LATIN: u32 = 0x4C61746E; // 'Latn'
+
+fn isNeutralScript(s: u32) bool {
+    return s == 0 or s == HB_SCRIPT_COMMON or s == HB_SCRIPT_INHERITED or s == HB_SCRIPT_UNKNOWN;
+}
+
+fn detectClusterScript(cluster: []const u8) u32 {
+    if (comptime !types.use_harfbuzz) return HB_SCRIPT_LATIN;
+    const ufuncs = hb_c.hb_unicode_funcs_get_default() orelse return HB_SCRIPT_COMMON;
+    var off: usize = 0;
+    while (off < cluster.len) {
+        const d = unicode.decodeUtf8Next(cluster, off);
+        off = d.next;
+        const sc = hb_c.hb_unicode_script(ufuncs, @intCast(d.cp));
+        if (!isNeutralScript(sc)) return sc;
+    }
+    return HB_SCRIPT_COMMON;
+}
+
 const ClusterSlot = struct {
     utf8_start: u32,
     utf8_end: u32,
     bidi_level: u8,
+    script: u32 = HB_SCRIPT_COMMON,
     flags: ClusterFlags,
     font: ResolvedClusterFont,
 };
+
+fn resolveSlotScripts(slots: []ClusterSlot) void {
+    var last_concrete: u32 = 0;
+    var first_concrete: u32 = 0;
+    for (slots) |*sl| {
+        if (!isNeutralScript(sl.script)) {
+            if (first_concrete == 0) first_concrete = sl.script;
+            last_concrete = sl.script;
+        } else if (last_concrete != 0) {
+            sl.script = last_concrete;
+        }
+    }
+    const lead_fill = if (first_concrete != 0) first_concrete else HB_SCRIPT_LATIN;
+    for (slots) |*sl| {
+        if (isNeutralScript(sl.script)) {
+            sl.script = lead_fill;
+        } else {
+            break;
+        }
+    }
+}
 
 fn buildFallbackAtom(st: ir.TextStyle, slot: ClusterSlot, safe_size: f32) types.ShapedAtom {
     const adv: f32 = if (slot.flags.first_cp == '\t')
@@ -885,6 +1096,7 @@ fn shapeHbRunIntoAtoms(
     para_byte_base: u32,
     slots: []ClusterSlot,
     st: ir.TextStyle,
+    para_locale: []const u8,
     safe_size: f32,
     force_eot: bool,
     ct_fonts: *std.ArrayListUnmanaged(*anyopaque),
@@ -922,8 +1134,12 @@ fn shapeHbRunIntoAtoms(
     hb_c.hb_buffer_set_cluster_level(hb_buf, HB_BUFFER_CLUSTER_LEVEL_MONOTONE_GRAPHEMES);
     hb_c.hb_buffer_add_utf8(hb_buf, para_slice.ptr, @intCast(para_slice.len), item_off, @intCast(item_len));
     hb_c.hb_buffer_set_direction(hb_buf, if (is_rtl) HB_DIRECTION_RTL else HB_DIRECTION_LTR);
-    if (st.locale.len > 0) {
-        if (hb_c.hb_language_from_string(st.locale.ptr, @intCast(st.locale.len))) |lang| {
+    if (!isNeutralScript(first.script)) {
+        hb_c.hb_buffer_set_script(hb_buf, first.script);
+    }
+    const eff_locale = if (st.locale.len > 0) st.locale else para_locale;
+    if (eff_locale.len > 0) {
+        if (hb_c.hb_language_from_string(eff_locale.ptr, @intCast(eff_locale.len))) |lang| {
             hb_c.hb_buffer_set_language(hb_buf, lang);
         }
     }
@@ -1115,6 +1331,7 @@ fn buildHardParagraph(
     p_start: u32,
     p_end: u32,
     base_dir: ir.TextDirection,
+    para_locale: []const u8,
     items: []const ParaItem,
     ct_fonts: *std.ArrayListUnmanaged(*anyopaque),
     dw_faces: *std.ArrayListUnmanaged(*anyopaque),
@@ -1220,18 +1437,21 @@ fn buildHardParagraph(
                     const cf = inspectCluster(c_slice);
                     const rel = cursor - p_start;
                     const b_lvl = if (p_levels != null and rel < p_levels.?.len) p_levels.?[rel] else default_lvl;
-                    var rf = try resolveClusterFont(bridge, tx.style, tx.mem_entry, &primary_cache, safe_size, line_mult, c_slice, cf);
+                    var rf = try resolveClusterFont(bridge, tx.style, para_locale, tx.mem_entry, &primary_cache, safe_size, line_mult, c_slice, cf);
                     errdefer rf.deinitOwned();
 
                     try run_slots.append(gpa, .{
                         .utf8_start = cursor,
                         .utf8_end = c_end,
                         .bidi_level = b_lvl,
+                        .script = detectClusterScript(c_slice),
                         .flags = cf,
                         .font = rf,
                     });
                     cursor = c_end;
                 }
+
+                resolveSlotScripts(run_slots.items);
 
                 var r_i: usize = 0;
                 while (r_i < run_slots.items.len) {
@@ -1240,6 +1460,7 @@ fn buildHardParagraph(
                     while (r_end < run_slots.items.len) : (r_end += 1) {
                         const nxt = run_slots.items[r_end];
                         if (nxt.bidi_level != head.bidi_level) break;
+                        if (nxt.script != head.script) break;
                         if (nxt.font.kind != head.font.kind) break;
                         if (nxt.font.font_hash != head.font.font_hash) break;
                     }
@@ -1250,6 +1471,7 @@ fn buildHardParagraph(
                         p_start,
                         run_slots.items[r_i..r_end],
                         tx.style,
+                        para_locale,
                         safe_size,
                         false,
                         ct_fonts,
@@ -1388,6 +1610,7 @@ pub fn shapeParagraph(
                                 p_start,
                                 c,
                                 para_style.base_direction,
+                                para_style.locale,
                                 para_items.items,
                                 ct_fonts,
                                 dw_faces,
@@ -1445,6 +1668,7 @@ pub fn shapeParagraph(
             p_start,
             p_end,
             para_style.base_direction,
+            para_style.locale,
             para_items.items,
             ct_fonts,
             dw_faces,
@@ -1464,6 +1688,7 @@ pub fn shapeStandaloneText(
     gpa: std.mem.Allocator,
     bridge: *const TypoBridge,
     st: ir.TextStyle,
+    base_dir: ir.TextDirection,
     text: []const u8,
     ct_fonts: *std.ArrayListUnmanaged(*anyopaque),
     dw_faces: *std.ArrayListUnmanaged(*anyopaque),
@@ -1486,7 +1711,7 @@ pub fn shapeStandaloneText(
     try shapeParagraph(
         gpa,
         bridge,
-        .{ .base_direction = .ltr },
+        .{ .base_direction = base_dir, .locale = st.locale },
         &ops,
         text,
         gcl,
@@ -1511,8 +1736,9 @@ pub fn reshapeTruncatedCursiveTail(
     visible_end: *usize,
     accum_w: *f32,
     full_text: []const u8,
+    span_ops: []const ir.SpanOp,
     base_dir: ir.TextDirection,
-    default_style: ir.TextStyle,
+    para_locale: []const u8,
     ct_fonts: *std.ArrayListUnmanaged(*anyopaque),
     dw_faces: *std.ArrayListUnmanaged(*anyopaque),
     dw_blobs: *std.ArrayListUnmanaged(*win_dwrite.DwMemBlob),
@@ -1546,24 +1772,62 @@ pub fn reshapeTruncatedCursiveTail(
     const tail_b_end = last.utf8_end;
     if (tail_b_end <= tail_b_start or tail_b_end > full_text.len) return;
 
-    var tail_st = default_style;
-    tail_st.size = last.font_size;
-    tail_st.color = last.color;
-    tail_st.text_align = last.text_align;
-    tail_st.decoration = last.decoration;
-    tail_st.decoration_style = last.decoration_style;
-    tail_st.decoration_color = last.decoration_color;
-    tail_st.decoration_thickness_multiplier = last.decoration_thickness_mult;
-    tail_st.letter_spacing = 0;
-    tail_st.word_spacing = 0;
     const tail_slice = full_text[tail_b_start..tail_b_end];
     const gcl = try unicode.computeClusters(gpa, tail_slice);
     defer gpa.free(gcl);
-    const ops = [_]ir.SpanOp{
-        .{ .push = tail_st },
-        .{ .text = .{ .start = 0, .len = @intCast(tail_slice.len) } },
-        .pop,
+
+    // Replay active SpanOps clipped to `[tail_b_start..tail_b_end)` so span family/weight/style/variations/locale survive.
+    var style_stack: std.ArrayListUnmanaged(ir.TextStyle) = .empty;
+    defer style_stack.deinit(gpa);
+    var tail_ops: std.ArrayListUnmanaged(ir.SpanOp) = .empty;
+    defer tail_ops.deinit(gpa);
+    var fallback_st: ir.TextStyle = .{
+        .size = last.font_size,
+        .color = last.color,
+        .text_align = last.text_align,
+        .decoration = last.decoration,
+        .decoration_style = last.decoration_style,
+        .decoration_color = last.decoration_color,
+        .decoration_thickness_multiplier = last.decoration_thickness_mult,
     };
+    var has_default_st = false;
+    for (span_ops) |op| {
+        switch (op) {
+            .push => |st| {
+                if (!has_default_st) {
+                    fallback_st = st;
+                    has_default_st = true;
+                }
+                try style_stack.append(gpa, st);
+            },
+            .pop => {
+                if (style_stack.items.len > 0) _ = style_stack.pop();
+            },
+            .placeholder => {},
+            .text => |sl| {
+                const seg_s = sl.start;
+                const seg_e: u32 = @intCast(@min(@as(usize, sl.start) + @as(usize, sl.len), full_text.len));
+                const ov_s = @max(seg_s, tail_b_start);
+                const ov_e = @min(seg_e, tail_b_end);
+                if (ov_e > ov_s) {
+                    var active_st = if (style_stack.items.len > 0) style_stack.items[style_stack.items.len - 1] else fallback_st;
+                    active_st.letter_spacing = 0;
+                    active_st.word_spacing = 0;
+                    try tail_ops.append(gpa, .{ .push = active_st });
+                    try tail_ops.append(gpa, .{ .text = .{ .start = ov_s - tail_b_start, .len = ov_e - ov_s } });
+                    try tail_ops.append(gpa, .pop);
+                }
+            },
+        }
+    }
+    if (tail_ops.items.len == 0) {
+        fallback_st.letter_spacing = 0;
+        fallback_st.word_spacing = 0;
+        try tail_ops.append(gpa, .{ .push = fallback_st });
+        try tail_ops.append(gpa, .{ .text = .{ .start = 0, .len = @intCast(tail_slice.len) } });
+        try tail_ops.append(gpa, .pop);
+    }
+
     var tail_atoms: std.ArrayListUnmanaged(types.ShapedAtom) = .empty;
     defer tail_atoms.deinit(gpa);
     var def_st: ir.TextStyle = .{};
@@ -1572,8 +1836,8 @@ pub fn reshapeTruncatedCursiveTail(
     try shapeParagraph(
         gpa,
         bridge,
-        .{ .base_direction = if (base_dir == .auto) .rtl else base_dir },
-        &ops,
+        .{ .base_direction = if (base_dir == .auto) .rtl else base_dir, .locale = para_locale },
+        tail_ops.items,
         tail_slice,
         gcl,
         ct_fonts,
@@ -1587,25 +1851,11 @@ pub fn reshapeTruncatedCursiveTail(
     );
     if (tail_atoms.items.len == 0) return;
 
-    const orig_tail = atoms.items[word_start..visible_end.*];
     var new_w: f32 = 0;
     for (tail_atoms.items) |*ta| {
         ta.utf8_start += tail_b_start;
         ta.utf8_end += tail_b_start;
         ta.bidi_level = last.bidi_level;
-        var matched_style = last;
-        for (orig_tail) |oa| {
-            if (ta.utf8_start >= oa.utf8_start and ta.utf8_start < oa.utf8_end) {
-                matched_style = oa;
-                break;
-            }
-        }
-        ta.color = matched_style.color;
-        ta.text_align = matched_style.text_align;
-        ta.decoration = matched_style.decoration;
-        ta.decoration_style = matched_style.decoration_style;
-        ta.decoration_color = matched_style.decoration_color;
-        ta.decoration_thickness_mult = matched_style.decoration_thickness_mult;
         new_w += ta.advance;
     }
 
@@ -1637,7 +1887,7 @@ pub fn reorderLineVisual(gpa: std.mem.Allocator, line_atoms: []types.ShapedAtom,
     var ti: usize = line_atoms.len;
     while (ti > 0) {
         ti -= 1;
-        if (!line_atoms[ti].is_space) break;
+        if (!line_atoms[ti].is_space or line_atoms[ti].is_ellipsis) break;
         line_atoms[ti].bidi_level = base_lvl;
     }
     // Recompute max/min_odd after L1 reset.
@@ -1671,7 +1921,11 @@ pub fn reorderLineVisual(gpa: std.mem.Allocator, line_atoms: []types.ShapedAtom,
                 while (ci < j) {
                     var ce = ci + 1;
                     if (!line_atoms[ci].is_placeholder) {
-                        while (ce < j and !line_atoms[ce].is_placeholder and line_atoms[ce].utf8_start == line_atoms[ci].utf8_start) : (ce += 1) {}
+                        while (ce < j and
+                            !line_atoms[ce].is_placeholder and
+                            line_atoms[ce].is_ellipsis == line_atoms[ci].is_ellipsis and
+                            line_atoms[ce].utf8_start == line_atoms[ci].utf8_start) : (ce += 1)
+                        {}
                     }
                     try c_spans.append(gpa, .{ .start = ci, .end = ce });
                     ci = ce;
@@ -1734,6 +1988,11 @@ pub fn appendVisualLineClusters(
     var ai: usize = 0;
     while (ai < visible_atoms.len) {
         const first = visible_atoms[ai];
+        if (first.is_ellipsis) {
+            pen_x += first.advance;
+            ai += 1;
+            continue;
+        }
         const atom_x = pen_x;
         const first_gc = findClusterForByteBinary(gclusters, first.utf8_start);
 
@@ -1752,7 +2011,7 @@ pub fn appendVisualLineClusters(
                 ai += 1;
                 while (ai < visible_atoms.len) {
                     const nxt = visible_atoms[ai];
-                    if (nxt.is_placeholder or nxt.utf8_start < span_start or nxt.utf8_start >= span_end) break;
+                    if (nxt.is_placeholder or nxt.is_ellipsis or nxt.utf8_start < span_start or nxt.utf8_start >= span_end) break;
                     total_adv += nxt.advance;
                     max_asc = @max(max_asc, nxt.ascent);
                     max_desc = @max(max_desc, nxt.descent);
@@ -1784,7 +2043,7 @@ pub fn appendVisualLineClusters(
             // Both bounds are required because reversed RTL clusters satisfy `nxt.utf8_start < gc.start`.
             while (ai < visible_atoms.len) {
                 const nxt = visible_atoms[ai];
-                if (nxt.utf8_start < gc.start or nxt.utf8_start >= gc.end) break;
+                if (nxt.is_ellipsis or nxt.utf8_start < gc.start or nxt.utf8_start >= gc.end) break;
                 total_adv += nxt.advance;
                 max_asc = @max(max_asc, nxt.ascent);
                 max_desc = @max(max_desc, nxt.descent);
@@ -1969,4 +2228,104 @@ test "PR-3: reorderLineVisual UAX #9 L1 trailing ws reset and L2 multi-glyph clu
     try std.testing.expectEqual(@as(u16, 102), line[4].glyph_id);
     try std.testing.expectEqual(@as(u16, 11), line[5].glyph_id);
     try std.testing.expectEqual(@as(u8, 0), line[5].bidi_level);
+}
+
+test "resolveSlotScripts: UAX #24 Common/Inherited attachment and multi-script separation" {
+    const dummy_flags = ClusterFlags{
+        .first_cp = 'a',
+        .base_cp = 'a',
+        .prefer_emoji = false,
+        .force_text = false,
+        .is_space = false,
+        .has_cursive = false,
+    };
+    const dummy_font = ResolvedClusterFont{ .kind = .fallback };
+    const hb_deva = hbTag("Deva");
+    const hb_arab = hbTag("Arab");
+    var slots = [_]ClusterSlot{
+        .{ .utf8_start = 0, .utf8_end = 1, .bidi_level = 0, .script = HB_SCRIPT_COMMON, .flags = dummy_flags, .font = dummy_font },
+        .{ .utf8_start = 1, .utf8_end = 2, .bidi_level = 0, .script = HB_SCRIPT_LATIN, .flags = dummy_flags, .font = dummy_font },
+        .{ .utf8_start = 2, .utf8_end = 3, .bidi_level = 0, .script = HB_SCRIPT_COMMON, .flags = dummy_flags, .font = dummy_font },
+        .{ .utf8_start = 3, .utf8_end = 6, .bidi_level = 0, .script = hb_deva, .flags = dummy_flags, .font = dummy_font },
+        .{ .utf8_start = 6, .utf8_end = 9, .bidi_level = 0, .script = HB_SCRIPT_INHERITED, .flags = dummy_flags, .font = dummy_font },
+        .{ .utf8_start = 9, .utf8_end = 11, .bidi_level = 1, .script = hb_arab, .flags = dummy_flags, .font = dummy_font },
+    };
+    resolveSlotScripts(&slots);
+    try std.testing.expectEqual(HB_SCRIPT_LATIN, slots[0].script);
+    try std.testing.expectEqual(HB_SCRIPT_LATIN, slots[1].script);
+    try std.testing.expectEqual(HB_SCRIPT_LATIN, slots[2].script);
+    try std.testing.expectEqual(hb_deva, slots[3].script);
+    try std.testing.expectEqual(hb_deva, slots[4].script);
+    try std.testing.expectEqual(hb_arab, slots[5].script);
+    _ = sys_fc;
+}
+
+test "R1-H1: sys_match_cache hits/negative-misses and StyleFallbackBucket deduplication without leaks" {
+    const gpa = std.testing.allocator;
+    var mu: types.AtomicSpinLock = .{};
+    var ft_lib: ft.FtLibrary = .{};
+    defer ft_lib.deinit();
+    var mem_fonts: std.ArrayListUnmanaged(MemoryFontRef) = .empty;
+    defer mem_fonts.deinit(gpa);
+    var sys_ft_cache: std.ArrayListUnmanaged(SysFtCacheEntry) = .empty;
+    defer {
+        for (sys_ft_cache.items) |se| {
+            releaseHbFace(se.hb_face);
+            if (se.face) |ff| ff.release();
+            gpa.free(se.path);
+        }
+        sys_ft_cache.deinit(gpa);
+    }
+    var hb_face_cache: std.ArrayListUnmanaged(HbFaceCacheEntry) = .empty;
+    defer {
+        for (hb_face_cache.items) |he| releaseHbFace(he.hb_face);
+        hb_face_cache.deinit(gpa);
+    }
+    var sys_match_cache: std.AutoHashMapUnmanaged(u64, ?sys_fc.MatchedFontPath) = .empty;
+    defer {
+        var it = sys_match_cache.valueIterator();
+        while (it.next()) |vp| {
+            if (vp.*) |m| gpa.free(m.path);
+        }
+        sys_match_cache.deinit(gpa);
+    }
+    var sys_style_fb_cache: std.AutoHashMapUnmanaged(u64, StyleFallbackBucket) = .empty;
+    defer sys_style_fb_cache.deinit(gpa);
+
+    const bridge = TypoBridge{
+        .gpa = gpa,
+        .mu = &mu,
+        .ft_lib = &ft_lib,
+        .mem_fonts = &mem_fonts,
+        .sys_ft_cache = &sys_ft_cache,
+        .hb_face_cache = &hb_face_cache,
+        .sys_match_cache = &sys_match_cache,
+        .sys_style_fb_cache = &sys_style_fb_cache,
+    };
+
+    // 1. Negative miss memoization: lookupOrMatchSystemFont returns null and caches null key.
+    const neg_key = sys_fc.computeMatchCacheKey("MissingFamily", .w400, false, "", 0x10FFFF, false);
+    try sys_match_cache.put(gpa, neg_key, null);
+    try std.testing.expect(lookupOrMatchSystemFont(&bridge, "MissingFamily", .w400, false, "", 0x10FFFF, false) == null);
+
+    // 2. Positive match memoization: lookupOrMatchSystemFont returns a freshly owned dupe of cached path.
+    const pos_key = sys_fc.computeMatchCacheKey("SansTest", .w400, false, "en", 0x4E2D, false);
+    try sys_match_cache.put(gpa, pos_key, .{
+        .path = try gpa.dupe(u8, "/system/fonts/NotoSansCJK.ttc"),
+        .face_index = 2,
+    });
+    const m1 = lookupOrMatchSystemFont(&bridge, "SansTest", .w400, false, "en", 0x4E2D, false).?;
+    defer gpa.free(m1.path);
+    try std.testing.expectEqualStrings("/system/fonts/NotoSansCJK.ttc", m1.path);
+    try std.testing.expectEqual(@as(u32, 2), m1.face_index);
+
+    // 3. StyleFallbackBucket deduplication across duplicate indices & cap at 16.
+    const sk = sys_fc.computeStyleFallbackKey("SansTest", .w400, false, "zh-Hans", false);
+    recordStyleFallbackIdx(&bridge, sk, 3);
+    recordStyleFallbackIdx(&bridge, sk, 3);
+    recordStyleFallbackIdx(&bridge, sk, 7);
+    const bucket = sys_style_fb_cache.get(sk).?;
+    try std.testing.expectEqual(@as(usize, 2), bucket.len);
+    try std.testing.expectEqual(@as(usize, 3), bucket.indices[0]);
+    try std.testing.expectEqual(@as(usize, 7), bucket.indices[1]);
 }

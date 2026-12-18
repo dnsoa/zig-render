@@ -57,6 +57,42 @@ pub fn computeFontHash(base_id: u64, face_index: u32, variations: []const ir.Fon
     return hasher.final() | 1;
 }
 
+/// Merge automatic style axes (`wght`, `opsz`, and `ital`/`slnt` when italic) with explicit
+/// `TextStyle.variations`, ensuring explicit variation values override automatic axes.
+pub fn buildEffectiveVariations(
+    st: ir.TextStyle,
+    safe_size: f32,
+    out_buf: *[32]ir.FontVariation,
+) []const ir.FontVariation {
+    var count: usize = 0;
+    const upsert = struct {
+        fn put(buf: *[32]ir.FontVariation, len: *usize, tag: [4]u8, value: f32) void {
+            for (buf[0..len.*]) |*item| {
+                if (std.mem.eql(u8, &item.tag, &tag)) {
+                    item.value = value;
+                    return;
+                }
+            }
+            if (len.* < buf.len) {
+                buf[len.*] = .{ .tag = tag, .value = value };
+                len.* += 1;
+            }
+        }
+    }.put;
+
+    const w_val: f32 = @floatFromInt(@backingInt(st.weight));
+    upsert(out_buf, &count, "wght".*, w_val);
+    upsert(out_buf, &count, "opsz".*, safe_size);
+    if (st.style == .italic) {
+        upsert(out_buf, &count, "ital".*, 1.0);
+        upsert(out_buf, &count, "slnt".*, -12.0);
+    }
+    for (st.variations) |v| {
+        upsert(out_buf, &count, v.tag, v.value);
+    }
+    return out_buf[0..count];
+}
+
 pub const ZrCtVariationAxis = extern struct {
     tag: u32 = 0,
     value: f32 = 0,
@@ -114,6 +150,7 @@ extern fn zrCtFontCreateFallbackForString(
     locale_len: usize,
     prefer_emoji: c_int,
 ) ?*anyopaque;
+extern fn zrCtFontGetFaceKey(ct_font: ?*anyopaque) u64;
 extern fn zrCtFontGetHash(ct_font: ?*anyopaque) u64;
 extern fn zrCtFontCopyVariations(ct_font: ?*anyopaque, out_axes: ?[*]ZrCtVariationAxis, max_axes: c_int) c_int;
 extern fn zrCtFontGetGlyphForCodepoint(ct_font: ?*anyopaque, codepoint: u32) u16;
@@ -189,6 +226,9 @@ pub fn zrCtFontCreateFallbackForStringFn(
         locale.len,
         if (prefer_emoji) 1 else 0,
     );
+}
+pub fn zrCtFontGetFaceKeyFn(ct_font: ?*anyopaque) u64 {
+    return zrCtFontGetFaceKey(ct_font);
 }
 pub fn zrCtFontGetHashFn(ct_font: ?*anyopaque) u64 {
     return zrCtFontGetHash(ct_font);
@@ -378,6 +418,7 @@ pub const ShapedAtom = struct {
     underline_thickness: f32 = 0,
     strikeout_offset: f32 = 0,
     strikeout_thickness: f32 = 0,
+    is_ellipsis: bool = false,
     is_placeholder: bool = false,
     placeholder_spec: ir.InlinePlaceholder = .{ .width = 0, .height = 0 },
     placeholder_idx: u16 = 0,

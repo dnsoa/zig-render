@@ -41,7 +41,7 @@ pub fn placeholderLineMetrics(spec: ir.InlinePlaceholder) struct {
             const eff_base = if (spec.baseline_offset > 0)
                 spec.baseline_offset
             else if (spec.baseline_offset < 0)
-                h - spec.baseline_offset
+                @max(0.0, h + spec.baseline_offset)
             else
                 h;
             const asc = @max(0.0, eff_base);
@@ -68,7 +68,7 @@ pub fn computePlaceholderVertical(
             const eff_base = if (spec.baseline_offset > 0)
                 spec.baseline_offset
             else if (spec.baseline_offset < 0)
-                h - spec.baseline_offset
+                @max(0.0, h + spec.baseline_offset)
             else
                 h;
             break :blk line_top + baseline_in_line - eff_base;
@@ -263,6 +263,11 @@ pub fn appendLineClustersFromAtoms(
     var ai: usize = 0;
     while (ai < visible_atoms.len) {
         const first = visible_atoms[ai];
+        if (first.is_ellipsis) {
+            pen_x += first.advance;
+            ai += 1;
+            continue;
+        }
         const atom_x = pen_x;
         const first_gc = findClusterForByte(gclusters, &gc_hint, first.utf8_start);
 
@@ -282,7 +287,7 @@ pub fn appendLineClustersFromAtoms(
                 ai += 1;
                 while (ai < visible_atoms.len) {
                     const nxt = visible_atoms[ai];
-                    if (nxt.is_placeholder or nxt.utf8_start < span_start or nxt.utf8_start >= span_end) break;
+                    if (nxt.is_placeholder or nxt.is_ellipsis or nxt.utf8_start < span_start or nxt.utf8_start >= span_end) break;
                     total_adv += nxt.advance;
                     max_asc = @max(max_asc, nxt.ascent);
                     max_desc = @max(max_desc, nxt.descent);
@@ -314,7 +319,7 @@ pub fn appendLineClustersFromAtoms(
 
             while (ai < visible_atoms.len) {
                 const nxt = visible_atoms[ai];
-                if (nxt.utf8_start >= gc.end) break;
+                if (nxt.is_ellipsis or nxt.utf8_start >= gc.end) break;
                 total_adv += nxt.advance;
                 max_asc = @max(max_asc, nxt.ascent);
                 max_desc = @max(max_desc, nxt.descent);
@@ -1150,4 +1155,21 @@ test "appendLineClustersFromAtoms: multi-glyph conjunct spanning multiple graphe
     try std.testing.expectApproxEqAbs(@as(f32, 18.0), out.items[0].advance + out.items[1].advance, 1e-4);
     try std.testing.expectApproxEqAbs(@as(f32, 5.0), out.items[0].visual_x, 1e-4);
     try std.testing.expectApproxEqAbs(@as(f32, 14.0), out.items[1].visual_x, 1e-4);
+}
+
+test "InlinePlaceholder: negative baseline_offset shifts upward from bottom edge (h + offset)" {
+    const spec = ir.InlinePlaceholder{
+        .id = 1,
+        .width = 16.0,
+        .height = 20.0,
+        .alignment = .baseline,
+        .baseline_offset = -4.0,
+    };
+    const m = placeholderLineMetrics(spec);
+    try std.testing.expectApproxEqAbs(@as(f32, 16.0), m.ascent, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0), m.descent, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 20.0), m.line_height, 1e-4);
+
+    const ph_y = computePlaceholderVertical(spec, 10.0, 24.0, 18.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 12.0), ph_y, 1e-4);
 }

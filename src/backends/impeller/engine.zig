@@ -538,46 +538,7 @@ pub fn paragraphBuild(
 
     // Impeller `CreateGlyphInfoAtCodeUnitIndexNew` reports run-relative/stale `bounds.x`,
     // while `bounds.width` and `ImpellerLineMetricsGetLeft` are exact; reconstruct visual X per line.
-    var ci: usize = 0;
-    while (ci < owned_clusters.len) {
-        const li = owned_clusters[ci].line_idx;
-        const line_start = ci;
-        while (ci < owned_clusters.len and owned_clusters[ci].line_idx == li) : (ci += 1) {}
-        const line_slice = owned_clusters[line_start..ci];
-        var pen_x = if (li < lines_buf.len) lines_buf[li].left else 0;
-
-        var ri: usize = 0;
-        while (ri < line_slice.len) {
-            if (line_slice[ri].flags.is_hard_break or line_slice[ri].flags.is_trailing_ws) {
-                line_slice[ri].visual_x = pen_x;
-                ri += 1;
-                continue;
-            }
-            const run_rtl = line_slice[ri].isRtl();
-            const run_start = ri;
-            var run_w: f32 = 0;
-            while (ri < line_slice.len and
-                !line_slice[ri].flags.is_hard_break and
-                !line_slice[ri].flags.is_trailing_ws and
-                line_slice[ri].isRtl() == run_rtl) : (ri += 1)
-            {
-                run_w += line_slice[ri].advance;
-            }
-            if (!run_rtl) {
-                for (line_slice[run_start..ri]) |*c| {
-                    c.visual_x = pen_x;
-                    pen_x += c.advance;
-                }
-            } else {
-                var rtl_x = pen_x + run_w;
-                for (line_slice[run_start..ri]) |*c| {
-                    rtl_x -= c.advance;
-                    c.visual_x = rtl_x;
-                }
-                pen_x += run_w;
-            }
-        }
-    }
+    reconstructLineVisualX(owned_clusters, lines_buf, resolved_base_dir);
 
     if (!did_exceed_max_lines) {
         if (para_style.max_lines) |ml| {
@@ -614,6 +575,123 @@ pub fn paragraphBuild(
 
 pub fn paragraphRelease(raw: ?*anyopaque) void {
     if (raw) |p| imp.ImpellerParagraphRelease(@ptrCast(p));
+}
+
+pub fn reconstructLineVisualX(
+    owned_clusters: []canvas.ClusterRecord,
+    lines_buf: []const canvas.LineMetric,
+    base_dir: canvas.TextDirection,
+) void {
+    var ci: usize = 0;
+    while (ci < owned_clusters.len) {
+        const li = owned_clusters[ci].line_idx;
+        const line_start = ci;
+        while (ci < owned_clusters.len and owned_clusters[ci].line_idx == li) : (ci += 1) {}
+        const line_slice = owned_clusters[line_start..ci];
+        const line_left = if (li < lines_buf.len) lines_buf[li].left else 0;
+
+        if (base_dir != .rtl) {
+            var pen_x = line_left;
+            var ri: usize = 0;
+            while (ri < line_slice.len) {
+                if (line_slice[ri].flags.is_hard_break or line_slice[ri].flags.is_trailing_ws) {
+                    line_slice[ri].visual_x = pen_x;
+                    ri += 1;
+                    continue;
+                }
+                const run_rtl = line_slice[ri].isRtl();
+                const run_start = ri;
+                var run_w: f32 = 0;
+                while (ri < line_slice.len and
+                    !line_slice[ri].flags.is_hard_break and
+                    !line_slice[ri].flags.is_trailing_ws and
+                    line_slice[ri].isRtl() == run_rtl) : (ri += 1)
+                {
+                    run_w += line_slice[ri].advance;
+                }
+                if (!run_rtl) {
+                    for (line_slice[run_start..ri]) |*c| {
+                        c.visual_x = pen_x;
+                        pen_x += c.advance;
+                    }
+                } else {
+                    var rtl_x = pen_x + run_w;
+                    for (line_slice[run_start..ri]) |*c| {
+                        rtl_x -= c.advance;
+                        c.visual_x = rtl_x;
+                    }
+                    pen_x += run_w;
+                }
+            }
+        } else {
+            // RTL base direction (UAX #9 L2): logical runs progress right-to-left from line_left + total_vis_w.
+            var total_vis_w: f32 = 0;
+            for (line_slice) |c| {
+                if (!c.flags.is_hard_break and !c.flags.is_trailing_ws) {
+                    total_vis_w += c.advance;
+                }
+            }
+            var pen_right = line_left + total_vis_w;
+            var ri: usize = 0;
+            while (ri < line_slice.len) {
+                if (line_slice[ri].flags.is_hard_break or line_slice[ri].flags.is_trailing_ws) {
+                    line_slice[ri].visual_x = line_left;
+                    ri += 1;
+                    continue;
+                }
+                const run_rtl = line_slice[ri].isRtl();
+                const run_start = ri;
+                var run_w: f32 = 0;
+                while (ri < line_slice.len and
+                    !line_slice[ri].flags.is_hard_break and
+                    !line_slice[ri].flags.is_trailing_ws and
+                    line_slice[ri].isRtl() == run_rtl) : (ri += 1)
+                {
+                    run_w += line_slice[ri].advance;
+                }
+                const run_left = pen_right - run_w;
+                if (run_rtl) {
+                    var rtl_x = pen_right;
+                    for (line_slice[run_start..ri]) |*c| {
+                        rtl_x -= c.advance;
+                        c.visual_x = rtl_x;
+                    }
+                } else {
+                    var ltr_x = run_left;
+                    for (line_slice[run_start..ri]) |*c| {
+                        c.visual_x = ltr_x;
+                        ltr_x += c.advance;
+                    }
+                }
+                pen_right = run_left;
+            }
+        }
+    }
+}
+
+test "reconstructLineVisualX: RTL base direction lays out [second RTL] [123] [first RTL] per UAX #9 L2" {
+    const lines = [_]canvas.LineMetric{.{
+        .start_byte = 0,
+        .end_byte = 9,
+        .left = 10.0,
+        .width = 50.0,
+        .height = 20.0,
+        .baseline = 16.0,
+        .ascent = 16.0,
+        .descent = 4.0,
+    }};
+    var clusters = [_]canvas.ClusterRecord{
+        .{ .utf8_start = 0, .utf8_end = 2, .line_idx = 0, .visual_x = 0, .advance = 10, .ascent = 16, .descent = 4, .bidi_level = 1 }, // RTL 1
+        .{ .utf8_start = 2, .utf8_end = 3, .line_idx = 0, .visual_x = 0, .advance = 10, .ascent = 16, .descent = 4, .bidi_level = 2 }, // '1'
+        .{ .utf8_start = 3, .utf8_end = 4, .line_idx = 0, .visual_x = 0, .advance = 10, .ascent = 16, .descent = 4, .bidi_level = 2 }, // '2'
+        .{ .utf8_start = 4, .utf8_end = 6, .line_idx = 0, .visual_x = 0, .advance = 20, .ascent = 16, .descent = 4, .bidi_level = 1 }, // RTL 2
+    };
+    reconstructLineVisualX(&clusters, &lines, .rtl);
+    // Visual left->right: RTL2 [10..30), '1' [30..40), '2' [40..50), RTL1 [50..60)
+    try std.testing.expectApproxEqAbs(@as(f32, 50.0), clusters[0].visual_x, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 30.0), clusters[1].visual_x, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 40.0), clusters[2].visual_x, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 10.0), clusters[3].visual_x, 1e-4);
 }
 
 pub fn paragraphHitTestByteOnLine(

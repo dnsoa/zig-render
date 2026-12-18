@@ -138,10 +138,8 @@ fn buildTextShaperLibs(
     if (need_apple_sdk) sdk_cache.addPaths(b, sb_lib.root_module, null);
     out.sheenbidi = sb_lib;
 
-    var ft_lib: ?*std.Build.Step.Compile = null;
-    var ft_inc: ?std.Build.LazyPath = null;
-    const ft_custom_inc: std.Build.LazyPath = b.path("pkg/freetype/include");
     if (use_freetype) {
+        const ft_custom_inc: std.Build.LazyPath = b.path("pkg/freetype/include");
         const sys_zlib = b.systemIntegrationOption("zlib", .{});
         const sys_png = b.systemIntegrationOption("libpng", .{});
         const sys_ft = b.systemIntegrationOption("freetype", .{});
@@ -186,8 +184,6 @@ fn buildTextShaperLibs(
                 .zlib_inc = zlib_inc,
             });
             if (need_apple_sdk) sdk_cache.addPaths(b, built_ft.root_module, null);
-            ft_lib = built_ft;
-            ft_inc = ft_dep.path(pkg_freetype.include_subpath);
             out.freetype = built_ft;
         }
     }
@@ -199,10 +195,6 @@ fn buildTextShaperLibs(
         const hb_lib = pkg_harfbuzz.build(b, hb_dep, .{
             .target = target,
             .optimize = optimize,
-            .enable_freetype = use_freetype,
-            .freetype_lib = ft_lib,
-            .freetype_inc = ft_inc,
-            .freetype_custom_inc = if (use_freetype and ft_lib != null) ft_custom_inc else null,
         });
         if (need_apple_sdk) sdk_cache.addPaths(b, hb_lib.root_module, null);
         out.harfbuzz = hb_lib;
