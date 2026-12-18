@@ -35,7 +35,14 @@ pub fn build(b: *std.Build, src_dep: *std.Build.Dependency, custom_inc: std.Buil
         mod.linkSystemLibrary("z", .{});
     }
 
-    const flags: []const []const u8 = &.{
+    const flags: []const []const u8 = if (opts.zlib_lib != null) &.{
+        "-DFT2_BUILD_LIBRARY",
+        "-DFT_CONFIG_MODULES_H=<ftmodule.h>",
+        "-DFT_CONFIG_OPTIONS_H=<ftoption.h>",
+        "-DZ_PREFIX",
+        "-Dz_errmsg=zr_z_errmsg",
+        "-fno-sanitize=undefined",
+    } else &.{
         "-DFT2_BUILD_LIBRARY",
         "-DFT_CONFIG_MODULES_H=<ftmodule.h>",
         "-DFT_CONFIG_OPTIONS_H=<ftoption.h>",

@@ -15,10 +15,12 @@ pub fn build(b: *std.Build, src_dep: *std.Build.Dependency, opts: Options) *std.
     });
     mod.addIncludePath(src_dep.path(include_subpath));
 
+    // Prefix all vendored zlib symbols (`z_*` + `zr_z_errmsg`) so static linking
+    // never collides with a host application's own zlib or system libz.
     const flags: []const []const u8 = if (opts.target.result.os.tag != .windows)
-        &.{ "-DZ_HAVE_UNISTD_H", "-fno-sanitize=undefined" }
+        &.{ "-DZ_HAVE_UNISTD_H", "-DZ_PREFIX", "-Dz_errmsg=zr_z_errmsg", "-fno-sanitize=undefined" }
     else
-        &.{"-fno-sanitize=undefined"};
+        &.{ "-DZ_PREFIX", "-Dz_errmsg=zr_z_errmsg", "-fno-sanitize=undefined" };
 
     const c_files = [_][]const u8{
         "adler32.c",
@@ -45,7 +47,7 @@ pub fn build(b: *std.Build, src_dep: *std.Build.Dependency, opts: Options) *std.
     }
 
     return b.addLibrary(.{
-        .name = "z",
+        .name = "zr_z",
         .linkage = .static,
         .root_module = mod,
     });
