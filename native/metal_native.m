@@ -1758,15 +1758,78 @@ void* zrCtCreateFontWithVariations(const char* family_utf8,
     NSDictionary* varDict = zrBuildCtVariationDict(axes, axis_count);
 
     if (custom_cgfont != NULL) {
-      CTFontDescriptorRef varDesc = NULL;
-      if (varDict != nil) {
-        varDesc = CTFontDescriptorCreateWithAttributes(
-            (__bridge CFDictionaryRef)@{(id)kCTFontVariationAttribute : varDict});
+      CTFontRef probe = CTFontCreateWithGraphicsFont((CGFontRef)custom_cgfont, sz, NULL, NULL);
+      if (probe == NULL) return NULL;
+
+      NSMutableDictionary* mergedDict = nil;
+      BOOL appliedItalicAxis = NO;
+      CFArrayRef availAxes = CTFontCopyVariationAxes(probe);
+      if (availAxes != NULL) {
+        CFIndex availCount = CFArrayGetCount(availAxes);
+        if (availCount > 0) {
+          mergedDict = [NSMutableDictionary dictionaryWithCapacity:(NSUInteger)availCount];
+          for (CFIndex i = 0; i < availCount; ++i) {
+            CFDictionaryRef ax = (CFDictionaryRef)CFArrayGetValueAtIndex(availAxes, i);
+            CFNumberRef idNum = (CFNumberRef)CFDictionaryGetValue(ax, kCTFontVariationAxisIdentifierKey);
+            CFNumberRef minNum = (CFNumberRef)CFDictionaryGetValue(ax, kCTFontVariationAxisMinimumValueKey);
+            CFNumberRef maxNum = (CFNumberRef)CFDictionaryGetValue(ax, kCTFontVariationAxisMaximumValueKey);
+            int32_t tag = 0;
+            double minV = 0.0, maxV = 0.0;
+            if (idNum && CFNumberGetValue(idNum, kCFNumberSInt32Type, &tag)) {
+              BOOL hasBounds = (minNum && maxNum &&
+                                CFNumberGetValue(minNum, kCFNumberFloat64Type, &minV) &&
+                                CFNumberGetValue(maxNum, kCFNumberFloat64Type, &maxV));
+              double val = 0.0;
+              BOOL wantAuto = NO;
+              if (tag == 0x77676874) {
+                val = (double)weight_num;
+                wantAuto = YES;
+              } else if (tag == 0x6F70737A) {
+                val = (double)sz;
+                wantAuto = YES;
+              } else if (is_italic && tag == 0x6974616C) {
+                val = 1.0;
+                wantAuto = YES;
+                appliedItalicAxis = YES;
+              } else if (is_italic && tag == 0x736C6E74) {
+                val = -12.0;
+                wantAuto = YES;
+                appliedItalicAxis = YES;
+              }
+              if (wantAuto) {
+                if (hasBounds) {
+                  if (val < minV) val = minV;
+                  if (val > maxV) val = maxV;
+                }
+                mergedDict[@(tag)] = @((float)val);
+              }
+            }
+          }
+          if (varDict != nil) {
+            for (NSNumber* k in varDict) {
+              mergedDict[k] = varDict[k];
+              int32_t tag = [k intValue];
+              if (tag == 0x6974616C || tag == 0x736C6E74) appliedItalicAxis = YES;
+            }
+          }
+        }
+        CFRelease(availAxes);
       }
-      CTFontRef base = CTFontCreateWithGraphicsFont((CGFontRef)custom_cgfont, sz, NULL, varDesc);
-      if (varDesc != NULL) CFRelease(varDesc);
-      if (base == nil) return NULL;
-      if (is_italic) {
+
+      CTFontRef base = probe;
+      if (mergedDict != nil && [mergedDict count] > 0) {
+        CTFontDescriptorRef varDesc = CTFontDescriptorCreateWithAttributes(
+            (__bridge CFDictionaryRef)@{(id)kCTFontVariationAttribute : mergedDict});
+        if (varDesc != NULL) {
+          CTFontRef varied = CTFontCreateWithGraphicsFont((CGFontRef)custom_cgfont, sz, NULL, varDesc);
+          CFRelease(varDesc);
+          if (varied != NULL) {
+            CFRelease(base);
+            base = varied;
+          }
+        }
+      }
+      if (is_italic && !appliedItalicAxis) {
         CTFontRef italicCopy = CTFontCreateCopyWithSymbolicTraits(
             base, sz, NULL, kCTFontTraitItalic, kCTFontTraitItalic);
         if (italicCopy != NULL) {
@@ -1913,7 +1976,7 @@ static int zrCtReadVariations(CTFontRef f, ZrCtVariationAxis* out_axes, int max_
   return n;
 }
 
-static uint64_t zrHashCtFont(CTFontRef f) {
+static uint64_t zrHashCtFaceIdentity(CTFontRef f) {
   uint64_t h = 14695981039346656037ULL;
   CFStringRef ps = CTFontCopyPostScriptName(f);
   if (ps != NULL) {
@@ -1925,9 +1988,36 @@ static uint64_t zrHashCtFont(CTFontRef f) {
     }
     CFRelease(ps);
   }
-  uint32_t sz_tenths = (uint32_t)llround(CTFontGetSize(f) * 10.0);
-  h ^= (uint64_t)sz_tenths;
-  h *= 1099511628211ULL;
+  CFURLRef url = (CFURLRef)CTFontCopyAttribute(f, kCTFontURLAttribute);
+  if (url != NULL) {
+    CFStringRef ustr = CFURLGetString(url);
+    if (ustr != NULL) {
+      CFIndex n = CFStringGetLength(ustr);
+      for (CFIndex i = 0; i < n; ++i) {
+        UniChar ch = CFStringGetCharacterAtIndex(ustr, i);
+        h ^= (uint64_t)ch;
+        h *= 1099511628211ULL;
+      }
+    }
+    CFRelease(url);
+  } else {
+    CFDataRef head = CTFontCopyTable(f, 0x68656164u, kCTFontTableOptionNoOptions);
+    if (head != NULL) {
+      const uint8_t* ptr = CFDataGetBytePtr(head);
+      CFIndex len = CFDataGetLength(head);
+      CFIndex lim = len > 64 ? 64 : len;
+      for (CFIndex i = 0; i < lim; ++i) {
+        h ^= (uint64_t)ptr[i];
+        h *= 1099511628211ULL;
+      }
+      CFRelease(head);
+    }
+  }
+  return h | 1ULL;
+}
+
+static uint64_t zrHashCtFont(CTFontRef f) {
+  uint64_t h = zrHashCtFaceIdentity(f);
   CGAffineTransform m = CTFontGetMatrix(f);
   uint32_t slant_bits = (uint32_t)llround(m.c * 1000.0 + 5000.0);
   h ^= (uint64_t)slant_bits;
@@ -1944,6 +2034,11 @@ static uint64_t zrHashCtFont(CTFontRef f) {
     h *= 1099511628211ULL;
   }
   return h | 1ULL;
+}
+
+uint64_t zrCtFontGetFaceKey(void* ct_font_ptr) {
+  if (ct_font_ptr == NULL) return 1ULL;
+  return zrHashCtFaceIdentity((CTFontRef)ct_font_ptr);
 }
 
 uint64_t zrCtFontGetHash(void* ct_font_ptr) {

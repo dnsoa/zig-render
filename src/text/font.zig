@@ -92,6 +92,7 @@ pub const canvas_hooks: ir.CanvasHooks = .{
 };
 
 pub const MemoryFontEntry = struct {
+    stable_id: u64,
     alias: []u8,
     shared_ttf: ?*SharedFontBlob = null,
     cg_owned_bytes: ?[]u8 = null,
@@ -261,9 +262,11 @@ pub const TypoContext = struct {
             bytes_moved_to_shared = true;
         }
 
+        const stable_id = types.nextStableFontId();
         self.mu.lock();
         defer self.mu.unlock();
         try self.fonts.append(self.gpa, .{
+            .stable_id = stable_id,
             .alias = owned_alias,
             .shared_ttf = shared_ttf,
             .cg_owned_bytes = if (bytes_moved_to_shared) null else owned_bytes,
@@ -274,6 +277,7 @@ pub const TypoContext = struct {
             .hb_face = hb_face,
         });
         self.hb_mem_fonts.append(self.gpa, .{
+            .stable_id = stable_id,
             .alias = owned_alias,
             .shared_ttf = shared_ttf,
             .apple_cgfont = cg_font,
@@ -663,6 +667,8 @@ pub fn paragraphBuild(
     var did_exceed_max_lines = false;
     var ellipsis_atoms: std.ArrayListUnmanaged(ShapedAtom) = .empty;
     defer ellipsis_atoms.deinit(gpa);
+    var line_vis_atoms: std.ArrayListUnmanaged(ShapedAtom) = .empty;
+    defer line_vis_atoms.deinit(gpa);
 
     // Line-break atoms into wrapped visual lines.
     var idx: usize = 0;
@@ -684,6 +690,7 @@ pub fn paragraphBuild(
                 did_exceed_max_lines = true;
                 if (para_style.ellipsis.len > 0) {
                     var ell_st = default_style;
+                    if (ell_st.locale.len == 0) ell_st.locale = para_style.locale;
                     ell_st.letter_spacing = 0;
                     ell_st.word_spacing = 0;
                     if (comptime types.use_harfbuzz) {
@@ -692,6 +699,7 @@ pub fn paragraphBuild(
                             gpa,
                             &bridge,
                             ell_st,
+                            resolved_base_dir,
                             para_style.ellipsis,
                             &ct_fonts,
                             &dw_faces,
@@ -838,6 +846,7 @@ pub fn paragraphBuild(
                     ell_st.decoration_color = last_a.decoration_color;
                     ell_st.decoration_thickness_multiplier = last_a.decoration_thickness_mult;
                 }
+                if (ell_st.locale.len == 0) ell_st.locale = para_style.locale;
                 ell_st.letter_spacing = 0;
                 ell_st.word_spacing = 0;
                 if (comptime types.use_harfbuzz) {
@@ -846,6 +855,7 @@ pub fn paragraphBuild(
                         gpa,
                         &bridge,
                         ell_st,
+                        resolved_base_dir,
                         para_style.ellipsis,
                         &ct_fonts,
                         &dw_faces,
@@ -905,8 +915,9 @@ pub fn paragraphBuild(
                     &visible_end,
                     &accum_w,
                     full_text,
+                    span_ops,
                     resolved_base_dir,
-                    default_style,
+                    para_style.locale,
                     &ct_fonts,
                     &dw_faces,
                     &dw_blobs,
@@ -1019,15 +1030,32 @@ pub fn paragraphBuild(
         const line_left = layout.resolveLineLeft(eff_align, resolved_base_dir, container_w, accum_w, justified);
         const ell_byte: u32 = if (visible_end > line_atom_start) atoms.items[visible_end - 1].utf8_end else atoms.items[line_atom_start].utf8_start;
 
-        const has_bidi_line = try shaper_hb.reorderLineVisual(gpa, atoms.items[line_atom_start..visible_end], resolved_base_dir);
+        // Append ellipsis at the logical end before UAX #9 L2 reordering so RTL lines place it visually leftmost.
+        const vis_slice: []ShapedAtom = blk: {
+            if (line_truncated and ellipsis_atoms.items.len > 0) {
+                line_vis_atoms.clearRetainingCapacity();
+                try line_vis_atoms.appendSlice(gpa, atoms.items[line_atom_start..visible_end]);
+                const ell_lvl: u8 = if (resolved_base_dir == .rtl) 1 else 0;
+                for (ellipsis_atoms.items) |ea| {
+                    var copy = ea;
+                    copy.utf8_start = ell_byte;
+                    copy.utf8_end = ell_byte;
+                    copy.bidi_level = ell_lvl;
+                    copy.is_ellipsis = true;
+                    try line_vis_atoms.append(gpa, copy);
+                }
+                break :blk line_vis_atoms.items;
+            }
+            break :blk atoms.items[line_atom_start..visible_end];
+        };
+
+        const has_bidi_line = try shaper_hb.reorderLineVisual(gpa, vis_slice, resolved_base_dir);
 
         var pen_x = line_left;
-        var atom_i: usize = line_atom_start;
-        while (atom_i < visible_end) : (atom_i += 1) {
-            const at = atoms.items[atom_i];
+        for (vis_slice) |*at| {
             if (at.is_placeholder) {
                 const ph_idx: u16 = @intCast(placeholders_list.items.len);
-                atoms.items[atom_i].placeholder_idx = ph_idx;
+                at.placeholder_idx = ph_idx;
                 const ph_y = layout.computePlaceholderVertical(at.placeholder_spec, y_cursor, max_lh, baseline_in_line);
                 try placeholders_list.append(gpa, .{
                     .id = at.placeholder_spec.id,
@@ -1059,22 +1087,6 @@ pub fn paragraphBuild(
             });
             pen_x += at.advance;
         }
-        for (ellipsis_atoms.items) |ea| {
-            try glyphs_list.append(gpa, .{
-                .source = ea.source,
-                .glyph_id = ea.glyph_id,
-                .is_color = ea.is_color,
-                .line_idx = line_idx,
-                .utf8_start = ell_byte,
-                .utf8_end = ell_byte,
-                .x = pen_x + ea.x_offset,
-                .baseline_y = y_cursor + baseline_in_line + ea.y_offset,
-                .advance = ea.advance,
-                .font_size = ea.font_size,
-                .color = ea.color,
-            });
-            pen_x += ea.advance;
-        }
 
         try layout.coalesceLineDecorations(
             gpa,
@@ -1083,8 +1095,8 @@ pub fn paragraphBuild(
             line_left,
             y_cursor + baseline_in_line,
             max_asc,
-            atoms.items[line_atom_start..visible_end],
-            ellipsis_atoms.items,
+            vis_slice,
+            &.{},
         );
 
         const hb_atom: ?ShapedAtom = if (ended_by_hard_break and !line_truncated) atoms.items[line_atom_end] else null;
@@ -1095,7 +1107,7 @@ pub fn paragraphBuild(
                 gclusters,
                 line_idx,
                 line_left,
-                atoms.items[line_atom_start..visible_end],
+                vis_slice,
                 if (line_truncated) &.{} else atoms.items[visible_end..line_atom_end],
                 hb_atom,
             );
@@ -1106,7 +1118,7 @@ pub fn paragraphBuild(
                 gclusters,
                 line_idx,
                 line_left,
-                atoms.items[line_atom_start..visible_end],
+                vis_slice,
                 if (line_truncated) &.{} else atoms.items[visible_end..line_atom_end],
                 hb_atom,
             );

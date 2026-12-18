@@ -3,10 +3,6 @@ const std = @import("std");
 pub const Options = struct {
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
-    enable_freetype: bool = false,
-    freetype_lib: ?*std.Build.Step.Compile = null,
-    freetype_inc: ?std.Build.LazyPath = null,
-    freetype_custom_inc: ?std.Build.LazyPath = null,
 };
 
 pub fn build(b: *std.Build, src_dep: *std.Build.Dependency, opts: Options) *std.Build.Step.Compile {
@@ -18,31 +14,24 @@ pub fn build(b: *std.Build, src_dep: *std.Build.Dependency, opts: Options) *std.
     });
     mod.addIncludePath(src_dep.path("src"));
 
+    // Thread-safe statics and POSIX pthread mutexes are required: shaper_hb uses hb-ot-font tables concurrently across threads.
     var flags: std.ArrayListUnmanaged([]const u8) = .empty;
     flags.appendSlice(b.allocator, &.{
         "-std=c++11",
         "-fno-exceptions",
         "-fno-rtti",
-        "-fno-threadsafe-statics",
         "-fno-sanitize=undefined",
         "-DHAVE_OT",
+        "-DHAVE_STDBOOL_H",
+        "-DHB_NO_DEPRECATED",
         // Keep AAT (morx/kerx/ankr) enabled: Apple/CJK system fonts rely on AAT tables.
     }) catch @panic("OOM");
 
-    if (opts.enable_freetype) {
-        if (opts.freetype_custom_inc) |ci| mod.addIncludePath(ci);
-        if (opts.freetype_inc) |fi| mod.addIncludePath(fi);
-        if (opts.freetype_lib) |fl| {
-            mod.linkLibrary(fl);
-        } else {
-            mod.linkSystemLibrary("freetype", .{});
-        }
+    if (opts.target.result.os.tag != .windows) {
         flags.appendSlice(b.allocator, &.{
-            "-DHAVE_FREETYPE=1",
-            "-DHAVE_FT_GET_VAR_BLEND_COORDINATES=1",
-            "-DHAVE_FT_SET_VAR_BLEND_COORDINATES=1",
-            "-DHAVE_FT_DONE_MM_VAR=1",
-            "-DHAVE_FT_GET_TRANSFORM=1",
+            "-DHAVE_UNISTD_H",
+            "-DHAVE_SYS_MMAN_H",
+            "-DHAVE_PTHREAD=1",
         }) catch @panic("OOM");
     }
 

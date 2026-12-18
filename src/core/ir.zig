@@ -2045,7 +2045,7 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                                 const eb = if (ph.spec.baseline_offset > 0)
                                     ph.spec.baseline_offset
                                 else if (ph.spec.baseline_offset < 0)
-                                    h - ph.spec.baseline_offset
+                                    @max(0.0, h + ph.spec.baseline_offset)
                                 else
                                     h;
                                 break :blk baseline - eb;

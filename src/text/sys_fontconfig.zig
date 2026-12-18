@@ -223,11 +223,216 @@ fn matchViaFontconfig(
     };
 }
 
+pub const SfntProbe = struct {
+    valid: bool = false,
+    has_color: bool = false,
+    has_glyph: bool = false,
+};
+
+fn sfntReadU16(buf: []const u8, off: usize) ?u16 {
+    if (off + 2 > buf.len) return null;
+    return std.mem.readInt(u16, buf[off..][0..2], .big);
+}
+
+fn sfntReadU32(buf: []const u8, off: usize) ?u32 {
+    if (off + 4 > buf.len) return null;
+    return std.mem.readInt(u32, buf[off..][0..4], .big);
+}
+
+const SfntDirInfo = struct {
+    valid: bool = false,
+    has_color: bool = false,
+    cmap_off: u32 = 0,
+    cmap_len: u32 = 0,
+};
+
+fn sfntParseDir(hdr: []const u8, face_index: u32) SfntDirInfo {
+    var out: SfntDirInfo = .{};
+    const top = sfntReadU32(hdr, 0) orelse return out;
+    var face_off: usize = 0;
+    if (top == 0x74746366) { // 'ttcf'
+        const num_fonts = sfntReadU32(hdr, 8) orelse return out;
+        if (num_fonts == 0) return out;
+        const idx = @min(face_index, num_fonts - 1);
+        face_off = sfntReadU32(hdr, 12 + @as(usize, idx) * 4) orelse return out;
+    } else if (top != 0x00010000 and top != 0x74727565 and top != 0x4F54544F) {
+        return out;
+    }
+
+    const sfnt_tag = sfntReadU32(hdr, face_off) orelse return out;
+    if (sfnt_tag != 0x00010000 and sfnt_tag != 0x74727565 and sfnt_tag != 0x4F54544F) return out;
+    const num_tables = sfntReadU16(hdr, face_off + 4) orelse return out;
+    if (num_tables == 0) return out;
+
+    out.valid = true;
+    const tbl_base = face_off + 12;
+    for (0..num_tables) |ti| {
+        const rec = tbl_base + ti * 16;
+        if (rec + 16 > hdr.len) break;
+        const tag = sfntReadU32(hdr, rec) orelse break;
+        const off = sfntReadU32(hdr, rec + 8) orelse break;
+        const len = sfntReadU32(hdr, rec + 12) orelse break;
+        if (tag == 0x636D6170) { // 'cmap'
+            out.cmap_off = off;
+            out.cmap_len = len;
+        } else if (tag == 0x43424454 or tag == 0x434F4C52 or tag == 0x73626978) { // 'CBDT'/'COLR'/'sbix'
+            out.has_color = true;
+        }
+    }
+    return out;
+}
+
+fn sfntLookupCmapFormat4(sub: []const u8, cp: u21) bool {
+    if (cp > 0xFFFF or sub.len < 16) return false;
+    const cp16: u16 = @intCast(cp);
+    const seg_count_x2 = sfntReadU16(sub, 6) orelse return false;
+    if (seg_count_x2 == 0 or (seg_count_x2 & 1) != 0) return false;
+    const seg_count: usize = seg_count_x2 / 2;
+    const end_off: usize = 14;
+    const start_off: usize = end_off + seg_count_x2 + 2;
+    const delta_off: usize = start_off + seg_count_x2;
+    const range_off: usize = delta_off + seg_count_x2;
+    if (range_off + seg_count_x2 > sub.len) return false;
+
+    var lo: usize = 0;
+    var hi: usize = seg_count;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const ec = sfntReadU16(sub, end_off + mid * 2) orelse return false;
+        if (ec < cp16) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo >= seg_count) return false;
+    const sc = sfntReadU16(sub, start_off + lo * 2) orelse return false;
+    if (cp16 < sc) return false;
+    const id_delta = sfntReadU16(sub, delta_off + lo * 2) orelse return false;
+    const ro_pos = range_off + lo * 2;
+    const id_range = sfntReadU16(sub, ro_pos) orelse return false;
+    if (id_range == 0) {
+        return ((cp16 +% id_delta) != 0);
+    }
+    const g_pos = ro_pos + id_range + @as(usize, cp16 - sc) * 2;
+    const raw_g = sfntReadU16(sub, g_pos) orelse return false;
+    if (raw_g == 0) return false;
+    return ((raw_g +% id_delta) != 0);
+}
+
+fn sfntLookupCmapFormat12(sub: []const u8, cp: u21) bool {
+    if (sub.len < 16) return false;
+    const num_groups = sfntReadU32(sub, 12) orelse return false;
+    const cp32: u32 = @intCast(cp);
+    var lo: usize = 0;
+    var hi: usize = @min(@as(usize, num_groups), (sub.len - 16) / 12);
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const goff = 16 + mid * 12;
+        const end_c = sfntReadU32(sub, goff + 4) orelse return false;
+        if (end_c < cp32) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo >= @min(@as(usize, num_groups), (sub.len - 16) / 12)) return false;
+    const goff = 16 + lo * 12;
+    const start_c = sfntReadU32(sub, goff) orelse return false;
+    if (cp32 < start_c) return false;
+    const start_g = sfntReadU32(sub, goff + 8) orelse return false;
+    return (start_g + (cp32 - start_c)) != 0;
+}
+
+fn sfntLookupCmap(cmap: []const u8, cp: u21) bool {
+    const n_sub = sfntReadU16(cmap, 2) orelse return false;
+    var best_f12: ?usize = null;
+    var best_f4: ?usize = null;
+    for (0..n_sub) |i| {
+        const rec = 4 + i * 8;
+        if (rec + 8 > cmap.len) break;
+        const plat = sfntReadU16(cmap, rec) orelse break;
+        const enc = sfntReadU16(cmap, rec + 2) orelse break;
+        const sub_off = sfntReadU32(cmap, rec + 4) orelse break;
+        if (sub_off >= cmap.len) continue;
+        const is_unicode = (plat == 0) or (plat == 3 and (enc == 1 or enc == 10));
+        if (!is_unicode) continue;
+        const fmt = sfntReadU16(cmap, sub_off) orelse continue;
+        if (fmt == 12) best_f12 = sub_off;
+        if (fmt == 4 and best_f4 == null) best_f4 = sub_off;
+    }
+    if (best_f12) |off| return sfntLookupCmapFormat12(cmap[off..], cp);
+    if (best_f4) |off| return sfntLookupCmapFormat4(cmap[off..], cp);
+    return false;
+}
+
+pub fn sfntProbeCoverageBytes(data: []const u8, face_index: u32, cp: ?u21) SfntProbe {
+    const dir = sfntParseDir(data, face_index);
+    if (!dir.valid) return .{};
+    var has_g = (cp == null);
+    if (cp) |target_cp| {
+        if (dir.cmap_len > 0 and @as(usize, dir.cmap_off) + @as(usize, dir.cmap_len) <= data.len) {
+            has_g = sfntLookupCmap(data[dir.cmap_off .. dir.cmap_off + dir.cmap_len], target_cp);
+        }
+    }
+    return .{ .valid = true, .has_color = dir.has_color, .has_glyph = has_g };
+}
+
+fn preadAll(fd: std.posix.fd_t, buf: []u8, offset: usize) usize {
+    if (comptime !can_dlopen) return 0;
+    var got: usize = 0;
+    while (got < buf.len) {
+        const rc = std.c.pread(fd, buf.ptr + got, buf.len - got, @intCast(offset + got));
+        if (rc <= 0) break;
+        got += @intCast(rc);
+    }
+    return got;
+}
+
+fn probeSfntCoverage(gpa: std.mem.Allocator, path: []const u8, face_index: u32, cp: ?u21) SfntProbe {
+    if (comptime !(ttf.is_posix_fs and can_dlopen)) return .{};
+    const fd = std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch return .{};
+    defer std.Io.Threaded.closeFd(fd);
+
+    var hdr: [4096]u8 = undefined;
+    const hdr_len = preadAll(fd, &hdr, 0);
+    const dir = sfntParseDir(hdr[0..hdr_len], face_index);
+    if (!dir.valid) return .{};
+
+    var has_g = (cp == null);
+    if (cp) |target_cp| {
+        if (dir.cmap_len > 0 and dir.cmap_len <= 4 * 1024 * 1024) {
+            var stack_cmap: [16384]u8 = undefined;
+            if (dir.cmap_len <= stack_cmap.len) {
+                const got = preadAll(fd, stack_cmap[0..dir.cmap_len], dir.cmap_off);
+                if (got == dir.cmap_len) has_g = sfntLookupCmap(stack_cmap[0..got], target_cp);
+            } else if (gpa.alloc(u8, dir.cmap_len)) |heap_cmap| {
+                defer gpa.free(heap_cmap);
+                const got = preadAll(fd, heap_cmap, dir.cmap_off);
+                if (got == dir.cmap_len) has_g = sfntLookupCmap(heap_cmap[0..got], target_cp);
+            } else |_| {}
+        }
+    }
+    return .{ .valid = true, .has_color = dir.has_color, .has_glyph = has_g };
+}
+
+fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0 or needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
 fn matchViaAndroidNdk(
     gpa: std.mem.Allocator,
+    family: []const u8,
     weight: ir.FontWeight,
     italic: bool,
     locale: []const u8,
+    cluster_cp: ?u21,
+    prefer_emoji: bool,
 ) ?MatchedFontPath {
     if (comptime !(can_dlopen and is_android)) return null;
     const handle = dl_c.dlopen("libandroid.so", dl_c.RTLD_LAZY) orelse return null;
@@ -256,6 +461,12 @@ fn matchViaAndroidNdk(
     const iter = open_fn() orelse return null;
     defer close_iter(iter);
 
+    const want_mono = std.ascii.eqlIgnoreCase(family, "monospace") or std.ascii.eqlIgnoreCase(family, "ui-monospace");
+    const want_serif = std.ascii.eqlIgnoreCase(family, "serif") or std.ascii.eqlIgnoreCase(family, "ui-serif");
+    const want_explicit = family.len > 0 and !want_mono and !want_serif and
+        !std.ascii.eqlIgnoreCase(family, "sans-serif") and
+        !std.ascii.eqlIgnoreCase(family, "system-ui");
+
     const target_wt: i32 = @intCast(@backingInt(weight));
     var best_score: i32 = std.math.maxInt(i32);
     var best_path: [512]u8 = undefined;
@@ -267,26 +478,45 @@ fn matchViaAndroidNdk(
         const path_z = get_path(font) orelse continue;
         const path = std.mem.span(path_z);
         if (path.len == 0 or path.len >= best_path.len) continue;
-        if (!looksLikeSupportedSfntFile(path)) continue;
+        const idx_i = get_idx(font);
+        const face_idx: u32 = if (idx_i >= 0) @intCast(idx_i) else 0;
 
-        const w_diff = @abs(@as(i32, get_wt(font)) - target_wt);
-        const i_pen: i32 = if (is_it(font) != italic) 200 else 0;
-        var loc_pen: i32 = 0;
+        const probe = probeSfntCoverage(gpa, path, face_idx, cluster_cp);
+        if (!probe.valid) continue;
+        if (cluster_cp != null and !probe.has_glyph) continue;
+
+        const base_name = std.fs.path.basename(path);
+        const is_emoji_font = probe.has_color or containsAsciiIgnoreCase(base_name, "emoji");
+        var score: i32 = @as(i32, @intCast(@abs(@as(i32, get_wt(font)) - target_wt)));
+        if (is_it(font) != italic) score += 200;
+
+        if (prefer_emoji) {
+            score += if (is_emoji_font) -1000 else 800;
+        } else if (is_emoji_font) {
+            score += 400;
+        }
+
+        if (want_mono) {
+            if (containsAsciiIgnoreCase(base_name, "mono")) score -= 350;
+        } else if (want_serif) {
+            if (containsAsciiIgnoreCase(base_name, "serif")) score -= 350;
+        } else if (want_explicit) {
+            if (containsAsciiIgnoreCase(base_name, family)) score -= 450;
+        }
+
         if (locale.len > 0 and get_loc != null) {
             if (get_loc.?(font)) |flz| {
                 const fl = std.mem.span(flz);
-                if (!std.ascii.startsWithIgnoreCase(fl, locale[0..@min(locale.len, 2)])) {
-                    loc_pen = 500;
+                if (fl.len > 0 and !std.ascii.startsWithIgnoreCase(fl, locale[0..@min(locale.len, 2)])) {
+                    score += 500;
                 }
             }
         }
-        const score = w_diff + i_pen + loc_pen;
         if (score < best_score) {
             best_score = score;
             @memcpy(best_path[0..path.len], path);
             best_len = path.len;
-            const idx_i = get_idx(font);
-            best_idx = if (idx_i >= 0) @intCast(idx_i) else 0;
+            best_idx = face_idx;
         }
     }
 
@@ -328,7 +558,7 @@ pub fn matchSystemFontPath(
     if (matchViaFontconfig(gpa, family, weight, italic, locale, cluster_cp, prefer_emoji)) |m| {
         return m;
     }
-    if (matchViaAndroidNdk(gpa, weight, italic, locale)) |m| {
+    if (matchViaAndroidNdk(gpa, family, weight, italic, locale, cluster_cp, prefer_emoji)) |m| {
         return m;
     }
     if (comptime ttf.is_posix_fs) {
@@ -370,4 +600,22 @@ pub fn matchSystemFontPath(
         }
     }
     return null;
+}
+
+test "sfntProbeCoverageBytes: verifies cmap glyph coverage and color table detection on minimal TTF" {
+    const gpa = std.testing.allocator;
+    const ttf_bytes = try @import("font.zig").buildMinimalTestTtf(gpa);
+    defer gpa.free(ttf_bytes);
+
+    const p_a = sfntProbeCoverageBytes(ttf_bytes, 0, 'A');
+    try std.testing.expect(p_a.valid);
+    try std.testing.expect(!p_a.has_color);
+    try std.testing.expect(p_a.has_glyph);
+
+    const p_cjk = sfntProbeCoverageBytes(ttf_bytes, 0, 0x4E2D);
+    try std.testing.expect(p_cjk.valid);
+    try std.testing.expect(!p_cjk.has_glyph);
+
+    const p_bad = sfntProbeCoverageBytes("not-a-font", 0, 'A');
+    try std.testing.expect(!p_bad.valid);
 }

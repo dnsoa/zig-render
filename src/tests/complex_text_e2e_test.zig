@@ -756,3 +756,153 @@ test "PR-4 (E2E GPU Parity & OOM): Multilingual complex scripts (Latin+CJK locl+
     }
     try std.testing.expect(oom_succeeded);
 }
+
+test "Audit hardening: ParagraphStyle.locale fallback, RTL visual-left ellipsis, span style retention on truncated cursive tail, bounded hb_face_cache, stable memory font IDs & custom variable font auto-wght" {
+    if (comptime !text_types.use_harfbuzz) return;
+    const gpa = std.testing.allocator;
+
+    var fonts = canvas.FontContext.init(gpa);
+    defer fonts.deinit();
+
+    // 1. ParagraphStyle.locale fallback (empty TextStyle.locale) differentiates zh-Hans vs ja.
+    const cjk_sample = "\u{76F4}\u{9AA8}\u{5203}\u{6D77}\u{9580}\u{5FA9}\u{6B21}";
+    var zh_p = try buildSingleSpanPara(&fonts, .{ .family = "sans-serif", .size = 24.0 }, .{ .locale = "zh-Hans" }, cjk_sample, 400.0);
+    defer zh_p.release();
+    var ja_p = try buildSingleSpanPara(&fonts, .{ .family = "sans-serif", .size = 24.0 }, .{ .locale = "ja" }, cjk_sample, 400.0);
+    defer ja_p.release();
+    const zh_np: *const nfont.NativeParagraph = @ptrCast(@alignCast(zh_p.inner.?.native_para.?));
+    const ja_np: *const nfont.NativeParagraph = @ptrCast(@alignCast(ja_p.inner.?.native_para.?));
+    var para_loc_diff = false;
+    for (zh_np.glyphs, ja_np.glyphs) |zg, jg| {
+        const zh_h: u64 = switch (zg.source) {
+            .ct_font => |cf| cf.font_hash,
+            .dw_face => |df| df.font_hash,
+            .ft_face => |ff| ff.font_hash,
+            else => 0,
+        };
+        const ja_h: u64 = switch (jg.source) {
+            .ct_font => |cf| cf.font_hash,
+            .dw_face => |df| df.font_hash,
+            .ft_face => |ff| ff.font_hash,
+            else => 0,
+        };
+        if (zg.glyph_id != jg.glyph_id or zh_h != ja_h) {
+            para_loc_diff = true;
+            break;
+        }
+    }
+    try std.testing.expect(para_loc_diff);
+
+    // 2. RTL max_lines + ellipsis places ellipsis at visual leftmost and shifts cluster visual_x rightward;
+    //    styled bold/colored Arabic span keeps its exact span color/weight after cursive tail reshaping.
+    const c_gold = geom.Color.rgba(1.0, 0.85, 0.2, 1.0);
+    var rtl_trunc = blk: {
+        var pb = canvas.ParagraphBuilder.init(&fonts);
+        defer pb.deinit();
+        try pb.setParagraphStyle(.{ .base_direction = .rtl, .max_lines = 1, .ellipsis = "\u{2026}" });
+        try pb.pushStyle(.{ .family = "sans-serif", .size = 22.0, .weight = .w700, .color = c_gold });
+        try pb.addText("\u{0628}\u{0628}\u{0628}\u{0628}\u{0628}\u{0628}\u{0628}\u{0628}\u{0628}\u{0628}");
+        pb.popStyle();
+        break :blk try pb.build(60.0);
+    };
+    defer rtl_trunc.release();
+    try std.testing.expect(rtl_trunc.metrics().did_exceed_max_lines);
+    const rt_np: *const nfont.NativeParagraph = @ptrCast(@alignCast(rtl_trunc.inner.?.native_para.?));
+    var ell_x: ?f32 = null;
+    var ell_w: f32 = 0;
+    var min_ar_x: f32 = std.math.inf(f32);
+    for (rt_np.glyphs) |g| {
+        if (g.utf8_start == g.utf8_end) {
+            ell_x = if (ell_x) |prev| @min(prev, g.x) else g.x;
+            ell_w += g.advance;
+        } else {
+            min_ar_x = @min(min_ar_x, g.x);
+            try std.testing.expect(std.meta.eql(c_gold, g.color));
+        }
+    }
+    try std.testing.expect(ell_x != null and ell_w > 0);
+    try std.testing.expect(ell_x.? + ell_w <= min_ar_x + 1.0);
+    const rt_clusters = rtl_trunc.inner.?.clusters;
+    try std.testing.expect(rt_clusters.len > 0);
+    var min_cl_x: f32 = std.math.inf(f32);
+    for (rt_clusters) |c| min_cl_x = @min(min_cl_x, c.visual_x);
+    try std.testing.expect(min_cl_x >= ell_x.? + ell_w - 1.0);
+
+    // 3. Size-independent macOS hb_face_cache stays bounded across 20 font sizes,
+    //    and two memory fonts with identical PostScript name get distinct font_hashes.
+    const typo_ctx = nfont.TypoContext.create(gpa) orelse return error.OutOfMemory;
+    defer nfont.TypoContext.destroy(typo_ctx);
+
+    const sz_text = "Hello";
+    for (0..20) |si| {
+        const sz: f32 = 10.0 + @as(f32, @floatFromInt(si));
+        const ops = [_]canvas.SpanOp{
+            .{ .push = .{ .family = "sans-serif", .size = sz } },
+            .{ .text = .{ .start = 0, .len = sz_text.len } },
+            .pop,
+        };
+        var p = try nfont.paragraphBuild(gpa, typo_ctx, .{}, &ops, sz_text, 400.0);
+        p.release();
+    }
+    try std.testing.expect(typo_ctx.hb_face_cache.items.len <= 2);
+
+    const min_ttf = try nfont.buildMinimalTestTtf(gpa);
+    defer gpa.free(min_ttf);
+    try typo_ctx.registerFont(min_ttf, "DupPsA");
+    try typo_ctx.registerFont(min_ttf, "DupPsB");
+    const ops_a = [_]canvas.SpanOp{
+        .{ .push = .{ .family = "DupPsA", .size = 18.0 } },
+        .{ .text = .{ .start = 0, .len = 1 } },
+        .pop,
+    };
+    const ops_b = [_]canvas.SpanOp{
+        .{ .push = .{ .family = "DupPsB", .size = 18.0 } },
+        .{ .text = .{ .start = 0, .len = 1 } },
+        .pop,
+    };
+    var pa = try nfont.paragraphBuild(gpa, typo_ctx, .{}, &ops_a, "A", 100.0);
+    defer pa.release();
+    var pb_mem = try nfont.paragraphBuild(gpa, typo_ctx, .{}, &ops_b, "A", 100.0);
+    defer pb_mem.release();
+    const np_a: *const nfont.NativeParagraph = @ptrCast(@alignCast(pa.inner.?.native_para.?));
+    const np_b: *const nfont.NativeParagraph = @ptrCast(@alignCast(pb_mem.inner.?.native_para.?));
+    const hash_a: u64 = switch (np_a.glyphs[0].source) {
+        .ct_font => |cf| cf.font_hash,
+        .dw_face => |df| df.font_hash,
+        .ft_face => |ff| ff.font_hash,
+        .ttf => |tf| tf.font.font_hash,
+        else => 0,
+    };
+    const hash_b: u64 = switch (np_b.glyphs[0].source) {
+        .ct_font => |cf| cf.font_hash,
+        .dw_face => |df| df.font_hash,
+        .ft_face => |ff| ff.font_hash,
+        .ttf => |tf| tf.font.font_hash,
+        else => 0,
+    };
+    try std.testing.expect(hash_a != 0 and hash_b != 0 and hash_a != hash_b);
+
+    // 4. macOS custom memory variable font automatically merges `weight` -> `wght` without explicit `.variations`.
+    if (comptime builtin.target.os.tag == .macos) {
+        const sfns_path = "/System/Library/Fonts/SFNS.ttf";
+        if (std.posix.openat(std.posix.AT.FDCWD, sfns_path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0)) |fd| {
+            defer std.Io.Threaded.closeFd(fd);
+            var sfns_bytes: std.ArrayListUnmanaged(u8) = .empty;
+            defer sfns_bytes.deinit(gpa);
+            var chunk: [16384]u8 = undefined;
+            while (true) {
+                const n = std.posix.read(fd, &chunk) catch break;
+                if (n == 0) break;
+                try sfns_bytes.appendSlice(gpa, chunk[0..n]);
+            }
+            if (sfns_bytes.items.len > 1024) {
+                try fonts.registerMemoryFont(sfns_bytes.items, "MemVarSFNS");
+                var p_light = try buildSingleSpanPara(&fonts, .{ .family = "MemVarSFNS", .size = 24.0, .weight = .w200 }, .{}, "WWWW", 400.0);
+                defer p_light.release();
+                var p_heavy = try buildSingleSpanPara(&fonts, .{ .family = "MemVarSFNS", .size = 24.0, .weight = .w800 }, .{}, "WWWW", 400.0);
+                defer p_heavy.release();
+                try std.testing.expect(p_heavy.metrics().longest_line_width > p_light.metrics().longest_line_width + 1.0);
+            }
+        } else |_| {}
+    }
+}

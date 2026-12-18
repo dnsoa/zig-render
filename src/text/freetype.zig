@@ -550,17 +550,24 @@ pub const FtFaceInstance = struct {
             &.{};
         errdefer if (owned_vars.len > 0) gpa.free(owned_vars);
 
+        var eff_oblique = oblique;
+        for (owned_vars) |v| {
+            if (std.mem.eql(u8, &v.tag, "ital") or std.mem.eql(u8, &v.tag, "slnt")) {
+                eff_oblique = 0;
+                break;
+            }
+        }
         const node = try gpa.create(FtFaceInstance);
         var fhash = types.computeFontHash(face.stable_id, face.face_index, owned_vars);
-        if (@abs(oblique) > 0.01) {
-            fhash ^= @as(u64, @intFromFloat(@abs(oblique) * 1000.0)) << 1;
+        if (@abs(eff_oblique) > 0.01) {
+            fhash ^= @as(u64, @intFromFloat(@abs(eff_oblique) * 1000.0)) << 1;
         }
         node.* = .{
             .gpa = gpa,
             .face = face.retain(),
             .variations = owned_vars,
             .font_hash = fhash,
-            .oblique = oblique,
+            .oblique = eff_oblique,
         };
         return node;
     }
