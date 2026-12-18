@@ -1425,6 +1425,12 @@ pub const Texture = struct {
     }
 };
 
+pub const RecordedGradient = union(enum) {
+    linear: struct { start: geom.Point, end: geom.Point },
+    radial: struct { center: geom.Point, radius: f32 },
+    sweep: struct { center: geom.Point, start_deg: f32, end_deg: f32 },
+};
+
 pub const RecordedOp = union(enum) {
     save,
     save_layer: struct { bounds: geom.Rect, opts: geom.LayerOptions },
@@ -1432,6 +1438,7 @@ pub const RecordedOp = union(enum) {
     translate: geom.Point,
     scale: geom.Point,
     rotate_deg: f32,
+    concat: geom.Mat2D,
     clip_rect: geom.Rect,
     clip_rrect: geom.RRect,
     clip_path: struct { path: Path, bounds: geom.Rect },
@@ -1441,6 +1448,7 @@ pub const RecordedOp = union(enum) {
     draw_paint: geom.Color,
     fill_rect: struct { rect: geom.Rect, color: geom.Color },
     fill_rrect: struct { rrect: geom.RRect, color: geom.Color },
+    fill_rrect_diff: struct { outer: geom.RRect, inner: geom.RRect, color: geom.Color },
     clear_rrect: geom.RRect,
     stroke_rrect: struct { rrect: geom.RRect, color: geom.Color, width: f32 },
     fill_linear_gradient: struct {
@@ -1469,10 +1477,31 @@ pub const RecordedOp = union(enum) {
     backdrop_filter: geom.BackdropFilter,
     draw_line: struct { p0: geom.Point, p1: geom.Point, color: geom.Color, width: f32 },
     fill_path: struct { path: Path, bounds: geom.Rect, color: geom.Color },
+    fill_path_gradient: struct {
+        path: Path,
+        bounds: geom.Rect,
+        grad: RecordedGradient,
+        stops_off: u32,
+        stops_len: u32,
+    },
     stroke_path: struct {
         path: Path,
         bounds: geom.Rect,
         color: geom.Color,
+        width: f32,
+        cap: geom.StrokeCap = .round,
+        join: geom.StrokeJoin = .round,
+        miter_limit: f32 = 4.0,
+        dash_off: u32 = 0,
+        dash_len: u32 = 0,
+        dash_offset: f32 = 0.0,
+    },
+    stroke_path_gradient: struct {
+        path: Path,
+        bounds: geom.Rect,
+        grad: RecordedGradient,
+        stops_off: u32,
+        stops_len: u32,
         width: f32,
         cap: geom.StrokeCap = .round,
         join: geom.StrokeJoin = .round,
@@ -1498,7 +1527,9 @@ fn releaseOpHandles(op: *RecordedOp) void {
     switch (op.*) {
         .clip_path => |*cp| cp.path.release(),
         .fill_path => |*fp| fp.path.release(),
+        .fill_path_gradient => |*fg| fg.path.release(),
         .stroke_path => |*sp| sp.path.release(),
+        .stroke_path_gradient => |*sg| sg.path.release(),
         .draw_texture => |*dt| dt.tex.release(),
         .draw_paragraph => |*dp| dp.para.release(),
         .draw_display_list => |*dd| dd.child.release(),
@@ -2253,6 +2284,16 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                 try self.ops.append(self.gpa, .{ .rotate_deg = deg });
             }
 
+            pub fn concat(self: *Self, m: geom.Mat2D) !void {
+                if (!std.math.isFinite(m.a) or !std.math.isFinite(m.b) or
+                    !std.math.isFinite(m.c) or !std.math.isFinite(m.d) or
+                    !std.math.isFinite(m.tx) or !std.math.isFinite(m.ty))
+                {
+                    return;
+                }
+                try self.ops.append(self.gpa, .{ .concat = m });
+            }
+
             pub fn clipRect(self: *Self, rect: geom.Rect) !void {
                 try self.ops.append(self.gpa, .{ .clip_rect = rect });
             }
@@ -2291,6 +2332,21 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
             pub fn fillRoundedRect(self: *Self, rect: geom.Rect, radii: geom.CornerRadii, color: geom.Color) !void {
                 try self.ops.append(self.gpa, .{ .fill_rrect = .{
                     .rrect = .{ .rect = rect, .radii = radii },
+                    .color = color,
+                } });
+            }
+
+            pub fn fillRoundedRectDifference(
+                self: *Self,
+                outer_rect: geom.Rect,
+                outer_radii: geom.CornerRadii,
+                inner_rect: geom.Rect,
+                inner_radii: geom.CornerRadii,
+                color: geom.Color,
+            ) !void {
+                try self.ops.append(self.gpa, .{ .fill_rrect_diff = .{
+                    .outer = .{ .rect = outer_rect, .radii = outer_radii },
+                    .inner = .{ .rect = inner_rect, .radii = inner_radii },
                     .color = color,
                 } });
             }
@@ -2363,11 +2419,97 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                 try self.ops.append(self.gpa, .{ .draw_line = .{ .p0 = p0, .p1 = p1, .color = color, .width = width } });
             }
 
+            fn appendDashPattern(self: *Self, dash: []const f32) !struct { off: u32, len: u32 } {
+                if (dash.len == 0) return .{ .off = 0, .len = 0 };
+                var sum: f32 = 0.0;
+                for (dash) |d| {
+                    if (!std.math.isFinite(d) or d < 0) return .{ .off = 0, .len = 0 };
+                    sum += d;
+                }
+                if (sum <= 1e-4) return .{ .off = 0, .len = 0 };
+                const old_len = self.dash_intervals.items.len;
+                errdefer self.dash_intervals.items.len = old_len;
+                const off: u32 = @intCast(old_len);
+                try self.dash_intervals.appendSlice(self.gpa, dash);
+                if ((dash.len % 2) != 0) {
+                    try self.dash_intervals.appendSlice(self.gpa, dash);
+                }
+                return .{
+                    .off = off,
+                    .len = @as(u32, @intCast(self.dash_intervals.items.len)) - off,
+                };
+            }
+
+            fn appendBrushGradientStops(
+                self: *Self,
+                brush: geom.PaintBrush,
+            ) !?struct { grad: RecordedGradient, off: u32, len: u32 } {
+                var rec_grad: RecordedGradient = undefined;
+                var stops: []const geom.GradientStop = &.{};
+                switch (brush) {
+                    .solid => return null,
+                    .linear_gradient => |lg| {
+                        if (lg.stops.len < 2 or !std.math.isFinite(lg.start.x) or !std.math.isFinite(lg.start.y) or
+                            !std.math.isFinite(lg.end.x) or !std.math.isFinite(lg.end.y))
+                        {
+                            return null;
+                        }
+                        rec_grad = .{ .linear = .{ .start = lg.start, .end = lg.end } };
+                        stops = lg.stops;
+                    },
+                    .radial_gradient => |rg| {
+                        if (rg.stops.len < 2 or !std.math.isFinite(rg.center.x) or !std.math.isFinite(rg.center.y) or
+                            !std.math.isFinite(rg.radius) or rg.radius <= 0)
+                        {
+                            return null;
+                        }
+                        rec_grad = .{ .radial = .{ .center = rg.center, .radius = rg.radius } };
+                        stops = rg.stops;
+                    },
+                    .sweep_gradient => |sg| {
+                        if (sg.stops.len < 2 or !std.math.isFinite(sg.center.x) or !std.math.isFinite(sg.center.y) or
+                            !std.math.isFinite(sg.start_deg) or !std.math.isFinite(sg.end_deg) or
+                            @abs(sg.end_deg - sg.start_deg) <= 1e-4)
+                        {
+                            return null;
+                        }
+                        rec_grad = .{ .sweep = .{ .center = sg.center, .start_deg = sg.start_deg, .end_deg = sg.end_deg } };
+                        stops = sg.stops;
+                    },
+                }
+                const old_len = self.grad_stops.items.len;
+                errdefer self.grad_stops.items.len = old_len;
+                const off: u32 = @intCast(old_len);
+                const len: u32 = @intCast(stops.len);
+                try self.grad_stops.appendSlice(self.gpa, stops);
+                return .{ .grad = rec_grad, .off = off, .len = len };
+            }
+
             pub fn fillPath(self: *Self, path: Path, color: geom.Color) !void {
                 if (path.inner == null) return;
                 var retained = path.retain();
                 errdefer retained.release();
                 try self.ops.append(self.gpa, .{ .fill_path = .{ .path = retained, .bounds = path.bounds(), .color = color } });
+            }
+
+            pub fn fillPathBrush(self: *Self, path: Path, brush: geom.PaintBrush) !void {
+                switch (brush) {
+                    .solid => |c| return self.fillPath(path, c),
+                    else => {},
+                }
+                if (path.inner == null) return;
+                const old_stops_len = self.grad_stops.items.len;
+                errdefer self.grad_stops.items.len = old_stops_len;
+                const g = (try self.appendBrushGradientStops(brush)) orelse return;
+                var retained = path.retain();
+                errdefer retained.release();
+                try self.ops.append(self.gpa, .{ .fill_path_gradient = .{
+                    .path = retained,
+                    .bounds = path.bounds(),
+                    .grad = g.grad,
+                    .stops_off = g.off,
+                    .stops_len = g.len,
+                } });
             }
 
             pub fn strokePath(self: *Self, path: Path, color: geom.Color, width: f32) !void {
@@ -2376,27 +2518,9 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
 
             pub fn strokePathStyled(self: *Self, path: Path, color: geom.Color, style: geom.StrokeStyle) !void {
                 if (path.inner == null) return;
-                var dash_off: u32 = 0;
-                var dash_len: u32 = 0;
-                if (style.dash.len > 0) {
-                    var valid = true;
-                    var sum: f32 = 0.0;
-                    for (style.dash) |d| {
-                        if (!std.math.isFinite(d) or d < 0) {
-                            valid = false;
-                            break;
-                        }
-                        sum += d;
-                    }
-                    if (valid and sum > 1e-4) {
-                        dash_off = @intCast(self.dash_intervals.items.len);
-                        try self.dash_intervals.appendSlice(self.gpa, style.dash);
-                        if ((style.dash.len % 2) != 0) {
-                            try self.dash_intervals.appendSlice(self.gpa, style.dash);
-                        }
-                        dash_len = @as(u32, @intCast(self.dash_intervals.items.len)) - dash_off;
-                    }
-                }
+                const old_dash_len = self.dash_intervals.items.len;
+                errdefer self.dash_intervals.items.len = old_dash_len;
+                const dp = try self.appendDashPattern(style.dash);
                 var retained = path.retain();
                 errdefer retained.release();
                 try self.ops.append(self.gpa, .{ .stroke_path = .{
@@ -2407,8 +2531,40 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                     .cap = style.cap,
                     .join = style.join,
                     .miter_limit = if (std.math.isFinite(style.miter_limit) and style.miter_limit >= 1.0) style.miter_limit else 1.0,
-                    .dash_off = dash_off,
-                    .dash_len = dash_len,
+                    .dash_off = dp.off,
+                    .dash_len = dp.len,
+                    .dash_offset = if (std.math.isFinite(style.dash_offset)) style.dash_offset else 0.0,
+                } });
+            }
+
+            pub fn strokePathBrush(self: *Self, path: Path, brush: geom.PaintBrush, style: geom.StrokeStyle) !void {
+                switch (brush) {
+                    .solid => |c| return self.strokePathStyled(path, c, style),
+                    else => {},
+                }
+                if (path.inner == null) return;
+                const old_stops_len = self.grad_stops.items.len;
+                const old_dash_len = self.dash_intervals.items.len;
+                errdefer {
+                    self.grad_stops.items.len = old_stops_len;
+                    self.dash_intervals.items.len = old_dash_len;
+                }
+                const g = (try self.appendBrushGradientStops(brush)) orelse return;
+                const dp = try self.appendDashPattern(style.dash);
+                var retained = path.retain();
+                errdefer retained.release();
+                try self.ops.append(self.gpa, .{ .stroke_path_gradient = .{
+                    .path = retained,
+                    .bounds = path.bounds(),
+                    .grad = g.grad,
+                    .stops_off = g.off,
+                    .stops_len = g.len,
+                    .width = style.width,
+                    .cap = style.cap,
+                    .join = style.join,
+                    .miter_limit = if (std.math.isFinite(style.miter_limit) and style.miter_limit >= 1.0) style.miter_limit else 1.0,
+                    .dash_off = dp.off,
+                    .dash_len = dp.len,
                     .dash_offset = if (std.math.isFinite(style.dash_offset)) style.dash_offset else 0.0,
                 } });
             }
@@ -2915,6 +3071,65 @@ test "ParagraphBuilder PR-2 deep-copy slice lifetime, pool growth, InlinePlaceho
         defer para.release();
         try std.testing.expectEqual(@as(usize, 1), para.placeholderRects().len);
         try std.testing.expectEqual(@as(u32, 7), para.placeholderRects()[0].id);
+        saw_ok = true;
+        break;
+    }
+    try std.testing.expect(saw_ok);
+}
+
+test "Issue #38 IR ops (concat, fillRoundedRectDifference, fillPathBrush, strokePathBrush) & OOM zero-leak" {
+    const gpa = std.testing.allocator;
+    var pb = PathBuilder.init(gpa);
+    defer pb.deinit();
+    try pb.moveTo(.{ .x = 0, .y = 0 });
+    try pb.lineTo(.{ .x = 40, .y = 0 });
+    try pb.lineTo(.{ .x = 40, .y = 20 });
+    try pb.close();
+    var path = try pb.build();
+    defer path.release();
+
+    const stops = [_]geom.GradientStop{
+        .{ .offset = 0.0, .color = geom.Color.rgba(1, 0, 0, 1) },
+        .{ .offset = 1.0, .color = geom.Color.rgba(0, 0, 1, 1) },
+    };
+
+    var fail_idx: usize = 0;
+    var saw_ok = false;
+    while (fail_idx < 64) : (fail_idx += 1) {
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
+        const fa = failing.allocator();
+        var rec = Recorder.init(fa, .{ .x = 0, .y = 0, .w = 100, .h = 100 });
+        defer rec.deinit();
+
+        rec.concat(.{ .a = 1, .b = 0.2, .c = 0.3, .d = 1, .tx = 5, .ty = 6 }) catch continue;
+        // Non-finite concat is ignored cleanly.
+        rec.concat(.{ .a = std.math.nan(f32) }) catch continue;
+        rec.fillRoundedRectDifference(
+            .{ .x = 0, .y = 0, .w = 50, .h = 50 },
+            geom.CornerRadii.all(6),
+            .{ .x = 8, .y = 4, .w = 34, .h = 40 },
+            geom.CornerRadii.all(3),
+            geom.Color.rgba(1, 1, 1, 1),
+        ) catch continue;
+        rec.fillPathBrush(path, .{ .linear_gradient = .{
+            .start = .{ .x = 0, .y = 0 },
+            .end = .{ .x = 40, .y = 20 },
+            .stops = &stops,
+        } }) catch continue;
+        rec.strokePathBrush(path, .{ .radial_gradient = .{
+            .center = .{ .x = 20, .y = 10 },
+            .radius = 25,
+            .stops = &stops,
+        } }, .{
+            .width = 4,
+            .dash = &.{ 6, 3, 2 },
+        }) catch continue;
+
+        var dl = rec.finish() catch continue;
+        defer dl.release();
+        try std.testing.expectEqual(@as(usize, 4), dl.opCount());
+        try std.testing.expectEqual(@as(usize, 4), dl.inner.?.grad_stops.len);
+        try std.testing.expectEqual(@as(usize, 6), dl.inner.?.dash_intervals.len);
         saw_ok = true;
         break;
     }

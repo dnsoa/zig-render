@@ -185,6 +185,9 @@ const kNative2DFsBody: [:0]const u8 =
     \\  if (flags == 0) {
     \\    float cut = clamp(0.5 + zrRRectSdf(lp, aux_rect, aux_radii) / sc, 0.0, 1.0);
     \\    return raw * cut;
+    \\  } else if (flags == 2) {
+    \\    float inner_cov = clamp(0.5 - zrRRectSdf(lp, aux_rect, aux_radii) / sc, 0.0, 1.0);
+    \\    return max(0.0, raw - inner_cov);
     \\  } else {
     \\    float mask = clamp(0.5 - zrRRectSdf(lp, aux_rect, aux_radii) / sc, 0.0, 1.0);
     \\    return (1.0 - raw) * mask;
@@ -216,6 +219,40 @@ const kNative2DFsBody: [:0]const u8 =
     \\  return cov;
     \\}
     \\
+    \\vec4 zrEvalBlendMode(vec4 fg, vec4 bg, int bmode, vec3 min_rgb, vec3 max_rgb) {
+    \\  float sa = fg.a;
+    \\  float da = bg.a;
+    \\  float inv_sa = 1.0 - sa;
+    \\  float inv_da = 1.0 - da;
+    \\  float ua = clamp(sa + da * inv_sa, 0.0, 1.0);
+    \\  if (bmode == 0) return vec4(0.0);
+    \\  if (bmode == 1) return fg;
+    \\  if (bmode == 2) return vec4(clamp(fg.rgb + bg.rgb * inv_sa, min_rgb, max_rgb), ua);
+    \\  if (bmode == 3) return bg * inv_sa;
+    \\  if (bmode == 4) return vec4(clamp(fg.rgb + bg.rgb, min_rgb, max_rgb), min(1.0, sa + da));
+    \\  if (bmode == 5) return vec4(clamp(fg.rgb * inv_da + bg.rgb * inv_sa + fg.rgb * bg.rgb, min_rgb, max_rgb), ua);
+    \\  if (bmode == 6) return vec4(clamp(fg.rgb + bg.rgb - fg.rgb * bg.rgb, min_rgb, max_rgb), ua);
+    \\  if (bmode == 7) {
+    \\    vec3 ov_lo = 2.0 * fg.rgb * bg.rgb;
+    \\    vec3 ov_hi = da * sa - 2.0 * (sa - fg.rgb) * (da - bg.rgb);
+    \\    vec3 blend_rgb = vec3(
+    \\      (2.0 * bg.r <= da) ? ov_lo.r : ov_hi.r,
+    \\      (2.0 * bg.g <= da) ? ov_lo.g : ov_hi.g,
+    \\      (2.0 * bg.b <= da) ? ov_lo.b : ov_hi.b
+    \\    );
+    \\    return vec4(clamp(fg.rgb * inv_da + bg.rgb * inv_sa + blend_rgb, min_rgb, max_rgb), ua);
+    \\  }
+    \\  if (bmode == 8) return vec4(clamp(fg.rgb * inv_da + bg.rgb * inv_sa + min(fg.rgb * da, bg.rgb * sa), min_rgb, max_rgb), ua);
+    \\  if (bmode == 9) return vec4(clamp(fg.rgb * inv_da + bg.rgb * inv_sa + max(fg.rgb * da, bg.rgb * sa), min_rgb, max_rgb), ua);
+    \\  if (bmode == 10) return vec4(clamp(fg.rgb * da, min_rgb, max_rgb), clamp(sa * da, 0.0, 1.0));
+    \\  if (bmode == 11) return vec4(clamp(fg.rgb * da + bg.rgb * inv_sa, min_rgb, max_rgb), da);
+    \\  if (bmode == 12) return vec4(clamp(fg.rgb * inv_da + bg.rgb, min_rgb, max_rgb), ua);
+    \\  if (bmode == 13) return vec4(clamp(bg.rgb * sa, min_rgb, max_rgb), clamp(da * sa, 0.0, 1.0));
+    \\  if (bmode == 14) return vec4(clamp(fg.rgb * inv_da + bg.rgb * inv_sa, min_rgb, max_rgb), clamp(sa * inv_da + da * inv_sa, 0.0, 1.0));
+    \\  if (bmode == 15) return vec4(clamp(fg.rgb * inv_da + bg.rgb * inv_sa + abs(fg.rgb * da - bg.rgb * sa), min_rgb, max_rgb), ua);
+    \\  return bg;
+    \\}
+    \\
     \\vec4 zrApplyColorFilter(vec4 pm, int flags, vec4 r0, vec4 r1, vec4 r2, vec4 r3, vec4 aux) {
     \\  int cf_kind = (flags >> 2) & 3;
     \\  if (cf_kind == 0) return pm;
@@ -236,18 +273,8 @@ const kNative2DFsBody: [:0]const u8 =
     \\  }
     \\  vec4 fg = vec4(clamp(aux.rgb, min_rgb, max_rgb), clamp(aux.a, 0.0, 1.0));
     \\  vec4 bg = vec4(clamp(pm.rgb, min_rgb, max_rgb), clamp(pm.a, 0.0, 1.0));
-    \\  int bmode = (flags >> 4) & 7;
-    \\  if (bmode == 0) return vec4(0.0);
-    \\  if (bmode == 1) return fg;
-    \\  if (bmode == 2) return vec4(clamp(fg.rgb + bg.rgb * (1.0 - fg.a), min_rgb, max_rgb), clamp(fg.a + bg.a * (1.0 - fg.a), 0.0, 1.0));
-    \\  if (bmode == 3) return bg * (1.0 - fg.a);
-    \\  if (bmode == 4) return vec4(clamp(fg.rgb + bg.rgb, min_rgb, max_rgb), min(1.0, fg.a + bg.a));
-    \\  if (bmode == 5) {
-    \\    vec3 rgb = fg.rgb * (1.0 - bg.a) + bg.rgb * (1.0 - fg.a) + fg.rgb * bg.rgb;
-    \\    float oa = fg.a + bg.a * (1.0 - fg.a);
-    \\    return vec4(clamp(rgb, min_rgb, max_rgb), clamp(oa, 0.0, 1.0));
-    \\  }
-    \\  return pm;
+    \\  int bmode = (flags >> 8) & 15;
+    \\  return zrEvalBlendMode(fg, bg, bmode, min_rgb, max_rgb);
     \\}
     \\
     \\void main() {
@@ -434,7 +461,11 @@ const kNative2DFsBody: [:0]const u8 =
     \\    }
     \\  }
     \\
-    \\  out_color = (u_mask_only > 0.5) ? vec4(0.0, 0.0, 0.0, geom_cov * clip_cov) : (out_col * clip_cov);
+    \\  int mask_mode = int(u_mask_only + 0.5);
+    \\  if (mask_mode == 1) { out_color = vec4(0.0, 0.0, 0.0, geom_cov * clip_cov); return; }
+    \\  if (mask_mode == 2) { out_color = vec4(0.0, 0.0, 0.0, max(0.0, (geom_cov - out_col.a) * clip_cov)); return; }
+    \\  if (mask_mode == 3) { out_color = vec4(out_col.rgb * clip_cov, max(0.0, (geom_cov - out_col.a) * clip_cov)); return; }
+    \\  out_color = out_col * clip_cov;
     \\}
 ;
 
@@ -503,13 +534,84 @@ const kGlsl330Header: [:0]const u8 = "#version 330 core\n";
 
 const kNative2DVsEssl: [:0]const u8 = kEsslHeader ++ kNative2DVsBody;
 const kNative2DFsEssl: [:0]const u8 = kEsslHeader ++ kNative2DFsBody;
+const kBlendVsBody: [:0]const u8 =
+    \\uniform vec4 u_dst_rect;
+    \\uniform vec2 u_parent_tex_size;
+    \\
+    \\out vec2 v_local_px;
+    \\
+    \\void main() {
+    \\  const vec2 corners[6] = vec2[6](
+    \\    vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0),
+    \\    vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 1.0)
+    \\  );
+    \\  vec2 local_px = corners[gl_VertexID] * u_dst_rect.zw;
+    \\  vec2 parent_px = u_dst_rect.xy + local_px;
+    \\  vec2 ndc = vec2(
+    \\    (parent_px.x / u_parent_tex_size.x) * 2.0 - 1.0,
+    \\    1.0 - (parent_px.y / u_parent_tex_size.y) * 2.0
+    \\  );
+    \\  gl_Position = vec4(ndc, 0.0, 1.0);
+    \\  v_local_px = local_px;
+    \\}
+;
+
+const kBlendFsBody: [:0]const u8 =
+    \\in vec2 v_local_px;
+    \\out vec4 out_color;
+    \\
+    \\uniform vec2 u_inv_src_size;
+    \\uniform vec2 u_inv_dst_size;
+    \\uniform int u_mode;
+    \\uniform int u_linear_mode;
+    \\uniform sampler2D u_src_tex;
+    \\uniform sampler2D u_dst_tex;
+    \\
+    \\void main() {
+    \\  vec2 src_uv = vec2(v_local_px.x * u_inv_src_size.x, 1.0 - v_local_px.y * u_inv_src_size.y);
+    \\  vec2 dst_uv = vec2(v_local_px.x * u_inv_dst_size.x, 1.0 - v_local_px.y * u_inv_dst_size.y);
+    \\  vec4 src = texture(u_src_tex, src_uv);
+    \\  vec4 dst = texture(u_dst_tex, dst_uv);
+    \\  vec3 min_rgb = (u_linear_mode > 0) ? vec3(-65504.0) : vec3(0.0);
+    \\  vec3 max_rgb = (u_linear_mode > 0) ? vec3(65504.0) : vec3(1.0);
+    \\  vec4 fg = vec4(clamp(src.rgb, min_rgb, max_rgb), clamp(src.a, 0.0, 1.0));
+    \\  vec4 bg = vec4(clamp(dst.rgb, min_rgb, max_rgb), clamp(dst.a, 0.0, 1.0));
+    \\  float sa = fg.a;
+    \\  float da = bg.a;
+    \\  float inv_sa = 1.0 - sa;
+    \\  float inv_da = 1.0 - da;
+    \\  float ua = clamp(sa + da * inv_sa, 0.0, 1.0);
+    \\  vec3 blend_rgb;
+    \\  if (u_mode == 0) {
+    \\    vec3 ov_lo = 2.0 * fg.rgb * bg.rgb;
+    \\    vec3 ov_hi = da * sa - 2.0 * (sa - fg.rgb) * (da - bg.rgb);
+    \\    blend_rgb = vec3(
+    \\      (2.0 * bg.r <= da) ? ov_lo.r : ov_hi.r,
+    \\      (2.0 * bg.g <= da) ? ov_lo.g : ov_hi.g,
+    \\      (2.0 * bg.b <= da) ? ov_lo.b : ov_hi.b
+    \\    );
+    \\  } else if (u_mode == 1) {
+    \\    blend_rgb = min(fg.rgb * da, bg.rgb * sa);
+    \\  } else if (u_mode == 2) {
+    \\    blend_rgb = max(fg.rgb * da, bg.rgb * sa);
+    \\  } else {
+    \\    blend_rgb = abs(fg.rgb * da - bg.rgb * sa);
+    \\  }
+    \\  out_color = vec4(clamp(fg.rgb * inv_da + bg.rgb * inv_sa + blend_rgb, min_rgb, max_rgb), ua);
+    \\}
+;
+
 const kBlurVsEssl: [:0]const u8 = kEsslHeader ++ kBlurVsBody;
 const kBlurFsEssl: [:0]const u8 = kEsslHeader ++ kBlurFsBody;
+const kBlendVsEssl: [:0]const u8 = kEsslHeader ++ kBlendVsBody;
+const kBlendFsEssl: [:0]const u8 = kEsslHeader ++ kBlendFsBody;
 
 const kNative2DVsGlsl330: [:0]const u8 = kGlsl330Header ++ kNative2DVsBody;
 const kNative2DFsGlsl330: [:0]const u8 = kGlsl330Header ++ kNative2DFsBody;
 const kBlurVsGlsl330: [:0]const u8 = kGlsl330Header ++ kBlurVsBody;
 const kBlurFsGlsl330: [:0]const u8 = kGlsl330Header ++ kBlurFsBody;
+const kBlendVsGlsl330: [:0]const u8 = kGlsl330Header ++ kBlendVsBody;
+const kBlendFsGlsl330: [:0]const u8 = kGlsl330Header ++ kBlendFsBody;
 
 // ---- Per-Window Persistent 1x Backing + 64px Dirty-Tile Color FBOs ----------
 
@@ -740,6 +842,18 @@ const ProgBlur = struct {
     u_src_tex: i32 = -1,
 };
 
+const ProgBlend = struct {
+    prog: u32 = 0,
+    u_dst_rect: i32 = -1,
+    u_parent_tex_size: i32 = -1,
+    u_inv_src_size: i32 = -1,
+    u_inv_dst_size: i32 = -1,
+    u_mode: i32 = -1,
+    u_linear_mode: i32 = -1,
+    u_src_tex: i32 = -1,
+    u_dst_tex: i32 = -1,
+};
+
 const PooledTarget = struct {
     fbo: u32 = 0,
     tex: u32 = 0,
@@ -782,6 +896,7 @@ const PooledTarget = struct {
 pub const NativeGles2D = struct {
     prog_2d: ?Prog2D = null,
     prog_blur: ?ProgBlur = null,
+    prog_blend: ?ProgBlend = null,
     vao: u32 = 0,
     empty_vao: u32 = 0,
     vbo: u32 = 0,
@@ -813,6 +928,7 @@ pub const NativeGles2D = struct {
         if (gl_opt) |gl| {
             if (self.prog_2d) |p| gl.deleteProgram(p.prog);
             if (self.prog_blur) |p| gl.deleteProgram(p.prog);
+            if (self.prog_blend) |p| gl.deleteProgram(p.prog);
             if (self.vao != 0) {
                 if (gl.deleteVertexArrays) |dva| dva(1, &self.vao);
             }
@@ -882,7 +998,7 @@ pub const NativeGles2D = struct {
     }
 
     fn ensurePipelines(self: *NativeGles2D, gl: GlProcs) bool {
-        if (self.prog_2d != null and self.prog_blur != null and self.vao != 0 and
+        if (self.prog_2d != null and self.prog_blur != null and self.prog_blend != null and self.vao != 0 and
             self.empty_vao != 0 and self.vbo != 0 and self.white_tex != 0)
         {
             return true;
@@ -947,6 +1063,31 @@ pub const NativeGles2D = struct {
             gl.useProgram(prog);
             if (info.u_src_tex >= 0) gl.uniform1i(info.u_src_tex, 0);
             self.prog_blur = info;
+        }
+
+        if (self.prog_blend == null) {
+            const pm = if (gl.isGlesContext())
+                (gles_comp.linkGlProgram(gl, kBlendVsEssl, kBlendFsEssl) orelse
+                    gles_comp.linkGlProgram(gl, kBlendVsGlsl330, kBlendFsGlsl330))
+            else
+                (gles_comp.linkGlProgram(gl, kBlendVsGlsl330, kBlendFsGlsl330) orelse
+                    gles_comp.linkGlProgram(gl, kBlendVsEssl, kBlendFsEssl));
+            const prog = pm orelse return false;
+            const info = ProgBlend{
+                .prog = prog,
+                .u_dst_rect = gl.getUniformLocation(prog, "u_dst_rect"),
+                .u_parent_tex_size = gl.getUniformLocation(prog, "u_parent_tex_size"),
+                .u_inv_src_size = gl.getUniformLocation(prog, "u_inv_src_size"),
+                .u_inv_dst_size = gl.getUniformLocation(prog, "u_inv_dst_size"),
+                .u_mode = gl.getUniformLocation(prog, "u_mode"),
+                .u_linear_mode = gl.getUniformLocation(prog, "u_linear_mode"),
+                .u_src_tex = gl.getUniformLocation(prog, "u_src_tex"),
+                .u_dst_tex = gl.getUniformLocation(prog, "u_dst_tex"),
+            };
+            gl.useProgram(prog);
+            if (info.u_src_tex >= 0) gl.uniform1i(info.u_src_tex, 0);
+            if (info.u_dst_tex >= 0) gl.uniform1i(info.u_dst_tex, 1);
+            self.prog_blend = info;
         }
 
         if (self.vao == 0) {
@@ -1587,20 +1728,127 @@ pub const NativeGles2D = struct {
                         comp_tex_h = self.blur_pong.h;
                     }
 
-                    gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, parent.fbo);
-                    gl.viewport(0, 0, parent.tex_w, parent.tex_h);
+                    const pop_bkind: n2d.BlendKind = @fromBackingInt(cmd.blend);
+                    const is_prog_blend = (pop_bkind == .overlay or pop_bkind == .darken or pop_bkind == .lighten or pop_bkind == .difference);
+                    if (is_prog_blend and cmd.aux_prim_vert_count >= 6 and verts.len > 0 and
+                        child.logic_w > 0 and child.logic_h > 0 and
+                        self.blur_ping.ensure(gl, child.logic_w, child.logic_h, active_f16) and
+                        self.blur_pong.ensure(gl, child.logic_w, child.logic_h, active_f16))
+                    {
+                        const lw = child.logic_w;
+                        const lh = child.logic_h;
+                        const f_lw: f32 = @floatFromInt(lw);
+                        const f_lh: f32 = @floatFromInt(lh);
+                        const blur_used = (comp_tex == self.blur_pong.tex);
+                        const src_res_fbo = if (blur_used) child.fbo else self.blur_pong.fbo;
+                        const src_res_tex = if (blur_used) child.tex else self.blur_pong.tex;
+                        const src_res_w = if (blur_used) child.tex_w else self.blur_pong.w;
+                        const src_res_h = if (blur_used) child.tex_h else self.blur_pong.h;
 
-                    if (cmd.aux_prim_vert_count >= 6 and verts.len > 0) {
+                        // Step A: resolve aux_prim (color filter + opacity + GPU clip) into src_res_fbo
+                        gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, src_res_fbo);
+                        gl.disable(GlProcs.GL_SCISSOR_TEST);
+                        gl.viewport(0, 0, src_res_w, src_res_h);
+                        gl.clearColor(0, 0, 0, 0);
+                        gl.clear(GlProcs.GL_COLOR_BUFFER_BIT);
+                        gl.enable(GlProcs.GL_SCISSOR_TEST);
+                        gl.scissor(0, src_res_h - lh, lw, lh);
+                        gl.enable(GlProcs.GL_BLEND);
+                        bva(self.vao);
+                        gl.useProgram(p2d.prog);
+                        gl.uniform2f(p2d.u_target_origin, @floatFromInt(cmd.rect_px[0]), @floatFromInt(cmd.rect_px[1]));
+                        gl.uniform2f(p2d.u_target_size, @floatFromInt(src_res_w), @floatFromInt(src_res_h));
+                        gl.uniform2f(
+                            p2d.u_tex_uv_scale,
+                            f_lw / @as(f32, @floatFromInt(comp_tex_w)),
+                            f_lh / @as(f32, @floatFromInt(comp_tex_h)),
+                        );
+                        self.bindTex0AndSampling(gl, comp_tex, false);
+                        drawGles2DBatch(gl, p2d, .src_over, @intCast(cmd.aux_prim_first_vert), 6);
+
+                        // Step B: snapshot parent region into blur_ping[0..lw, 0..lh]
+                        const sx = cmd.rect_px[0] - parent.origin_x;
+                        const sy = cmd.rect_px[1] - parent.origin_y;
+                        gl.disable(GlProcs.GL_BLEND);
+                        gl.disable(GlProcs.GL_SCISSOR_TEST);
+                        bva(self.empty_vao);
+                        gl.useProgram(pblur.prog);
+                        gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, self.blur_ping.fbo);
+                        gl.viewport(0, 0, self.blur_ping.w, self.blur_ping.h);
+                        gl.uniform2f(pblur.u_dst_size, f_lw, f_lh);
+                        gl.uniform2f(pblur.u_target_tex_size, @floatFromInt(self.blur_ping.w), @floatFromInt(self.blur_ping.h));
+                        gl.uniform2f(pblur.u_inv_src_size, 1.0 / @as(f32, @floatFromInt(parent.tex_w)), 1.0 / @as(f32, @floatFromInt(parent.tex_h)));
+                        gl.uniform2f(pblur.u_src_offset, @floatFromInt(sx), @floatFromInt(sy));
+                        gl.uniform2f(pblur.u_src_min, 0.5, 0.5);
+                        gl.uniform2f(pblur.u_src_max, @as(f32, @floatFromInt(parent.logic_w)) - 0.5, @as(f32, @floatFromInt(parent.logic_h)) - 0.5);
+                        gl.uniform2f(pblur.u_dir, 1.0, 0.0);
+                        u1f(pblur.u_sigma, 0.0);
+                        gl.uniform1i(pblur.u_radius, 0);
+                        self.bindTex0AndSampling(gl, parent.tex, false);
+                        gl.drawArrays(GlProcs.GL_TRIANGLES, 0, 6);
+
+                        // Step C: composite src_res_tex over blur_ping into parent.fbo with programmable blend shader
+                        const pblend = self.prog_blend.?;
+                        gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, parent.fbo);
+                        gl.viewport(0, 0, parent.tex_w, parent.tex_h);
+                        gl.enable(GlProcs.GL_SCISSOR_TEST);
                         if (applyScissor(gl, cmd.scissor, parent.origin_x, parent.origin_y, parent.logic_w, parent.logic_h, parent.tex_h)) {
-                            gl.uniform2f(p2d.u_target_origin, @floatFromInt(parent.origin_x), @floatFromInt(parent.origin_y));
-                            gl.uniform2f(p2d.u_target_size, @floatFromInt(parent.tex_w), @floatFromInt(parent.tex_h));
-                            gl.uniform2f(
-                                p2d.u_tex_uv_scale,
-                                @as(f32, @floatFromInt(child.logic_w)) / @as(f32, @floatFromInt(comp_tex_w)),
-                                @as(f32, @floatFromInt(child.logic_h)) / @as(f32, @floatFromInt(comp_tex_h)),
+                            gl.useProgram(pblend.prog);
+                            gl.uniform4f(
+                                pblend.u_dst_rect,
+                                @floatFromInt(sx),
+                                @floatFromInt(sy),
+                                f_lw,
+                                f_lh,
                             );
-                            self.bindTex0AndSampling(gl, comp_tex, false);
-                            drawGles2DBatch(gl, p2d, @fromBackingInt(cmd.blend), @intCast(cmd.aux_prim_first_vert), 6);
+                            gl.uniform2f(pblend.u_parent_tex_size, @floatFromInt(parent.tex_w), @floatFromInt(parent.tex_h));
+                            gl.uniform2f(pblend.u_inv_src_size, 1.0 / @as(f32, @floatFromInt(src_res_w)), 1.0 / @as(f32, @floatFromInt(src_res_h)));
+                            gl.uniform2f(pblend.u_inv_dst_size, 1.0 / @as(f32, @floatFromInt(self.blur_ping.w)), 1.0 / @as(f32, @floatFromInt(self.blur_ping.h)));
+                            const bmode: i32 = switch (pop_bkind) {
+                                .overlay => 0,
+                                .darken => 1,
+                                .lighten => 2,
+                                .difference => 3,
+                                else => 0,
+                            };
+                            gl.uniform1i(pblend.u_mode, bmode);
+                            if (pblend.u_linear_mode >= 0) gl.uniform1i(pblend.u_linear_mode, lin_mode);
+                            self.bindTex0AndSampling(gl, src_res_tex, false);
+                            gl.activeTexture(GlProcs.GL_TEXTURE1);
+                            gl.bindTexture(GlProcs.GL_TEXTURE_2D, self.blur_ping.tex);
+                            if (gl.bindSampler) |bs| {
+                                if (self.linear_sampler != 0) bs(1, self.linear_sampler);
+                            } else {
+                                gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_MIN_FILTER, GlProcs.GL_LINEAR);
+                                gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_MAG_FILTER, GlProcs.GL_LINEAR);
+                            }
+                            gl.drawArrays(GlProcs.GL_TRIANGLES, 0, 6);
+
+                            // Restore u_prim_tex on GL_TEXTURE1 before switching back to p2d.prog
+                            gl.activeTexture(GlProcs.GL_TEXTURE1);
+                            gl.bindTexture(GlProcs.GL_TEXTURE_2D, self.prim_tex);
+                            if (gl.bindSampler) |bs| bs(1, 0);
+                            gl.activeTexture(GlProcs.GL_TEXTURE0);
+                        }
+                        gl.enable(GlProcs.GL_BLEND);
+                        bva(self.vao);
+                        gl.useProgram(p2d.prog);
+                    } else {
+                        gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, parent.fbo);
+                        gl.viewport(0, 0, parent.tex_w, parent.tex_h);
+
+                        if (cmd.aux_prim_vert_count >= 6 and verts.len > 0) {
+                            if (applyScissor(gl, cmd.scissor, parent.origin_x, parent.origin_y, parent.logic_w, parent.logic_h, parent.tex_h)) {
+                                gl.uniform2f(p2d.u_target_origin, @floatFromInt(parent.origin_x), @floatFromInt(parent.origin_y));
+                                gl.uniform2f(p2d.u_target_size, @floatFromInt(parent.tex_w), @floatFromInt(parent.tex_h));
+                                gl.uniform2f(
+                                    p2d.u_tex_uv_scale,
+                                    @as(f32, @floatFromInt(child.logic_w)) / @as(f32, @floatFromInt(comp_tex_w)),
+                                    @as(f32, @floatFromInt(child.logic_h)) / @as(f32, @floatFromInt(comp_tex_h)),
+                                );
+                                self.bindTex0AndSampling(gl, comp_tex, false);
+                                drawGles2DBatch(gl, p2d, pop_bkind, @intCast(cmd.aux_prim_first_vert), 6);
+                            }
                         }
                     }
                 },
@@ -1750,14 +1998,38 @@ fn drawGles2DBatch(
             gl.blendFuncSeparate(GlProcs.GL_ONE_MINUS_DST_ALPHA, GlProcs.GL_ONE, GlProcs.GL_ONE, GlProcs.GL_ONE_MINUS_SRC_ALPHA);
             gl.drawArrays(GlProcs.GL_TRIANGLES, first_vert, vert_count);
         },
+        .src_in => {
+            if (p2d.u_mask_only >= 0) {
+                if (gl.uniform1f) |uf| uf(p2d.u_mask_only, 1.0);
+            }
+            gl.blendFuncSeparate(GlProcs.GL_ZERO, GlProcs.GL_ONE_MINUS_SRC_ALPHA, GlProcs.GL_ZERO, GlProcs.GL_ONE);
+            gl.drawArrays(GlProcs.GL_TRIANGLES, first_vert, vert_count);
+
+            if (p2d.u_mask_only >= 0) {
+                if (gl.uniform1f) |uf| uf(p2d.u_mask_only, 3.0);
+            }
+            gl.blendFuncSeparate(GlProcs.GL_DST_ALPHA, GlProcs.GL_ONE, GlProcs.GL_ZERO, GlProcs.GL_ONE_MINUS_SRC_ALPHA);
+            gl.drawArrays(GlProcs.GL_TRIANGLES, first_vert, vert_count);
+        },
         else => {
-            const mask_val: f32 = if (bkind == .clear or bkind == .mask_over) 1.0 else 0.0;
+            const mask_val: f32 = switch (bkind) {
+                .clear, .mask_over => 1.0,
+                .dst_in, .dst_in_mask => 2.0,
+                .src_in_mask => 3.0,
+                else => 0.0,
+            };
             if (p2d.u_mask_only >= 0) {
                 if (gl.uniform1f) |uf| uf(p2d.u_mask_only, mask_val);
             }
             switch (bkind) {
-                .dst_out, .clear => gl.blendFuncSeparate(GlProcs.GL_ZERO, GlProcs.GL_ONE_MINUS_SRC_ALPHA, GlProcs.GL_ZERO, GlProcs.GL_ONE_MINUS_SRC_ALPHA),
+                .dst_out, .clear, .dst_in => gl.blendFuncSeparate(GlProcs.GL_ZERO, GlProcs.GL_ONE_MINUS_SRC_ALPHA, GlProcs.GL_ZERO, GlProcs.GL_ONE_MINUS_SRC_ALPHA),
                 .plus => gl.blendFuncSeparate(GlProcs.GL_ONE, GlProcs.GL_ONE, GlProcs.GL_ONE, GlProcs.GL_ONE),
+                .screen => gl.blendFuncSeparate(GlProcs.GL_ONE, GlProcs.GL_ONE_MINUS_SRC_COLOR, GlProcs.GL_ONE, GlProcs.GL_ONE_MINUS_SRC_ALPHA),
+                .dst_over => gl.blendFuncSeparate(GlProcs.GL_ONE_MINUS_DST_ALPHA, GlProcs.GL_ONE, GlProcs.GL_ONE_MINUS_DST_ALPHA, GlProcs.GL_ONE),
+                .src_atop => gl.blendFuncSeparate(GlProcs.GL_DST_ALPHA, GlProcs.GL_ONE_MINUS_SRC_ALPHA, GlProcs.GL_DST_ALPHA, GlProcs.GL_ONE_MINUS_SRC_ALPHA),
+                .xor => gl.blendFuncSeparate(GlProcs.GL_ONE_MINUS_DST_ALPHA, GlProcs.GL_ONE_MINUS_SRC_ALPHA, GlProcs.GL_ONE_MINUS_DST_ALPHA, GlProcs.GL_ONE_MINUS_SRC_ALPHA),
+                .src_in_p1 => gl.blendFuncSeparate(GlProcs.GL_ZERO, GlProcs.GL_ONE_MINUS_SRC_ALPHA, GlProcs.GL_ZERO, GlProcs.GL_ONE),
+                .src_in_p2 => gl.blendFuncSeparate(GlProcs.GL_DST_ALPHA, GlProcs.GL_ONE, GlProcs.GL_ZERO, GlProcs.GL_ONE_MINUS_SRC_ALPHA),
                 else => gl.blendFuncSeparate(GlProcs.GL_ONE, GlProcs.GL_ONE_MINUS_SRC_ALPHA, GlProcs.GL_ONE, GlProcs.GL_ONE_MINUS_SRC_ALPHA),
             }
             gl.drawArrays(GlProcs.GL_TRIANGLES, first_vert, vert_count);

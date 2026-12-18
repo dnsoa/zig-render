@@ -830,7 +830,7 @@ fn punchHoleOnBuilder(b: imp.ImpellerDisplayListBuilder, rr: geom.RRect) void {
 
 fn encodeBackdropFilter(b: imp.ImpellerDisplayListBuilder, bf: geom.BackdropFilter) void {
     if (!bf.rect.isValid() or bf.opacity <= 0.001) return;
-    if (bf.blur_sigma <= 0.01 and bf.tint.a <= 0.001) return;
+    if (bf.blur_sigma <= 0.01 and bf.tint.a <= 0.001 and bf.color_filter == null) return;
 
     const op = std.math.clamp(bf.opacity, 0.0, 1.0);
     var r = toImpRect(bf.rect);
@@ -843,20 +843,33 @@ fn encodeBackdropFilter(b: imp.ImpellerDisplayListBuilder, bf: geom.BackdropFilt
         imp.ImpellerDisplayListBuilderClipRoundedRect(b, &r, &ir, imp.kImpellerClipOperationIntersect);
     }
 
-    if (bf.blur_sigma > 0.01) {
-        if (imp.ImpellerImageFilterCreateBlurNew(bf.blur_sigma, bf.blur_sigma, imp.kImpellerTileModeClamp)) |img_f| {
-            defer imp.ImpellerImageFilterRelease(img_f);
+    if (bf.blur_sigma > 0.01 or bf.color_filter != null) {
+        // Impeller elides identity Matrix/0-sigma filters; a tiny non-zero sigma preserves crisp pixels while capturing the backdrop.
+        const eff_sigma = if (bf.blur_sigma > 0.01) bf.blur_sigma else 0.05;
+        const img_f = imp.ImpellerImageFilterCreateBlurNew(eff_sigma, eff_sigma, imp.kImpellerTileModeClamp);
+        if (img_f) |f_handle| {
+            defer imp.ImpellerImageFilterRelease(f_handle);
             var layer_paint: imp.ImpellerPaint = null;
-            if (op < 0.999) {
+            var icf_owned: imp.ImpellerColorFilter = null;
+            if (op < 0.999 or bf.color_filter != null) {
                 if (imp.ImpellerPaintNew()) |lp| {
-                    var lc = toImpColor(geom.Color.rgba(1, 1, 1, op));
-                    imp.ImpellerPaintSetColor(lp, &lc);
+                    if (op < 0.999) {
+                        var lc = toImpColor(geom.Color.rgba(1, 1, 1, op));
+                        imp.ImpellerPaintSetColor(lp, &lc);
+                    }
+                    if (bf.color_filter) |cf| {
+                        if (createImpColorFilter(cf)) |icf| {
+                            icf_owned = icf;
+                            imp.ImpellerPaintSetColorFilter(lp, icf);
+                        }
+                    }
                     layer_paint = lp;
                 }
             }
+            defer if (icf_owned != null) imp.ImpellerColorFilterRelease(icf_owned);
             defer if (layer_paint != null) imp.ImpellerPaintRelease(layer_paint);
 
-            imp.ImpellerDisplayListBuilderSaveLayer(b, &r, layer_paint, img_f);
+            imp.ImpellerDisplayListBuilderSaveLayer(b, &r, layer_paint, f_handle);
             imp.ImpellerDisplayListBuilderRestore(b);
         }
     }
@@ -1161,6 +1174,16 @@ fn toImpBlendMode(mode: geom.BlendMode) imp.ImpellerBlendMode {
         .destination_out => imp.kImpellerBlendModeDestinationOut,
         .plus => imp.kImpellerBlendModePlus,
         .multiply => imp.kImpellerBlendModeMultiply,
+        .screen => imp.kImpellerBlendModeScreen,
+        .overlay => imp.kImpellerBlendModeOverlay,
+        .darken => imp.kImpellerBlendModeDarken,
+        .lighten => imp.kImpellerBlendModeLighten,
+        .source_in => imp.kImpellerBlendModeSourceIn,
+        .source_atop => imp.kImpellerBlendModeSourceATop,
+        .destination_over => imp.kImpellerBlendModeDestinationOver,
+        .destination_in => imp.kImpellerBlendModeDestinationIn,
+        .xor => imp.kImpellerBlendModeXor,
+        .difference => imp.kImpellerBlendModeDifference,
     };
 }
 
@@ -1296,6 +1319,64 @@ fn builderMaxScale(b: imp.ImpellerDisplayListBuilder) f32 {
     return @max(@max(sx, sy), 0.25);
 }
 
+fn createImpGradientColorSource(
+    grad: canvas.RecordedGradient,
+    stops_off: u32,
+    stops_len: u32,
+    grad_stops: []const geom.GradientStop,
+) imp.ImpellerColorSource {
+    const end_idx = @min(@as(usize, stops_off) + @as(usize, stops_len), grad_stops.len);
+    if (end_idx <= @as(usize, stops_off) + 1) return null;
+    const slice = grad_stops[stops_off..end_idx];
+    const count = @min(slice.len, 16);
+    var colors: [16]imp.ImpellerColor = undefined;
+    var stops: [16]f32 = undefined;
+    for (slice[0..count], 0..) |st, i| {
+        colors[i] = toImpColor(st.color);
+        stops[i] = st.offset;
+    }
+    return switch (grad) {
+        .linear => |lg| blk: {
+            var p0 = imp.ImpellerPoint{ .x = lg.start.x, .y = lg.start.y };
+            var p1 = imp.ImpellerPoint{ .x = lg.end.x, .y = lg.end.y };
+            break :blk imp.ImpellerColorSourceCreateLinearGradientNew(
+                &p0,
+                &p1,
+                @intCast(count),
+                &colors,
+                &stops,
+                imp.kImpellerTileModeClamp,
+                null,
+            );
+        },
+        .radial => |rg| blk: {
+            var center = imp.ImpellerPoint{ .x = rg.center.x, .y = rg.center.y };
+            break :blk imp.ImpellerColorSourceCreateRadialGradientNew(
+                &center,
+                rg.radius,
+                @intCast(count),
+                &colors,
+                &stops,
+                imp.kImpellerTileModeClamp,
+                null,
+            );
+        },
+        .sweep => |sg| blk: {
+            var center = imp.ImpellerPoint{ .x = sg.center.x, .y = sg.center.y };
+            break :blk imp.ImpellerColorSourceCreateSweepGradientNew(
+                &center,
+                sg.start_deg,
+                sg.end_deg,
+                @intCast(count),
+                &colors,
+                &stops,
+                imp.kImpellerTileModeClamp,
+                null,
+            );
+        },
+    };
+}
+
 fn drawGradRRectOnImpeller(
     b: imp.ImpellerDisplayListBuilder,
     rrect: geom.RRect,
@@ -1412,6 +1493,15 @@ fn buildImpellerDisplayList(
             .translate => |pt| imp.ImpellerDisplayListBuilderTranslate(b, pt.x, pt.y),
             .scale => |sc| imp.ImpellerDisplayListBuilderScale(b, sc.x, sc.y),
             .rotate_deg => |deg| imp.ImpellerDisplayListBuilderRotate(b, deg),
+            .concat => |m| {
+                var im = imp.ImpellerMatrix{ .m = .{
+                    m.a,  m.b,  0, 0,
+                    m.c,  m.d,  0, 0,
+                    0,    0,    1, 0,
+                    m.tx, m.ty, 0, 1,
+                } };
+                imp.ImpellerDisplayListBuilderTransform(b, &im);
+            },
             .clip_rect => |cr| {
                 var r = toImpRect(cr);
                 imp.ImpellerDisplayListBuilderClipRect(b, &r, imp.kImpellerClipOperationIntersect);
@@ -1468,6 +1558,18 @@ fn buildImpellerDisplayList(
                     var ir = toImpRadii(frr.rrect.radii);
                     imp.ImpellerDisplayListBuilderDrawRoundedRect(b, &r, &ir, p);
                 }
+            },
+            .fill_rrect_diff => |dr| {
+                const p = makeStyledPaint(cur_state) orelse continue;
+                defer imp.ImpellerPaintRelease(p);
+                var ic = toImpColor(dr.color);
+                imp.ImpellerPaintSetColor(p, &ic);
+                imp.ImpellerPaintSetDrawStyle(p, imp.kImpellerDrawStyleFill);
+                var outer_r = toImpRect(dr.outer.rect);
+                var outer_rr = toImpRadii(dr.outer.radii);
+                var inner_r = toImpRect(dr.inner.rect);
+                var inner_rr = toImpRadii(dr.inner.radii);
+                imp.ImpellerDisplayListBuilderDrawRoundedRectDifference(b, &outer_r, &outer_rr, &inner_r, &inner_rr, p);
             },
             .clear_rrect => |rr| punchHoleOnBuilder(b, rr),
             .stroke_rrect => |srr| {
@@ -1586,6 +1688,24 @@ fn buildImpellerDisplayList(
                 imp.ImpellerPaintSetDrawStyle(p, imp.kImpellerDrawStyleFill);
                 imp.ImpellerDisplayListBuilderDrawPath(b, np, p);
             },
+            .fill_path_gradient => |fpg| {
+                const pi = fpg.path.inner orelse continue;
+                const cs = createImpGradientColorSource(fpg.grad, fpg.stops_off, fpg.stops_len, grad_stops) orelse continue;
+                defer imp.ImpellerColorSourceRelease(cs);
+
+                var tmp_b = fpg.bounds;
+                const np: imp.ImpellerPath = if (pi.native_path) |raw|
+                    @ptrCast(raw)
+                else
+                    @ptrCast((pathCreate(pi.ops, &tmp_b) catch null) orelse continue);
+                defer if (pi.native_path == null) imp.ImpellerPathRelease(np);
+
+                const p = makeStyledPaint(cur_state) orelse continue;
+                defer imp.ImpellerPaintRelease(p);
+                imp.ImpellerPaintSetDrawStyle(p, imp.kImpellerDrawStyleFill);
+                imp.ImpellerPaintSetColorSource(p, cs);
+                imp.ImpellerDisplayListBuilderDrawPath(b, np, p);
+            },
             .stroke_path => |sp| {
                 if (sp.width <= 0) continue;
                 const pi = sp.path.inner orelse continue;
@@ -1618,6 +1738,48 @@ fn buildImpellerDisplayList(
                     imp.ImpellerDisplayListBuilderDrawPath(b, dashed_np, p);
                 } else {
                     var tmp_b = sp.bounds;
+                    const np: imp.ImpellerPath = if (pi.native_path) |raw|
+                        @ptrCast(raw)
+                    else
+                        @ptrCast((pathCreate(pi.ops, &tmp_b) catch null) orelse continue);
+                    defer if (pi.native_path == null) imp.ImpellerPathRelease(np);
+                    imp.ImpellerDisplayListBuilderDrawPath(b, np, p);
+                }
+            },
+            .stroke_path_gradient => |spg| {
+                if (spg.width <= 0) continue;
+                const pi = spg.path.inner orelse continue;
+                const cs = createImpGradientColorSource(spg.grad, spg.stops_off, spg.stops_len, grad_stops) orelse continue;
+                defer imp.ImpellerColorSourceRelease(cs);
+
+                const p = makeStyledPaint(cur_state) orelse continue;
+                defer imp.ImpellerPaintRelease(p);
+                imp.ImpellerPaintSetDrawStyle(p, imp.kImpellerDrawStyleStroke);
+                imp.ImpellerPaintSetColorSource(p, cs);
+                imp.ImpellerPaintSetStrokeWidth(p, spg.width);
+                imp.ImpellerPaintSetStrokeCap(p, toImpStrokeCap(spg.cap));
+                imp.ImpellerPaintSetStrokeJoin(p, toImpStrokeJoin(spg.join));
+                imp.ImpellerPaintSetStrokeMiter(p, spg.miter_limit);
+
+                const dash_end = @min(@as(usize, spg.dash_off) + @as(usize, spg.dash_len), dash_intervals.len);
+                if (spg.dash_len >= 2 and dash_end >= @as(usize, spg.dash_off) + 2) {
+                    const tol = 0.25 / builderMaxScale(b);
+                    canvas.buildDashedPathOps(
+                        scratch_gpa,
+                        pi.ops,
+                        dash_intervals[spg.dash_off..dash_end],
+                        spg.dash_offset,
+                        tol,
+                        &dashed_ops,
+                    ) catch continue;
+                    if (dashed_ops.items.len == 0) continue;
+                    var tmp_b = spg.bounds;
+                    const dashed_raw = (pathCreate(dashed_ops.items, &tmp_b) catch null) orelse continue;
+                    const dashed_np: imp.ImpellerPath = @ptrCast(dashed_raw);
+                    defer imp.ImpellerPathRelease(dashed_np);
+                    imp.ImpellerDisplayListBuilderDrawPath(b, dashed_np, p);
+                } else {
+                    var tmp_b = spg.bounds;
                     const np: imp.ImpellerPath = if (pi.native_path) |raw|
                         @ptrCast(raw)
                     else

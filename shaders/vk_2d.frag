@@ -130,6 +130,9 @@ float zrBoxShadowCov(
     }
     if (flags == 0) {
         return raw * clamp(0.5 + zrRRectSdf(lp, aux_rect, aux_radii) / sc, 0.0, 1.0);
+    } else if (flags == 2) {
+        float inner_cov = clamp(0.5 - zrRRectSdf(lp, aux_rect, aux_radii) / sc, 0.0, 1.0);
+        return max(0.0, raw - inner_cov);
     }
     return (1.0 - raw) * clamp(0.5 - zrRRectSdf(lp, aux_rect, aux_radii) / sc, 0.0, 1.0);
 }
@@ -151,37 +154,63 @@ float zrEvalClips(vec2 root_px, int clip_idx) {
     return cov;
 }
 
+vec4 zrEvalBlendMode(vec4 fg, vec4 bg, int bmode, vec3 min_rgb, vec3 max_rgb) {
+    float sa = fg.a;
+    float da = bg.a;
+    float inv_sa = 1.0 - sa;
+    float inv_da = 1.0 - da;
+    float ua = clamp(sa + da * inv_sa, 0.0, 1.0);
+    if (bmode == 0) return vec4(0.0);
+    if (bmode == 1) return fg;
+    if (bmode == 2) return vec4(clamp(fg.rgb + bg.rgb * inv_sa, min_rgb, max_rgb), ua);
+    if (bmode == 3) return bg * inv_sa;
+    if (bmode == 4) return vec4(clamp(fg.rgb + bg.rgb, min_rgb, max_rgb), min(1.0, sa + da));
+    if (bmode == 5) return vec4(clamp(fg.rgb * inv_da + bg.rgb * inv_sa + fg.rgb * bg.rgb, min_rgb, max_rgb), ua);
+    if (bmode == 6) return vec4(clamp(fg.rgb + bg.rgb - fg.rgb * bg.rgb, min_rgb, max_rgb), ua);
+    if (bmode == 7) {
+        vec3 ov_lo = 2.0 * fg.rgb * bg.rgb;
+        vec3 ov_hi = da * sa - 2.0 * (sa - fg.rgb) * (da - bg.rgb);
+        vec3 blend_rgb = vec3(
+            (2.0 * bg.r <= da) ? ov_lo.r : ov_hi.r,
+            (2.0 * bg.g <= da) ? ov_lo.g : ov_hi.g,
+            (2.0 * bg.b <= da) ? ov_lo.b : ov_hi.b
+        );
+        return vec4(clamp(fg.rgb * inv_da + bg.rgb * inv_sa + blend_rgb, min_rgb, max_rgb), ua);
+    }
+    if (bmode == 8) return vec4(clamp(fg.rgb * inv_da + bg.rgb * inv_sa + min(fg.rgb * da, bg.rgb * sa), min_rgb, max_rgb), ua);
+    if (bmode == 9) return vec4(clamp(fg.rgb * inv_da + bg.rgb * inv_sa + max(fg.rgb * da, bg.rgb * sa), min_rgb, max_rgb), ua);
+    if (bmode == 10) return vec4(clamp(fg.rgb * da, min_rgb, max_rgb), clamp(sa * da, 0.0, 1.0));
+    if (bmode == 11) return vec4(clamp(fg.rgb * da + bg.rgb * inv_sa, min_rgb, max_rgb), da);
+    if (bmode == 12) return vec4(clamp(fg.rgb * inv_da + bg.rgb, min_rgb, max_rgb), ua);
+    if (bmode == 13) return vec4(clamp(bg.rgb * sa, min_rgb, max_rgb), clamp(da * sa, 0.0, 1.0));
+    if (bmode == 14) return vec4(clamp(fg.rgb * inv_da + bg.rgb * inv_sa, min_rgb, max_rgb), clamp(sa * inv_da + da * inv_sa, 0.0, 1.0));
+    if (bmode == 15) return vec4(clamp(fg.rgb * inv_da + bg.rgb * inv_sa + abs(fg.rgb * da - bg.rgb * sa), min_rgb, max_rgb), ua);
+    return bg;
+}
+
 vec4 zrApplyColorFilter(vec4 pm, int flags, vec4 r0, vec4 r1, vec4 r2, vec4 r3, vec4 aux, int linear_mode) {
     int cf_kind = (flags >> 2) & 3;
     if (cf_kind == 0) return pm;
-    float min_rgb = (linear_mode > 0) ? -65504.0 : 0.0;
-    float max_rgb = (linear_mode > 0) ? 65504.0 : 1.0;
+    float min_v = (linear_mode > 0) ? -65504.0 : 0.0;
+    float max_v = (linear_mode > 0) ? 65504.0 : 1.0;
+    vec3 min_rgb = vec3(min_v);
+    vec3 max_rgb = vec3(max_v);
     if (cf_kind == 1) {
         float a = clamp(pm.a, 0.0, 1.0);
-        vec3 u = (a > 1e-5) ? clamp(pm.rgb / a, vec3(min_rgb), vec3(max_rgb)) : vec3(0.0);
+        vec3 u = (a > 1e-5) ? clamp(pm.rgb / a, min_rgb, max_rgb) : vec3(0.0);
         vec4 rgba = vec4(u, a);
         vec3 out_rgb = clamp(vec3(
             dot(r0, rgba) + aux.x,
             dot(r1, rgba) + aux.y,
             dot(r2, rgba) + aux.z
-        ), vec3(min_rgb), vec3(max_rgb));
+        ), min_rgb, max_rgb);
         float out_a = clamp(dot(r3, rgba) + aux.w, 0.0, 1.0);
         return vec4(out_rgb * out_a, out_a);
     }
-    vec4 fg = vec4(clamp(aux.rgb, vec3(min_rgb), vec3(max_rgb)), clamp(aux.a, 0.0, 1.0));
-    vec4 bg = vec4(clamp(pm.rgb, vec3(min_rgb), vec3(max_rgb)), clamp(pm.a, 0.0, 1.0));
-    int bmode = (flags >> 4) & 7;
-    if (bmode == 0) return vec4(0.0);
-    if (bmode == 1) return fg;
-    if (bmode == 2) return vec4(clamp(fg.rgb + bg.rgb * (1.0 - fg.a), vec3(min_rgb), vec3(max_rgb)), clamp(fg.a + bg.a * (1.0 - fg.a), 0.0, 1.0));
-    if (bmode == 3) return bg * (1.0 - fg.a);
-    if (bmode == 4) return vec4(clamp(fg.rgb + bg.rgb, vec3(min_rgb), vec3(max_rgb)), min(1.0, fg.a + bg.a));
-    if (bmode == 5) {
-        vec3 rgb = fg.rgb * (1.0 - bg.a) + bg.rgb * (1.0 - fg.a) + fg.rgb * bg.rgb;
-        float oa = clamp(fg.a + bg.a * (1.0 - fg.a), 0.0, 1.0);
-        return vec4(clamp(rgb, vec3(min_rgb), vec3(max_rgb)), oa);
-    }
-    return pm;
+    vec4 fg = vec4(clamp(aux.rgb, min_rgb, max_rgb), clamp(aux.a, 0.0, 1.0));
+    vec4 bg = vec4(clamp(pm.rgb, min_rgb, max_rgb), clamp(pm.a, 0.0, 1.0));
+    int bmode = (flags >> 8) & 15;
+    return zrEvalBlendMode(fg, bg, bmode, min_rgb, max_rgb);
 }
 
 void main() {
@@ -299,5 +328,9 @@ void main() {
         }
     }
 
-    out_color = (pc._pad0.x > 0.5) ? vec4(0.0, 0.0, 0.0, geom_cov * clip_cov) : (out_col * clip_cov);
+    int mask_mode = int(pc._pad0.x + 0.5);
+    if (mask_mode == 1) { out_color = vec4(0.0, 0.0, 0.0, geom_cov * clip_cov); return; }
+    if (mask_mode == 2) { out_color = vec4(0.0, 0.0, 0.0, max(0.0, (geom_cov - out_col.a) * clip_cov)); return; }
+    if (mask_mode == 3) { out_color = vec4(out_col.rgb * clip_cov, max(0.0, (geom_cov - out_col.a) * clip_cov)); return; }
+    out_color = out_col * clip_cov;
 }

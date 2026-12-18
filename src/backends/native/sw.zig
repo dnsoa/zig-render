@@ -727,6 +727,10 @@ fn boxShadowCovScalar(lp_x: f32, lp_y: f32, prim: *const n2d.GpuPrim) f32 {
         const cut = std.math.clamp(0.5 + rrectSdfScalar(lp_x, lp_y, prim.aux_rect, prim.aux_radii) / sc, 0.0, 1.0);
         return raw * cut;
     }
+    if (prim.flags == 2) {
+        const inner_cov = std.math.clamp(0.5 - rrectSdfScalar(lp_x, lp_y, prim.aux_rect, prim.aux_radii) / sc, 0.0, 1.0);
+        return @max(0.0, raw - inner_cov);
+    }
     const mask = std.math.clamp(0.5 - rrectSdfScalar(lp_x, lp_y, prim.aux_rect, prim.aux_radii) / sc, 0.0, 1.0);
     return (1.0 - raw) * mask;
 }
@@ -751,8 +755,7 @@ fn applyColorFilterSw(pm: Vec4f, prim: *const n2d.GpuPrim, headroom: f32) Vec4f 
         const out_a = std.math.clamp(@reduce(.Add, r3 * rgba) + prim.aux_rect[3], 0.0, 1.0);
         return Vec4f{ out_r * out_a, out_g * out_a, out_b * out_a, out_a };
     }
-    const bmode_raw: u8 = @intCast((prim.flags >> 4) & 7);
-    if (bmode_raw > 5) return pm;
+    const bmode_raw: u8 = @intCast((prim.flags >> 8) & 15);
     const bmode: geom.BlendMode = @fromBackingInt(bmode_raw);
     return geom.blendPremulWithHeadroom(prim.aux_rect, @as([4]f32, pm), bmode, hi);
 }
@@ -856,6 +859,75 @@ fn blendPixel(
             const d = loadPixel(dst, px_idx, is_f16);
             const inv_c = 1.0 - c;
             storePixel(dst, px_idx, Vec4f{ d[0] * inv_c, d[1] * inv_c, d[2] * inv_c, c + d[3] * inv_c }, is_f16, hi);
+        },
+        .screen, .dst_over, .src_atop, .xor, .overlay, .darken, .lighten, .difference => {
+            if (sa <= 0.0 and !@reduce(.Or, s > zero)) return;
+            const d = loadPixel(dst, px_idx, is_f16);
+            const bm: geom.BlendMode = switch (blend_kind) {
+                .screen => .screen,
+                .dst_over => .destination_over,
+                .src_atop => .source_atop,
+                .xor => .xor,
+                .overlay => .overlay,
+                .darken => .darken,
+                .lighten => .lighten,
+                .difference => .difference,
+                else => unreachable,
+            };
+            const res = geom.blendPremulWithHeadroom(@as([4]f32, s), @as([4]f32, d), bm, hi);
+            storePixel(dst, px_idx, res, is_f16, hi);
+        },
+        .dst_in => {
+            const m = std.math.clamp(c - sa, 0.0, 1.0);
+            if (m <= eps_lo) return;
+            if (m >= eps_hi) {
+                @memset(dst[px_idx * bpp ..][0..bpp], 0);
+                return;
+            }
+            const d = loadPixel(dst, px_idx, is_f16);
+            storePixel(dst, px_idx, d * @as(Vec4f, @splat(1.0 - m)), is_f16, hi);
+        },
+        .src_in => {
+            if (c <= 0.0 and sa <= 0.0 and !@reduce(.Or, s > zero)) return;
+            const d = loadPixel(dst, px_idx, is_f16);
+            const da = d[3];
+            const inv_c = 1.0 - c;
+            var out = s * @as(Vec4f, @splat(da)) + d * @as(Vec4f, @splat(inv_c));
+            out[3] = sa * da + da * inv_c;
+            storePixel(dst, px_idx, @min(max_v, @max(zero, out)), is_f16, hi);
+        },
+        .dst_in_mask => {
+            const m = std.math.clamp(c - sa, 0.0, 1.0);
+            if (m <= eps_lo) return;
+            const d = loadPixel(dst, px_idx, is_f16);
+            const inv_m = 1.0 - m;
+            storePixel(dst, px_idx, Vec4f{ d[0] * inv_m, d[1] * inv_m, d[2] * inv_m, m + d[3] * inv_m }, is_f16, hi);
+        },
+        .src_in_p1 => {
+            if (sa <= eps_lo) return;
+            const d = loadPixel(dst, px_idx, is_f16);
+            const inv_sa = 1.0 - sa;
+            storePixel(dst, px_idx, Vec4f{ d[0] * inv_sa, d[1] * inv_sa, d[2] * inv_sa, d[3] }, is_f16, hi);
+        },
+        .src_in_p2 => {
+            if (c <= 0.0 and sa <= 0.0 and !@reduce(.Or, s > zero)) return;
+            const d = loadPixel(dst, px_idx, is_f16);
+            const da = d[3];
+            const inv_sa = 1.0 - sa;
+            const out = Vec4f{
+                s[0] * da + d[0],
+                s[1] * da + d[1],
+                s[2] * da + d[2],
+                da * inv_sa,
+            };
+            storePixel(dst, px_idx, @min(max_v, @max(zero, out)), is_f16, hi);
+        },
+        .src_in_mask => {
+            if (c <= 0.0 and sa <= 0.0 and !@reduce(.Or, s > zero)) return;
+            const m = std.math.clamp(c - sa, 0.0, 1.0);
+            const d = loadPixel(dst, px_idx, is_f16);
+            const s_mask = Vec4f{ s[0], s[1], s[2], m };
+            storePixel(dst, px_idx, @min(max_v, s_mask + d * @as(Vec4f, @splat(1.0 - m))), is_f16, hi);
         },
     }
 }
