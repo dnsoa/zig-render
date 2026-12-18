@@ -1319,6 +1319,14 @@ test "Impeller Metal GPU Issue #38: BackdropFilter ColorMatrix + concat + Path G
     defer clip_src_in.release();
     var clip_overlay = try makeDiamond(gpa, 96, 206, 18);
     defer clip_overlay.release();
+    var clip_dst_in_blur = try makeDiamond(gpa, 152, 206, 18);
+    defer clip_dst_in_blur.release();
+    var clip_src_in_blur = try makeDiamond(gpa, 208, 206, 18);
+    defer clip_src_in_blur.release();
+    var brush_opacity_p = try makeDiamond(gpa, 393, 110, 18);
+    defer brush_opacity_p.release();
+    var brush_screen_line = try makeHLine(gpa, 424, 458, 110);
+    defer brush_screen_line.release();
     var shadow_tri_p = try makeShadowTri(gpa);
     defer shadow_tri_p.release();
     var line_blur_p = try makeHLine(gpa, 96, 160, 270);
@@ -1451,6 +1459,64 @@ test "Impeller Metal GPU Issue #38: BackdropFilter ColorMatrix + concat + Path G
     try rec.fillRect(.{ .x = 76, .y = 186, .w = 40, .h = 40 }, geom.Color.rgba(0.8, 0.5, 0.2, 0.5));
     try rec.restore();
 
+    // PR #39 review regressions: dst_in/src_in + clipPath + ImageFilter.blur
+    try rec.fillRect(.{ .x = 132, .y = 186, .w = 40, .h = 40 }, geom.Color.rgba(0.2, 0.8, 0.4, 1.0));
+    try rec.save();
+    try rec.clipPath(clip_dst_in_blur);
+    try rec.setBlendMode(.destination_in);
+    try rec.setImageFilter(geom.ImageFilter.blurUniform(3.0));
+    try rec.fillRect(.{ .x = 144, .y = 198, .w = 16, .h = 16 }, geom.Color.rgba(1.0, 1.0, 1.0, 1.0));
+    try rec.restore();
+
+    try rec.fillRect(.{ .x = 188, .y = 186, .w = 40, .h = 40 }, geom.Color.rgba(0.2, 0.4, 0.9, 1.0));
+    try rec.save();
+    try rec.clipPath(clip_src_in_blur);
+    try rec.setBlendMode(.source_in);
+    try rec.setImageFilter(geom.ImageFilter.blurUniform(3.0));
+    try rec.fillRect(.{ .x = 200, .y = 198, .w = 16, .h = 16 }, geom.Color.rgba(0.9, 0.2, 0.2, 1.0));
+    try rec.restore();
+
+    // saveLayer (overlay / difference) + ImageFilter.blur simultaneously
+    try rec.fillRect(.{ .x = 244, .y = 186, .w = 40, .h = 40 }, geom.Color.rgba(0.4, 0.8, 1.0, 1.0));
+    try rec.saveLayer(.{ .x = 244, .y = 186, .w = 40, .h = 40 }, .{ .blend_mode = .overlay, .image_filter = geom.ImageFilter.blurUniform(2.5) });
+    try rec.fillRect(.{ .x = 254, .y = 196, .w = 20, .h = 20 }, geom.Color.rgba(0.8, 0.5, 0.2, 0.8));
+    try rec.restore();
+
+    try rec.fillRect(.{ .x = 296, .y = 186, .w = 40, .h = 40 }, geom.Color.rgba(0.4, 0.8, 1.0, 1.0));
+    try rec.saveLayer(.{ .x = 296, .y = 186, .w = 40, .h = 40 }, .{ .blend_mode = .difference, .image_filter = geom.ImageFilter.blurUniform(2.5) });
+    try rec.fillRect(.{ .x = 306, .y = 196, .w = 20, .h = 20 }, geom.Color.rgba(0.8, 0.5, 0.2, 0.8));
+    try rec.restore();
+
+    // fillPathBrush + saveLayer(opacity = 0.5) and strokePathBrush + .screen
+    try rec.fillRect(.{ .x = 370, .y = 82, .w = 92, .h = 56 }, geom.Color.rgba(0.2, 0.6, 0.9, 1.0));
+    try rec.saveLayer(.{ .x = 370, .y = 82, .w = 46, .h = 56 }, .{ .opacity = 0.5 });
+    try rec.fillPathBrush(brush_opacity_p, .{ .linear_gradient = .{
+        .start = .{ .x = 375, .y = 110 },
+        .end = .{ .x = 411, .y = 110 },
+        .stops = &lin_stops,
+    } });
+    try rec.restore();
+
+    try rec.save();
+    try rec.setBlendMode(.screen);
+    try rec.strokePathBrush(brush_screen_line, .{ .linear_gradient = .{
+        .start = .{ .x = 424, .y = 110 },
+        .end = .{ .x = 458, .y = 110 },
+        .stops = &stroke_stops,
+    } }, .{ .width = 10.0, .cap = .butt });
+    try rec.restore();
+
+    // ColorFilter.blend (tint) with extended BlendModes (.difference, .xor, .screen)
+    const cf_modes = [_]geom.BlendMode{ .difference, .xor, .screen };
+    for (cf_modes, 0..) |cm, ci| {
+        const cx_rect: f32 = 370.0 + @as(f32, @floatFromInt(ci)) * 32.0;
+        try rec.save();
+        try rec.setBlendMode(.source);
+        try rec.setColorFilter(geom.ColorFilter.tint(geom.Color.rgba(0.8, 0.5, 0.2, 0.5), cm));
+        try rec.fillRect(.{ .x = cx_rect, .y = 10, .w = 28, .h = 28 }, geom.Color.rgba(0.4, 0.8, 1.0, 0.5));
+        try rec.restore();
+    }
+
     try rec.save();
     try rec.setImageFilter(geom.ImageFilter.blurUniform(4.0));
     try rec.fillPath(shadow_tri_p, geom.Color.rgba(1.0, 0.3, 0.1, 1.0));
@@ -1527,4 +1593,33 @@ test "Impeller Metal GPU Issue #38: BackdropFilter ColorMatrix + concat + Path G
     try std.testing.expect(tri_halo[0] > 20 and tri_halo[0] < 210);
     const line_halo = pixelAt(rb, W, 128, 262);
     try std.testing.expect(line_halo[1] > 20 and line_halo[2] > 20);
+
+    try expectColorNear(pixelAt(rb, W, 134, 188), .{ 51, 204, 102, 255 }, 4);
+    const dst_in_blur_in = pixelAt(rb, W, 152, 206);
+    try std.testing.expect(dst_in_blur_in[1] > 150 and dst_in_blur_in[3] > 180);
+
+    try expectColorNear(pixelAt(rb, W, 190, 188), .{ 51, 102, 230, 255 }, 4);
+    const src_in_blur_in = pixelAt(rb, W, 208, 206);
+    try std.testing.expect(src_in_blur_in[0] > 150 and src_in_blur_in[2] < 80 and src_in_blur_in[3] > 180);
+
+    const sl_ov_mid = pixelAt(rb, W, 264, 206);
+    try std.testing.expect(sl_ov_mid[0] != 102 or sl_ov_mid[1] != 204);
+    const sl_diff_mid = pixelAt(rb, W, 316, 206);
+    try std.testing.expect(sl_diff_mid[0] != 102 or sl_diff_mid[2] != 255);
+
+    try expectColorNear(pixelAt(rb, W, 393, 110), .{ 89, 77, 179, 255 }, 4);
+    try expectColorNear(pixelAt(rb, W, 441, 110), .{ 153, 204, 242, 255 }, 4);
+
+    try expectColorNear(pixelAt(rb, W, 384, 24), .{ 102, 102, 128, 191 }, 4);
+    try expectColorNear(pixelAt(rb, W, 416, 24), .{ 77, 83, 77, 128 }, 4);
+    try expectColorNear(pixelAt(rb, W, 448, 24), .{ 133, 140, 140, 191 }, 4);
+
+    var saw_blur_para = false;
+    for (244..284) |py| {
+        for (200..270) |px_x| {
+            const c = pixelAt(rb, W, @intCast(px_x), @intCast(py));
+            if (c[0] > 35 and c[1] > 30 and c[0] < 245) saw_blur_para = true;
+        }
+    }
+    try std.testing.expect(saw_blur_para);
 }

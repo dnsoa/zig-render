@@ -999,6 +999,9 @@ pub const FrameCompiler = struct {
                     });
                     self.layer_depth += 1;
                     self.active_target_bounds = it.clip_rect_px;
+                    if (it.has_blur and it.eff_blend == .dst_in) {
+                        try self.emitSolidScreenRect(it.clip_rect_px, .{ 0, 0, 0, 1 }, .src_over);
+                    }
                     if (it.has_blur) {
                         try self.cmds.append(self.gpa, .{
                             .kind = @backingInt(CmdKind.push_layer),
@@ -1020,28 +1023,8 @@ pub const FrameCompiler = struct {
                     if (it.has_blur) {
                         if (self.layer_depth > 0) self.layer_depth -= 1;
                         self.active_target_bounds = it.clip_rect_px;
-                        try self.emitPopLayerCmd(it.blur_rect_px, it.clip_rect_px, -1, 1.0, .src_over, null, it.sigmas);
-                    }
-                    if (it.eff_blend == .dst_in and it.has_blur) {
-                        try self.applyClipSliceComplementDstOut(
-                            it.clip_rect_px,
-                            it.saved_state.clip_path_base,
-                            it.saved_state.clip_path_count,
-                        );
-                        self.curState().* = it.saved_state;
-                        if (self.layer_depth > 0) self.layer_depth -= 1;
-                        self.active_target_bounds = it.saved_target_bounds;
-                        // Invert inside clip into a mask layer? Without clip isolate, pop with dst_in only affects clip_rect_px.
-                        try self.emitPopLayerCmd(
-                            it.clip_rect_px,
-                            it.saved_state.scissor,
-                            it.saved_state.clip_idx,
-                            1.0,
-                            .dst_in,
-                            null,
-                            .{ 0, 0 },
-                        );
-                        return null;
+                        const blur_pop_blend: BlendKind = if (it.eff_blend == .dst_in) .dst_out else .src_over;
+                        try self.emitPopLayerCmd(it.blur_rect_px, it.clip_rect_px, -1, 1.0, blur_pop_blend, null, it.sigmas);
                     }
                     try self.applyClipSliceComplementDstOut(
                         it.clip_rect_px,
@@ -1067,6 +1050,50 @@ pub const FrameCompiler = struct {
             .clipped_source_2pass, .clipped_src_in_2pass => {
                 const is_src_in = (it.mode == .clipped_src_in_2pass);
                 if (it.step == 0) {
+                    if (is_src_in and it.has_blur) {
+                        it.step = 2;
+                        try self.cmds.append(self.gpa, .{
+                            .kind = @backingInt(CmdKind.push_layer),
+                            .rect_px = it.clip_rect_px,
+                        });
+                        self.layer_depth += 1;
+                        self.active_target_bounds = it.clip_rect_px;
+                        try self.emitSolidScreenRect(it.clip_rect_px, .{ 0, 0, 0, 1 }, .src_over);
+                        try self.applyClipSliceComplementDstOut(
+                            it.clip_rect_px,
+                            it.saved_state.clip_path_base,
+                            it.saved_state.clip_path_count,
+                        );
+                        if (self.layer_depth > 0) self.layer_depth -= 1;
+                        self.active_target_bounds = it.saved_target_bounds;
+                        try self.emitPopLayerCmd(
+                            it.clip_rect_px,
+                            it.saved_state.scissor,
+                            it.saved_state.clip_idx,
+                            1.0,
+                            .src_in_p1,
+                            null,
+                            .{ 0, 0 },
+                        );
+
+                        try self.cmds.append(self.gpa, .{
+                            .kind = @backingInt(CmdKind.push_layer),
+                            .rect_px = it.clip_rect_px,
+                        });
+                        self.layer_depth += 1;
+                        self.active_target_bounds = it.clip_rect_px;
+                        try self.emitSolidScreenRect(it.clip_rect_px, .{ 0, 0, 0, 1 }, .src_over);
+
+                        try self.cmds.append(self.gpa, .{
+                            .kind = @backingInt(CmdKind.push_layer),
+                            .rect_px = it.blur_rect_px,
+                        });
+                        self.layer_depth += 1;
+                        self.active_target_bounds = it.blur_rect_px;
+                        self.curState().scissor = it.blur_rect_px;
+                        self.curState().clip_idx = -1;
+                        return .src_over;
+                    }
                     it.step = 1;
                     try self.cmds.append(self.gpa, .{
                         .kind = @backingInt(CmdKind.push_layer),
@@ -1137,7 +1164,8 @@ pub const FrameCompiler = struct {
                     if (it.has_blur) {
                         if (self.layer_depth > 0) self.layer_depth -= 1;
                         self.active_target_bounds = it.clip_rect_px;
-                        try self.emitPopLayerCmd(it.blur_rect_px, it.clip_rect_px, -1, 1.0, .src_over, null, it.sigmas);
+                        const blur_pop_blend: BlendKind = if (is_src_in) .src_in_p2 else .src_over;
+                        try self.emitPopLayerCmd(it.blur_rect_px, it.clip_rect_px, -1, 1.0, blur_pop_blend, null, it.sigmas);
                     }
                     try self.applyClipSliceComplementDstOut(
                         it.clip_rect_px,
@@ -1152,7 +1180,7 @@ pub const FrameCompiler = struct {
                         it.saved_state.scissor,
                         it.saved_state.clip_idx,
                         1.0,
-                        if (is_src_in) (if (it.has_blur) .src_in else .src_in_p2) else .plus,
+                        if (is_src_in) .src_in_p2 else .plus,
                         null,
                         .{ 0, 0 },
                     );

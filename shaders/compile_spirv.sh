@@ -9,14 +9,14 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 OUT_DIR="${1:-${SCRIPT_DIR}/build}"
 mkdir -p "${OUT_DIR}"
 
-if command -v glslangValidator >/dev/null 2>&1; then
-  COMPILER="glslangValidator"
-elif command -v glslc >/dev/null 2>&1; then
+if command -v glslc >/dev/null 2>&1; then
   COMPILER="glslc"
+elif command -v glslangValidator >/dev/null 2>&1; then
+  COMPILER="glslangValidator"
 elif command -v MoltenVKShaderConverter >/dev/null 2>&1; then
   COMPILER="MoltenVKShaderConverter"
 else
-  echo "error: neither glslangValidator, glslc, nor MoltenVKShaderConverter found in PATH" >&2
+  echo "error: neither glslc, glslangValidator, nor MoltenVKShaderConverter found in PATH" >&2
   exit 1
 fi
 
@@ -47,6 +47,9 @@ for entry in "${SHADERS[@]}"; do
     esac
     MoltenVKShaderConverter -gi "${SCRIPT_DIR}/${src}" -so "${spv}" -t "${stage}" >/dev/null
   fi
+  if command -v spirv-opt >/dev/null 2>&1; then
+    spirv-opt -O --strip-debug "${spv}" -o "${spv}"
+  fi
   if command -v spirv-val >/dev/null 2>&1; then
     spirv-val --target-env vulkan1.1 "${spv}"
   fi
@@ -54,8 +57,27 @@ for entry in "${SHADERS[@]}"; do
 import struct, sys
 data = open(sys.argv[1], "rb").read()
 assert len(data) % 4 == 0
-words = struct.unpack(f"<{len(data)//4}I", data)
-hex_words = ", ".join(f"0x{w:08x}" for w in words)
-print(f"const {sys.argv[2]} = [_]u32{{ {hex_words} }}; // {len(words)} words")
+raw = list(struct.unpack(f"<{len(data)//4}I", data))
+header = raw[:5]
+insns = []
+i = 5
+while i < len(raw):
+    wc = raw[i] >> 16
+    op = raw[i] & 0xFFFF
+    insns.append((op, raw[i : i + wc]))
+    i += wc
+drop_ops = {2, 3, 4, 5, 6, 8, 317}  # OpSource*, OpName, OpMemberName, OpLine, OpNoLine
+kept = [(op, w) for op, w in insns if op not in drop_ops]
+ref_ids = set()
+for op, w in kept:
+    if op != 7:  # OpString operands are (result_id, literal)
+        ref_ids.update(w[1:])
+out = list(header)
+for op, w in kept:
+    if op == 7 and w[1] not in ref_ids:
+        continue
+    out.extend(w)
+hex_words = ", ".join(f"0x{w:08x}" for w in out)
+print(f"const {sys.argv[2]} = [_]u32{{ {hex_words} }}; // {len(out)} words")
 PY
 done

@@ -844,7 +844,7 @@ fn encodeBackdropFilter(b: imp.ImpellerDisplayListBuilder, bf: geom.BackdropFilt
     }
 
     if (bf.blur_sigma > 0.01 or bf.color_filter != null) {
-        // Impeller elides identity Matrix/0-sigma filters; a tiny non-zero sigma preserves crisp pixels while capturing the backdrop.
+        // Impeller-only workaround: elides identity Matrix/0-sigma filters; 0.05 captures backdrop but may slightly soften 1px hairlines at 1x.
         const eff_sigma = if (bf.blur_sigma > 0.01) bf.blur_sigma else 0.05;
         const img_f = imp.ImpellerImageFilterCreateBlurNew(eff_sigma, eff_sigma, imp.kImpellerTileModeClamp);
         if (img_f) |f_handle| {
@@ -1328,6 +1328,7 @@ fn createImpGradientColorSource(
     const end_idx = @min(@as(usize, stops_off) + @as(usize, stops_len), grad_stops.len);
     if (end_idx <= @as(usize, stops_off) + 1) return null;
     const slice = grad_stops[stops_off..end_idx];
+    // Impeller C API gradient color source caps stop arrays at 16 (unlike native grad_atlas).
     const count = @min(slice.len, 16);
     var colors: [16]imp.ImpellerColor = undefined;
     var stops: [16]f32 = undefined;

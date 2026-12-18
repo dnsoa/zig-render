@@ -5395,6 +5395,14 @@ test "Issue #38: Cross-Backend Hardware Golden Pixel Parity (<= +-4/255)" {
     defer clip_src_in.release();
     var clip_overlay = try makeDiamond(gpa, 96, 206, 18);
     defer clip_overlay.release();
+    var clip_dst_in_blur = try makeDiamond(gpa, 152, 206, 18);
+    defer clip_dst_in_blur.release();
+    var clip_src_in_blur = try makeDiamond(gpa, 208, 206, 18);
+    defer clip_src_in_blur.release();
+    var brush_opacity_p = try makeDiamond(gpa, 393, 110, 18);
+    defer brush_opacity_p.release();
+    var brush_screen_line = try makeHLine(gpa, 424, 458, 110);
+    defer brush_screen_line.release();
     var shadow_tri_p = try makeShadowTri(gpa);
     defer shadow_tri_p.release();
     var line_blur_p = try makeHLine(gpa, 96, 160, 270);
@@ -5534,6 +5542,64 @@ test "Issue #38: Cross-Backend Hardware Golden Pixel Parity (<= +-4/255)" {
     try rec.fillRect(.{ .x = 76, .y = 186, .w = 40, .h = 40 }, geom.Color.rgba(0.8, 0.5, 0.2, 0.5));
     try rec.restore();
 
+    // PR #39 review regressions: dst_in/src_in + clipPath + ImageFilter.blur
+    try rec.fillRect(.{ .x = 132, .y = 186, .w = 40, .h = 40 }, geom.Color.rgba(0.2, 0.8, 0.4, 1.0));
+    try rec.save();
+    try rec.clipPath(clip_dst_in_blur);
+    try rec.setBlendMode(.destination_in);
+    try rec.setImageFilter(geom.ImageFilter.blurUniform(3.0));
+    try rec.fillRect(.{ .x = 144, .y = 198, .w = 16, .h = 16 }, geom.Color.rgba(1.0, 1.0, 1.0, 1.0));
+    try rec.restore();
+
+    try rec.fillRect(.{ .x = 188, .y = 186, .w = 40, .h = 40 }, geom.Color.rgba(0.2, 0.4, 0.9, 1.0));
+    try rec.save();
+    try rec.clipPath(clip_src_in_blur);
+    try rec.setBlendMode(.source_in);
+    try rec.setImageFilter(geom.ImageFilter.blurUniform(3.0));
+    try rec.fillRect(.{ .x = 200, .y = 198, .w = 16, .h = 16 }, geom.Color.rgba(0.9, 0.2, 0.2, 1.0));
+    try rec.restore();
+
+    // saveLayer (overlay / difference) + ImageFilter.blur simultaneously
+    try rec.fillRect(.{ .x = 244, .y = 186, .w = 40, .h = 40 }, geom.Color.rgba(0.4, 0.8, 1.0, 1.0));
+    try rec.saveLayer(.{ .x = 244, .y = 186, .w = 40, .h = 40 }, .{ .blend_mode = .overlay, .image_filter = geom.ImageFilter.blurUniform(2.5) });
+    try rec.fillRect(.{ .x = 254, .y = 196, .w = 20, .h = 20 }, geom.Color.rgba(0.8, 0.5, 0.2, 0.8));
+    try rec.restore();
+
+    try rec.fillRect(.{ .x = 296, .y = 186, .w = 40, .h = 40 }, geom.Color.rgba(0.4, 0.8, 1.0, 1.0));
+    try rec.saveLayer(.{ .x = 296, .y = 186, .w = 40, .h = 40 }, .{ .blend_mode = .difference, .image_filter = geom.ImageFilter.blurUniform(2.5) });
+    try rec.fillRect(.{ .x = 306, .y = 196, .w = 20, .h = 20 }, geom.Color.rgba(0.8, 0.5, 0.2, 0.8));
+    try rec.restore();
+
+    // fillPathBrush + saveLayer(opacity = 0.5) and strokePathBrush + .screen
+    try rec.fillRect(.{ .x = 370, .y = 82, .w = 92, .h = 56 }, geom.Color.rgba(0.2, 0.6, 0.9, 1.0));
+    try rec.saveLayer(.{ .x = 370, .y = 82, .w = 46, .h = 56 }, .{ .opacity = 0.5 });
+    try rec.fillPathBrush(brush_opacity_p, .{ .linear_gradient = .{
+        .start = .{ .x = 375, .y = 110 },
+        .end = .{ .x = 411, .y = 110 },
+        .stops = &lin_stops,
+    } });
+    try rec.restore();
+
+    try rec.save();
+    try rec.setBlendMode(.screen);
+    try rec.strokePathBrush(brush_screen_line, .{ .linear_gradient = .{
+        .start = .{ .x = 424, .y = 110 },
+        .end = .{ .x = 458, .y = 110 },
+        .stops = &stroke_stops,
+    } }, .{ .width = 10.0, .cap = .butt });
+    try rec.restore();
+
+    // ColorFilter.blend (tint) with extended BlendModes (.difference, .xor, .screen)
+    const cf_modes = [_]geom.BlendMode{ .difference, .xor, .screen };
+    for (cf_modes, 0..) |cm, ci| {
+        const cx_rect: f32 = 370.0 + @as(f32, @floatFromInt(ci)) * 32.0;
+        try rec.save();
+        try rec.setBlendMode(.source);
+        try rec.setColorFilter(geom.ColorFilter.tint(geom.Color.rgba(0.8, 0.5, 0.2, 0.5), cm));
+        try rec.fillRect(.{ .x = cx_rect, .y = 10, .w = 28, .h = 28 }, geom.Color.rgba(0.4, 0.8, 1.0, 0.5));
+        try rec.restore();
+    }
+
     // Zone 6: Path, degenerate horizontal line, and text shadowBlur (ImageFilter.blur)
     try rec.save();
     try rec.setImageFilter(geom.ImageFilter.blurUniform(4.0));
@@ -5612,6 +5678,35 @@ test "Issue #38: Cross-Backend Hardware Golden Pixel Parity (<= +-4/255)" {
     const line_halo = pixelAt(sw_px, W, 128, 262);
     try std.testing.expect(line_halo[1] > 25 and line_halo[2] > 25);
 
+    try expectColorNear(pixelAt(sw_px, W, 134, 188), .{ 51, 204, 102, 255 }, 4); // dst_in + clipPath + blur outside untouched
+    const dst_in_blur_in = pixelAt(sw_px, W, 152, 206);
+    try std.testing.expect(dst_in_blur_in[1] > 150 and dst_in_blur_in[3] > 180);
+
+    try expectColorNear(pixelAt(sw_px, W, 190, 188), .{ 51, 102, 230, 255 }, 4); // src_in + clipPath + blur outside untouched
+    const src_in_blur_in = pixelAt(sw_px, W, 208, 206);
+    try std.testing.expect(src_in_blur_in[0] > 150 and src_in_blur_in[2] < 80 and src_in_blur_in[3] > 180);
+
+    const sl_ov_mid = pixelAt(sw_px, W, 264, 206);
+    try std.testing.expect(sl_ov_mid[0] != 102 or sl_ov_mid[1] != 204);
+    const sl_diff_mid = pixelAt(sw_px, W, 316, 206);
+    try std.testing.expect(sl_diff_mid[0] != 102 or sl_diff_mid[2] != 255);
+
+    try expectColorNear(pixelAt(sw_px, W, 393, 110), .{ 89, 77, 179, 255 }, 4); // fillPathBrush + saveLayer(0.5)
+    try expectColorNear(pixelAt(sw_px, W, 441, 110), .{ 153, 204, 242, 255 }, 4); // strokePathBrush + screen
+
+    try expectColorNear(pixelAt(sw_px, W, 384, 24), .{ 102, 102, 128, 191 }, 4); // ColorFilter.tint(.difference)
+    try expectColorNear(pixelAt(sw_px, W, 416, 24), .{ 77, 83, 77, 128 }, 4); // ColorFilter.tint(.xor)
+    try expectColorNear(pixelAt(sw_px, W, 448, 24), .{ 133, 140, 140, 191 }, 4); // ColorFilter.tint(.screen)
+
+    var saw_blur_para = false;
+    for (244..284) |py| {
+        for (200..270) |px_x| {
+            const c = pixelAt(sw_px, W, @intCast(px_x), @intCast(py));
+            if (c[0] > 35 and c[1] > 30 and c[0] < 245) saw_blur_para = true;
+        }
+    }
+    try std.testing.expect(saw_blur_para);
+
     const Probe = struct { x: u32, y: u32, name: []const u8 };
     const probes = [_]Probe{
         .{ .x = 38, .y = 38, .name = "bf_cm_invert_in" },
@@ -5655,6 +5750,17 @@ test "Issue #38: Cross-Backend Hardware Golden Pixel Parity (<= +-4/255)" {
         .{ .x = 48, .y = 293, .name = "path_shadow_blur_halo" },
         .{ .x = 128, .y = 262, .name = "hline_shadow_blur_halo" },
         .{ .x = 212, .y = 262, .name = "text_shadow_blur_sample" },
+        .{ .x = 134, .y = 188, .name = "clip_path_dst_in_blur_outside" },
+        .{ .x = 152, .y = 206, .name = "clip_path_dst_in_blur_inside" },
+        .{ .x = 190, .y = 188, .name = "clip_path_src_in_blur_outside" },
+        .{ .x = 208, .y = 206, .name = "clip_path_src_in_blur_inside" },
+        .{ .x = 264, .y = 206, .name = "savelayer_overlay_blur_mid" },
+        .{ .x = 316, .y = 206, .name = "savelayer_diff_blur_mid" },
+        .{ .x = 393, .y = 110, .name = "fill_path_brush_opacity" },
+        .{ .x = 441, .y = 110, .name = "stroke_path_brush_screen" },
+        .{ .x = 384, .y = 24, .name = "color_filter_tint_diff" },
+        .{ .x = 416, .y = 24, .name = "color_filter_tint_xor" },
+        .{ .x = 448, .y = 24, .name = "color_filter_tint_screen" },
     };
 
     const rb_buf = try gpa.alloc(u8, W * H * 4);
