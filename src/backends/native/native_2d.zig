@@ -401,6 +401,7 @@ const State = struct {
 
     has_layer: bool = false,
     layer_rect_px: [4]i32 = .{ 0, 0, 0, 0 },
+    layer_clip_isolate_rect: ?[4]i32 = null,
     layer_alpha: f32 = 1.0,
     layer_blend: BlendKind = .src_over,
     layer_color_filter: ?geom.ColorFilter = null,
@@ -742,8 +743,11 @@ pub const FrameCompiler = struct {
         const eff_blend = override_blend orelse BlendKind.fromBlendMode(cur.blend_mode);
         const sigmas = if (override_blend == null) resolveImageFilterSigmasPx(cur.image_filter, cur.ctm) else [2]f32{ 0, 0 };
         const active_clips = cur.clip_path_count > cur.clip_path_base;
-        const need_layers: u32 = (if (active_clips) @as(u32, 1) else 0) + (if (sigmas[0] > 0.05 or sigmas[1] > 0.05) @as(u32, 1) else 0);
-        const has_blur = (sigmas[0] > 0.05 or sigmas[1] > 0.05) and (self.layer_depth + need_layers <= MAX_LAYER_DEPTH);
+        const raw_blur = sigmas[0] > 0.05 or sigmas[1] > 0.05;
+        const will_flush_open_clip = self.open_clip_layer != null and (raw_blur or !active_clips or eff_blend != .src_over);
+        const base_depth: u32 = if (will_flush_open_clip and self.layer_depth > 0) self.layer_depth - 1 else self.layer_depth;
+        const need_layers: u32 = (if (active_clips) @as(u32, 1) else 0) + (if (raw_blur) @as(u32, 1) else 0);
+        const has_blur = raw_blur and (base_depth + need_layers <= MAX_LAYER_DEPTH);
 
         if (!has_blur and (!active_clips or eff_blend == .src_over)) {
             if (active_clips) {
@@ -1055,15 +1059,50 @@ pub const FrameCompiler = struct {
         });
     }
 
+    fn emitSolidScreenRect(self: *FrameCompiler, rect_px: [4]i32, pm: [4]f32, blend: BlendKind) !void {
+        if (rect_px[2] <= 0 or rect_px[3] <= 0) return;
+        const x0: f32 = @floatFromInt(rect_px[0]);
+        const y0: f32 = @floatFromInt(rect_px[1]);
+        const x1: f32 = @floatFromInt(rect_px[0] + rect_px[2]);
+        const y1: f32 = @floatFromInt(rect_px[1] + rect_px[3]);
+
+        const prim_idx: u32 = @intCast(self.prims.items.len);
+        try self.prims.append(self.gpa, .{
+            .kind = @backingInt(PrimKind.solid_tri),
+            .clip_idx = -1,
+            .px_scale = 1.0,
+            .flags = 0,
+        });
+        const first_v: u32 = @intCast(self.verts.items.len);
+        try self.emitQuadScreenVerts(
+            .{ .x = x0, .y = y0 },
+            .{ .x = x1, .y = y0 },
+            .{ .x = x1, .y = y1 },
+            .{ .x = x0, .y = y1 },
+            .{ 0, 0 },
+            .{ 0, 0 },
+            .{ 0, 0 },
+            .{ 0, 0 },
+            pm,
+            prim_idx,
+        );
+        try self.appendBatchVerts(blend, .none, null, 0, .linear, rect_px, first_v, 6);
+    }
+
     fn pushSaveLayerState(self: *FrameCompiler, local_bounds: geom.Rect, opts: geom.LayerOptions) !void {
         const cur = self.curState().*;
         const alpha = std.math.clamp(opts.opacity, 0.0, 1.0);
         const l_blend = BlendKind.fromBlendMode(opts.blend_mode);
-        const sigmas = resolveImageFilterSigmasPx(opts.image_filter, cur.ctm);
-        const has_blur = sigmas[0] > 0.05 or sigmas[1] > 0.05;
+        const raw_sigmas = resolveImageFilterSigmasPx(opts.image_filter, cur.ctm);
+        const raw_blur = raw_sigmas[0] > 0.05 or raw_sigmas[1] > 0.05;
         const active_clips = cur.clip_path_count > cur.clip_path_base;
 
-        if (self.layer_depth >= MAX_LAYER_DEPTH) {
+        const base_depth: u32 = if (self.open_clip_layer != null and self.layer_depth > 0)
+            self.layer_depth - 1
+        else
+            self.layer_depth;
+
+        if (base_depth >= MAX_LAYER_DEPTH) {
             var next = cur;
             next.has_layer = false;
             next.opacity *= alpha;
@@ -1074,8 +1113,12 @@ pub const FrameCompiler = struct {
             return;
         }
 
+        const can_two_layers = (base_depth + 2 <= MAX_LAYER_DEPTH);
+        const has_blur = raw_blur and (!active_clips or can_two_layers);
+        const sigmas: [2]f32 = if (has_blur) raw_sigmas else .{ 0, 0 };
+
         var parent_handles_clips = false;
-        if (active_clips and l_blend == .src_over and has_blur and self.layer_depth + 2 <= MAX_LAYER_DEPTH) {
+        if (active_clips and l_blend == .src_over and (has_blur or opts.color_filter != null) and can_two_layers) {
             try self.ensureOpenClipLayer();
             parent_handles_clips = true;
         } else {
@@ -1083,6 +1126,7 @@ pub const FrameCompiler = struct {
         }
 
         var layer_px = cur.scissor;
+        var iso_px = cur.scissor;
         if (has_blur) {
             const hx = @ceil(sigmas[0] * 3.0) + 2.0;
             const hy = @ceil(sigmas[1] * 3.0) + 2.0;
@@ -1103,20 +1147,54 @@ pub const FrameCompiler = struct {
                     .h = mapped.h + 2.0 * hy,
                 };
                 layer_px = rectToScissor(exp_r, padded_clamp);
+                iso_px = rectToScissor(exp_r, cur.scissor);
             } else {
                 layer_px = padded_clamp;
             }
         } else if (local_bounds.isValid()) {
             const mapped = cur.ctm.mapRect(local_bounds.expand(2.0));
             layer_px = rectToScissor(mapped, cur.scissor);
+            iso_px = layer_px;
         }
 
-        if (layer_px[2] <= 0 or layer_px[3] <= 0) {
+        if (layer_px[2] <= 0 or layer_px[3] <= 0 or (active_clips and (iso_px[2] <= 0 or iso_px[3] <= 0))) {
             var culled = cur;
             culled.has_layer = false;
             culled.scissor = .{ cur.scissor[0], cur.scissor[1], 0, 0 };
             try self.states.append(self.gpa, culled);
             return;
+        }
+
+        var eff_l_blend = l_blend;
+        if (active_clips and !parent_handles_clips and l_blend == .source) {
+            const prev_target = self.active_target_bounds;
+            try self.cmds.append(self.gpa, .{
+                .kind = @backingInt(CmdKind.push_layer),
+                .rect_px = iso_px,
+            });
+            self.layer_depth += 1;
+            self.active_target_bounds = iso_px;
+            try self.emitSolidScreenRect(iso_px, .{ 0, 0, 0, 1 }, .src_over);
+            try self.applyClipSliceComplementDstOut(iso_px, cur.clip_path_base, cur.clip_path_count);
+            if (self.layer_depth > 0) self.layer_depth -= 1;
+            self.active_target_bounds = prev_target;
+            try self.emitPopLayerCmd(iso_px, cur.scissor, cur.clip_idx, 1.0, .dst_out, null, .{ 0, 0 });
+            eff_l_blend = .plus;
+        }
+
+        const use_clip_isolate = active_clips and !parent_handles_clips and
+            l_blend != .clear and can_two_layers and (has_blur or opts.color_filter != null);
+
+        if (active_clips and !parent_handles_clips and l_blend == .clear) {
+            layer_px = iso_px;
+        }
+
+        if (use_clip_isolate) {
+            try self.cmds.append(self.gpa, .{
+                .kind = @backingInt(CmdKind.push_layer),
+                .rect_px = iso_px,
+            });
+            self.layer_depth += 1;
         }
 
         try self.cmds.append(self.gpa, .{
@@ -1136,8 +1214,9 @@ pub const FrameCompiler = struct {
             .clip_path_count = cur.clip_path_count,
             .has_layer = true,
             .layer_rect_px = layer_px,
+            .layer_clip_isolate_rect = if (use_clip_isolate) iso_px else null,
             .layer_alpha = alpha * cur.opacity,
-            .layer_blend = l_blend,
+            .layer_blend = eff_l_blend,
             .layer_color_filter = opts.color_filter,
             .layer_sigma_px = sigmas,
             .layer_clip_base = clip_base_on_pop,
@@ -1156,19 +1235,11 @@ pub const FrameCompiler = struct {
         }
 
         const popped = self.states.pop().?;
-        if (self.clip_path_stack.items.len > parent_clips) {
+        defer if (self.clip_path_stack.items.len > parent_clips) {
             self.clip_path_stack.items.len = parent_clips;
-        }
+        };
         if (!popped.has_layer) return;
 
-        if (popped.layer_clip_end > popped.layer_clip_base and
-            popped.layer_sigma_px[0] <= 0.05 and popped.layer_sigma_px[1] <= 0.05)
-        {
-            try self.applyClipSliceComplementDstOut(popped.layer_rect_px, popped.layer_clip_base, popped.layer_clip_end);
-        }
-
-        if (self.layer_depth > 0) self.layer_depth -= 1;
-        // Restore active_target_bounds to the enclosing layer (or root tile).
         var restored_bounds = if (self.open_clip_layer) |ocl| ocl.rect_px else self.states.items[0].scissor;
         if (self.open_clip_layer == null) {
             var si = self.states.items.len;
@@ -1180,6 +1251,60 @@ pub const FrameCompiler = struct {
                 }
             }
         }
+
+        const has_layer_clips = popped.layer_clip_end > popped.layer_clip_base;
+
+        if (popped.layer_clip_isolate_rect) |iso_px| {
+            if (self.layer_depth > 0) self.layer_depth -= 1;
+            self.active_target_bounds = iso_px;
+            try self.emitPopLayerCmd(
+                popped.layer_rect_px,
+                iso_px,
+                -1,
+                popped.layer_alpha,
+                .src_over,
+                popped.layer_color_filter,
+                popped.layer_sigma_px,
+            );
+            if (has_layer_clips) {
+                try self.applyClipSliceComplementDstOut(iso_px, popped.layer_clip_base, popped.layer_clip_end);
+            }
+            if (self.layer_depth > 0) self.layer_depth -= 1;
+            self.active_target_bounds = restored_bounds;
+            try self.emitPopLayerCmd(
+                iso_px,
+                popped.parent_scissor,
+                popped.parent_clip_idx,
+                1.0,
+                popped.layer_blend,
+                null,
+                .{ 0, 0 },
+            );
+            return;
+        }
+
+        if (has_layer_clips and popped.layer_blend == .clear) {
+            try self.emitSolidScreenRect(popped.layer_rect_px, .{ 0, 0, 0, 1 }, .source);
+            try self.applyClipSliceComplementDstOut(popped.layer_rect_px, popped.layer_clip_base, popped.layer_clip_end);
+            if (self.layer_depth > 0) self.layer_depth -= 1;
+            self.active_target_bounds = restored_bounds;
+            try self.emitPopLayerCmd(
+                popped.layer_rect_px,
+                popped.parent_scissor,
+                popped.parent_clip_idx,
+                1.0,
+                .dst_out,
+                null,
+                .{ 0, 0 },
+            );
+            return;
+        }
+
+        if (has_layer_clips and popped.layer_sigma_px[0] <= 0.05 and popped.layer_sigma_px[1] <= 0.05) {
+            try self.applyClipSliceComplementDstOut(popped.layer_rect_px, popped.layer_clip_base, popped.layer_clip_end);
+        }
+
+        if (self.layer_depth > 0) self.layer_depth -= 1;
         self.active_target_bounds = restored_bounds;
 
         try self.emitPopLayerCmd(

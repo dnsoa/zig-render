@@ -3620,6 +3620,16 @@ test "P4: Cross-Backend Hardware Golden Pixel Parity (<= +-4/255): clipPath, 6 B
     defer diamond2.release();
     var diamond3 = try makeDiamond(gpa, 156, 36, 22);
     defer diamond3.release();
+    var diamond_dl = try makeDiamond(gpa, 202, 36, 13);
+    defer diamond_dl.release();
+    var diamond4 = try makeDiamond(gpa, 298, 36, 15);
+    defer diamond4.release();
+
+    var child_rec = canvas.Recorder.init(gpa, .{ .x = 0, .y = 0, .w = 28, .h = 48 });
+    defer child_rec.deinit();
+    try child_rec.fillRect(.{ .x = 0, .y = 6, .w = 28, .h = 36 }, geom.Color.rgba(0.7, 0.4, 0.1, 1.0));
+    var child_dl = try child_rec.finish();
+    defer child_dl.release();
 
     const makeHLine = struct {
         fn build(alloc: std.mem.Allocator, x0: f32, x1: f32, y: f32) !canvas.Path {
@@ -3698,6 +3708,14 @@ test "P4: Cross-Backend Hardware Golden Pixel Parity (<= +-4/255): clipPath, 6 B
     try rec.fillRect(.{ .x = 130, .y = 10, .w = 52, .h = 52 }, geom.Color.rgba(0.0, 0.8, 1.0, 0.5));
     try rec.restore();
 
+    try rec.fillRect(.{ .x = 188, .y = 12, .w = 28, .h = 48 }, geom.Color.rgba(0.1, 0.2, 0.6, 1.0));
+    try rec.save();
+    try rec.clipPath(diamond_dl);
+    try rec.setBlendMode(.plus);
+    try rec.setImageFilter(geom.ImageFilter.blurUniform(3.0));
+    try rec.drawDisplayList(child_dl, .{ .x = 188, .y = 12 }, 1.0);
+    try rec.restore();
+
     try rec.fillSweepGradient(.{ .x = 220, .y = 8, .w = 56, .h = 56 }, geom.CornerRadii.all(28), .{
         .center = .{ .x = 248, .y = 36 },
         .start_deg = 0,
@@ -3710,6 +3728,17 @@ test "P4: Cross-Backend Hardware Golden Pixel Parity (<= +-4/255): clipPath, 6 B
             .{ .offset = 1.00, .color = geom.Color.rgba(1, 0, 0, 1) },
         },
     });
+
+    try rec.fillRect(.{ .x = 280, .y = 10, .w = 36, .h = 52 }, geom.Color.rgba(0.1, 0.5, 0.2, 1.0));
+    try rec.save();
+    try rec.clipPath(diamond4);
+    try rec.saveLayer(.{ .x = 280, .y = 10, .w = 36, .h = 52 }, .{
+        .blend_mode = .plus,
+        .image_filter = geom.ImageFilter.blurUniform(3.0),
+    });
+    try rec.fillRect(.{ .x = 282, .y = 18, .w = 32, .h = 36 }, geom.Color.rgba(0.8, 0.2, 0.3, 1.0));
+    try rec.restore();
+    try rec.restore();
 
     // Zone B: All 6 BlendModes over translucent backdrop (dst_pm = 0.2, 0.4, 0.5, 0.5)
     const modes = [_]geom.BlendMode{ .clear, .source, .source_over, .destination_out, .plus, .multiply };
@@ -3793,6 +3822,10 @@ test "P4: Cross-Backend Hardware Golden Pixel Parity (<= +-4/255): clipPath, 6 B
     try expectColorNear(pixelAt(sw_px, W, 74, 14), .{ 26, 153, 51, 255 }, 3);
     try expectColorNear(pixelAt(sw_px, W, 156, 36), .{ 0, 102, 128, 128 }, 3);
     try expectColorNear(pixelAt(sw_px, W, 134, 14), .{ 230, 128, 26, 255 }, 3);
+    try expectColorNear(pixelAt(sw_px, W, 202, 36), .{ 204, 153, 179, 255 }, 4);
+    try expectColorNear(pixelAt(sw_px, W, 191, 22), .{ 26, 51, 153, 255 }, 3);
+    try expectColorNear(pixelAt(sw_px, W, 298, 36), .{ 230, 179, 128, 255 }, 4);
+    try expectColorNear(pixelAt(sw_px, W, 285, 22), .{ 26, 128, 51, 255 }, 3);
 
     try expectColorNear(pixelAt(sw_px, W, 266, 36), .{ 255, 0, 0, 255 }, 6);
     try expectColorNear(pixelAt(sw_px, W, 248, 54), .{ 0, 255, 0, 255 }, 6);
@@ -3839,6 +3872,10 @@ test "P4: Cross-Backend Hardware Golden Pixel Parity (<= +-4/255): clipPath, 6 B
         .{ .x = 74, .y = 14, .name = "clip_path_plus_out" },
         .{ .x = 156, .y = 36, .name = "clip_path_source_in" },
         .{ .x = 134, .y = 14, .name = "clip_path_source_out" },
+        .{ .x = 202, .y = 36, .name = "clip_path_dl_blur_plus_in" },
+        .{ .x = 191, .y = 22, .name = "clip_path_dl_blur_plus_out" },
+        .{ .x = 298, .y = 36, .name = "clip_path_savelayer_blur_plus_in" },
+        .{ .x = 285, .y = 22, .name = "clip_path_savelayer_blur_plus_out" },
         .{ .x = 266, .y = 36, .name = "sweep_grad_0deg" },
         .{ .x = 248, .y = 54, .name = "sweep_grad_90deg" },
         .{ .x = 230, .y = 36, .name = "sweep_grad_180deg" },
@@ -3901,6 +3938,132 @@ test "P4: Cross-Backend Hardware Golden Pixel Parity (<= +-4/255): clipPath, 6 B
         try std.testing.expect(vt.readRgba(rb_buf));
         for (probes) |p| {
             try expectGoldenBackendParity("Vulkan 1.1+", "P4", p.name, p.x, p.y, pixelAt(sw_px, W, p.x, p.y), pixelAt(rb_buf, W, p.x, p.y), 4);
+        }
+    }
+}
+
+test "P4 R1-H1: clipPath + saveLayer (blur + source/clear & MAX_LAYER_DEPTH-1 fallback) preserves clip across backends" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const W: u32 = 240;
+    const H: u32 = 80;
+
+    var sw_engine = try Engine.init(gpa, io, .software);
+    defer sw_engine.deinit();
+    var sw_out = try nsw.SwOffscreenTarget.init(gpa, W, H);
+    defer sw_out.deinit();
+
+    var metal_engine: ?Engine = null;
+    var metal_out: OffscreenTarget = .{};
+    defer {
+        metal_out.deinit();
+        if (metal_engine) |*e| e.deinit();
+    }
+    if (comptime is_apple_metal) {
+        metal_engine = try Engine.init(gpa, io, .metal);
+        metal_out = try OffscreenTarget.initMetal(W, H);
+    }
+
+    const makeDiamond = struct {
+        fn build(alloc: std.mem.Allocator, cx: f32, cy: f32, r: f32) !canvas.Path {
+            var b = canvas.PathBuilder.init(alloc);
+            defer b.deinit();
+            try b.moveTo(.{ .x = cx, .y = cy - r });
+            try b.lineTo(.{ .x = cx + r, .y = cy });
+            try b.lineTo(.{ .x = cx, .y = cy + r });
+            try b.lineTo(.{ .x = cx - r, .y = cy });
+            try b.close();
+            return b.build();
+        }
+    }.build;
+
+    var d_src = try makeDiamond(gpa, 40, 40, 20);
+    defer d_src.release();
+    var d_clr = try makeDiamond(gpa, 116, 40, 20);
+    defer d_clr.release();
+    var d_deep = try makeDiamond(gpa, 192, 40, 20);
+    defer d_deep.release();
+
+    const vp = geom.Rect{ .x = 0, .y = 0, .w = W, .h = H };
+    var rec = canvas.Recorder.init(gpa, vp);
+    defer rec.deinit();
+    try rec.fillRect(vp, geom.Color.rgba(0.1, 0.1, 0.15, 1.0));
+
+    // 1) clipPath + saveLayer(.source + blurUniform)
+    try rec.fillRect(.{ .x = 12, .y = 12, .w = 56, .h = 56 }, geom.Color.rgba(0.9, 0.5, 0.1, 1.0));
+    try rec.save();
+    try rec.clipPath(d_src);
+    try rec.saveLayer(.{ .x = 12, .y = 12, .w = 56, .h = 56 }, .{
+        .blend_mode = .source,
+        .image_filter = geom.ImageFilter.blurUniform(2.5),
+    });
+    try rec.fillRect(.{ .x = 16, .y = 16, .w = 48, .h = 48 }, geom.Color.rgba(0.0, 0.8, 1.0, 0.5));
+    try rec.restore();
+    try rec.restore();
+
+    // 2) clipPath + saveLayer(.clear)
+    try rec.fillRect(.{ .x = 88, .y = 12, .w = 56, .h = 56 }, geom.Color.rgba(0.2, 0.8, 0.3, 1.0));
+    try rec.save();
+    try rec.clipPath(d_clr);
+    try rec.saveLayer(.{ .x = 88, .y = 12, .w = 56, .h = 56 }, .{ .blend_mode = .clear });
+    try rec.fillRect(.{ .x = 88, .y = 12, .w = 56, .h = 56 }, geom.Color.rgba(1, 1, 1, 1));
+    try rec.restore();
+    try rec.restore();
+
+    // 3) Depth == MAX_LAYER_DEPTH - 1 (7 nested saveLayers) + clipPath + saveLayer(.src_over + blurUniform):
+    // must keep clipPath active even when blur degrades for the final layer slot.
+    try rec.fillRect(.{ .x = 164, .y = 12, .w = 56, .h = 56 }, geom.Color.rgba(0.1, 0.3, 0.7, 1.0));
+    for (0..7) |_| {
+        try rec.saveLayer(.{ .x = 164, .y = 12, .w = 56, .h = 56 }, .{ .opacity = 1.0 });
+    }
+    try rec.save();
+    try rec.clipPath(d_deep);
+    try rec.saveLayer(.{ .x = 164, .y = 12, .w = 56, .h = 56 }, .{
+        .blend_mode = .source_over,
+        .image_filter = geom.ImageFilter.blurUniform(3.0),
+    });
+    try rec.fillRect(.{ .x = 164, .y = 12, .w = 56, .h = 56 }, geom.Color.rgba(0.9, 0.2, 0.2, 1.0));
+    try rec.restore();
+    try rec.restore();
+    for (0..7) |_| {
+        try rec.restore();
+    }
+
+    var dl = try rec.finish();
+    defer dl.release();
+
+    var tree: compositor.LayerTree = .{};
+    defer tree.deinit(gpa);
+    const root = try tree.addRoot(gpa);
+    _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = dl, .local_bounds = vp, .dl_gen = 1 });
+
+    var tracker: compositor.DamageTracker = .{};
+    defer tracker.deinit(gpa);
+    var ext_reg = ext.ExternalTextureRegistry.init(gpa, io);
+    defer ext_reg.deinit();
+
+    const dmg = try tracker.compute(gpa, &tree, vp);
+    var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
+    defer plan.deinit(gpa);
+
+    try std.testing.expect(sw_engine.presentPlan(31, sw_out.presentTarget(), W, H, 1, &plan, &ext_reg));
+    const sw_px = sw_out.pixels();
+
+    try expectColorNear(pixelAt(sw_px, W, 40, 40), .{ 0, 102, 128, 128 }, 4);
+    try expectColorNear(pixelAt(sw_px, W, 18, 18), .{ 230, 128, 26, 255 }, 3);
+    try expectColorNear(pixelAt(sw_px, W, 116, 40), .{ 0, 0, 0, 0 }, 2);
+    try expectColorNear(pixelAt(sw_px, W, 94, 18), .{ 51, 204, 77, 255 }, 3);
+    try expectColorNear(pixelAt(sw_px, W, 192, 40), .{ 230, 51, 51, 255 }, 3);
+    try expectColorNear(pixelAt(sw_px, W, 170, 18), .{ 26, 77, 179, 255 }, 3);
+
+    if (metal_engine) |*me| {
+        const rb = try gpa.alloc(u8, W * H * 4);
+        defer gpa.free(rb);
+        try std.testing.expect(me.presentPlan(32, metal_out.presentTarget(), W, H, 1, &plan, &ext_reg));
+        try std.testing.expect(metal_out.readRgba(rb));
+        const pts = [_][2]u32{ .{ 40, 40 }, .{ 18, 18 }, .{ 116, 40 }, .{ 94, 18 }, .{ 192, 40 }, .{ 170, 18 } };
+        for (pts) |pt| {
+            try expectGoldenBackendParity("Apple Metal", "R1-H1", "probe", pt[0], pt[1], pixelAt(sw_px, W, pt[0], pt[1]), pixelAt(rb, W, pt[0], pt[1]), 4);
         }
     }
 }

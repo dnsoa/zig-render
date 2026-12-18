@@ -960,10 +960,11 @@ fn buildImpellerDisplayList(
             .save => {
                 var saved = cur_state;
                 saved.extra_restores = 0;
-                state_stack.append(scratch_gpa, saved) catch {};
+                state_stack.append(scratch_gpa, saved) catch continue;
                 imp.ImpellerDisplayListBuilderSave(b);
             },
             .save_layer => |sl| {
+                state_stack.ensureUnusedCapacity(scratch_gpa, 1) catch continue;
                 var saved = cur_state;
                 saved.extra_restores = 0;
                 const alpha = std.math.clamp(sl.opts.opacity, 0.0, 1.0);
@@ -973,7 +974,7 @@ fn buildImpellerDisplayList(
                     .color_filter = if (split_cf_opacity) null else sl.opts.color_filter,
                     .image_filter = sl.opts.image_filter,
                 }) orelse {
-                    state_stack.append(scratch_gpa, saved) catch {};
+                    state_stack.appendAssumeCapacity(saved);
                     cur_state = .{};
                     imp.ImpellerDisplayListBuilderSave(b);
                     continue;
@@ -1002,17 +1003,15 @@ fn buildImpellerDisplayList(
                         saved.extra_restores += 1;
                     }
                 }
-                state_stack.append(scratch_gpa, saved) catch {};
+                state_stack.appendAssumeCapacity(saved);
                 cur_state = .{};
             },
             .restore => {
-                var extra: u8 = 0;
-                if (state_stack.items.len > 0) {
-                    const popped = state_stack.pop().?;
-                    extra = popped.extra_restores;
-                    cur_state = popped;
-                    cur_state.extra_restores = 0;
-                }
+                if (state_stack.items.len == 0) continue;
+                const popped = state_stack.pop().?;
+                var extra = popped.extra_restores;
+                cur_state = popped;
+                cur_state.extra_restores = 0;
                 imp.ImpellerDisplayListBuilderRestore(b);
                 while (extra > 0) : (extra -= 1) {
                     imp.ImpellerDisplayListBuilderRestore(b);

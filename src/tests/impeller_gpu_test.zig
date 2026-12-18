@@ -716,6 +716,16 @@ test "Impeller Metal GPU P4: clipPath, 6 BlendModes, strokePathStyled (cap/join/
     defer diamond2.release();
     var diamond3 = try makeDiamond(gpa, 156, 36, 22);
     defer diamond3.release();
+    var diamond_dl = try makeDiamond(gpa, 202, 36, 13);
+    defer diamond_dl.release();
+    var diamond4 = try makeDiamond(gpa, 298, 36, 15);
+    defer diamond4.release();
+
+    var child_rec = canvas.Recorder.init(gpa, .{ .x = 0, .y = 0, .w = 28, .h = 48 });
+    defer child_rec.deinit();
+    try child_rec.fillRect(.{ .x = 0, .y = 6, .w = 28, .h = 36 }, geom.Color.rgba(0.7, 0.4, 0.1, 1.0));
+    var child_dl = try child_rec.finish();
+    defer child_dl.release();
 
     const makeHLine = struct {
         fn build(alloc: std.mem.Allocator, x0: f32, x1: f32, y: f32) !canvas.Path {
@@ -792,6 +802,14 @@ test "Impeller Metal GPU P4: clipPath, 6 BlendModes, strokePathStyled (cap/join/
     try rec.fillRect(.{ .x = 130, .y = 10, .w = 52, .h = 52 }, geom.Color.rgba(0.0, 0.8, 1.0, 0.5));
     try rec.restore();
 
+    try rec.fillRect(.{ .x = 188, .y = 12, .w = 28, .h = 48 }, geom.Color.rgba(0.1, 0.2, 0.6, 1.0));
+    try rec.save();
+    try rec.clipPath(diamond_dl);
+    try rec.setBlendMode(.plus);
+    try rec.setImageFilter(geom.ImageFilter.blurUniform(3.0));
+    try rec.drawDisplayList(child_dl, .{ .x = 188, .y = 12 }, 1.0);
+    try rec.restore();
+
     try rec.fillSweepGradient(.{ .x = 220, .y = 8, .w = 56, .h = 56 }, geom.CornerRadii.all(28), .{
         .center = .{ .x = 248, .y = 36 },
         .start_deg = 0,
@@ -804,6 +822,17 @@ test "Impeller Metal GPU P4: clipPath, 6 BlendModes, strokePathStyled (cap/join/
             .{ .offset = 1.00, .color = geom.Color.rgba(1, 0, 0, 1) },
         },
     });
+
+    try rec.fillRect(.{ .x = 280, .y = 10, .w = 36, .h = 52 }, geom.Color.rgba(0.1, 0.5, 0.2, 1.0));
+    try rec.save();
+    try rec.clipPath(diamond4);
+    try rec.saveLayer(.{ .x = 280, .y = 10, .w = 36, .h = 52 }, .{
+        .blend_mode = .plus,
+        .image_filter = geom.ImageFilter.blurUniform(3.0),
+    });
+    try rec.fillRect(.{ .x = 282, .y = 18, .w = 32, .h = 36 }, geom.Color.rgba(0.8, 0.2, 0.3, 1.0));
+    try rec.restore();
+    try rec.restore();
 
     const modes = [_]geom.BlendMode{ .clear, .source, .source_over, .destination_out, .plus, .multiply };
     for (modes, 0..) |m, idx| {
@@ -885,6 +914,10 @@ test "Impeller Metal GPU P4: clipPath, 6 BlendModes, strokePathStyled (cap/join/
     try expectColorNear(pixelAt(rb, W, 74, 14), .{ 26, 153, 51, 255 }, 4);
     try expectColorNear(pixelAt(rb, W, 156, 36), .{ 0, 102, 128, 128 }, 4);
     try expectColorNear(pixelAt(rb, W, 134, 14), .{ 230, 128, 26, 255 }, 4);
+    try expectColorNear(pixelAt(rb, W, 202, 36), .{ 204, 153, 179, 255 }, 5);
+    try expectColorNear(pixelAt(rb, W, 191, 22), .{ 26, 51, 153, 255 }, 4);
+    try expectColorNear(pixelAt(rb, W, 298, 36), .{ 230, 179, 128, 255 }, 5);
+    try expectColorNear(pixelAt(rb, W, 285, 22), .{ 26, 128, 51, 255 }, 4);
 
     try expectColorNear(pixelAt(rb, W, 266, 36), .{ 255, 0, 0, 255 }, 6);
     try expectColorNear(pixelAt(rb, W, 248, 54), .{ 0, 255, 0, 255 }, 6);
