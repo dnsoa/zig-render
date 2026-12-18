@@ -123,6 +123,9 @@ typedef struct Zr2DUniforms {
   float _pad[2];
 } Zr2DUniforms;
 
+#define ZR_BLUR_MAX_TAPS 25
+#define ZR_RING_SLOTS 3
+
 typedef struct ZrBlurUniforms {
   float dst_size[2];
   float inv_src_size[2];
@@ -130,10 +133,45 @@ typedef struct ZrBlurUniforms {
   float src_min[2];
   float src_max[2];
   float dir[2];
-  float sigma;
-  int32_t radius;
+  float center_weight;
+  int32_t tap_count;
   float _pad[2];
+  float taps[ZR_BLUR_MAX_TAPS][2];
 } ZrBlurUniforms;
+
+static void zrFillBlurKernel(ZrBlurUniforms* bu, float sigma, int radius) {
+  int r = (radius <= 0 || sigma <= 0.1f) ? 0 : (radius > 48 ? 48 : radius);
+  if (r == 0) {
+    bu->center_weight = 1.0f;
+    bu->tap_count = 0;
+    return;
+  }
+  float w[49];
+  float inv_2s2 = 0.5f / (sigma * sigma);
+  w[0] = 1.0f;
+  float w_sum = 1.0f;
+  for (int i = 1; i <= r; ++i) {
+    float fi = (float)i;
+    w[i] = expf(-fi * fi * inv_2s2);
+    w_sum += 2.0f * w[i];
+  }
+  float inv_sum = 1.0f / w_sum;
+  bu->center_weight = w[0] * inv_sum;
+  int k = 0;
+  for (int i = 1; i <= r && k < ZR_BLUR_MAX_TAPS; i += 2) {
+    if (i + 1 <= r) {
+      float wp = w[i] + w[i + 1];
+      float off = (wp > 1e-8f) ? (((float)i * w[i] + (float)(i + 1) * w[i + 1]) / wp) : (float)i;
+      bu->taps[k][0] = off;
+      bu->taps[k][1] = wp * inv_sum;
+    } else {
+      bu->taps[k][0] = (float)i;
+      bu->taps[k][1] = w[i] * inv_sum;
+    }
+    ++k;
+  }
+  bu->tap_count = k;
+}
 
 // ---- Inline MSL 2D Vector/SDF/Atlas & Separable Gaussian Blur Shaders -------
 
@@ -568,9 +606,10 @@ static NSString* const kZrNative2DMslSource = @
     "  float2 src_min;\n"
     "  float2 src_max;\n"
     "  float2 dir;\n"
-    "  float sigma;\n"
-    "  int radius;\n"
+    "  float center_weight;\n"
+    "  int tap_count;\n"
     "  float2 _pad;\n"
+    "  float2 taps[25];\n"
     "};\n"
     "\n"
     "struct VSBlurOut {\n"
@@ -596,24 +635,21 @@ static NSString* const kZrNative2DMslSource = @
     "    texture2d<float> srcTex [[texture(0)]],\n"
     "    sampler samp [[sampler(0)]]) {\n"
     "  float2 base_px = b.src_offset + in.pos.xy;\n"
-    "  if (b.radius <= 0 || b.sigma <= 0.1) {\n"
+    "  if (b.tap_count <= 0) {\n"
     "    float2 p = clamp(base_px, b.src_min, b.src_max);\n"
     "    return srcTex.sample(samp, p * b.inv_src_size);\n"
     "  }\n"
-    "  float inv_2s2 = 0.5 / (b.sigma * b.sigma);\n"
-    "  float4 acc = srcTex.sample(samp, clamp(base_px, b.src_min, b.src_max) * b.inv_src_size);\n"
-    "  float w_sum = 1.0;\n"
-    "  int r = min(b.radius, 48);\n"
-    "  for (int i = 1; i <= r; ++i) {\n"
-    "    float fi = float(i);\n"
-    "    float w = exp(-fi * fi * inv_2s2);\n"
-    "    float2 p_pos = clamp(base_px + b.dir * fi, b.src_min, b.src_max);\n"
-    "    float2 p_neg = clamp(base_px - b.dir * fi, b.src_min, b.src_max);\n"
+    "  float4 acc = srcTex.sample(samp, clamp(base_px, b.src_min, b.src_max) * b.inv_src_size) * b.center_weight;\n"
+    "  int n = min(b.tap_count, 25);\n"
+    "  for (int i = 0; i < n; ++i) {\n"
+    "    float2 tap = b.taps[i];\n"
+    "    float2 delta = b.dir * tap.x;\n"
+    "    float2 p_pos = clamp(base_px + delta, b.src_min, b.src_max);\n"
+    "    float2 p_neg = clamp(base_px - delta, b.src_min, b.src_max);\n"
     "    acc += (srcTex.sample(samp, p_pos * b.inv_src_size) +\n"
-    "            srcTex.sample(samp, p_neg * b.inv_src_size)) * w;\n"
-    "    w_sum += 2.0 * w;\n"
+    "            srcTex.sample(samp, p_neg * b.inv_src_size)) * tap.y;\n"
     "  }\n"
-    "  return acc / w_sum;\n"
+    "  return acc;\n"
     "}\n";
 
 #define ZR_MAX_LAYER_STACK 8
@@ -630,6 +666,11 @@ typedef struct ZrBlendUniforms {
 @interface ZrMetalNative2D : NSObject {
  @public
   id<MTLTexture> _layerPool[ZR_MAX_LAYER_STACK];
+  id<MTLBuffer> _vertRing[ZR_RING_SLOTS];
+  id<MTLBuffer> _primRing[ZR_RING_SLOTS];
+  id<MTLBuffer> _clipRing[ZR_RING_SLOTS];
+  dispatch_semaphore_t _inFlightSem;
+  int _ringIdx;
   _Atomic int _deviceLost;
 }
 @property(nonatomic, strong, nullable) id<MTLDevice> device;
@@ -657,7 +698,35 @@ typedef struct ZrBlendUniforms {
 @property(nonatomic, assign) int lastStatus;
 @end
 
+static id<MTLBuffer> zrUploadRingBuffer(id<MTLDevice> dev,
+                                        id<MTLBuffer> __strong* slot,
+                                        const void* src,
+                                        NSUInteger byteLen) {
+  if (src == NULL || byteLen == 0) return nil;
+  id<MTLBuffer> buf = *slot;
+  if (buf == nil || buf.device != dev || buf.length < byteLen) {
+    NSUInteger allocLen = byteLen < 4096 ? 4096 : byteLen;
+    NSUInteger pow2 = 4096;
+    while (pow2 < allocLen && pow2 < (64u * 1024u * 1024u)) pow2 <<= 1;
+    if (pow2 >= allocLen) allocLen = pow2;
+    buf = [dev newBufferWithLength:allocLen options:MTLResourceStorageModeShared];
+    *slot = buf;
+    if (buf == nil) return nil;
+  }
+  memcpy(buf.contents, src, byteLen);
+  return buf;
+}
+
 @implementation ZrMetalNative2D
+
+- (instancetype)init {
+  self = [super init];
+  if (self != nil) {
+    _inFlightSem = dispatch_semaphore_create(ZR_RING_SLOTS);
+    _ringIdx = 0;
+  }
+  return self;
+}
 
 - (BOOL)ensurePipelinesForDevice:(id<MTLDevice>)dev format:(MTLPixelFormat)fmt {
   if (dev == nil) return NO;
@@ -676,6 +745,11 @@ typedef struct ZrBlendUniforms {
     _blurPing = nil;
     _blurPong = nil;
     for (int i = 0; i < ZR_MAX_LAYER_STACK; ++i) _layerPool[i] = nil;
+    for (int i = 0; i < ZR_RING_SLOTS; ++i) {
+      _vertRing[i] = nil;
+      _primRing[i] = nil;
+      _clipRing[i] = nil;
+    }
 
     MTLSamplerDescriptor* sdesc = [[MTLSamplerDescriptor alloc] init];
     sdesc.sAddressMode = MTLSamplerAddressModeClampToEdge;
@@ -982,6 +1056,11 @@ void zrMetalNative2DReset(void* renderer_ptr) {
     r.blurPing = nil;
     r.blurPong = nil;
     for (int i = 0; i < ZR_MAX_LAYER_STACK; ++i) r->_layerPool[i] = nil;
+    for (int i = 0; i < ZR_RING_SLOTS; ++i) {
+      r->_vertRing[i] = nil;
+      r->_primRing[i] = nil;
+      r->_clipRing[i] = nil;
+    }
     r.device = nil;
     r.psoFormat = MTLPixelFormatInvalid;
     r.lastStatus = 0;
@@ -1313,30 +1392,32 @@ int zrMetalNative2DRenderWithPipeline(
       }
     }
 
+    dispatch_semaphore_t inFlightSem = r->_inFlightSem;
+    BOOL semAcquired = NO;
+    if (inFlightSem != nil) {
+      dispatch_semaphore_wait(inFlightSem, DISPATCH_TIME_FOREVER);
+      semAcquired = YES;
+    }
+    int ringSlot = r->_ringIdx;
+    r->_ringIdx = (r->_ringIdx + 1) % ZR_RING_SLOTS;
+
     ZrGpuClip dummy_clip;
     memset(&dummy_clip, 0, sizeof(dummy_clip));
     dummy_clip.parent_idx = -1;
 
     id<MTLBuffer> vertBuf = (vert_count > 0 && verts != NULL)
-        ? [dev newBufferWithBytes:verts
-                           length:(NSUInteger)vert_count * sizeof(ZrGpuVertex)
-                          options:MTLResourceStorageModeShared]
+        ? zrUploadRingBuffer(dev, &r->_vertRing[ringSlot], verts, (NSUInteger)vert_count * sizeof(ZrGpuVertex))
         : nil;
     id<MTLBuffer> primBuf = (prim_count > 0 && prims != NULL)
-        ? [dev newBufferWithBytes:prims
-                           length:(NSUInteger)prim_count * sizeof(ZrGpuPrim)
-                          options:MTLResourceStorageModeShared]
+        ? zrUploadRingBuffer(dev, &r->_primRing[ringSlot], prims, (NSUInteger)prim_count * sizeof(ZrGpuPrim))
         : nil;
     id<MTLBuffer> clipBuf = (clip_count > 0 && clips != NULL)
-        ? [dev newBufferWithBytes:clips
-                           length:(NSUInteger)clip_count * sizeof(ZrGpuClip)
-                          options:MTLResourceStorageModeShared]
-        : [dev newBufferWithBytes:&dummy_clip
-                           length:sizeof(ZrGpuClip)
-                          options:MTLResourceStorageModeShared];
+        ? zrUploadRingBuffer(dev, &r->_clipRing[ringSlot], clips, (NSUInteger)clip_count * sizeof(ZrGpuClip))
+        : zrUploadRingBuffer(dev, &r->_clipRing[ringSlot], &dummy_clip, sizeof(ZrGpuClip));
 
     id<MTLCommandBuffer> cb = [b.commandQueue commandBuffer];
     if (cb == nil) {
+      if (semAcquired) dispatch_semaphore_signal(inFlightSem);
       r.lastStatus = 2;
       return 0;
     }
@@ -1364,7 +1445,15 @@ int zrMetalNative2DRenderWithPipeline(
 
     id<MTLRenderCommandEncoder> enc =
         zrOpen2DEncoder(cb, rootTarget, YES, vertBuf, primBuf, clipBuf);
-    if (enc == nil) return 0;
+    if (enc == nil) {
+      if (semAcquired) dispatch_semaphore_signal(inFlightSem);
+      return 0;
+    }
+
+    int lastVpW = -1, lastVpH = -1;
+    int lastScissor[4] = {-1, -1, -1, -1};
+    __unsafe_unretained id<MTLTexture> lastTex = nil;
+    int lastSamplingNearest = -1;
 
     for (uint32_t ci = 0; ci < cmd_count; ++ci) {
       const ZrGpuCmdC* cmd = &cmds[ci];
@@ -1374,10 +1463,21 @@ int zrMetalNative2DRenderWithPipeline(
         int texW = (int)cur.tex.width;
         int texH = (int)cur.tex.height;
 
-        MTLViewport vp = {0.0, 0.0, (double)texW, (double)texH, 0.0, 1.0};
-        [enc setViewport:vp];
-        if (!zrApplyScissor(enc, cmd->scissor, cur.origin_x, cur.origin_y, cur.logic_w, cur.logic_h)) {
-          continue;
+        if (lastVpW != texW || lastVpH != texH) {
+          MTLViewport vp = {0.0, 0.0, (double)texW, (double)texH, 0.0, 1.0};
+          [enc setViewport:vp];
+          lastVpW = texW;
+          lastVpH = texH;
+        }
+        if (lastScissor[0] != cmd->scissor[0] || lastScissor[1] != cmd->scissor[1] ||
+            lastScissor[2] != cmd->scissor[2] || lastScissor[3] != cmd->scissor[3]) {
+          if (!zrApplyScissor(enc, cmd->scissor, cur.origin_x, cur.origin_y, cur.logic_w, cur.logic_h)) {
+            continue;
+          }
+          lastScissor[0] = cmd->scissor[0];
+          lastScissor[1] = cmd->scissor[1];
+          lastScissor[2] = cmd->scissor[2];
+          lastScissor[3] = cmd->scissor[3];
         }
 
         Zr2DUniforms u;
@@ -1403,9 +1503,15 @@ int zrMetalNative2DRenderWithPipeline(
                    cmd->transient_idx >= 0 && (NSUInteger)cmd->transient_idx < transTexs.count) {
           bindTex = transTexs[(NSUInteger)cmd->transient_idx];
         }
-        [enc setFragmentTexture:bindTex atIndex:0];
-        [enc setFragmentSamplerState:(cmd->sampling_nearest ? r.nearestSampler : r.linearSampler)
-                             atIndex:0];
+        if (bindTex != lastTex) {
+          [enc setFragmentTexture:bindTex atIndex:0];
+          lastTex = bindTex;
+        }
+        int sn = cmd->sampling_nearest ? 1 : 0;
+        if (sn != lastSamplingNearest) {
+          [enc setFragmentSamplerState:(sn ? r.nearestSampler : r.linearSampler) atIndex:0];
+          lastSamplingNearest = sn;
+        }
 
         zrMetalEmit2DDraw(enc, r, u, cmd->blend, cmd->first_vertex, cmd->vertex_count);
       } else if (cmd->kind == ZR_CMD_PUSH_LAYER) {
@@ -1432,7 +1538,11 @@ int zrMetalNative2DRenderWithPipeline(
         stack[sp].logic_w = lw;
         stack[sp].logic_h = lh;
         enc = zrOpen2DEncoder(cb, layerTex, YES, vertBuf, primBuf, clipBuf);
-        if (enc == nil) return 0;
+        if (enc == nil) {
+          if (semAcquired) dispatch_semaphore_signal(inFlightSem);
+          return 0;
+        }
+        lastVpW = -1; lastVpH = -1; lastScissor[0] = -1; lastTex = nil; lastSamplingNearest = -1;
       } else if (cmd->kind == ZR_CMD_POP_LAYER) {
         if (skipped_layers > 0) {
           skipped_layers -= 1;
@@ -1463,7 +1573,10 @@ int zrMetalNative2DRenderWithPipeline(
             brp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
             brp.colorAttachments[0].storeAction = MTLStoreActionStore;
             id<MTLRenderCommandEncoder> benc = [cb renderCommandEncoderWithDescriptor:brp];
-            if (benc == nil) return 0;
+            if (benc == nil) {
+              if (semAcquired) dispatch_semaphore_signal(inFlightSem);
+              return 0;
+            }
             [benc setRenderPipelineState:r.blurPso];
             MTLViewport bvp = {0.0, 0.0, (double)lw, (double)lh, 0.0, 1.0};
             [benc setViewport:bvp];
@@ -1482,8 +1595,7 @@ int zrMetalNative2DRenderWithPipeline(
             bu.src_max[1] = (float)lh - 0.5f;
             bu.dir[0] = 1.0f;
             bu.dir[1] = 0.0f;
-            bu.sigma = sig_x;
-            bu.radius = rad_x;
+            zrFillBlurKernel(&bu, sig_x, rad_x);
             [benc setVertexBytes:&bu length:sizeof(bu) atIndex:0];
             [benc setFragmentBytes:&bu length:sizeof(bu) atIndex:0];
             [benc setFragmentTexture:child.tex atIndex:0];
@@ -1497,7 +1609,10 @@ int zrMetalNative2DRenderWithPipeline(
             brp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
             brp.colorAttachments[0].storeAction = MTLStoreActionStore;
             id<MTLRenderCommandEncoder> benc = [cb renderCommandEncoderWithDescriptor:brp];
-            if (benc == nil) return 0;
+            if (benc == nil) {
+              if (semAcquired) dispatch_semaphore_signal(inFlightSem);
+              return 0;
+            }
             [benc setRenderPipelineState:r.blurPso];
             MTLViewport bvp = {0.0, 0.0, (double)lw, (double)lh, 0.0, 1.0};
             [benc setViewport:bvp];
@@ -1516,8 +1631,7 @@ int zrMetalNative2DRenderWithPipeline(
             bu.src_max[1] = (float)lh - 0.5f;
             bu.dir[0] = 0.0f;
             bu.dir[1] = 1.0f;
-            bu.sigma = sig_y;
-            bu.radius = rad_y;
+            zrFillBlurKernel(&bu, sig_y, rad_y);
             [benc setVertexBytes:&bu length:sizeof(bu) atIndex:0];
             [benc setFragmentBytes:&bu length:sizeof(bu) atIndex:0];
             [benc setFragmentTexture:r.blurPing atIndex:0];
@@ -1544,7 +1658,10 @@ int zrMetalNative2DRenderWithPipeline(
           {
             id<MTLRenderCommandEncoder> aenc =
                 zrOpen2DEncoder(cb, srcResolvedTex, YES, vertBuf, primBuf, clipBuf);
-            if (aenc == nil) return 0;
+            if (aenc == nil) {
+              if (semAcquired) dispatch_semaphore_signal(inFlightSem);
+              return 0;
+            }
             int atw = (int)srcResolvedTex.width;
             int ath = (int)srcResolvedTex.height;
             MTLViewport avp = {0.0, 0.0, (double)atw, (double)ath, 0.0, 1.0};
@@ -1576,7 +1693,10 @@ int zrMetalNative2DRenderWithPipeline(
             brp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
             brp.colorAttachments[0].storeAction = MTLStoreActionStore;
             id<MTLRenderCommandEncoder> benc = [cb renderCommandEncoderWithDescriptor:brp];
-            if (benc == nil) return 0;
+            if (benc == nil) {
+              if (semAcquired) dispatch_semaphore_signal(inFlightSem);
+              return 0;
+            }
             [benc setRenderPipelineState:r.blurPso];
             MTLViewport bvp = {0.0, 0.0, (double)lw, (double)lh, 0.0, 1.0};
             [benc setViewport:bvp];
@@ -1595,8 +1715,7 @@ int zrMetalNative2DRenderWithPipeline(
             bu.src_max[1] = (float)parent.logic_h - 0.5f;
             bu.dir[0] = 1.0f;
             bu.dir[1] = 0.0f;
-            bu.sigma = 0.0f;
-            bu.radius = 0;
+            zrFillBlurKernel(&bu, 0.0f, 0);
             [benc setVertexBytes:&bu length:sizeof(bu) atIndex:0];
             [benc setFragmentBytes:&bu length:sizeof(bu) atIndex:0];
             [benc setFragmentTexture:parent.tex atIndex:0];
@@ -1612,7 +1731,10 @@ int zrMetalNative2DRenderWithPipeline(
             crp.colorAttachments[0].loadAction = MTLLoadActionLoad;
             crp.colorAttachments[0].storeAction = MTLStoreActionStore;
             id<MTLRenderCommandEncoder> cenc = [cb renderCommandEncoderWithDescriptor:crp];
-            if (cenc == nil) return 0;
+            if (cenc == nil) {
+              if (semAcquired) dispatch_semaphore_signal(inFlightSem);
+              return 0;
+            }
             int ptw = (int)parent.tex.width;
             int pth = (int)parent.tex.height;
             MTLViewport cvp = {0.0, 0.0, (double)ptw, (double)pth, 0.0, 1.0};
@@ -1647,10 +1769,18 @@ int zrMetalNative2DRenderWithPipeline(
           }
 
           enc = zrOpen2DEncoder(cb, parent.tex, NO, vertBuf, primBuf, clipBuf);
-          if (enc == nil) return 0;
+          if (enc == nil) {
+            if (semAcquired) dispatch_semaphore_signal(inFlightSem);
+            return 0;
+          }
+          lastVpW = -1; lastVpH = -1; lastScissor[0] = -1; lastTex = nil; lastSamplingNearest = -1;
         } else {
           enc = zrOpen2DEncoder(cb, parent.tex, NO, vertBuf, primBuf, clipBuf);
-          if (enc == nil) return 0;
+          if (enc == nil) {
+            if (semAcquired) dispatch_semaphore_signal(inFlightSem);
+            return 0;
+          }
+          lastVpW = -1; lastVpH = -1; lastScissor[0] = -1; lastTex = nil; lastSamplingNearest = -1;
 
           if (cmd->aux_prim_vert_count >= 6 && vertBuf != nil && primBuf != nil) {
             int texW = (int)parent.tex.width;
@@ -1697,7 +1827,10 @@ int zrMetalNative2DRenderWithPipeline(
           brp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
           brp.colorAttachments[0].storeAction = MTLStoreActionStore;
           id<MTLRenderCommandEncoder> benc = [cb renderCommandEncoderWithDescriptor:brp];
-          if (benc == nil) return 0;
+          if (benc == nil) {
+            if (semAcquired) dispatch_semaphore_signal(inFlightSem);
+            return 0;
+          }
           [benc setRenderPipelineState:r.blurPso];
           MTLViewport bvp = {0.0, 0.0, (double)sw, (double)sh, 0.0, 1.0};
           [benc setViewport:bvp];
@@ -1716,8 +1849,7 @@ int zrMetalNative2DRenderWithPipeline(
           bu.src_max[1] = (float)(sy + sh) - 0.5f;
           bu.dir[0] = 1.0f;
           bu.dir[1] = 0.0f;
-          bu.sigma = sigma;
-          bu.radius = radius;
+          zrFillBlurKernel(&bu, sigma, radius);
           [benc setVertexBytes:&bu length:sizeof(bu) atIndex:0];
           [benc setFragmentBytes:&bu length:sizeof(bu) atIndex:0];
           [benc setFragmentTexture:cur.tex atIndex:0];
@@ -1733,7 +1865,10 @@ int zrMetalNative2DRenderWithPipeline(
           brp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
           brp.colorAttachments[0].storeAction = MTLStoreActionStore;
           id<MTLRenderCommandEncoder> benc = [cb renderCommandEncoderWithDescriptor:brp];
-          if (benc == nil) return 0;
+          if (benc == nil) {
+            if (semAcquired) dispatch_semaphore_signal(inFlightSem);
+            return 0;
+          }
           [benc setRenderPipelineState:r.blurPso];
           MTLViewport bvp = {0.0, 0.0, (double)sw, (double)sh, 0.0, 1.0};
           [benc setViewport:bvp];
@@ -1752,8 +1887,7 @@ int zrMetalNative2DRenderWithPipeline(
           bu.src_max[1] = (float)sh - 0.5f;
           bu.dir[0] = 0.0f;
           bu.dir[1] = 1.0f;
-          bu.sigma = sigma;
-          bu.radius = radius;
+          zrFillBlurKernel(&bu, sigma, radius);
           [benc setVertexBytes:&bu length:sizeof(bu) atIndex:0];
           [benc setFragmentBytes:&bu length:sizeof(bu) atIndex:0];
           [benc setFragmentTexture:r.blurPing atIndex:0];
@@ -1764,7 +1898,11 @@ int zrMetalNative2DRenderWithPipeline(
 
         // Re-open cur.tex and composite rounded-clipped blurred backdrop (+ optional tint).
         enc = zrOpen2DEncoder(cb, cur.tex, NO, vertBuf, primBuf, clipBuf);
-        if (enc == nil) return 0;
+        if (enc == nil) {
+          if (semAcquired) dispatch_semaphore_signal(inFlightSem);
+          return 0;
+        }
+        lastVpW = -1; lastVpH = -1; lastScissor[0] = -1; lastTex = nil; lastSamplingNearest = -1;
 
         if (cmd->aux_prim_vert_count >= 6 && vertBuf != nil && primBuf != nil) {
           int texW = (int)cur.tex.width;
@@ -1901,6 +2039,8 @@ int zrMetalNative2DRenderWithPipeline(
       if (td != nil) td.waitCommandBuffer = cb;
       if (real != nil) [cb presentDrawable:real];
       __weak ZrMetalNative2D* weakR = r;
+      dispatch_semaphore_t doneSem = semAcquired ? inFlightSem : nil;
+      semAcquired = NO;
       [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
         if (completed.status == MTLCommandBufferStatusError) {
           ZrMetalNative2D* strongR = weakR;
@@ -1909,10 +2049,12 @@ int zrMetalNative2DRenderWithPipeline(
             strongR.lastStatus = 2;
           }
         }
+        if (doneSem != nil) dispatch_semaphore_signal(doneSem);
       }];
       [cb commit];
       ok = 1;
     } else {
+      if (semAcquired) dispatch_semaphore_signal(inFlightSem);
       r.lastStatus = 1;
     }
   }

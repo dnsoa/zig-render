@@ -715,6 +715,20 @@ pub fn build(b: *std.Build) !void {
     const example_step = b.step("example", "Build and install the end-to-end compositor example");
     example_step.dependOn(&install_example.step);
 
+    const bench_mod = b.createModule(.{
+        .root_source_file = b.path("src/bench.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    bench_mod.addImport("zig_render", mod);
+    const bench_exe = b.addExecutable(.{
+        .name = "zig-render-bench",
+        .root_module = bench_mod,
+    });
+    const run_bench = b.addRunArtifact(bench_exe);
+    const bench_step = b.step("bench", "Build and run the production performance benchmark suite");
+    bench_step.dependOn(&run_bench.step);
+
     const check_step = b.step("check", "Cross-target semantic check across desktop & mobile triples");
 
     // Hard architectural guardrail: `src/core/ir.zig` must compile and pass its unit tests

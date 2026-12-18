@@ -1350,7 +1350,27 @@ fn clipScissor(sc: [4]i32, origin_x: i32, origin_y: i32, rt_w: i32, rt_h: i32) ?
     return .{ x0, y0, x1, y1 };
 }
 
-fn runGaussianBlurTwoPass(
+inline fn loadBlurPx(comptime is_f16: bool, ptr: [*]const u8, px_idx: usize) Vec4f {
+    if (is_f16) return loadRgba16f(ptr, px_idx * 8);
+    const v: @Vector(4, u8) = ptr[px_idx * 4 ..][0..4].*;
+    return @floatFromInt(v);
+}
+
+inline fn storeBlurPx(comptime is_f16: bool, dst: [*]u8, px_idx: usize, col: Vec4f, headroom: f32) void {
+    if (is_f16) {
+        storeRgba16f(dst, px_idx * 8, col, headroom);
+        return;
+    }
+    const zero: Vec4f = @splat(0.0);
+    const hi: Vec4f = @splat(255.0);
+    const half: Vec4f = @splat(0.5);
+    const c = @min(hi, @max(zero, col)) + half;
+    const u8v: @Vector(4, u8) = @intFromFloat(c);
+    dst[px_idx * 4 ..][0..4].* = u8v;
+}
+
+fn runGaussianBlurTwoPassImpl(
+    comptime is_f16: bool,
     src_rt: *const SwRenderBuf,
     src_logic_w: i32,
     src_logic_h: i32,
@@ -1371,8 +1391,7 @@ fn runGaussianBlurTwoPass(
     const min_y = std.math.clamp(sy, 0, src_rt.h - 1);
     const max_y = @max(min_y, @min(@min(src_logic_h, src_rt.h) - 1, sy + sh - 1));
 
-    const is_f16 = src_rt.is_f16;
-    const bpp = src_rt.bpp();
+    const bpp: usize = if (is_f16) 8 else 4;
     const src_stride: usize = @as(usize, @intCast(src_rt.w)) * bpp;
     const dst_stride: usize = @as(usize, @intCast(sw)) * bpp;
     const rx: i32 = if (radius_x <= 0 or sigma_x <= 0.1) 0 else @min(radius_x, 48);
@@ -1394,71 +1413,175 @@ fn runGaussianBlurTwoPass(
     } else {
         var weights_x: [49]Vec4f = undefined;
         const inv_2sx2 = 0.5 / (sigma_x * sigma_x);
+        var raw_wx: [49]f32 = undefined;
+        raw_wx[0] = 1.0;
         var wx_sum: f32 = 1.0;
-        weights_x[0] = @splat(1.0);
         var k: i32 = 1;
         while (k <= rx) : (k += 1) {
             const fk: f32 = @floatFromInt(k);
             const w = @exp(-fk * fk * inv_2sx2);
-            weights_x[@intCast(k)] = @splat(w);
+            raw_wx[@intCast(k)] = w;
             wx_sum += 2.0 * w;
         }
-        const inv_sum_x: Vec4f = @splat(1.0 / wx_sum);
+        const inv_sum_x = 1.0 / wx_sum;
+        k = 0;
+        while (k <= rx) : (k += 1) {
+            weights_x[@intCast(k)] = @splat(raw_wx[@intCast(k)] * inv_sum_x);
+        }
+
+        // Interior dx range where sx + dx - rx >= min_x and sx + dx + rx <= max_x (zero clamping needed).
+        const int_start: i32 = std.math.clamp(min_x + rx - sx, 0, sw);
+        const int_end: i32 = std.math.clamp(max_x - rx - sx + 1, int_start, sw);
+        const rx_u: usize = @intCast(rx);
 
         var dy: i32 = 0;
         while (dy < sh) : (dy += 1) {
             const cy: usize = @intCast(std.math.clamp(sy + dy, min_y, max_y));
             const s_row = src_rt.buf.ptr + cy * src_stride;
             const p_row = (if (ry == 0) pong.buf.ptr else ping.buf.ptr) + @as(usize, @intCast(dy)) * dst_stride;
+
             var dx: i32 = 0;
-            while (dx < sw) : (dx += 1) {
+            while (dx < int_start) : (dx += 1) {
                 const bx = sx + dx;
                 const c0: usize = @intCast(std.math.clamp(bx, min_x, max_x));
-                var acc = loadPixel(s_row, c0, is_f16);
+                var acc = loadBlurPx(is_f16, s_row, c0) * weights_x[0];
                 var tap: i32 = 1;
                 while (tap <= rx) : (tap += 1) {
                     const cp: usize = @intCast(std.math.clamp(bx + tap, min_x, max_x));
                     const cn: usize = @intCast(std.math.clamp(bx - tap, min_x, max_x));
-                    acc += (loadPixel(s_row, cp, is_f16) + loadPixel(s_row, cn, is_f16)) * weights_x[@intCast(tap)];
+                    acc += (loadBlurPx(is_f16, s_row, cp) + loadBlurPx(is_f16, s_row, cn)) * weights_x[@intCast(tap)];
                 }
-                storePixel(p_row, @intCast(dx), acc * inv_sum_x, is_f16, headroom);
+                storeBlurPx(is_f16, p_row, @intCast(dx), acc, headroom);
+            }
+
+            while (dx + 4 <= int_end) : (dx += 4) {
+                const bx_u: usize = @intCast(sx + dx);
+                var a0 = loadBlurPx(is_f16, s_row, bx_u + 0) * weights_x[0];
+                var a1 = loadBlurPx(is_f16, s_row, bx_u + 1) * weights_x[0];
+                var a2 = loadBlurPx(is_f16, s_row, bx_u + 2) * weights_x[0];
+                var a3 = loadBlurPx(is_f16, s_row, bx_u + 3) * weights_x[0];
+                var tap: usize = 1;
+                while (tap <= rx_u) : (tap += 1) {
+                    const wx = weights_x[tap];
+                    a0 += (loadBlurPx(is_f16, s_row, bx_u + 0 + tap) + loadBlurPx(is_f16, s_row, bx_u + 0 - tap)) * wx;
+                    a1 += (loadBlurPx(is_f16, s_row, bx_u + 1 + tap) + loadBlurPx(is_f16, s_row, bx_u + 1 - tap)) * wx;
+                    a2 += (loadBlurPx(is_f16, s_row, bx_u + 2 + tap) + loadBlurPx(is_f16, s_row, bx_u + 2 - tap)) * wx;
+                    a3 += (loadBlurPx(is_f16, s_row, bx_u + 3 + tap) + loadBlurPx(is_f16, s_row, bx_u + 3 - tap)) * wx;
+                }
+                const dx_u: usize = @intCast(dx);
+                storeBlurPx(is_f16, p_row, dx_u + 0, a0, headroom);
+                storeBlurPx(is_f16, p_row, dx_u + 1, a1, headroom);
+                storeBlurPx(is_f16, p_row, dx_u + 2, a2, headroom);
+                storeBlurPx(is_f16, p_row, dx_u + 3, a3, headroom);
+            }
+            while (dx < int_end) : (dx += 1) {
+                const bx_u: usize = @intCast(sx + dx);
+                var acc = loadBlurPx(is_f16, s_row, bx_u) * weights_x[0];
+                var tap: usize = 1;
+                while (tap <= rx_u) : (tap += 1) {
+                    acc += (loadBlurPx(is_f16, s_row, bx_u + tap) + loadBlurPx(is_f16, s_row, bx_u - tap)) * weights_x[tap];
+                }
+                storeBlurPx(is_f16, p_row, @intCast(dx), acc, headroom);
+            }
+
+            while (dx < sw) : (dx += 1) {
+                const bx = sx + dx;
+                const c0: usize = @intCast(std.math.clamp(bx, min_x, max_x));
+                var acc = loadBlurPx(is_f16, s_row, c0) * weights_x[0];
+                var tap: i32 = 1;
+                while (tap <= rx) : (tap += 1) {
+                    const cp: usize = @intCast(std.math.clamp(bx + tap, min_x, max_x));
+                    const cn: usize = @intCast(std.math.clamp(bx - tap, min_x, max_x));
+                    acc += (loadBlurPx(is_f16, s_row, cp) + loadBlurPx(is_f16, s_row, cn)) * weights_x[@intCast(tap)];
+                }
+                storeBlurPx(is_f16, p_row, @intCast(dx), acc, headroom);
             }
         }
         if (ry == 0) return;
     }
 
     var weights_y: [49]Vec4f = undefined;
+    var raw_wy: [49]f32 = undefined;
     const inv_2sy2 = 0.5 / (sigma_y * sigma_y);
+    raw_wy[0] = 1.0;
     var wy_sum: f32 = 1.0;
-    weights_y[0] = @splat(1.0);
     var ky: i32 = 1;
     while (ky <= ry) : (ky += 1) {
         const fk: f32 = @floatFromInt(ky);
         const w = @exp(-fk * fk * inv_2sy2);
-        weights_y[@intCast(ky)] = @splat(w);
+        raw_wy[@intCast(ky)] = w;
         wy_sum += 2.0 * w;
     }
-    const inv_sum_y: Vec4f = @splat(1.0 / wy_sum);
+    const inv_sum_y = 1.0 / wy_sum;
+    ky = 0;
+    while (ky <= ry) : (ky += 1) {
+        weights_y[@intCast(ky)] = @splat(raw_wy[@intCast(ky)] * inv_sum_y);
+    }
 
     const max_py = sh - 1;
+    const ry_u: usize = @intCast(ry);
+    const sw_u: usize = @intCast(sw);
+    var rp_rows: [49][*]const u8 = undefined;
+    var rn_rows: [49][*]const u8 = undefined;
+
+    const tile_w: usize = 32;
+    var acc_tile: [tile_w]Vec4f = undefined;
+
     var dy: i32 = 0;
     while (dy < sh) : (dy += 1) {
         const out_row = pong.buf.ptr + @as(usize, @intCast(dy)) * dst_stride;
         const row0 = ping.buf.ptr + @as(usize, @intCast(dy)) * dst_stride;
-        var dx: i32 = 0;
-        while (dx < sw) : (dx += 1) {
-            const x_idx: usize = @intCast(dx);
-            var acc = loadPixel(row0, x_idx, is_f16);
-            var tap: i32 = 1;
-            while (tap <= ry) : (tap += 1) {
-                const yp: usize = @intCast(@min(max_py, dy + tap));
-                const yn: usize = @intCast(@max(0, dy - tap));
-                const rp = ping.buf.ptr + yp * dst_stride;
-                const rn = ping.buf.ptr + yn * dst_stride;
-                acc += (loadPixel(rp, x_idx, is_f16) + loadPixel(rn, x_idx, is_f16)) * weights_y[@intCast(tap)];
-            }
-            storePixel(out_row, x_idx, acc * inv_sum_y, is_f16, headroom);
+        var tap_i: i32 = 1;
+        while (tap_i <= ry) : (tap_i += 1) {
+            const yp: usize = @intCast(@min(max_py, dy + tap_i));
+            const yn: usize = @intCast(@max(0, dy - tap_i));
+            rp_rows[@intCast(tap_i)] = ping.buf.ptr + yp * dst_stride;
+            rn_rows[@intCast(tap_i)] = ping.buf.ptr + yn * dst_stride;
         }
+
+        var x_base: usize = 0;
+        while (x_base < sw_u) : (x_base += tile_w) {
+            const n = @min(tile_w, sw_u - x_base);
+            for (0..n) |t| {
+                acc_tile[t] = loadBlurPx(is_f16, row0, x_base + t) * weights_y[0];
+            }
+            var tap: usize = 1;
+            while (tap <= ry_u) : (tap += 1) {
+                const rp = rp_rows[tap];
+                const rn = rn_rows[tap];
+                const wy = weights_y[tap];
+                for (0..n) |t| {
+                    const xi = x_base + t;
+                    acc_tile[t] += (loadBlurPx(is_f16, rp, xi) + loadBlurPx(is_f16, rn, xi)) * wy;
+                }
+            }
+            for (0..n) |t| {
+                storeBlurPx(is_f16, out_row, x_base + t, acc_tile[t], headroom);
+            }
+        }
+    }
+}
+
+fn runGaussianBlurTwoPass(
+    src_rt: *const SwRenderBuf,
+    src_logic_w: i32,
+    src_logic_h: i32,
+    sx: i32,
+    sy: i32,
+    sw: i32,
+    sh: i32,
+    sigma_x: f32,
+    radius_x: i32,
+    sigma_y: f32,
+    radius_y: i32,
+    ping: *SwRenderBuf,
+    pong: *SwRenderBuf,
+    headroom: f32,
+) void {
+    if (src_rt.is_f16) {
+        runGaussianBlurTwoPassImpl(true, src_rt, src_logic_w, src_logic_h, sx, sy, sw, sh, sigma_x, radius_x, sigma_y, radius_y, ping, pong, headroom);
+    } else {
+        runGaussianBlurTwoPassImpl(false, src_rt, src_logic_w, src_logic_h, sx, sy, sw, sh, sigma_x, radius_x, sigma_y, radius_y, ping, pong, headroom);
     }
 }
 
