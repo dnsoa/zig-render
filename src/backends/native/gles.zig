@@ -515,14 +515,22 @@ const kBlurFsBody: [:0]const u8 =
     \\  vec4 acc = texture(u_src_tex, sampleTopDownUv(clamp(base_px, u_src_min, u_src_max)));
     \\  float w_sum = 1.0;
     \\  int r = min(u_radius, 48);
-    \\  for (int i = 1; i <= r; ++i) {
+    \\  for (int i = 1; i <= r; i += 2) {
     \\    float fi = float(i);
-    \\    float w = exp(-fi * fi * inv_2s2);
-    \\    vec2 p_pos = clamp(base_px + u_dir * fi, u_src_min, u_src_max);
-    \\    vec2 p_neg = clamp(base_px - u_dir * fi, u_src_min, u_src_max);
+    \\    float wa = exp(-fi * fi * inv_2s2);
+    \\    float off = fi;
+    \\    float wt = wa;
+    \\    if (i + 1 <= r) {
+    \\      float fj = float(i + 1);
+    \\      float wb = exp(-fj * fj * inv_2s2);
+    \\      wt = wa + wb;
+    \\      off = (fi * wa + fj * wb) / max(wt, 1e-12);
+    \\    }
+    \\    vec2 p_pos = clamp(base_px + u_dir * off, u_src_min, u_src_max);
+    \\    vec2 p_neg = clamp(base_px - u_dir * off, u_src_min, u_src_max);
     \\    acc += (texture(u_src_tex, sampleTopDownUv(p_pos)) +
-    \\            texture(u_src_tex, sampleTopDownUv(p_neg))) * w;
-    \\    w_sum += 2.0 * w;
+    \\            texture(u_src_tex, sampleTopDownUv(p_neg))) * wt;
+    \\    w_sum += 2.0 * wt;
     \\  }
     \\  out_color = acc / w_sum;
     \\}

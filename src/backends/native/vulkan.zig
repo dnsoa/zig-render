@@ -1148,6 +1148,7 @@ pub const NativeVulkan2D = struct {
     main_cb: ?VkCommandBuffer = null,
     aux_cb: ?VkCommandBuffer = null,
     main_fence: u64 = 0,
+    main_in_flight: bool = false,
     aux_fence: u64 = 0,
     acq_sem: u64 = 0,
     done_sem: u64 = 0,
@@ -1555,8 +1556,17 @@ pub const NativeVulkan2D = struct {
         }
     }
 
+    fn waitMainIdle(self: *NativeVulkan2D) void {
+        const dev = self.dev orelse return;
+        if (self.main_in_flight and self.main_fence != 0) {
+            _ = self.dfns.waitForFences(dev, 1, @ptrCast(&self.main_fence), VK_TRUE, ~@as(u64, 0));
+            self.main_in_flight = false;
+        }
+    }
+
     /// Wait only for in-flight frame fences (cheaper and finer-grained than `vkDeviceWaitIdle`).
     pub fn waitAllFramesIdle(self: *NativeVulkan2D) void {
+        self.waitMainIdle();
         for (0..FRAMES_IN_FLIGHT) |i| {
             self.waitSlotIdle(i);
         }
@@ -2537,6 +2547,7 @@ pub const NativeVulkan2D = struct {
     ) bool {
         if (phys_w <= 0 or phys_h <= 0) return false;
         if (!self.ensurePipelineReady(gpa)) return false;
+        self.waitMainIdle();
         const dev = self.dev.?;
         const queue = self.queue.?;
         const cb = self.main_cb.?;
@@ -3455,7 +3466,12 @@ pub const NativeVulkan2D = struct {
         _ = self.dfns.resetFences(dev, 1, @ptrCast(&self.main_fence));
         const submit = VkSubmitInfo{ .pCommandBuffers = &cb };
         if (self.dfns.queueSubmit(queue, 1, @ptrCast(&submit), self.main_fence) != VK_SUCCESS) return false;
-        if (self.dfns.waitForFences(dev, 1, @ptrCast(&self.main_fence), VK_TRUE, ~@as(u64, 0)) != VK_SUCCESS) return false;
+        if (trans_texs.items.len > 0) {
+            // Transient textures are destroyed by `defer` on return; wait only when present.
+            if (self.dfns.waitForFences(dev, 1, @ptrCast(&self.main_fence), VK_TRUE, ~@as(u64, 0)) != VK_SUCCESS) return false;
+        } else {
+            self.main_in_flight = true;
+        }
 
         backing.valid = true;
         return true;
@@ -3498,6 +3514,7 @@ pub const NativeVulkan2D = struct {
         const queue = self.queue orelse return;
         const presentFn = self.dfns.queuePresentKHR orelse return;
         var has_cb = false;
+        if (self.aux_cb == null) self.waitMainIdle();
         const cb: VkCommandBuffer = self.aux_cb orelse self.main_cb orelse return;
         if (image != 0 and self.dfns.resetCommandBuffer(cb, 0) == VK_SUCCESS) {
             const bci = VkCommandBufferBeginInfo{};
@@ -3669,6 +3686,7 @@ pub const NativeVulkan2D = struct {
         self.waitSlotIdle(slot_idx);
         const fslot = &self.frames[slot_idx];
         const use_slot = fslot.cb != null and fslot.fence != 0;
+        if (!use_slot) self.waitMainIdle();
         const cb = if (use_slot) fslot.cb.? else self.main_cb.?;
         const slot_acq_sem = if (use_slot and fslot.acq_sem != 0) fslot.acq_sem else self.acq_sem;
         const slot_done_sem = if (use_slot and fslot.done_sem != 0) fslot.done_sem else self.done_sem;
@@ -3711,6 +3729,7 @@ pub const NativeVulkan2D = struct {
 
         const has_external_slots = !backing_only and reg_opt != null and slots.len > 0;
         if (has_external_slots or need_linear_comp or !use_slot) {
+            self.waitMainIdle();
             self.resetDescriptorPoolsForPass();
         }
         _ = self.dfns.resetCommandBuffer(cb, 0);

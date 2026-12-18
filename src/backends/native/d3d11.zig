@@ -1083,8 +1083,9 @@ pub const kD3d11BlurHlsl: []const u8 =
     \\  float2 u_src_min;
     \\  float2 u_src_max;
     \\  float2 u_dir;
-    \\  float u_sigma;
-    \\  int u_radius;
+    \\  int u_tap_count;
+    \\  float u_pad0;
+    \\  float4 u_taps[25];
     \\};
     \\
     \\Texture2D<float4> g_src : register(t0);
@@ -1105,23 +1106,19 @@ pub const kD3d11BlurHlsl: []const u8 =
     \\
     \\float4 ps_blur(float4 sv_pos : SV_POSITION) : SV_TARGET {
     \\  float2 base_px = u_src_offset + sv_pos.xy;
-    \\  if (u_radius <= 0 || u_sigma <= 0.1) {
+    \\  if (u_tap_count <= 1) {
     \\    return g_src.SampleLevel(g_samp, clamp(base_px, u_src_min, u_src_max) * u_inv_src_size, 0.0);
     \\  }
-    \\  float inv_2s2 = 0.5 / (u_sigma * u_sigma);
-    \\  int r = min(u_radius, 48);
-    \\  float4 acc = g_src.SampleLevel(g_samp, clamp(base_px, u_src_min, u_src_max) * u_inv_src_size, 0.0);
-    \\  float w_sum = 1.0;
+    \\  float4 acc = g_src.SampleLevel(g_samp, clamp(base_px, u_src_min, u_src_max) * u_inv_src_size, 0.0) * u_taps[0].y;
+    \\  int n = min(u_tap_count, 25);
     \\  [loop]
-    \\  for (int i = 1; i <= r; ++i) {
-    \\    float fi = (float)i;
-    \\    float w = exp(-(fi * fi) * inv_2s2);
-    \\    float2 off = u_dir * fi;
-    \\    acc += g_src.SampleLevel(g_samp, clamp(base_px + off, u_src_min, u_src_max) * u_inv_src_size, 0.0) * w;
-    \\    acc += g_src.SampleLevel(g_samp, clamp(base_px - off, u_src_min, u_src_max) * u_inv_src_size, 0.0) * w;
-    \\    w_sum += 2.0 * w;
+    \\  for (int i = 1; i < n; ++i) {
+    \\    float2 off = u_dir * u_taps[i].x;
+    \\    float w = u_taps[i].y;
+    \\    acc += (g_src.SampleLevel(g_samp, clamp(base_px + off, u_src_min, u_src_max) * u_inv_src_size, 0.0) +
+    \\            g_src.SampleLevel(g_samp, clamp(base_px - off, u_src_min, u_src_max) * u_inv_src_size, 0.0)) * w;
     \\  }
-    \\  return acc / w_sum;
+    \\  return acc;
     \\}
 ;
 
@@ -1456,8 +1453,48 @@ const BlurCbuf = extern struct {
     src_min: [2]f32,
     src_max: [2]f32,
     dir: [2]f32,
-    sigma: f32,
-    radius: i32,
+    tap_count: i32 = 1,
+    _pad0: f32 = 0.0,
+    taps: [25][4]f32 = @splat(.{ 0.0, 0.0, 0.0, 0.0 }),
+
+    fn fillKernel(self: *BlurCbuf, sigma: f32, radius: i32) void {
+        if (radius <= 0 or sigma <= 0.1) {
+            self.tap_count = 1;
+            self.taps[0] = .{ 0.0, 1.0, 0.0, 0.0 };
+            return;
+        }
+        const r: usize = @intCast(@min(radius, 48));
+        var raw_w: [49]f32 = undefined;
+        raw_w[0] = 1.0;
+        const inv_2s2 = 0.5 / (sigma * sigma);
+        var w_sum: f32 = 1.0;
+        for (1..r + 1) |i| {
+            const fi: f32 = @floatFromInt(i);
+            const w = @exp(-(fi * fi) * inv_2s2);
+            raw_w[i] = w;
+            w_sum += 2.0 * w;
+        }
+        const inv_sum = 1.0 / w_sum;
+        self.taps[0] = .{ 0.0, raw_w[0] * inv_sum, 0.0, 0.0 };
+        var count: usize = 1;
+        var i: usize = 1;
+        while (i <= r and count < 25) : (i += 2) {
+            const wa = raw_w[i];
+            if (i + 1 <= r) {
+                const wb = raw_w[i + 1];
+                const wt = wa + wb;
+                const off = if (wt > 0.0)
+                    (@as(f32, @floatFromInt(i)) * wa + @as(f32, @floatFromInt(i + 1)) * wb) / wt
+                else
+                    @as(f32, @floatFromInt(i));
+                self.taps[count] = .{ off, wt * inv_sum, 0.0, 0.0 };
+            } else {
+                self.taps[count] = .{ @floatFromInt(i), wa * inv_sum, 0.0, 0.0 };
+            }
+            count += 1;
+        }
+        self.tap_count = @intCast(count);
+    }
 };
 
 const BlendCbuf = extern struct {
@@ -1492,7 +1529,7 @@ const VideoCbuf = extern struct {
 
 comptime {
     std.debug.assert(@sizeOf(DrawCbuf) == 32);
-    std.debug.assert(@sizeOf(BlurCbuf) == 64);
+    std.debug.assert(@sizeOf(BlurCbuf) == 464);
     std.debug.assert(@sizeOf(BlendCbuf) == 48);
     std.debug.assert(@sizeOf(VideoCbuf) == 112);
 }
@@ -1770,6 +1807,47 @@ pub const NativeD3d112D = struct {
     blur_ping: RenderTex = .{},
     blur_pong: RenderTex = .{},
     linear_comp: RenderTex = .{},
+    cpu_vid_p0: CpuVidTex = .{},
+    cpu_vid_p1: CpuVidTex = .{},
+
+    const CpuVidTex = struct {
+        tex: ?*ComObj = null,
+        srv: ?*ComObj = null,
+        w: u32 = 0,
+        h: u32 = 0,
+        fmt: u32 = 0,
+
+        fn ensure(self: *CpuVidTex, dev: *ComObj, w: u32, h: u32, fmt: u32) ?*ComObj {
+            if (self.tex != null and self.srv != null and self.w == w and self.h == h and self.fmt == fmt) {
+                return self.srv;
+            }
+            self.destroy();
+            const td = D3D11_TEXTURE2D_DESC{
+                .Width = w,
+                .Height = h,
+                .Format = fmt,
+                .Usage = D3D11_USAGE_DEFAULT,
+                .BindFlags = D3D11_BIND_SHADER_RESOURCE,
+            };
+            const tex = devCreateTexture2D(dev, &td, null) orelse return null;
+            const srv = devCreateSrv(dev, tex, null) orelse {
+                comRelease(tex);
+                return null;
+            };
+            self.tex = tex;
+            self.srv = srv;
+            self.w = w;
+            self.h = h;
+            self.fmt = fmt;
+            return srv;
+        }
+
+        fn destroy(self: *CpuVidTex) void {
+            comRelease(self.srv);
+            comRelease(self.tex);
+            self.* = .{};
+        }
+    };
 
     pub fn initDevice(host_device: ?*anyopaque, prefer_warp: bool) !NativeD3d112D {
         if (comptime !is_windows) return error.UnsupportedBackend;
@@ -1849,6 +1927,8 @@ pub const NativeD3d112D = struct {
         self.blur_ping.destroy();
         self.blur_pong.destroy();
         self.linear_comp.destroy();
+        self.cpu_vid_p0.destroy();
+        self.cpu_vid_p1.destroy();
 
         comRelease(self.grad_srv);
         comRelease(self.grad_tex);
@@ -2688,7 +2768,7 @@ pub const NativeD3d112D = struct {
                             .Height = @floatFromInt(self.blur_ping.h),
                         };
                         ctxRsSetViewport(ctx, &vp1);
-                        const bc1 = BlurCbuf{
+                        var bc1 = BlurCbuf{
                             .dst_size = .{ f_lw, f_lh },
                             .target_tex_size = .{ @floatFromInt(self.blur_ping.w), @floatFromInt(self.blur_ping.h) },
                             .inv_src_size = .{ 1.0 / @as(f32, @floatFromInt(child.tex_w)), 1.0 / @as(f32, @floatFromInt(child.tex_h)) },
@@ -2696,9 +2776,8 @@ pub const NativeD3d112D = struct {
                             .src_min = .{ 0.5, 0.5 },
                             .src_max = .{ f_lw - 0.5, f_lh - 0.5 },
                             .dir = .{ 1.0, 0.0 },
-                            .sigma = sig_x,
-                            .radius = rad_x,
                         };
+                        bc1.fillKernel(sig_x, rad_x);
                         _ = writeConstBuf(ctx, self.cb_blur.?, BlurCbuf, &bc1);
                         const s_child = [1]?*ComObj{child.srv};
                         ctxPsSetSrvs(ctx, 0, &s_child);
@@ -2715,7 +2794,7 @@ pub const NativeD3d112D = struct {
                             .Height = @floatFromInt(self.blur_pong.h),
                         };
                         ctxRsSetViewport(ctx, &vp2);
-                        const bc2 = BlurCbuf{
+                        var bc2 = BlurCbuf{
                             .dst_size = .{ f_lw, f_lh },
                             .target_tex_size = .{ @floatFromInt(self.blur_pong.w), @floatFromInt(self.blur_pong.h) },
                             .inv_src_size = .{ 1.0 / @as(f32, @floatFromInt(self.blur_ping.w)), 1.0 / @as(f32, @floatFromInt(self.blur_ping.h)) },
@@ -2723,9 +2802,8 @@ pub const NativeD3d112D = struct {
                             .src_min = .{ 0.5, 0.5 },
                             .src_max = .{ f_lw - 0.5, f_lh - 0.5 },
                             .dir = .{ 0.0, 1.0 },
-                            .sigma = sig_y,
-                            .radius = rad_y,
                         };
+                        bc2.fillKernel(sig_y, rad_y);
                         _ = writeConstBuf(ctx, self.cb_blur.?, BlurCbuf, &bc2);
                         const s_ping = [1]?*ComObj{self.blur_ping.srv};
                         ctxPsSetSrvs(ctx, 0, &s_ping);
@@ -2799,7 +2877,7 @@ pub const NativeD3d112D = struct {
                             .Height = @floatFromInt(self.blur_ping.h),
                         };
                         ctxRsSetViewport(ctx, &bvp);
-                        const bc = BlurCbuf{
+                        var bc = BlurCbuf{
                             .dst_size = .{ f_lw, f_lh },
                             .target_tex_size = .{ @floatFromInt(self.blur_ping.w), @floatFromInt(self.blur_ping.h) },
                             .inv_src_size = .{ 1.0 / @as(f32, @floatFromInt(parent.tex_w)), 1.0 / @as(f32, @floatFromInt(parent.tex_h)) },
@@ -2807,9 +2885,8 @@ pub const NativeD3d112D = struct {
                             .src_min = .{ 0.5, 0.5 },
                             .src_max = .{ @as(f32, @floatFromInt(parent.logic_w)) - 0.5, @as(f32, @floatFromInt(parent.logic_h)) - 0.5 },
                             .dir = .{ 1.0, 0.0 },
-                            .sigma = 0.0,
-                            .radius = 0,
                         };
+                        bc.fillKernel(0.0, 0);
                         _ = writeConstBuf(ctx, self.cb_blur.?, BlurCbuf, &bc);
                         const s_parent = [1]?*ComObj{parent.srv};
                         ctxPsSetSrvs(ctx, 0, &s_parent);
@@ -2931,7 +3008,7 @@ pub const NativeD3d112D = struct {
                         .Height = @floatFromInt(self.blur_ping.h),
                     };
                     ctxRsSetViewport(ctx, &vp1);
-                    const bc1 = BlurCbuf{
+                    var bc1 = BlurCbuf{
                         .dst_size = .{ f_sw, f_sh },
                         .target_tex_size = .{ @floatFromInt(self.blur_ping.w), @floatFromInt(self.blur_ping.h) },
                         .inv_src_size = .{ 1.0 / @as(f32, @floatFromInt(cur.tex_w)), 1.0 / @as(f32, @floatFromInt(cur.tex_h)) },
@@ -2939,9 +3016,8 @@ pub const NativeD3d112D = struct {
                         .src_min = .{ f_sx + 0.5, f_sy + 0.5 },
                         .src_max = .{ f_sx + f_sw - 0.5, f_sy + f_sh - 0.5 },
                         .dir = .{ 1.0, 0.0 },
-                        .sigma = sigma,
-                        .radius = radius,
                     };
+                    bc1.fillKernel(sigma, radius);
                     _ = writeConstBuf(ctx, self.cb_blur.?, BlurCbuf, &bc1);
                     const s_cur = [1]?*ComObj{cur.srv};
                     ctxPsSetSrvs(ctx, 0, &s_cur);
@@ -2958,7 +3034,7 @@ pub const NativeD3d112D = struct {
                         .Height = @floatFromInt(self.blur_pong.h),
                     };
                     ctxRsSetViewport(ctx, &vp2);
-                    const bc2 = BlurCbuf{
+                    var bc2 = BlurCbuf{
                         .dst_size = .{ f_sw, f_sh },
                         .target_tex_size = .{ @floatFromInt(self.blur_pong.w), @floatFromInt(self.blur_pong.h) },
                         .inv_src_size = .{ 1.0 / @as(f32, @floatFromInt(self.blur_ping.w)), 1.0 / @as(f32, @floatFromInt(self.blur_ping.h)) },
@@ -2966,9 +3042,8 @@ pub const NativeD3d112D = struct {
                         .src_min = .{ 0.5, 0.5 },
                         .src_max = .{ f_sw - 0.5, f_sh - 0.5 },
                         .dir = .{ 0.0, 1.0 },
-                        .sigma = sigma,
-                        .radius = radius,
                     };
+                    bc2.fillKernel(sigma, radius);
                     _ = writeConstBuf(ctx, self.cb_blur.?, BlurCbuf, &bc2);
                     const s_ping = [1]?*ComObj{self.blur_ping.srv};
                     ctxPsSetSrvs(ctx, 0, &s_ping);
@@ -3499,31 +3574,10 @@ pub const NativeD3d112D = struct {
                         if (cpu.planes[0].len < @as(usize, s0) * (frame.height - 1) + frame.width) return;
                         if (cpu.planes[1].len < @as(usize, s1) * (uv_h - 1) + uv_w * 2) return;
 
-                        const yd = D3D11_TEXTURE2D_DESC{
-                            .Width = frame.width,
-                            .Height = frame.height,
-                            .Format = DXGI_FORMAT_R8_UNORM,
-                            .Usage = D3D11_USAGE_IMMUTABLE,
-                            .BindFlags = D3D11_BIND_SHADER_RESOURCE,
-                        };
-                        const yi = D3D11_SUBRESOURCE_DATA{ .pSysMem = cpu.planes[0].ptr, .SysMemPitch = s0 };
-                        const y_tex = devCreateTexture2D(dev, &yd, &yi) orelse return;
-                        defer comRelease(y_tex);
-                        const y_srv = devCreateSrv(dev, y_tex, null) orelse return;
-                        defer comRelease(y_srv);
-
-                        const uvd = D3D11_TEXTURE2D_DESC{
-                            .Width = uv_w,
-                            .Height = uv_h,
-                            .Format = DXGI_FORMAT_R8G8_UNORM,
-                            .Usage = D3D11_USAGE_IMMUTABLE,
-                            .BindFlags = D3D11_BIND_SHADER_RESOURCE,
-                        };
-                        const uvi = D3D11_SUBRESOURCE_DATA{ .pSysMem = cpu.planes[1].ptr, .SysMemPitch = s1 };
-                        const uv_tex = devCreateTexture2D(dev, &uvd, &uvi) orelse return;
-                        defer comRelease(uv_tex);
-                        const uv_srv = devCreateSrv(dev, uv_tex, null) orelse return;
-                        defer comRelease(uv_srv);
+                        const y_srv = self.cpu_vid_p0.ensure(dev, frame.width, frame.height, DXGI_FORMAT_R8_UNORM) orelse return;
+                        const uv_srv = self.cpu_vid_p1.ensure(dev, uv_w, uv_h, DXGI_FORMAT_R8G8_UNORM) orelse return;
+                        ctxUpdateSubresource(ctx, self.cpu_vid_p0.tex.?, null, cpu.planes[0].ptr, s0);
+                        ctxUpdateSubresource(ctx, self.cpu_vid_p1.tex.?, null, cpu.planes[1].ptr, s1);
 
                         vc.mode = 0;
                         _ = writeConstBuf(ctx, self.cb_vid.?, VideoCbuf, &vc);
@@ -3541,31 +3595,10 @@ pub const NativeD3d112D = struct {
                         if (cpu.planes[0].len < @as(usize, s0) * (frame.height - 1) + frame.width * 2) return;
                         if (cpu.planes[1].len < @as(usize, s1) * (uv_h - 1) + uv_w * 4) return;
 
-                        const yd = D3D11_TEXTURE2D_DESC{
-                            .Width = frame.width,
-                            .Height = frame.height,
-                            .Format = DXGI_FORMAT_R16_UNORM,
-                            .Usage = D3D11_USAGE_IMMUTABLE,
-                            .BindFlags = D3D11_BIND_SHADER_RESOURCE,
-                        };
-                        const yi = D3D11_SUBRESOURCE_DATA{ .pSysMem = cpu.planes[0].ptr, .SysMemPitch = s0 };
-                        const y_tex = devCreateTexture2D(dev, &yd, &yi) orelse return;
-                        defer comRelease(y_tex);
-                        const y_srv = devCreateSrv(dev, y_tex, null) orelse return;
-                        defer comRelease(y_srv);
-
-                        const uvd = D3D11_TEXTURE2D_DESC{
-                            .Width = uv_w,
-                            .Height = uv_h,
-                            .Format = DXGI_FORMAT_R16G16_UNORM,
-                            .Usage = D3D11_USAGE_IMMUTABLE,
-                            .BindFlags = D3D11_BIND_SHADER_RESOURCE,
-                        };
-                        const uvi = D3D11_SUBRESOURCE_DATA{ .pSysMem = cpu.planes[1].ptr, .SysMemPitch = s1 };
-                        const uv_tex = devCreateTexture2D(dev, &uvd, &uvi) orelse return;
-                        defer comRelease(uv_tex);
-                        const uv_srv = devCreateSrv(dev, uv_tex, null) orelse return;
-                        defer comRelease(uv_srv);
+                        const y_srv = self.cpu_vid_p0.ensure(dev, frame.width, frame.height, DXGI_FORMAT_R16_UNORM) orelse return;
+                        const uv_srv = self.cpu_vid_p1.ensure(dev, uv_w, uv_h, DXGI_FORMAT_R16G16_UNORM) orelse return;
+                        ctxUpdateSubresource(ctx, self.cpu_vid_p0.tex.?, null, cpu.planes[0].ptr, s0);
+                        ctxUpdateSubresource(ctx, self.cpu_vid_p1.tex.?, null, cpu.planes[1].ptr, s1);
 
                         vc.mode = 3;
                         vc.p010_scale = 65535.0 / 64.0;
@@ -3579,18 +3612,9 @@ pub const NativeD3d112D = struct {
                         if (cpu.planes[0].len == 0) return;
                         const s0: u32 = if (cpu.strides[0] >= frame.width * 4) cpu.strides[0] else frame.width * 4;
                         if (cpu.planes[0].len < @as(usize, s0) * (frame.height - 1) + frame.width * 4) return;
-                        const td = D3D11_TEXTURE2D_DESC{
-                            .Width = frame.width,
-                            .Height = frame.height,
-                            .Format = if (cpu.format == .bgra8) DXGI_FORMAT_B8G8R8A8_UNORM else DXGI_FORMAT_R8G8B8A8_UNORM,
-                            .Usage = D3D11_USAGE_IMMUTABLE,
-                            .BindFlags = D3D11_BIND_SHADER_RESOURCE,
-                        };
-                        const ti = D3D11_SUBRESOURCE_DATA{ .pSysMem = cpu.planes[0].ptr, .SysMemPitch = s0 };
-                        const tex = devCreateTexture2D(dev, &td, &ti) orelse return;
-                        defer comRelease(tex);
-                        const srv = devCreateSrv(dev, tex, null) orelse return;
-                        defer comRelease(srv);
+                        const fmt = if (cpu.format == .bgra8) DXGI_FORMAT_B8G8R8A8_UNORM else DXGI_FORMAT_R8G8B8A8_UNORM;
+                        const srv = self.cpu_vid_p0.ensure(dev, frame.width, frame.height, fmt) orelse return;
+                        ctxUpdateSubresource(ctx, self.cpu_vid_p0.tex.?, null, cpu.planes[0].ptr, s0);
 
                         vc.mode = 1;
                         _ = writeConstBuf(ctx, self.cb_vid.?, VideoCbuf, &vc);
@@ -3603,18 +3627,8 @@ pub const NativeD3d112D = struct {
                         if (cpu.planes[0].len == 0) return;
                         const s0: u32 = if (cpu.strides[0] >= frame.width * 8) cpu.strides[0] else frame.width * 8;
                         if (cpu.planes[0].len < @as(usize, s0) * (frame.height - 1) + frame.width * 8) return;
-                        const td = D3D11_TEXTURE2D_DESC{
-                            .Width = frame.width,
-                            .Height = frame.height,
-                            .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
-                            .Usage = D3D11_USAGE_IMMUTABLE,
-                            .BindFlags = D3D11_BIND_SHADER_RESOURCE,
-                        };
-                        const ti = D3D11_SUBRESOURCE_DATA{ .pSysMem = cpu.planes[0].ptr, .SysMemPitch = s0 };
-                        const tex = devCreateTexture2D(dev, &td, &ti) orelse return;
-                        defer comRelease(tex);
-                        const srv = devCreateSrv(dev, tex, null) orelse return;
-                        defer comRelease(srv);
+                        const srv = self.cpu_vid_p0.ensure(dev, frame.width, frame.height, DXGI_FORMAT_R16G16B16A16_FLOAT) orelse return;
+                        ctxUpdateSubresource(ctx, self.cpu_vid_p0.tex.?, null, cpu.planes[0].ptr, s0);
 
                         vc.mode = 1;
                         _ = writeConstBuf(ctx, self.cb_vid.?, VideoCbuf, &vc);
@@ -3731,12 +3745,12 @@ pub const NativeD3d112D = struct {
 
 test "D3D11 ABI layout, HLSL SM 5.0 shader sources, and dirty-tile CopySubresourceRegion box clipping" {
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(DrawCbuf));
-    try std.testing.expectEqual(@as(usize, 64), @sizeOf(BlurCbuf));
+    try std.testing.expectEqual(@as(usize, 464), @sizeOf(BlurCbuf));
     try std.testing.expectEqual(@as(usize, 112), @sizeOf(VideoCbuf));
 
     try std.testing.expect(std.mem.find(u8, kD3d112dHlsl, "StructuredBuffer<ZrGpuPrim> g_prims : register(t1);") != null);
     try std.testing.expect(std.mem.find(u8, kD3d112dHlsl, "StructuredBuffer<ZrGpuClip> g_clips : register(t2);") != null);
-    try std.testing.expect(std.mem.find(u8, kD3d11BlurHlsl, "min(u_radius, 48)") != null);
+    try std.testing.expect(std.mem.find(u8, kD3d11BlurHlsl, "float4 u_taps[25];") != null);
     try std.testing.expect(std.mem.find(u8, kD3d11VideoHlsl, "vidRRectCov") != null);
 
     const tile = compositor.TileRects{

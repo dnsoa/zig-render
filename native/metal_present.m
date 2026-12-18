@@ -373,7 +373,14 @@ static BOOL zrIsFlutterDrawableProtocol(Protocol* proto) {
 }
 @end
 
-@implementation ZrMetalPartialBacking
+#define ZR_CPU_VID_RING 3
+#define ZR_CPU_VID_SLOTS 8
+
+@implementation ZrMetalPartialBacking {
+  id<MTLTexture> _cpuVidTex0[ZR_CPU_VID_RING][ZR_CPU_VID_SLOTS];
+  id<MTLTexture> _cpuVidTex1[ZR_CPU_VID_RING][ZR_CPU_VID_SLOTS];
+  int _cpuVidRingIdx;
+}
 
 - (BOOL)ensureBackingForDevice:(id<MTLDevice>)dev format:(MTLPixelFormat)fmt width:(int)w height:(int)h {
   if (dev == nil || w <= 0 || h <= 0) return NO;
@@ -397,6 +404,12 @@ static BOOL zrIsFlutterDrawableProtocol(Protocol* proto) {
     _compositePipeline = nil;
     _linearCompositePipeline = nil;
     _linearCompTexture = nil;
+    for (int r = 0; r < ZR_CPU_VID_RING; ++r) {
+      for (int s = 0; s < ZR_CPU_VID_SLOTS; ++s) {
+        _cpuVidTex0[r][s] = nil;
+        _cpuVidTex1[r][s] = nil;
+      }
+    }
   }
   if (_device != dev || _pixelFormat != fmt) {
     _tileTexture = nil;
@@ -533,8 +546,29 @@ static id<MTLRenderPipelineState> zrBuildCompositePso(id<MTLDevice> dev, MTLPixe
   return _linearCompositePipeline != nil;
 }
 
+static id<MTLTexture> zrEnsureCpuTex(id<MTLDevice> dev,
+                                     id<MTLTexture> __strong* slot,
+                                     MTLPixelFormat fmt,
+                                     NSUInteger w,
+                                     NSUInteger h) {
+  if (slot != NULL) {
+    id<MTLTexture> cur = *slot;
+    if (cur != nil && cur.device == dev && cur.pixelFormat == fmt && cur.width == w && cur.height == h) {
+      return cur;
+    }
+  }
+  MTLTextureDescriptor* desc =
+      [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
+  desc.usage = MTLTextureUsageShaderRead;
+  id<MTLTexture> tex = [dev newTextureWithDescriptor:desc];
+  if (slot != NULL && tex != nil) *slot = tex;
+  return tex;
+}
+
 static BOOL zrBindQuadTextures(id<MTLDevice> dev,
                                const ZrMetalVideoQuad* q,
+                               id<MTLTexture> __strong* cache0,
+                               id<MTLTexture> __strong* cache1,
                                id<MTLTexture>* outTex0,
                                id<MTLTexture>* outTex1,
                                int32_t* outMode) {
@@ -602,21 +636,10 @@ static BOOL zrBindQuadTextures(id<MTLDevice> dev,
     NSUInteger uvW = (yW + 1) / 2;
     NSUInteger uvH = (yH + 1) / 2;
 
-    MTLTextureDescriptor* yDesc =
-        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(isP010 ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm)
-                                                           width:yW
-                                                          height:yH
-                                                       mipmapped:NO];
-    yDesc.usage = MTLTextureUsageShaderRead;
-    id<MTLTexture> yTex = [dev newTextureWithDescriptor:yDesc];
-
-    MTLTextureDescriptor* uvDesc =
-        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(isP010 ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm)
-                                                           width:uvW
-                                                          height:uvH
-                                                       mipmapped:NO];
-    uvDesc.usage = MTLTextureUsageShaderRead;
-    id<MTLTexture> uvTex = [dev newTextureWithDescriptor:uvDesc];
+    id<MTLTexture> yTex = zrEnsureCpuTex(
+        dev, cache0, isP010 ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm, yW, yH);
+    id<MTLTexture> uvTex = zrEnsureCpuTex(
+        dev, cache1, isP010 ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm, uvW, uvH);
     if (yTex == nil || uvTex == nil) return NO;
 
     NSUInteger minS0 = isP010 ? (yW * 2u) : yW;
@@ -647,10 +670,7 @@ static BOOL zrBindQuadTextures(id<MTLDevice> dev,
     mfmt = MTLPixelFormatRGBA16Float;
     minBpr = w * 8u;
   }
-  MTLTextureDescriptor* desc =
-      [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:mfmt width:w height:h mipmapped:NO];
-  desc.usage = MTLTextureUsageShaderRead;
-  id<MTLTexture> tex = [dev newTextureWithDescriptor:desc];
+  id<MTLTexture> tex = zrEnsureCpuTex(dev, cache0, mfmt, w, h);
   if (tex == nil) return NO;
   NSUInteger s0 = q->stride0 >= minBpr ? (NSUInteger)q->stride0 : minBpr;
   [tex replaceRegion:MTLRegionMake2D(0, 0, w, h)
@@ -679,6 +699,11 @@ static BOOL zrBindQuadTextures(id<MTLDevice> dev,
   int n = (quads != NULL && quadCount > 0)
               ? (quadCount > ZR_MAX_VIDEO_QUADS ? ZR_MAX_VIDEO_QUADS : quadCount)
               : 0;
+  int vidRing = 0;
+  if (n > 0) {
+    vidRing = _cpuVidRingIdx;
+    _cpuVidRingIdx = (_cpuVidRingIdx + 1) % ZR_CPU_VID_RING;
+  }
   for (int i = 0; i < n; ++i) {
     const ZrMetalVideoQuad* q = &quads[i];
     if (q->dst_w <= 0.0f || q->dst_h <= 0.0f || q->clip_w <= 0.0f || q->clip_h <= 0.0f) continue;
@@ -686,7 +711,9 @@ static BOOL zrBindQuadTextures(id<MTLDevice> dev,
     id<MTLTexture> t0 = nil;
     id<MTLTexture> t1 = nil;
     int32_t mode = 0;
-    if (!zrBindQuadTextures(dev, q, &t0, &t1, &mode)) continue;
+    id<MTLTexture> __strong* c0 = (i < ZR_CPU_VID_SLOTS) ? &_cpuVidTex0[vidRing][i] : NULL;
+    id<MTLTexture> __strong* c1 = (i < ZR_CPU_VID_SLOTS) ? &_cpuVidTex1[vidRing][i] : NULL;
+    if (!zrBindQuadTextures(dev, q, c0, c1, &t0, &t1, &mode)) continue;
 
     ZrShaderQuadParams p;
     memset(&p, 0, sizeof(p));
