@@ -28,12 +28,14 @@ pub const CanvasHooks = struct {
     paragraph_build: ?*const fn (
         gpa: std.mem.Allocator,
         raw_typo: *anyopaque,
+        para_style: ParagraphStyle,
         span_ops: []const SpanOp,
         full_text: []const u8,
         max_width: f32,
     ) anyerror!Paragraph = null,
     paragraph_build_headless: ?*const fn (
         gpa: std.mem.Allocator,
+        para_style: ParagraphStyle,
         span_ops: []const SpanOp,
         full_text: []const u8,
         max_width: f32,
@@ -96,6 +98,35 @@ pub const TextAlign = enum(u8) {
     left,
     center,
     right,
+    justify,
+    start,
+    end,
+};
+
+pub const TextDecorationLines = packed struct(u8) {
+    underline: bool = false,
+    line_through: bool = false,
+    overline: bool = false,
+    _pad: u5 = 0,
+
+    pub const none: TextDecorationLines = .{};
+
+    pub fn hasAny(self: TextDecorationLines) bool {
+        return self.underline or self.line_through or self.overline;
+    }
+};
+
+pub const TextDecorationStyle = enum(u8) {
+    solid,
+    double,
+    dotted,
+    dashed,
+    wavy,
+};
+
+pub const FontVariation = struct {
+    tag: [4]u8,
+    value: f32,
 };
 
 pub const PlaceholderAlignment = enum(u8) {
@@ -115,6 +146,14 @@ pub const InlinePlaceholder = struct {
     baseline_offset: f32 = 0.0,
 };
 
+pub const ParagraphStyle = struct {
+    text_align: ?TextAlign = null,
+    base_direction: TextDirection = .auto,
+    max_lines: ?u32 = null,
+    ellipsis: []const u8 = "…",
+    locale: []const u8 = "",
+};
+
 pub const TextStyle = struct {
     family: []const u8 = "sans-serif",
     size: f32 = 14.0,
@@ -123,7 +162,57 @@ pub const TextStyle = struct {
     style: FontStyle = .normal,
     color: geom.Color = geom.Color.rgba(0, 0, 0, 1),
     text_align: TextAlign = .left,
+    locale: []const u8 = "",
+    letter_spacing: f32 = 0.0,
+    word_spacing: f32 = 0.0,
+    decoration: TextDecorationLines = .none,
+    decoration_style: TextDecorationStyle = .solid,
+    decoration_color: ?geom.Color = null,
+    decoration_thickness_multiplier: f32 = 1.0,
+    variations: []const FontVariation = &.{},
 };
+
+/// UAX #9 P2/P3 first-strong-character paragraph base direction detection.
+pub fn resolveBaseDirection(dir: TextDirection, text: []const u8) TextDirection {
+    if (dir == .ltr or dir == .rtl) return dir;
+    var i: usize = 0;
+    while (i < text.len) {
+        const seq = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        const next_i = @min(i + seq, text.len);
+        const cp = std.unicode.utf8Decode(text[i..next_i]) catch {
+            i = next_i;
+            continue;
+        };
+        i = next_i;
+        if (cp == 0xFFFC or cp == 0x200C or cp == 0x200D) continue;
+        // Strong RTL: Hebrew, Arabic, Syriac, Thaana, N'Ko, Samaritan, Mandaic, Arabic Ext, Presentation Forms, RLM/ALM.
+        if ((cp >= 0x0590 and cp <= 0x05FF) or
+            (cp >= 0x0600 and cp <= 0x08FF) or
+            cp == 0x200F or
+            (cp >= 0xFB1D and cp <= 0xFDFF) or
+            (cp >= 0xFE70 and cp <= 0xFEFF) or
+            (cp >= 0x10800 and cp <= 0x10FFF) or
+            (cp >= 0x1E800 and cp <= 0x1EFFF))
+        {
+            return .rtl;
+        }
+        // Strong LTR: Latin, Greek, Cyrillic, Armenian, Georgian, Indic, SE Asian, Hangul, CJK, Kana, LRM.
+        if ((cp >= 'A' and cp <= 'Z') or
+            (cp >= 'a' and cp <= 'z') or
+            (cp >= 0x00C0 and cp <= 0x02AF) or
+            (cp >= 0x0370 and cp <= 0x058F) or
+            (cp >= 0x0900 and cp <= 0x1FFF) or
+            cp == 0x200E or
+            (cp >= 0x2C00 and cp <= 0x2DFF) or
+            (cp >= 0x3040 and cp <= 0xD7AF) or
+            (cp >= 0xF900 and cp <= 0xFAFF) or
+            (cp >= 0x11000 and cp <= 0x16FFF))
+        {
+            return .ltr;
+        }
+    }
+    return .ltr;
+}
 
 pub const LineMetric = struct {
     start_byte: usize,
@@ -215,6 +304,7 @@ pub const SpanOp = union(enum) {
         start: u32,
         len: u32,
     },
+    placeholder: InlinePlaceholder,
 };
 
 pub const Paragraph = struct {
@@ -1534,10 +1624,56 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
 
         pub const ParagraphBuilder = struct {
             const Self = @This();
+
+            const PoolRange = struct {
+                off: u32 = 0,
+                len: u32 = 0,
+            };
+
+            const StoredTextStyle = struct {
+                family: PoolRange = .{},
+                size: f32 = 14.0,
+                line_height_multiplier: f32 = 1.25,
+                weight: FontWeight = .w400,
+                style: FontStyle = .normal,
+                color: geom.Color = geom.Color.rgba(0, 0, 0, 1),
+                text_align: TextAlign = .left,
+                locale: PoolRange = .{},
+                letter_spacing: f32 = 0.0,
+                word_spacing: f32 = 0.0,
+                decoration: TextDecorationLines = .none,
+                decoration_style: TextDecorationStyle = .solid,
+                decoration_color: ?geom.Color = null,
+                decoration_thickness_multiplier: f32 = 1.0,
+                variations: PoolRange = .{},
+            };
+
+            const StoredParagraphStyle = struct {
+                text_align: ?TextAlign = null,
+                base_direction: TextDirection = .auto,
+                max_lines: ?u32 = null,
+                ellipsis: PoolRange = .{},
+                has_custom_ellipsis: bool = false,
+                locale: PoolRange = .{},
+            };
+
+            const StoredSpanOp = union(enum) {
+                push: StoredTextStyle,
+                pop,
+                text: struct {
+                    start: u32,
+                    len: u32,
+                },
+                placeholder: InlinePlaceholder,
+            };
+
             gpa: std.mem.Allocator,
             fonts: *Outer.FontContext,
-            span_ops: std.ArrayListUnmanaged(SpanOp) = .empty,
+            stored_ops: std.ArrayListUnmanaged(StoredSpanOp) = .empty,
             text_buf: std.ArrayListUnmanaged(u8) = .empty,
+            strings_pool: std.ArrayListUnmanaged(u8) = .empty,
+            variations_pool: std.ArrayListUnmanaged(FontVariation) = .empty,
+            para_style: StoredParagraphStyle = .{},
             style_depth: u32 = 0,
             max_font_size: f32 = 14.0,
             max_line_mult: f32 = 1.25,
@@ -1547,11 +1683,85 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
             }
 
             pub fn deinit(self: *Self) void {
-                self.span_ops.deinit(self.gpa);
+                self.stored_ops.deinit(self.gpa);
                 self.text_buf.deinit(self.gpa);
+                self.strings_pool.deinit(self.gpa);
+                self.variations_pool.deinit(self.gpa);
+            }
+
+            fn internBytes(self: *Self, bytes: []const u8) !PoolRange {
+                if (bytes.len == 0) return .{};
+                const off: u32 = @intCast(self.strings_pool.items.len);
+                const len: u32 = @intCast(bytes.len);
+                try self.strings_pool.appendSlice(self.gpa, bytes);
+                return .{ .off = off, .len = len };
+            }
+
+            fn internVariations(self: *Self, vars: []const FontVariation) !PoolRange {
+                if (vars.len == 0) return .{};
+                const off: u32 = @intCast(self.variations_pool.items.len);
+                const len: u32 = @intCast(vars.len);
+                try self.variations_pool.appendSlice(self.gpa, vars);
+                return .{ .off = off, .len = len };
+            }
+
+            fn sliceBytes(self: *const Self, r: PoolRange) []const u8 {
+                if (r.len == 0) return "";
+                return self.strings_pool.items[r.off .. r.off + r.len];
+            }
+
+            fn sliceVariations(self: *const Self, r: PoolRange) []const FontVariation {
+                if (r.len == 0) return &.{};
+                return self.variations_pool.items[r.off .. r.off + r.len];
+            }
+
+            pub fn setParagraphStyle(self: *Self, style: ParagraphStyle) !void {
+                const old_str_len = self.strings_pool.items.len;
+                errdefer self.strings_pool.items.len = old_str_len;
+
+                const ell_range = try self.internBytes(style.ellipsis);
+                const loc_range = try self.internBytes(style.locale);
+                self.para_style = .{
+                    .text_align = style.text_align,
+                    .base_direction = style.base_direction,
+                    .max_lines = style.max_lines,
+                    .ellipsis = ell_range,
+                    .has_custom_ellipsis = true,
+                    .locale = loc_range,
+                };
             }
 
             pub fn pushStyle(self: *Self, style: TextStyle) !void {
+                const old_str_len = self.strings_pool.items.len;
+                const old_var_len = self.variations_pool.items.len;
+                errdefer {
+                    self.strings_pool.items.len = old_str_len;
+                    self.variations_pool.items.len = old_var_len;
+                }
+
+                const fam_range = try self.internBytes(style.family);
+                const loc_range = try self.internBytes(style.locale);
+                const var_range = try self.internVariations(style.variations);
+
+                const stored = StoredTextStyle{
+                    .family = fam_range,
+                    .size = style.size,
+                    .line_height_multiplier = style.line_height_multiplier,
+                    .weight = style.weight,
+                    .style = style.style,
+                    .color = style.color,
+                    .text_align = style.text_align,
+                    .locale = loc_range,
+                    .letter_spacing = style.letter_spacing,
+                    .word_spacing = style.word_spacing,
+                    .decoration = style.decoration,
+                    .decoration_style = style.decoration_style,
+                    .decoration_color = style.decoration_color,
+                    .decoration_thickness_multiplier = style.decoration_thickness_multiplier,
+                    .variations = var_range,
+                };
+                try self.stored_ops.append(self.gpa, .{ .push = stored });
+
                 const safe_size = @max(1.0, style.size);
                 if (self.text_buf.items.len == 0 and self.style_depth == 0) {
                     self.max_font_size = safe_size;
@@ -1560,31 +1770,94 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                     self.max_font_size = @max(self.max_font_size, safe_size);
                     self.max_line_mult = @max(self.max_line_mult, style.line_height_multiplier);
                 }
-                try self.span_ops.append(self.gpa, .{ .push = style });
                 self.style_depth += 1;
             }
 
             pub fn popStyle(self: *Self) void {
                 if (self.style_depth == 0) return;
                 self.style_depth -= 1;
-                self.span_ops.append(self.gpa, .pop) catch {};
+                self.stored_ops.append(self.gpa, .pop) catch {};
             }
 
             pub fn addText(self: *Self, utf8_text: []const u8) !void {
                 if (utf8_text.len == 0) return;
-                const start: u32 = @intCast(self.text_buf.items.len);
+                const old_text_len = self.text_buf.items.len;
+                errdefer self.text_buf.items.len = old_text_len;
+                const start: u32 = @intCast(old_text_len);
                 const len: u32 = @intCast(utf8_text.len);
                 try self.text_buf.appendSlice(self.gpa, utf8_text);
-                try self.span_ops.append(self.gpa, .{ .text = .{ .start = start, .len = len } });
+                try self.stored_ops.append(self.gpa, .{ .text = .{ .start = start, .len = len } });
+            }
+
+            pub fn addPlaceholder(self: *Self, spec: InlinePlaceholder) !void {
+                const old_text_len = self.text_buf.items.len;
+                errdefer self.text_buf.items.len = old_text_len;
+                try self.text_buf.appendSlice(self.gpa, "\xEF\xBF\xBC");
+                try self.stored_ops.append(self.gpa, .{ .placeholder = spec });
+            }
+
+            fn materializeParagraphStyle(self: *const Self) ParagraphStyle {
+                return .{
+                    .text_align = self.para_style.text_align,
+                    .base_direction = self.para_style.base_direction,
+                    .max_lines = self.para_style.max_lines,
+                    .ellipsis = if (self.para_style.has_custom_ellipsis)
+                        self.sliceBytes(self.para_style.ellipsis)
+                    else
+                        "…",
+                    .locale = self.sliceBytes(self.para_style.locale),
+                };
+            }
+
+            fn materializeSpanOp(self: *const Self, sop: StoredSpanOp) SpanOp {
+                return switch (sop) {
+                    .push => |st| .{ .push = .{
+                        .family = self.sliceBytes(st.family),
+                        .size = st.size,
+                        .line_height_multiplier = st.line_height_multiplier,
+                        .weight = st.weight,
+                        .style = st.style,
+                        .color = st.color,
+                        .text_align = st.text_align,
+                        .locale = self.sliceBytes(st.locale),
+                        .letter_spacing = st.letter_spacing,
+                        .word_spacing = st.word_spacing,
+                        .decoration = st.decoration,
+                        .decoration_style = st.decoration_style,
+                        .decoration_color = st.decoration_color,
+                        .decoration_thickness_multiplier = st.decoration_thickness_multiplier,
+                        .variations = self.sliceVariations(st.variations),
+                    } },
+                    .pop => .pop,
+                    .text => |t| .{ .text = .{ .start = t.start, .len = t.len } },
+                    .placeholder => |p| .{ .placeholder = p },
+                };
             }
 
             pub fn build(self: *Self, max_width: f32) !Paragraph {
+                var stack_ops: [64]SpanOp = undefined;
+                var heap_ops: ?[]SpanOp = null;
+                defer if (heap_ops) |ho| self.gpa.free(ho);
+
+                const ops_slice: []SpanOp = if (self.stored_ops.items.len <= stack_ops.len)
+                    stack_ops[0..self.stored_ops.items.len]
+                else blk: {
+                    const buf = try self.gpa.alloc(SpanOp, self.stored_ops.items.len);
+                    heap_ops = buf;
+                    break :blk buf;
+                };
+                for (self.stored_ops.items, 0..) |sop, idx| {
+                    ops_slice[idx] = self.materializeSpanOp(sop);
+                }
+                const para_style = self.materializeParagraphStyle();
+
                 if (self.fonts.native_typo) |nt| {
                     if (self.fonts.hooks.paragraph_build) |buildFn| {
                         return buildFn(
                             self.gpa,
                             nt,
-                            self.span_ops.items,
+                            para_style,
+                            ops_slice,
                             self.text_buf.items,
                             max_width,
                         );
@@ -1593,15 +1866,16 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                 if (self.fonts.hooks.paragraph_build_headless) |headlessFn| {
                     return headlessFn(
                         self.gpa,
-                        self.span_ops.items,
+                        para_style,
+                        ops_slice,
                         self.text_buf.items,
                         max_width,
                     );
                 }
-                return self.buildHeadless(max_width);
+                return self.buildHeadless(para_style, ops_slice, max_width);
             }
 
-            fn buildHeadless(self: *Self, max_width: f32) !Paragraph {
+            fn buildHeadless(self: *Self, para_style: ParagraphStyle, span_ops: []const SpanOp, max_width: f32) !Paragraph {
                 const narrow_adv = self.max_font_size * 0.55;
                 const line_h = @ceil(self.max_font_size * self.max_line_mult);
                 const baseline = @ceil(self.max_font_size * 0.82);
@@ -1611,16 +1885,49 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                 const owned_text = try self.gpa.dupe(u8, self.text_buf.items);
                 errdefer self.gpa.free(owned_text);
 
+                const PendingPh = struct {
+                    spec: InlinePlaceholder,
+                    byte_offset: usize,
+                    x: f32,
+                    line_idx: u32,
+                };
+                var ph_specs: std.ArrayListUnmanaged(PendingPh) = .empty;
+                defer ph_specs.deinit(self.gpa);
+
+                // Collect placeholder specs in text byte order from `span_ops`.
+                var ph_cursor: usize = 0;
+                for (span_ops) |op| {
+                    switch (op) {
+                        .text => |t| ph_cursor = @min(@as(usize, t.start) + @as(usize, t.len), owned_text.len),
+                        .placeholder => |spec| {
+                            if (ph_cursor + 3 <= owned_text.len) {
+                                try ph_specs.append(self.gpa, .{
+                                    .spec = spec,
+                                    .byte_offset = ph_cursor,
+                                    .x = 0,
+                                    .line_idx = 0,
+                                });
+                            }
+                            ph_cursor = @min(ph_cursor + 3, owned_text.len);
+                        },
+                        else => {},
+                    }
+                }
+
                 var line_list: std.ArrayListUnmanaged(LineMetric) = .empty;
                 defer line_list.deinit(self.gpa);
                 var cluster_list: std.ArrayListUnmanaged(ClusterRecord) = .empty;
                 defer cluster_list.deinit(self.gpa);
+                var ph_boxes: std.ArrayListUnmanaged(PlaceholderBox) = .empty;
+                defer ph_boxes.deinit(self.gpa);
 
                 var min_intrinsic: f32 = 0;
                 var word_acc: f32 = 0;
                 var max_intrinsic: f32 = 0;
                 var longest_line: f32 = 0;
                 var para_intrinsic_acc: f32 = 0;
+                var did_exceed_max_lines = false;
+                var next_ph_idx: usize = 0;
 
                 var line_start: usize = 0;
                 var line_w: f32 = 0;
@@ -1659,15 +1966,27 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                         i += brk_len;
                         line_start = i;
                         line_w = 0;
+                        if (para_style.max_lines) |ml| {
+                            if (ml > 0 and line_list.items.len >= ml and i < owned_text.len) {
+                                did_exceed_max_lines = true;
+                                break;
+                            }
+                        }
                         continue;
                     }
 
-                    const seq_len = std.unicode.utf8ByteSequenceLength(owned_text[i]) catch 1;
-                    const next_i = @min(i + seq_len, owned_text.len);
-                    const cp = std.unicode.utf8Decode(owned_text[i..next_i]) catch ' ';
-                    const adv = glyphAdvance(cp, narrow_adv);
+                    const is_ph = (next_ph_idx < ph_specs.items.len and ph_specs.items[next_ph_idx].byte_offset == i);
+                    const next_i: usize = if (is_ph)
+                        @min(i + 3, owned_text.len)
+                    else
+                        @min(i + (std.unicode.utf8ByteSequenceLength(owned_text[i]) catch 1), owned_text.len);
+                    const cp: u21 = if (is_ph) 0xFFFC else (std.unicode.utf8Decode(owned_text[i..next_i]) catch ' ');
+                    const adv: f32 = if (is_ph) @max(0.0, ph_specs.items[next_ph_idx].spec.width) else glyphAdvance(cp, narrow_adv);
                     para_intrinsic_acc += adv;
-                    if (cp == ' ' or cp == '\t') {
+                    if (is_ph) {
+                        min_intrinsic = @max(min_intrinsic, @max(word_acc, adv));
+                        word_acc = 0;
+                    } else if (cp == ' ' or cp == '\t') {
                         min_intrinsic = @max(min_intrinsic, word_acc);
                         word_acc = 0;
                     } else if (isWideCodepoint(cp)) {
@@ -1678,6 +1997,12 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                     }
 
                     if (line_w > 0 and line_w + adv > wrap_limit) {
+                        if (para_style.max_lines) |ml| {
+                            if (ml > 0 and line_list.items.len + 1 >= ml) {
+                                did_exceed_max_lines = true;
+                                break;
+                            }
+                        }
                         longest_line = @max(longest_line, line_w);
                         try line_list.append(self.gpa, .{
                             .start_byte = line_start,
@@ -1694,15 +2019,47 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                         line_w = 0;
                     }
 
+                    const cur_li: u32 = @intCast(line_list.items.len);
+                    const ph_idx_u16: u16 = if (is_ph) @intCast(ph_boxes.items.len) else 0;
                     try cluster_list.append(self.gpa, .{
                         .utf8_start = @intCast(i),
                         .utf8_end = @intCast(next_i),
-                        .line_idx = @intCast(line_list.items.len),
+                        .line_idx = cur_li,
                         .visual_x = line_w,
                         .advance = adv,
                         .ascent = baseline,
                         .descent = descent,
+                        .flags = .{ .is_placeholder = is_ph },
+                        .placeholder_idx = ph_idx_u16,
                     });
+                    if (is_ph) {
+                        const ph = ph_specs.items[next_ph_idx];
+                        const h = @max(0.0, ph.spec.height);
+                        const ph_y = Paragraph.lineTopY(line_list.items, cur_li) + switch (ph.spec.alignment) {
+                            .above_baseline => baseline - h,
+                            .below_baseline => baseline,
+                            .top => 0,
+                            .middle => (line_h - h) * 0.5,
+                            .bottom => line_h - h,
+                            .baseline => blk: {
+                                const eb = if (ph.spec.baseline_offset > 0)
+                                    ph.spec.baseline_offset
+                                else if (ph.spec.baseline_offset < 0)
+                                    h - ph.spec.baseline_offset
+                                else
+                                    h;
+                                break :blk baseline - eb;
+                            },
+                        };
+                        try ph_boxes.append(self.gpa, .{
+                            .id = ph.spec.id,
+                            .byte_offset = i,
+                            .line_idx = cur_li,
+                            .rect = .{ .x = line_w, .y = ph_y, .w = adv, .h = h },
+                            .baseline_y = Paragraph.lineTopY(line_list.items, cur_li) + baseline,
+                        });
+                        next_ph_idx += 1;
+                    }
                     line_w += adv;
                     i = next_i;
                 }
@@ -1710,22 +2067,26 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                 min_intrinsic = @max(min_intrinsic, word_acc);
                 max_intrinsic = @max(max_intrinsic, para_intrinsic_acc);
                 longest_line = @max(longest_line, line_w);
-                try line_list.append(self.gpa, .{
-                    .start_byte = line_start,
-                    .end_byte = owned_text.len,
-                    .left = 0,
-                    .width = line_w,
-                    .height = line_h,
-                    .baseline = baseline,
-                    .ascent = baseline,
-                    .descent = descent,
-                    .is_hard_break = false,
-                });
+                if (para_style.max_lines == null or line_list.items.len < para_style.max_lines.?) {
+                    try line_list.append(self.gpa, .{
+                        .start_byte = line_start,
+                        .end_byte = @min(i, owned_text.len),
+                        .left = 0,
+                        .width = line_w,
+                        .height = line_h,
+                        .baseline = baseline,
+                        .ascent = baseline,
+                        .descent = descent,
+                        .is_hard_break = false,
+                    });
+                }
 
                 const owned_lines = try self.gpa.dupe(LineMetric, line_list.items);
                 errdefer self.gpa.free(owned_lines);
                 const owned_clusters = try cluster_list.toOwnedSlice(self.gpa);
                 errdefer self.gpa.free(owned_clusters);
+                const owned_placeholders = try ph_boxes.toOwnedSlice(self.gpa);
+                errdefer self.gpa.free(owned_placeholders);
 
                 const inner = try self.gpa.create(Paragraph.Inner);
                 const line_count: u32 = @intCast(owned_lines.len);
@@ -1734,6 +2095,8 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                     .text = owned_text,
                     .lines = owned_lines,
                     .clusters = owned_clusters,
+                    .placeholders = owned_placeholders,
+                    .base_direction = resolveBaseDirection(para_style.base_direction, owned_text),
                     .avg_advance = narrow_adv,
                     .metrics = .{
                         .width = if (std.math.isFinite(wrap_limit)) wrap_limit else max_intrinsic,
@@ -1743,6 +2106,7 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                         .alphabetic_baseline = baseline,
                         .longest_line_width = longest_line,
                         .line_count = line_count,
+                        .did_exceed_max_lines = did_exceed_max_lines,
                     },
                 };
                 return .{ .inner = inner };
@@ -2414,4 +2778,145 @@ test "Paragraph PR-1 editor contract: CaretAffinity, CRLF, RTL BiDi, moveCaretVe
             break;
         }
     }
+}
+
+test "ParagraphBuilder PR-2 deep-copy slice lifetime, pool growth, InlinePlaceholder, and OOM sweep" {
+    const gpa = std.testing.allocator;
+
+    const pushTempHelper = struct {
+        fn run(pb: anytype, wght: f32) !void {
+            var fam_buf = "TestFamily".*;
+            var loc_buf = "zh-Hans".*;
+            var ell_buf = "...".*;
+            var vars_buf = [_]FontVariation{
+                .{ .tag = "wght".*, .value = wght },
+                .{ .tag = "opsz".*, .value = 18.0 },
+            };
+            try pb.setParagraphStyle(.{
+                .text_align = .justify,
+                .base_direction = .auto,
+                .max_lines = 3,
+                .ellipsis = &ell_buf,
+                .locale = &loc_buf,
+            });
+            try pb.pushStyle(.{
+                .family = &fam_buf,
+                .locale = &loc_buf,
+                .variations = &vars_buf,
+                .size = 18.0,
+                .letter_spacing = 1.5,
+                .word_spacing = 2.0,
+                .decoration = .{ .underline = true, .line_through = true },
+                .decoration_style = .wavy,
+                .decoration_color = geom.Color.rgba(1, 0, 0, 1),
+            });
+            @memset(&fam_buf, 0xAA);
+            @memset(&loc_buf, 0xAA);
+            @memset(&ell_buf, 0xAA);
+            vars_buf[0] = .{ .tag = "XXXX".*, .value = 999.0 };
+        }
+    }.run;
+
+    const Capture = struct {
+        var saw_family_ok: bool = false;
+        var saw_locale_ok: bool = false;
+        var saw_ellipsis_ok: bool = false;
+        var saw_var_ok: bool = false;
+        var saw_ph: bool = false;
+
+        fn buildHook(
+            alloc: std.mem.Allocator,
+            para_style: ParagraphStyle,
+            span_ops: []const SpanOp,
+            full_text: []const u8,
+            max_width: f32,
+        ) !Paragraph {
+            _ = max_width;
+            saw_ellipsis_ok = std.mem.eql(u8, para_style.ellipsis, "...");
+            saw_locale_ok = std.mem.eql(u8, para_style.locale, "zh-Hans");
+            for (span_ops) |op| {
+                switch (op) {
+                    .push => |st| {
+                        saw_family_ok = std.mem.eql(u8, st.family, "TestFamily");
+                        saw_var_ok = st.variations.len == 2 and
+                            std.mem.eql(u8, &st.variations[0].tag, "wght") and
+                            st.variations[1].value == 18.0;
+                    },
+                    .placeholder => |ph| {
+                        saw_ph = (ph.id == 9 and ph.width == 24.0 and ph.height == 16.0);
+                    },
+                    else => {},
+                }
+            }
+            const inner = try alloc.create(Paragraph.Inner);
+            inner.* = .{
+                .gpa = alloc,
+                .text = try alloc.dupe(u8, full_text),
+                .lines = try alloc.dupe(LineMetric, &.{.{ .start_byte = 0, .end_byte = full_text.len, .width = 40, .height = 22, .baseline = 16 }}),
+                .avg_advance = 10,
+                .metrics = .{
+                    .width = 40,
+                    .max_intrinsic_width = 40,
+                    .height = 22,
+                    .alphabetic_baseline = 16,
+                    .longest_line_width = 40,
+                    .line_count = 1,
+                },
+            };
+            return .{ .inner = inner };
+        }
+    };
+
+    const custom_hooks: CanvasHooks = .{ .paragraph_build_headless = Capture.buildHook };
+    const CustomBuilders = BoundBuilders(&custom_hooks, false);
+    var c_fonts = CustomBuilders.FontContext.init(gpa);
+    defer c_fonts.deinit();
+    var c_pb = CustomBuilders.ParagraphBuilder.init(&c_fonts);
+    defer c_pb.deinit();
+
+    // Push 24 times to force multiple reallocations of strings_pool and variations_pool.
+    var k: usize = 0;
+    while (k < 24) : (k += 1) {
+        try pushTempHelper(&c_pb, 400.0 + @as(f32, @floatFromInt(k)));
+        try c_pb.addText("Hi ");
+        c_pb.popStyle();
+    }
+    try c_pb.addPlaceholder(.{ .id = 9, .width = 24.0, .height = 16.0 });
+    var p_cap = try c_pb.build(200.0);
+    defer p_cap.release();
+    try std.testing.expect(Capture.saw_family_ok);
+    try std.testing.expect(Capture.saw_locale_ok);
+    try std.testing.expect(Capture.saw_ellipsis_ok);
+    try std.testing.expect(Capture.saw_var_ok);
+    try std.testing.expect(Capture.saw_ph);
+
+    // Exhaustive FailingAllocator sweep over deep-copy pools + placeholder buildHeadless.
+    var fail_idx: usize = 0;
+    var saw_ok = false;
+    while (fail_idx < 128) : (fail_idx += 1) {
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
+        const fa = failing.allocator();
+        var fonts = FontContext.init(fa);
+        defer fonts.deinit();
+        var pb = ParagraphBuilder.init(&fonts);
+        defer pb.deinit();
+        pb.setParagraphStyle(.{ .base_direction = .auto, .max_lines = 2, .ellipsis = "...", .locale = "en-US" }) catch continue;
+        pb.pushStyle(.{
+            .family = "Inter",
+            .locale = "en-US",
+            .variations = &.{.{ .tag = "wght".*, .value = 600.0 }},
+            .size = 16.0,
+        }) catch continue;
+        pb.addText("Hello ") catch continue;
+        pb.addPlaceholder(.{ .id = 7, .width = 20.0, .height = 14.0, .alignment = .middle }) catch continue;
+        pb.addText("World") catch continue;
+        pb.popStyle();
+        var para = pb.build(120.0) catch continue;
+        defer para.release();
+        try std.testing.expectEqual(@as(usize, 1), para.placeholderRects().len);
+        try std.testing.expectEqual(@as(u32, 7), para.placeholderRects()[0].id);
+        saw_ok = true;
+        break;
+    }
+    try std.testing.expect(saw_ok);
 }

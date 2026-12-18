@@ -201,7 +201,13 @@ fn utf16ToUtf8Byte(utf8_text: []const u8, target_cu: usize) usize {
     return i;
 }
 
-fn applyTextStyleToImpeller(ps: imp.ImpellerParagraphStyle, fg_paint: imp.ImpellerPaint, st: canvas.TextStyle) void {
+fn applyTextStyleToImpeller(
+    ps: imp.ImpellerParagraphStyle,
+    fg_paint: imp.ImpellerPaint,
+    st: canvas.TextStyle,
+    para_style: canvas.ParagraphStyle,
+    resolved_base_dir: canvas.TextDirection,
+) void {
     var col = toImpColor(st.color);
     imp.ImpellerPaintSetColor(fg_paint, &col);
     imp.ImpellerPaintSetDrawStyle(fg_paint, imp.kImpellerDrawStyleFill);
@@ -226,12 +232,61 @@ fn applyTextStyleToImpeller(ps: imp.ImpellerParagraphStyle, fg_paint: imp.Impell
         ps,
         if (st.style == .italic) imp.kImpellerFontStyleItalic else imp.kImpellerFontStyleNormal,
     );
-    const align_imp: imp.ImpellerTextAlignment = switch (st.text_align) {
+    const eff_align = para_style.text_align orelse st.text_align;
+    const align_imp: imp.ImpellerTextAlignment = switch (eff_align) {
         .left => imp.kImpellerTextAlignmentLeft,
         .center => imp.kImpellerTextAlignmentCenter,
         .right => imp.kImpellerTextAlignmentRight,
+        .justify => imp.kImpellerTextAlignmentJustify,
+        .start => imp.kImpellerTextAlignmentStart,
+        .end => imp.kImpellerTextAlignmentEnd,
     };
     imp.ImpellerParagraphStyleSetTextAlignment(ps, align_imp);
+    imp.ImpellerParagraphStyleSetTextDirection(
+        ps,
+        if (resolved_base_dir == .rtl) imp.kImpellerTextDirectionRTL else imp.kImpellerTextDirectionLTR,
+    );
+
+    var dec_types: c_int = imp.kImpellerTextDecorationTypeNone;
+    if (st.decoration.underline) dec_types |= imp.kImpellerTextDecorationTypeUnderline;
+    if (st.decoration.overline) dec_types |= imp.kImpellerTextDecorationTypeOverline;
+    if (st.decoration.line_through) dec_types |= imp.kImpellerTextDecorationTypeLineThrough;
+    const dec_style: imp.ImpellerTextDecorationStyle = switch (st.decoration_style) {
+        .solid => imp.kImpellerTextDecorationStyleSolid,
+        .double => imp.kImpellerTextDecorationStyleDouble,
+        .dotted => imp.kImpellerTextDecorationStyleDotted,
+        .dashed => imp.kImpellerTextDecorationStyleDashed,
+        .wavy => imp.kImpellerTextDecorationStyleWavy,
+    };
+    const dec = imp.ImpellerTextDecoration{
+        .types = dec_types,
+        .color = toImpColor(st.decoration_color orelse st.color),
+        .style = dec_style,
+        .thickness_multiplier = @max(0.0, st.decoration_thickness_multiplier),
+    };
+    imp.ImpellerParagraphStyleSetTextDecoration(ps, &dec);
+
+    const eff_loc = if (st.locale.len > 0) st.locale else para_style.locale;
+    if (eff_loc.len > 0 and eff_loc.len < 63) {
+        var loc_buf: [64]u8 = undefined;
+        @memcpy(loc_buf[0..eff_loc.len], eff_loc);
+        loc_buf[eff_loc.len] = 0;
+        imp.ImpellerParagraphStyleSetLocale(ps, loc_buf[0..eff_loc.len :0].ptr);
+    } else {
+        imp.ImpellerParagraphStyleSetLocale(ps, "");
+    }
+
+    if (para_style.max_lines) |ml| {
+        if (ml > 0) {
+            imp.ImpellerParagraphStyleSetMaxLines(ps, ml);
+            if (para_style.ellipsis.len < 63) {
+                var ell_buf: [64]u8 = undefined;
+                @memcpy(ell_buf[0..para_style.ellipsis.len], para_style.ellipsis);
+                ell_buf[para_style.ellipsis.len] = 0;
+                imp.ImpellerParagraphStyleSetEllipsis(ps, ell_buf[0..para_style.ellipsis.len :0].ptr);
+            }
+        }
+    }
 
     if (st.family.len > 0 and st.family.len < 255) {
         var fam_buf: [256]u8 = undefined;
@@ -244,11 +299,13 @@ fn applyTextStyleToImpeller(ps: imp.ImpellerParagraphStyle, fg_paint: imp.Impell
 pub fn paragraphBuild(
     gpa: std.mem.Allocator,
     raw_typo: *anyopaque,
+    para_style: canvas.ParagraphStyle,
     span_ops: []const canvas.SpanOp,
     full_text: []const u8,
     max_width: f32,
 ) !canvas.Paragraph {
     const typo: imp.ImpellerTypographyContext = @ptrCast(raw_typo);
+    const resolved_base_dir = canvas.resolveBaseDirection(para_style.base_direction, full_text);
     const pb = imp.ImpellerParagraphBuilderNew(typo) orelse return error.OutOfMemory;
     defer imp.ImpellerParagraphBuilderRelease(pb);
 
@@ -266,7 +323,7 @@ pub fn paragraphBuild(
         switch (op) {
             .push => |st| {
                 max_font_size = @max(max_font_size, @max(1.0, st.size));
-                applyTextStyleToImpeller(ps, fg_paint, st);
+                applyTextStyleToImpeller(ps, fg_paint, st, para_style, resolved_base_dir);
                 imp.ImpellerParagraphBuilderPushStyle(pb, ps);
                 pushed_depth += 1;
             },
@@ -276,9 +333,19 @@ pub fn paragraphBuild(
                     pushed_depth -= 1;
                 }
             },
+            .placeholder => {
+                if (pushed_depth == 0 and !auto_default) {
+                    applyTextStyleToImpeller(ps, fg_paint, .{}, para_style, resolved_base_dir);
+                    imp.ImpellerParagraphBuilderPushStyle(pb, ps);
+                    pushed_depth += 1;
+                    auto_default = true;
+                }
+                // Impeller 1.4.0 C API lacks AddPlaceholder; emit 1 UTF-16 space matching U+FFFC.
+                imp.ImpellerParagraphBuilderAddText(pb, " ", 1);
+            },
             .text => |slice_info| {
                 if (pushed_depth == 0 and !auto_default) {
-                    applyTextStyleToImpeller(ps, fg_paint, .{});
+                    applyTextStyleToImpeller(ps, fg_paint, .{}, para_style, resolved_base_dir);
                     imp.ImpellerParagraphBuilderPushStyle(pb, ps);
                     pushed_depth += 1;
                     auto_default = true;
@@ -293,7 +360,7 @@ pub fn paragraphBuild(
     }
 
     if (span_ops.len == 0) {
-        applyTextStyleToImpeller(ps, fg_paint, .{});
+        applyTextStyleToImpeller(ps, fg_paint, .{}, para_style, resolved_base_dir);
         imp.ImpellerParagraphBuilderPushStyle(pb, ps);
     }
 
@@ -364,6 +431,7 @@ pub fn paragraphBuild(
 
     var clusters_list: std.ArrayListUnmanaged(canvas.ClusterRecord) = .empty;
     defer clusters_list.deinit(gpa);
+    var did_exceed_max_lines = false;
 
     if (owned_text.len > 0) {
         var utf8_pos: usize = 0;
@@ -408,6 +476,7 @@ pub fn paragraphBuild(
 
             if (imp.ImpellerParagraphCreateGlyphInfoAtCodeUnitIndexNew(para, cu_pos)) |gi| {
                 defer imp.ImpellerGlyphInfoRelease(gi);
+                if (imp.ImpellerGlyphInfoIsEllipsis(gi)) did_exceed_max_lines = true;
                 var bounds: imp.ImpellerRect = undefined;
                 imp.ImpellerGlyphInfoGetGraphemeClusterBounds(gi, &bounds);
                 const cu_b = imp.ImpellerGlyphInfoGetGraphemeClusterCodeUnitRangeBegin(gi);
@@ -510,12 +579,21 @@ pub fn paragraphBuild(
         }
     }
 
+    if (!did_exceed_max_lines) {
+        if (para_style.max_lines) |ml| {
+            if (ml > 0 and line_count >= ml and lines_buf[lines_buf.len - 1].end_byte < owned_text.len) {
+                did_exceed_max_lines = true;
+            }
+        }
+    }
+
     const inner = try gpa.create(canvas.Paragraph.Inner);
     inner.* = .{
         .gpa = gpa,
         .text = owned_text,
         .lines = lines_buf,
         .clusters = owned_clusters,
+        .base_direction = resolved_base_dir,
         .avg_advance = max_font_size * 0.55,
         .native_para = @ptrCast(para),
         .native_release = paragraphRelease,
@@ -528,6 +606,7 @@ pub fn paragraphBuild(
             .alphabetic_baseline = alpha_base,
             .longest_line_width = longest,
             .line_count = @intCast(lines_buf.len),
+            .did_exceed_max_lines = did_exceed_max_lines,
         },
     };
     return .{ .inner = inner };

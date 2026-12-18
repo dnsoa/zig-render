@@ -481,6 +481,19 @@ pub const win_dwrite = struct {
         const desc = @max(0.0, @as(f32, @floatFromInt(p_fm.descent)) * safe_size / p_upm);
         const lead = @max(0.0, @as(f32, @floatFromInt(p_fm.lineGap)) * safe_size / p_upm);
         const lh = @ceil(@max(@max(safe_size, asc + desc + lead), safe_size * line_mult));
+        var p_dec = types.defaultDecorationMetrics(safe_size, asc);
+        if (p_fm.underlineThickness > 0) {
+            p_dec.underline_thickness = @max(0.5, @as(f32, @floatFromInt(p_fm.underlineThickness)) * safe_size / p_upm);
+            if (p_fm.underlinePosition < 0) {
+                p_dec.underline_offset = @max(0.5, (-@as(f32, @floatFromInt(p_fm.underlinePosition)) * safe_size / p_upm));
+            }
+        }
+        if (p_fm.strikethroughThickness > 0) {
+            p_dec.strikeout_thickness = @max(0.5, @as(f32, @floatFromInt(p_fm.strikethroughThickness)) * safe_size / p_upm);
+            if (p_fm.strikethroughPosition > 0) {
+                p_dec.strikeout_offset = @max(0.5, @as(f32, @floatFromInt(p_fm.strikethroughPosition)) * safe_size / p_upm);
+            }
+        }
 
         const fallback_families = [_][]const u8{
             "Segoe UI Emoji",
@@ -569,6 +582,16 @@ pub const win_dwrite = struct {
                 .is_newline = false,
                 .is_space = is_sp,
                 .can_break_before = can_brk,
+                .style_letter_spacing = st.letter_spacing,
+                .style_word_spacing = st.word_spacing,
+                .decoration = st.decoration,
+                .decoration_style = st.decoration_style,
+                .decoration_color = st.decoration_color orelse st.color,
+                .decoration_thickness_mult = st.decoration_thickness_multiplier,
+                .underline_offset = p_dec.underline_offset,
+                .underline_thickness = p_dec.underline_thickness,
+                .strikeout_offset = p_dec.strikeout_offset,
+                .strikeout_thickness = p_dec.strikeout_thickness,
             });
             i = next_i;
         }

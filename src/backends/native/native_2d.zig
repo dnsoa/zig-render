@@ -556,6 +556,7 @@ pub const FrameCompiler = struct {
     stroke_local_pts: std.ArrayListUnmanaged(geom.Point) = .empty,
     stroke_local_subs: std.ArrayListUnmanaged(canvas.FlattenedSubpath) = .empty,
     stroke_clean_pts: std.ArrayListUnmanaged(geom.Point) = .empty,
+    deco_ops: std.ArrayListUnmanaged(canvas.PathOp) = .empty,
 
     open_clip_layer: ?OpenClipLayer = null,
     layer_depth: u32 = 0,
@@ -585,6 +586,7 @@ pub const FrameCompiler = struct {
         self.stroke_local_pts.deinit(self.gpa);
         self.stroke_local_subs.deinit(self.gpa);
         self.stroke_clean_pts.deinit(self.gpa);
+        self.deco_ops.deinit(self.gpa);
     }
 
     pub fn reset(self: *FrameCompiler) void {
@@ -3397,6 +3399,119 @@ pub const FrameCompiler = struct {
         return idx;
     }
 
+    fn emitDecorationRect(
+        self: *FrameCompiler,
+        rect: geom.Rect,
+        pm: [4]f32,
+        pass_blend: BlendKind,
+    ) !void {
+        if (!rect.isValid()) return;
+        const st = self.curState().*;
+        const pxs = localPxScale(st.ctm);
+        const quad = rect.expand(1.5 * pxs);
+        try self.emitLocalQuadBatch(
+            quad,
+            .{
+                .kind = @backingInt(PrimKind.rrect_fill),
+                .clip_idx = st.clip_idx,
+                .px_scale = pxs,
+                .rect = .{ rect.x, rect.y, rect.w, rect.h },
+                .radii = .{ 0, 0, 0, 0 },
+                .color0 = pm,
+            },
+            pass_blend,
+            .none,
+            null,
+            0,
+            .linear,
+        );
+    }
+
+    fn emitDecorationRun(
+        self: *FrameCompiler,
+        d: nfont.DecorationRun,
+        origin: geom.Point,
+        pass_blend: BlendKind,
+    ) !void {
+        const span_w = d.x1 - d.x0;
+        if (span_w <= 0.01) return;
+        const st = self.curState().*;
+        const pm = resolvePaintPremul(d.color, st.opacity, st.color_filter, self.color_pipeline);
+        if (isZeroPremul(pm) and pass_blend.isNoopOnZeroColor()) return;
+
+        const t = @max(0.5, d.thickness);
+        const x0 = origin.x + d.x0;
+        const x1 = origin.x + d.x1;
+        const cy = origin.y + d.y;
+
+        switch (d.style) {
+            .solid => {
+                try self.emitDecorationRect(.{ .x = x0, .y = cy - t * 0.5, .w = span_w, .h = t }, pm, pass_blend);
+            },
+            .double => {
+                const gap = @max(1.5, t * 1.2);
+                const off1: f32 = switch (d.kind) {
+                    .underline => 0.0,
+                    .overline => -gap - t,
+                    .line_through => -(gap + t) * 0.5,
+                };
+                const off2: f32 = off1 + gap + t;
+                try self.emitDecorationRect(.{ .x = x0, .y = cy + off1 - t * 0.5, .w = span_w, .h = t }, pm, pass_blend);
+                try self.emitDecorationRect(.{ .x = x0, .y = cy + off2 - t * 0.5, .w = span_w, .h = t }, pm, pass_blend);
+            },
+            .dashed => {
+                self.deco_ops.clearRetainingCapacity();
+                try self.deco_ops.append(self.gpa, .{ .move_to = .{ .x = x0, .y = cy } });
+                try self.deco_ops.append(self.gpa, .{ .line_to = .{ .x = x1, .y = cy } });
+                const dash = [_]f32{ @max(3.0, t * 3.0), @max(2.0, t * 2.0) };
+                const bb = try self.buildStrokeOutlineScreenContours(self.deco_ops.items, st.ctm, t, .butt, .miter, 4.0, &dash, 0.0);
+                try self.emitCurrentContoursBatch(bb, pm, st.scissor, st.clip_idx, pass_blend);
+            },
+            .dotted => {
+                self.deco_ops.clearRetainingCapacity();
+                const half = t * 0.5;
+                const sx = x0 + half;
+                const ex = if (span_w > t) x1 - half else sx + 1e-3;
+                try self.deco_ops.append(self.gpa, .{ .move_to = .{ .x = sx, .y = cy } });
+                try self.deco_ops.append(self.gpa, .{ .line_to = .{ .x = ex, .y = cy } });
+                const dot_dash = [_]f32{ 0.0, @max(3.0, t * 2.5) };
+                const bb = try self.buildStrokeOutlineScreenContours(self.deco_ops.items, st.ctm, t, .round, .round, 4.0, &dot_dash, 0.0);
+                try self.emitCurrentContoursBatch(bb, pm, st.scissor, st.clip_idx, pass_blend);
+            },
+            .wavy => {
+                const wl = 6.0 * @max(1.0, t);
+                const half = wl * 0.5;
+                const amp = 1.2 * @max(1.0, t);
+                self.deco_ops.clearRetainingCapacity();
+                try self.deco_ops.append(self.gpa, .{ .move_to = .{ .x = x0, .y = cy } });
+
+                var cur_x = x0;
+                var sign: f32 = -1.0;
+                var wave_idx: usize = 0;
+                while (cur_x + 1e-3 < x1 and wave_idx < 4096) : (wave_idx += 1) {
+                    const next_x = @min(cur_x + half, x1);
+                    const seg_w = next_x - cur_x;
+                    if (seg_w >= half - 1e-4) {
+                        try self.deco_ops.append(self.gpa, .{ .quad_to = .{
+                            .ctrl = .{ .x = cur_x + half * 0.5, .y = cy + sign * 2.0 * amp },
+                            .to = .{ .x = next_x, .y = cy },
+                        } });
+                    } else {
+                        const frac = seg_w / half;
+                        try self.deco_ops.append(self.gpa, .{ .quad_to = .{
+                            .ctrl = .{ .x = cur_x + seg_w * 0.5, .y = cy + frac * sign * 2.0 * amp },
+                            .to = .{ .x = next_x, .y = cy + 4.0 * frac * (1.0 - frac) * sign * amp },
+                        } });
+                    }
+                    cur_x = next_x;
+                    sign = -sign;
+                }
+                const bb = try self.buildStrokeOutlineScreenContours(self.deco_ops.items, st.ctm, t, .round, .round, 4.0, &.{}, 0.0);
+                try self.emitCurrentContoursBatch(bb, pm, st.scissor, st.clip_idx, pass_blend);
+            },
+        }
+    }
+
     fn emitDrawParagraph(
         self: *FrameCompiler,
         para: canvas.Paragraph,
@@ -3411,14 +3526,25 @@ pub const FrameCompiler = struct {
         const pi = para.inner orelse return;
         const raw_np = pi.native_para orelse return;
         const np: *const nfont.NativeParagraph = @ptrCast(@alignCast(raw_np));
-        if (np.glyphs.len == 0) return;
+        if (np.glyphs.len == 0 and np.decorations.len == 0) return;
 
         const m = para.metrics();
+        var bx0 = origin.x - 4.0;
+        var by0 = origin.y - 4.0;
+        var bx1 = origin.x + @max(@max(m.longest_line_width, m.width), 1.0) + 4.0;
+        var by1 = origin.y + @max(m.height, 1.0) + 4.0;
+        for (np.decorations) |d| {
+            const pad = @max(4.0, d.thickness * 3.0);
+            bx0 = @min(bx0, origin.x + d.x0 - pad);
+            bx1 = @max(bx1, origin.x + d.x1 + pad);
+            by0 = @min(by0, origin.y + d.y - pad);
+            by1 = @max(by1, origin.y + d.y + pad);
+        }
         const para_bounds = geom.Rect{
-            .x = origin.x - 4.0,
-            .y = origin.y - 4.0,
-            .w = @max(@max(m.longest_line_width, m.width), 1.0) + 8.0,
-            .h = @max(m.height, 1.0) + 8.0,
+            .x = bx0,
+            .y = by0,
+            .w = @max(1.0, bx1 - bx0),
+            .h = @max(1.0, by1 - by0),
         };
 
         var group_wrapped = false;
@@ -3444,6 +3570,12 @@ pub const FrameCompiler = struct {
             const st = self.curState().*;
             const raster_sc = std.math.clamp(st.ctm.maxAxisScale(), 0.5, 4.0);
             const inv_sc = 1.0 / raster_sc;
+
+            for (np.decorations) |d| {
+                if (d.kind == .underline or d.kind == .overline) {
+                    try self.emitDecorationRun(d, origin, pass_blend);
+                }
+            }
 
             var mono_prim_opt: ?u32 = null;
             var color_prim_opt: ?u32 = null;
@@ -3552,6 +3684,12 @@ pub const FrameCompiler = struct {
             const emitted: u32 = @as(u32, @intCast(self.verts.items.len)) - batch_first_v;
             if (emitted > 0) {
                 try self.appendBatchVerts(pass_blend, .glyph_atlas, null, 0, .linear, st.scissor, batch_first_v, emitted);
+            }
+
+            for (np.decorations) |d| {
+                if (d.kind == .line_through) {
+                    try self.emitDecorationRun(d, origin, pass_blend);
+                }
             }
         }
     }
