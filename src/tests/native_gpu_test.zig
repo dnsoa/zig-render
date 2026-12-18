@@ -32,12 +32,12 @@ const zrIosurfaceRelease = metal_ffi.zrIosurfaceRelease;
 
 // ---- Hardware Native Metal GPU Verification Tests (Zero Impeller) -----------
 
-fn pixelAt(rgba: []const u8, stride_px: u32, x: u32, y: u32) [4]u8 {
+pub fn pixelAt(rgba: []const u8, stride_px: u32, x: u32, y: u32) [4]u8 {
     const off = (@as(usize, y) * @as(usize, stride_px) + @as(usize, x)) * 4;
     return .{ rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3] };
 }
 
-fn expectColorNear(actual: [4]u8, expected: [4]u8, tol: u8) !void {
+pub fn expectColorNear(actual: [4]u8, expected: [4]u8, tol: u8) !void {
     inline for (0..4) |c| {
         const diff = if (actual[c] > expected[c]) actual[c] - expected[c] else expected[c] - actual[c];
         if (diff > tol) {
@@ -755,7 +755,7 @@ test "R1-M2: GlyphAtlas 4096-row saturation evicts LRU region cleanly and render
 
 // ---- Hardware Native OpenGL ES 3.0 + EGL (ANGLE) Verification Tests ---------
 
-const AngleTestContext = struct {
+pub const AngleTestContext = struct {
     const is_posix_dl = builtin.target.os.tag == .macos or builtin.target.os.tag == .linux;
     const dl = if (is_posix_dl) struct {
         extern "c" fn dlopen(path: [*:0]const u8, mode: c_int) ?*anyopaque;
@@ -801,7 +801,7 @@ const AngleTestContext = struct {
         return self.egl_get_proc(name);
     }
 
-    fn initPbuffer(gpa: std.mem.Allocator, width: u32, height: u32) !?*AngleTestContext {
+    pub fn initPbuffer(gpa: std.mem.Allocator, width: u32, height: u32) !?*AngleTestContext {
         if (comptime !is_posix_dl) return null;
         const rtld_now_global: c_int = if (builtin.target.os.tag == .macos) (0x2 | 0x8) else (0x2 | 0x100);
         const gles_lib = (if (builtin.target.os.tag == .macos)
@@ -890,7 +890,7 @@ const AngleTestContext = struct {
         return self;
     }
 
-    fn deinit(self: *AngleTestContext) void {
+    pub fn deinit(self: *AngleTestContext) void {
         if (comptime is_posix_dl) {
             _ = self.egl_make_current(self.dpy, null, null, null);
             _ = self.egl_destroy_context(self.dpy, self.gl_ctx);
@@ -902,7 +902,7 @@ const AngleTestContext = struct {
         self.gpa.destroy(self);
     }
 
-    fn backendDesc(self: *AngleTestContext) scheduler.BackendDesc {
+    pub fn backendDesc(self: *AngleTestContext) scheduler.BackendDesc {
         return .{
             .gles = .{
                 .get_proc_address = AngleTestContext.resolveProc,
@@ -912,7 +912,7 @@ const AngleTestContext = struct {
         };
     }
 
-    fn readTopDownRgba(self: *const AngleTestContext, out_top_down: []u8) !void {
+    pub fn readTopDownRgba(self: *const AngleTestContext, out_top_down: []u8) !void {
         const row_bytes = @as(usize, self.width) * 4;
         const total = row_bytes * @as(usize, self.height);
         try std.testing.expect(out_top_down.len >= total);
@@ -2367,7 +2367,7 @@ test "Native Vulkan 1.1+ GPU: BackdropFilter over split NV12 + typography + cubi
 
 // ---- Cross-Backend Golden Pixel Parity Suite (Software vs Metal/GLES/D3D11/Vulkan) ----
 
-fn expectGoldenBackendParity(
+pub fn expectGoldenBackendParity(
     backend_name: []const u8,
     frame_label: []const u8,
     probe_label: []const u8,
@@ -5242,4 +5242,8 @@ test "PR-2: Cross-Backend Rich Typography Golden Pixel Parity (<= +-4/255): 5 De
             try expectGoldenBackendParity("Vulkan 1.1+", "PR2-RichText", p.name, p.x, p.y, pixelAt(sw_px, W, p.x, p.y), pixelAt(rb, W, p.x, p.y), 4);
         }
     }
+}
+
+test {
+    _ = @import("complex_text_e2e_test.zig");
 }

@@ -1512,6 +1512,7 @@ pub fn reshapeTruncatedCursiveTail(
     accum_w: *f32,
     full_text: []const u8,
     base_dir: ir.TextDirection,
+    default_style: ir.TextStyle,
     ct_fonts: *std.ArrayListUnmanaged(*anyopaque),
     dw_faces: *std.ArrayListUnmanaged(*anyopaque),
     dw_blobs: *std.ArrayListUnmanaged(*win_dwrite.DwMemBlob),
@@ -1545,15 +1546,16 @@ pub fn reshapeTruncatedCursiveTail(
     const tail_b_end = last.utf8_end;
     if (tail_b_end <= tail_b_start or tail_b_end > full_text.len) return;
 
-    const tail_st = ir.TextStyle{
-        .size = last.font_size,
-        .color = last.color,
-        .text_align = last.text_align,
-        .decoration = last.decoration,
-        .decoration_style = last.decoration_style,
-        .decoration_color = last.decoration_color,
-        .decoration_thickness_multiplier = last.decoration_thickness_mult,
-    };
+    var tail_st = default_style;
+    tail_st.size = last.font_size;
+    tail_st.color = last.color;
+    tail_st.text_align = last.text_align;
+    tail_st.decoration = last.decoration;
+    tail_st.decoration_style = last.decoration_style;
+    tail_st.decoration_color = last.decoration_color;
+    tail_st.decoration_thickness_multiplier = last.decoration_thickness_mult;
+    tail_st.letter_spacing = 0;
+    tail_st.word_spacing = 0;
     const tail_slice = full_text[tail_b_start..tail_b_end];
     const gcl = try unicode.computeClusters(gpa, tail_slice);
     defer gpa.free(gcl);
@@ -1585,16 +1587,25 @@ pub fn reshapeTruncatedCursiveTail(
     );
     if (tail_atoms.items.len == 0) return;
 
+    const orig_tail = atoms.items[word_start..visible_end.*];
     var new_w: f32 = 0;
     for (tail_atoms.items) |*ta| {
         ta.utf8_start += tail_b_start;
         ta.utf8_end += tail_b_start;
         ta.bidi_level = last.bidi_level;
-        ta.source = last.source;
-        ta.underline_offset = last.underline_offset;
-        ta.underline_thickness = last.underline_thickness;
-        ta.strikeout_offset = last.strikeout_offset;
-        ta.strikeout_thickness = last.strikeout_thickness;
+        var matched_style = last;
+        for (orig_tail) |oa| {
+            if (ta.utf8_start >= oa.utf8_start and ta.utf8_start < oa.utf8_end) {
+                matched_style = oa;
+                break;
+            }
+        }
+        ta.color = matched_style.color;
+        ta.text_align = matched_style.text_align;
+        ta.decoration = matched_style.decoration;
+        ta.decoration_style = matched_style.decoration_style;
+        ta.decoration_color = matched_style.decoration_color;
+        ta.decoration_thickness_mult = matched_style.decoration_thickness_mult;
         new_w += ta.advance;
     }
 
@@ -1732,17 +1743,31 @@ pub fn appendVisualLineClusters(
                 gc_end_idx += 1;
             }
             if (gc_end_idx - gc_start_idx > 1) {
+                const span_start = gclusters[gc_start_idx].start;
+                const span_end = gclusters[gc_end_idx - 1].end;
+                var total_adv = first.advance;
+                var max_asc = first.ascent;
+                var max_desc = first.descent;
                 pen_x += first.advance;
                 ai += 1;
+                while (ai < visible_atoms.len) {
+                    const nxt = visible_atoms[ai];
+                    if (nxt.is_placeholder or nxt.utf8_start < span_start or nxt.utf8_start >= span_end) break;
+                    total_adv += nxt.advance;
+                    max_asc = @max(max_asc, nxt.ascent);
+                    max_desc = @max(max_desc, nxt.descent);
+                    pen_x += nxt.advance;
+                    ai += 1;
+                }
                 try layout.emitLigatureSubClusters(
                     gpa,
                     &line_clusters,
                     gclusters[gc_start_idx..gc_end_idx],
                     line_idx,
                     atom_x,
-                    first.advance,
-                    first.ascent,
-                    first.descent,
+                    total_adv,
+                    max_asc,
+                    max_desc,
                     first.bidi_level,
                 );
                 continue;
