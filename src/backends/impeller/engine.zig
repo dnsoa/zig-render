@@ -306,6 +306,7 @@ pub fn paragraphBuild(
 
     const line_count = imp.ImpellerParagraphGetLineCount(para);
     const total_h = imp.ImpellerParagraphGetHeight(para);
+    const min_intr = imp.ImpellerParagraphGetMinIntrinsicWidth(para);
     const max_intr = imp.ImpellerParagraphGetMaxIntrinsicWidth(para);
     const longest = imp.ImpellerParagraphGetLongestLineWidth(para);
     const alpha_base = imp.ImpellerParagraphGetAlphabeticBaseline(para);
@@ -313,19 +314,31 @@ pub fn paragraphBuild(
     var lines_buf = try gpa.alloc(canvas.LineMetric, @max(@as(usize, 1), line_count));
     errdefer gpa.free(lines_buf);
 
+    const imp_lm_opt = if (line_count > 0) imp.ImpellerParagraphGetLineMetrics(para) else null;
     if (line_count > 0) {
         // Borrowed handle owned by `para` — never call ImpellerLineMetricsRelease.
-        if (imp.ImpellerParagraphGetLineMetrics(para)) |lm| {
+        if (imp_lm_opt) |lm| {
+            var y_acc: f32 = 0;
             var li: usize = 0;
             while (li < line_count) : (li += 1) {
                 const cu_s = imp.ImpellerLineMetricsGetCodeUnitStartIndex(lm, li);
                 const cu_e = imp.ImpellerLineMetricsGetCodeUnitEndIndex(lm, li);
+                const raw_left = imp.ImpellerLineMetricsGetLeft(lm, li);
+                const lh: f32 = @floatCast(imp.ImpellerLineMetricsGetHeight(lm, li));
+                const raw_base: f32 = @floatCast(imp.ImpellerLineMetricsGetBaseline(lm, li));
+                const asc: f32 = @floatCast(imp.ImpellerLineMetricsGetAscent(lm, li));
+                const rel_base = if (raw_base >= y_acc and raw_base <= y_acc + lh + 1.0) raw_base - y_acc else asc;
+                y_acc += lh;
                 lines_buf[li] = .{
                     .start_byte = utf16ToUtf8Byte(owned_text, cu_s),
                     .end_byte = utf16ToUtf8Byte(owned_text, cu_e),
+                    .left = if (std.math.isFinite(raw_left)) @floatCast(raw_left) else 0,
                     .width = @floatCast(imp.ImpellerLineMetricsGetWidth(lm, li)),
-                    .height = @floatCast(imp.ImpellerLineMetricsGetHeight(lm, li)),
-                    .baseline = @floatCast(imp.ImpellerLineMetricsGetBaseline(lm, li)),
+                    .height = lh,
+                    .baseline = rel_base,
+                    .ascent = asc,
+                    .descent = @floatCast(imp.ImpellerLineMetricsGetDescent(lm, li)),
+                    .is_hard_break = imp.ImpellerLineMetricsIsHardbreak(lm, li),
                 };
             }
         } else {
@@ -349,17 +362,167 @@ pub fn paragraphBuild(
         };
     }
 
+    var clusters_list: std.ArrayListUnmanaged(canvas.ClusterRecord) = .empty;
+    defer clusters_list.deinit(gpa);
+
+    if (owned_text.len > 0) {
+        var utf8_pos: usize = 0;
+        var cu_pos: usize = 0;
+        var cur_li: usize = 0;
+        var prev_end: usize = 0;
+
+        while (utf8_pos < owned_text.len) {
+            while (cur_li + 1 < lines_buf.len and utf8_pos >= lines_buf[cur_li + 1].start_byte and
+                !(utf8_pos == lines_buf[cur_li].end_byte and lines_buf[cur_li].is_hard_break and
+                    (owned_text[utf8_pos] == '\n' or (owned_text[utf8_pos] == '\r' and utf8_pos + 1 < owned_text.len and owned_text[utf8_pos + 1] == '\n'))))
+            {
+                cur_li += 1;
+            }
+
+            const is_crlf = owned_text[utf8_pos] == '\r' and utf8_pos + 1 < owned_text.len and owned_text[utf8_pos + 1] == '\n';
+            if (is_crlf or owned_text[utf8_pos] == '\n') {
+                const brk_len: usize = if (is_crlf) 2 else 1;
+                const lm = lines_buf[cur_li];
+                if (utf8_pos >= prev_end) {
+                    try clusters_list.append(gpa, .{
+                        .utf8_start = @intCast(utf8_pos),
+                        .utf8_end = @intCast(utf8_pos + brk_len),
+                        .line_idx = @intCast(cur_li),
+                        .visual_x = lm.left + lm.width,
+                        .advance = 0,
+                        .ascent = lm.ascent,
+                        .descent = lm.descent,
+                        .flags = .{ .is_hard_break = true },
+                    });
+                    prev_end = utf8_pos + brk_len;
+                }
+                utf8_pos += brk_len;
+                cu_pos += brk_len;
+                continue;
+            }
+
+            const seq = std.unicode.utf8ByteSequenceLength(owned_text[utf8_pos]) catch 1;
+            const cp_end = @min(utf8_pos + seq, owned_text.len);
+            const cp = std.unicode.utf8Decode(owned_text[utf8_pos..cp_end]) catch 0xFFFD;
+            const cp_cu: usize = if (cp >= 0x10000) 2 else 1;
+
+            if (imp.ImpellerParagraphCreateGlyphInfoAtCodeUnitIndexNew(para, cu_pos)) |gi| {
+                defer imp.ImpellerGlyphInfoRelease(gi);
+                var bounds: imp.ImpellerRect = undefined;
+                imp.ImpellerGlyphInfoGetGraphemeClusterBounds(gi, &bounds);
+                const cu_b = imp.ImpellerGlyphInfoGetGraphemeClusterCodeUnitRangeBegin(gi);
+                const cu_e = imp.ImpellerGlyphInfoGetGraphemeClusterCodeUnitRangeEnd(gi);
+                const dir = imp.ImpellerGlyphInfoGetTextDirection(gi);
+
+                const u8_b = @max(prev_end, utf16ToUtf8Byte(owned_text, cu_b));
+                const u8_e = utf16ToUtf8Byte(owned_text, cu_e);
+                const lm = lines_buf[cur_li];
+                const is_tws = if (imp_lm_opt) |ilm|
+                    cu_pos >= imp.ImpellerLineMetricsGetCodeUnitEndIndexExcludingWhitespace(ilm, cur_li) and
+                        cu_pos < imp.ImpellerLineMetricsGetCodeUnitEndIndex(ilm, cur_li)
+                else
+                    false;
+
+                if (u8_e > u8_b) {
+                    const vis_x = if (std.math.isFinite(bounds.x)) bounds.x else lm.left;
+                    const adv = if (is_tws) @as(f32, 0) else if (std.math.isFinite(bounds.width)) @max(@as(f32, 0), bounds.width) else 0;
+                    try clusters_list.append(gpa, .{
+                        .utf8_start = @intCast(u8_b),
+                        .utf8_end = @intCast(u8_e),
+                        .line_idx = @intCast(cur_li),
+                        .visual_x = vis_x,
+                        .advance = adv,
+                        .ascent = lm.ascent,
+                        .descent = lm.descent,
+                        .bidi_level = if (dir == imp.kImpellerTextDirectionRTL) 1 else 0,
+                        .flags = .{ .is_trailing_ws = is_tws },
+                    });
+                    prev_end = u8_e;
+                }
+
+                const next_cu = @max(cu_pos + cp_cu, cu_e);
+                const next_u8 = @max(cp_end, utf16ToUtf8Byte(owned_text, next_cu));
+                cu_pos = next_cu;
+                utf8_pos = next_u8;
+            } else {
+                const lm = lines_buf[cur_li];
+                if (cp_end > prev_end) {
+                    try clusters_list.append(gpa, .{
+                        .utf8_start = @intCast(utf8_pos),
+                        .utf8_end = @intCast(cp_end),
+                        .line_idx = @intCast(cur_li),
+                        .visual_x = lm.left + lm.width,
+                        .advance = 0,
+                        .ascent = lm.ascent,
+                        .descent = lm.descent,
+                    });
+                    prev_end = cp_end;
+                }
+                utf8_pos = cp_end;
+                cu_pos += cp_cu;
+            }
+        }
+    }
+
+    const owned_clusters = try clusters_list.toOwnedSlice(gpa);
+    errdefer gpa.free(owned_clusters);
+
+    // Impeller `CreateGlyphInfoAtCodeUnitIndexNew` reports run-relative/stale `bounds.x`,
+    // while `bounds.width` and `ImpellerLineMetricsGetLeft` are exact; reconstruct visual X per line.
+    var ci: usize = 0;
+    while (ci < owned_clusters.len) {
+        const li = owned_clusters[ci].line_idx;
+        const line_start = ci;
+        while (ci < owned_clusters.len and owned_clusters[ci].line_idx == li) : (ci += 1) {}
+        const line_slice = owned_clusters[line_start..ci];
+        var pen_x = if (li < lines_buf.len) lines_buf[li].left else 0;
+
+        var ri: usize = 0;
+        while (ri < line_slice.len) {
+            if (line_slice[ri].flags.is_hard_break or line_slice[ri].flags.is_trailing_ws) {
+                line_slice[ri].visual_x = pen_x;
+                ri += 1;
+                continue;
+            }
+            const run_rtl = line_slice[ri].isRtl();
+            const run_start = ri;
+            var run_w: f32 = 0;
+            while (ri < line_slice.len and
+                !line_slice[ri].flags.is_hard_break and
+                !line_slice[ri].flags.is_trailing_ws and
+                line_slice[ri].isRtl() == run_rtl) : (ri += 1)
+            {
+                run_w += line_slice[ri].advance;
+            }
+            if (!run_rtl) {
+                for (line_slice[run_start..ri]) |*c| {
+                    c.visual_x = pen_x;
+                    pen_x += c.advance;
+                }
+            } else {
+                var rtl_x = pen_x + run_w;
+                for (line_slice[run_start..ri]) |*c| {
+                    rtl_x -= c.advance;
+                    c.visual_x = rtl_x;
+                }
+                pen_x += run_w;
+            }
+        }
+    }
+
     const inner = try gpa.create(canvas.Paragraph.Inner);
     inner.* = .{
         .gpa = gpa,
         .text = owned_text,
         .lines = lines_buf,
+        .clusters = owned_clusters,
         .avg_advance = max_font_size * 0.55,
         .native_para = @ptrCast(para),
         .native_release = paragraphRelease,
         .native_hit_test = paragraphHitTestByteOnLine,
         .metrics = .{
             .width = if (std.math.isFinite(max_width) and max_width > 0) max_width else max_intr,
+            .min_intrinsic_width = if (std.math.isFinite(min_intr)) min_intr else 0,
             .max_intrinsic_width = max_intr,
             .height = total_h,
             .alphabetic_baseline = alpha_base,

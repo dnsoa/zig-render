@@ -32,6 +32,12 @@ pub const CanvasHooks = struct {
         full_text: []const u8,
         max_width: f32,
     ) anyerror!Paragraph = null,
+    paragraph_build_headless: ?*const fn (
+        gpa: std.mem.Allocator,
+        span_ops: []const SpanOp,
+        full_text: []const u8,
+        max_width: f32,
+    ) anyerror!Paragraph = null,
     path_create: ?*const fn (ops: []const PathOp, io_bounds: *geom.Rect) anyerror!?*anyopaque = null,
     path_release: ?NativeReleaseFn = null,
     dl_try_build_static: ?*const fn (
@@ -80,10 +86,33 @@ pub const FontStyle = enum(u8) {
     italic,
 };
 
+pub const TextDirection = enum(u8) {
+    auto,
+    ltr,
+    rtl,
+};
+
 pub const TextAlign = enum(u8) {
     left,
     center,
     right,
+};
+
+pub const PlaceholderAlignment = enum(u8) {
+    baseline,
+    above_baseline,
+    below_baseline,
+    top,
+    middle,
+    bottom,
+};
+
+pub const InlinePlaceholder = struct {
+    id: u32 = 0,
+    width: f32,
+    height: f32,
+    alignment: PlaceholderAlignment = .baseline,
+    baseline_offset: f32 = 0.0,
 };
 
 pub const TextStyle = struct {
@@ -99,18 +128,84 @@ pub const TextStyle = struct {
 pub const LineMetric = struct {
     start_byte: usize,
     end_byte: usize,
+    left: f32 = 0,
     width: f32,
     height: f32,
     baseline: f32,
+    ascent: f32 = 0,
+    descent: f32 = 0,
+    is_hard_break: bool = false,
 };
 
 pub const ParagraphMetrics = struct {
     width: f32,
+    min_intrinsic_width: f32 = 0,
     max_intrinsic_width: f32,
     height: f32,
     alphabetic_baseline: f32,
     longest_line_width: f32,
     line_count: u32,
+    did_exceed_max_lines: bool = false,
+};
+
+pub const ClusterRecord = struct {
+    utf8_start: u32,
+    utf8_end: u32,
+    line_idx: u32,
+    visual_x: f32,
+    advance: f32,
+    ascent: f32,
+    descent: f32,
+    bidi_level: u8 = 0,
+    flags: packed struct(u8) {
+        is_placeholder: bool = false,
+        is_hard_break: bool = false,
+        is_trailing_ws: bool = false,
+        _pad: u5 = 0,
+    } = .{},
+    placeholder_idx: u16 = 0,
+
+    pub fn isRtl(self: ClusterRecord) bool {
+        return (self.bidi_level & 1) != 0;
+    }
+};
+
+pub const CaretAffinity = enum(u8) {
+    downstream,
+    upstream,
+};
+
+pub const TextPosition = struct {
+    byte_offset: usize,
+    affinity: CaretAffinity = .downstream,
+};
+
+pub const CaretMetrics = struct {
+    x: f32,
+    y: f32,
+    height: f32,
+    baseline_y: f32,
+    line_idx: u32,
+    direction: TextDirection,
+};
+
+pub const BoxHeightStyle = enum(u8) {
+    tight,
+    strut,
+};
+
+pub const TextBox = struct {
+    rect: geom.Rect,
+    line_idx: u32,
+    direction: TextDirection,
+};
+
+pub const PlaceholderBox = struct {
+    id: u32,
+    byte_offset: usize,
+    line_idx: u32,
+    rect: geom.Rect,
+    baseline_y: f32,
 };
 
 pub const SpanOp = union(enum) {
@@ -131,6 +226,9 @@ pub const Paragraph = struct {
         text: []u8,
         metrics: ParagraphMetrics,
         lines: []LineMetric,
+        clusters: []ClusterRecord = &.{},
+        placeholders: []PlaceholderBox = &.{},
+        base_direction: TextDirection = .ltr,
         avg_advance: f32,
         native_para: ?*anyopaque = null,
         native_release: ?NativeReleaseFn = null,
@@ -154,6 +252,8 @@ pub const Paragraph = struct {
                 const gpa = p.gpa;
                 gpa.free(p.text);
                 gpa.free(p.lines);
+                if (p.clusters.len > 0) gpa.free(p.clusters);
+                if (p.placeholders.len > 0) gpa.free(p.placeholders);
                 gpa.destroy(p);
             }
         }
@@ -180,17 +280,543 @@ pub const Paragraph = struct {
         return p.lines;
     }
 
+    pub fn placeholderRects(self: Paragraph) []const PlaceholderBox {
+        const p = self.inner orelse return &.{};
+        return p.placeholders;
+    }
+
+    fn lowerBoundStart(clusters: []const ClusterRecord, off: usize) usize {
+        var lo: usize = 0;
+        var hi: usize = clusters.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (clusters[mid].utf8_start < off) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    fn lineClusterSlice(clusters: []const ClusterRecord, li: u32) []const ClusterRecord {
+        var lo: usize = 0;
+        var hi: usize = clusters.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (clusters[mid].line_idx < li) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        var end = lo;
+        while (end < clusters.len and clusters[end].line_idx == li) {
+            end += 1;
+        }
+        return clusters[lo..end];
+    }
+
+    fn lineTopY(lines_slice: []const LineMetric, target_li: usize) f32 {
+        var y: f32 = 0;
+        for (lines_slice[0..target_li]) |lm| y += lm.height;
+        return y;
+    }
+
+    fn fallbackSnapUtf8(text: []const u8, off: usize) usize {
+        var pos = @min(off, text.len);
+        if (pos == 0 or pos == text.len) return pos;
+        while (pos > 0 and (text[pos] & 0xC0) == 0x80) pos -= 1;
+        if (pos > 0 and text[pos] == '\n' and text[pos - 1] == '\r') pos -= 1;
+        return pos;
+    }
+
+    pub fn snapToGraphemeBoundary(self: Paragraph, byte_offset: usize) usize {
+        const p = self.inner orelse return 0;
+        const off = @min(byte_offset, p.text.len);
+        if (off == 0 or off == p.text.len) return off;
+        if (p.clusters.len == 0) return fallbackSnapUtf8(p.text, off);
+
+        const idx = lowerBoundStart(p.clusters, off);
+        if (idx < p.clusters.len and p.clusters[idx].utf8_start == off) return off;
+        if (idx > 0) {
+            const prev = p.clusters[idx - 1];
+            if (off < prev.utf8_end) return prev.utf8_start;
+            if (off == prev.utf8_end) return off;
+        }
+        return fallbackSnapUtf8(p.text, off);
+    }
+
+    pub fn prevGraphemeBoundary(self: Paragraph, byte_offset: usize) usize {
+        const p = self.inner orelse return 0;
+        const off = @min(byte_offset, p.text.len);
+        if (off == 0) return 0;
+        if (p.clusters.len == 0) return fallbackSnapUtf8(p.text, off - 1);
+
+        const idx = lowerBoundStart(p.clusters, off);
+        if (idx > 0) return p.clusters[idx - 1].utf8_start;
+        return 0;
+    }
+
+    pub fn nextGraphemeBoundary(self: Paragraph, byte_offset: usize) usize {
+        const p = self.inner orelse return 0;
+        if (byte_offset >= p.text.len) return p.text.len;
+        if (p.clusters.len == 0) {
+            var pos = byte_offset;
+            if (p.text[pos] == '\r' and pos + 1 < p.text.len and p.text[pos + 1] == '\n') return pos + 2;
+            const seq = std.unicode.utf8ByteSequenceLength(p.text[pos]) catch 1;
+            pos = @min(pos + seq, p.text.len);
+            return pos;
+        }
+
+        var lo: usize = 0;
+        var hi: usize = p.clusters.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (p.clusters[mid].utf8_end <= byte_offset) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo < p.clusters.len) return p.clusters[lo].utf8_end;
+        return p.text.len;
+    }
+
+    pub fn caretMetricsForPosition(self: Paragraph, pos: TextPosition) CaretMetrics {
+        const p = self.inner orelse return .{
+            .x = 0,
+            .y = 0,
+            .height = 0,
+            .baseline_y = 0,
+            .line_idx = 0,
+            .direction = .ltr,
+        };
+        const resolved_base: TextDirection = if (p.base_direction == .rtl) .rtl else .ltr;
+        if (p.lines.len == 0) {
+            return .{
+                .x = 0,
+                .y = 0,
+                .height = 0,
+                .baseline_y = 0,
+                .line_idx = 0,
+                .direction = resolved_base,
+            };
+        }
+
+        const off = self.snapToGraphemeBoundary(pos.byte_offset);
+        if (p.clusters.len == 0) {
+            var li: usize = p.lines.len - 1;
+            for (p.lines, 0..) |lm, idx| {
+                if (off <= lm.end_byte or idx + 1 == p.lines.len) {
+                    li = idx;
+                    break;
+                }
+            }
+            const lm = p.lines[li];
+            const y_top = lineTopY(p.lines, li);
+            return .{
+                .x = if (resolved_base == .rtl) lm.left + lm.width else lm.left,
+                .y = y_top,
+                .height = lm.height,
+                .baseline_y = y_top + lm.baseline,
+                .line_idx = @intCast(li),
+                .direction = resolved_base,
+            };
+        }
+
+        const idx = lowerBoundStart(p.clusters, off);
+        const curr_c: ?ClusterRecord = if (idx < p.clusters.len) p.clusters[idx] else null;
+        const prev_c: ?ClusterRecord = if (idx > 0) p.clusters[idx - 1] else null;
+
+        var chosen_x: f32 = 0;
+        var chosen_li: usize = p.lines.len - 1;
+        var chosen_dir: TextDirection = resolved_base;
+
+        if (pos.affinity == .upstream and prev_c != null and !prev_c.?.flags.is_hard_break) {
+            const c = prev_c.?;
+            chosen_li = @min(@as(usize, c.line_idx), p.lines.len - 1);
+            chosen_dir = if (c.isRtl()) .rtl else .ltr;
+            chosen_x = if (c.isRtl()) c.visual_x else c.visual_x + c.advance;
+        } else if (curr_c) |c| {
+            chosen_li = @min(@as(usize, c.line_idx), p.lines.len - 1);
+            chosen_dir = if (c.isRtl()) .rtl else .ltr;
+            chosen_x = if (c.isRtl()) c.visual_x + c.advance else c.visual_x;
+        } else if (prev_c != null and !prev_c.?.flags.is_hard_break) {
+            const c = prev_c.?;
+            chosen_li = @min(@as(usize, c.line_idx), p.lines.len - 1);
+            chosen_dir = if (c.isRtl()) .rtl else .ltr;
+            chosen_x = if (c.isRtl()) c.visual_x else c.visual_x + c.advance;
+        } else {
+            chosen_li = p.lines.len - 1;
+            const lm = p.lines[chosen_li];
+            chosen_dir = resolved_base;
+            chosen_x = if (resolved_base == .rtl) lm.left + lm.width else lm.left;
+        }
+
+        const lm = p.lines[chosen_li];
+        const y_top = lineTopY(p.lines, chosen_li);
+        return .{
+            .x = chosen_x,
+            .y = y_top,
+            .height = lm.height,
+            .baseline_y = y_top + lm.baseline,
+            .line_idx = @intCast(chosen_li),
+            .direction = chosen_dir,
+        };
+    }
+
+    fn hitTestClustersOnLine(p: *const Inner, li: usize, local_x: f32) TextPosition {
+        const lm = p.lines[li];
+        const line_clusters = lineClusterSlice(p.clusters, @intCast(li));
+
+        var vis_left: ?ClusterRecord = null;
+        var vis_right: ?ClusterRecord = null;
+        var best_c: ?ClusterRecord = null;
+        var best_dist: f32 = std.math.inf(f32);
+
+        for (line_clusters) |c| {
+            if (c.flags.is_hard_break or c.flags.is_trailing_ws) continue;
+            if (vis_left == null or c.visual_x < vis_left.?.visual_x) vis_left = c;
+            if (vis_right == null or (c.visual_x + c.advance) > (vis_right.?.visual_x + vis_right.?.advance)) {
+                vis_right = c;
+            }
+            if (local_x >= c.visual_x and local_x < c.visual_x + c.advance) {
+                best_c = c;
+                best_dist = 0;
+            } else if (best_dist > 0) {
+                const mid = c.visual_x + c.advance * 0.5;
+                const d = @abs(local_x - mid);
+                if (d < best_dist) {
+                    best_dist = d;
+                    best_c = c;
+                }
+            }
+        }
+
+        const left_c = vis_left orelse return .{ .byte_offset = lm.start_byte, .affinity = .downstream };
+        const right_c = vis_right orelse left_c;
+
+        if (local_x < left_c.visual_x) {
+            if (!left_c.isRtl()) {
+                return .{ .byte_offset = left_c.utf8_start, .affinity = .downstream };
+            }
+            if (!lm.is_hard_break and li + 1 < p.lines.len and p.base_direction == .rtl) {
+                return .{ .byte_offset = lm.end_byte, .affinity = .upstream };
+            }
+            return .{ .byte_offset = left_c.utf8_end, .affinity = .upstream };
+        }
+
+        if (local_x >= right_c.visual_x + right_c.advance) {
+            if (!right_c.isRtl()) {
+                if (!lm.is_hard_break and li + 1 < p.lines.len) {
+                    return .{ .byte_offset = lm.end_byte, .affinity = .upstream };
+                }
+                return .{ .byte_offset = right_c.utf8_end, .affinity = .upstream };
+            }
+            return .{ .byte_offset = right_c.utf8_start, .affinity = .downstream };
+        }
+
+        const c = best_c orelse left_c;
+        const mid = c.visual_x + c.advance * 0.5;
+        if (!c.isRtl()) {
+            return if (local_x < mid)
+                .{ .byte_offset = c.utf8_start, .affinity = .downstream }
+            else
+                .{ .byte_offset = c.utf8_end, .affinity = .upstream };
+        } else {
+            return if (local_x >= mid)
+                .{ .byte_offset = c.utf8_start, .affinity = .downstream }
+            else
+                .{ .byte_offset = c.utf8_end, .affinity = .upstream };
+        }
+    }
+
+    pub fn hitTestPoint(self: Paragraph, local_pt: geom.Point) TextPosition {
+        const p = self.inner orelse return .{ .byte_offset = 0, .affinity = .downstream };
+        if (p.lines.len == 0) return .{ .byte_offset = 0, .affinity = .downstream };
+
+        var li: usize = p.lines.len - 1;
+        var y_acc: f32 = 0;
+        for (p.lines, 0..) |lm, idx| {
+            y_acc += lm.height;
+            if (local_pt.y < y_acc or idx + 1 == p.lines.len) {
+                li = idx;
+                break;
+            }
+        }
+
+        if (p.clusters.len > 0) {
+            return hitTestClustersOnLine(p, li, local_pt.x);
+        }
+
+        const lm = p.lines[li];
+        const byte_off = self.hitTestByteOnLine(li, local_pt.x);
+        const aff: CaretAffinity = if (!lm.is_hard_break and li + 1 < p.lines.len and local_pt.x >= lm.left + lm.width)
+            .upstream
+        else
+            .downstream;
+        return .{ .byte_offset = byte_off, .affinity = aff };
+    }
+
+    pub fn moveCaretVertical(
+        self: Paragraph,
+        pos: TextPosition,
+        preferred_x: ?f32,
+        delta_lines: i32,
+    ) struct { pos: TextPosition, preferred_x: f32 } {
+        const cur = self.caretMetricsForPosition(pos);
+        const target_x = preferred_x orelse cur.x;
+        const p = self.inner orelse return .{ .pos = pos, .preferred_x = target_x };
+        if (p.lines.len == 0 or delta_lines == 0) {
+            return .{ .pos = pos, .preferred_x = target_x };
+        }
+
+        const next_i = @as(i64, cur.line_idx) + @as(i64, delta_lines);
+        if (next_i < 0) {
+            if (cur.line_idx == 0) {
+                return .{
+                    .pos = .{ .byte_offset = p.lines[0].start_byte, .affinity = .downstream },
+                    .preferred_x = target_x,
+                };
+            }
+            const next_pos: TextPosition = if (p.clusters.len > 0)
+                hitTestClustersOnLine(p, 0, target_x)
+            else
+                .{ .byte_offset = self.hitTestByteOnLine(0, target_x), .affinity = .downstream };
+            return .{ .pos = next_pos, .preferred_x = target_x };
+        }
+
+        const max_li: i64 = @intCast(p.lines.len - 1);
+        if (next_i > max_li) {
+            const last_li = p.lines.len - 1;
+            if (cur.line_idx == last_li) {
+                return .{
+                    .pos = .{ .byte_offset = p.text.len, .affinity = .upstream },
+                    .preferred_x = target_x,
+                };
+            }
+            const next_pos: TextPosition = if (p.clusters.len > 0)
+                hitTestClustersOnLine(p, last_li, target_x)
+            else
+                .{ .byte_offset = self.hitTestByteOnLine(last_li, target_x), .affinity = .downstream };
+            return .{ .pos = next_pos, .preferred_x = target_x };
+        }
+
+        const target_li: usize = @intCast(next_i);
+        const next_pos: TextPosition = if (p.clusters.len > 0)
+            hitTestClustersOnLine(p, target_li, target_x)
+        else
+            .{ .byte_offset = self.hitTestByteOnLine(target_li, target_x), .affinity = .downstream };
+        return .{ .pos = next_pos, .preferred_x = target_x };
+    }
+
+    fn emitSelectionBox(
+        out: []TextBox,
+        total_needed: *usize,
+        line_y: f32,
+        lm: LineMetric,
+        line_idx: u32,
+        x0: f32,
+        x1: f32,
+        asc: f32,
+        desc: f32,
+        dir: TextDirection,
+        height_style: BoxHeightStyle,
+    ) void {
+        const w = x1 - x0;
+        if (w <= 0) return;
+
+        var rect_y = line_y;
+        var rect_h = lm.height;
+        if (height_style == .tight) {
+            const use_asc = if (asc > 0) asc else lm.ascent;
+            const use_desc = if (desc > 0) desc else lm.descent;
+            if (use_asc + use_desc > 0) {
+                const base_y = if (lm.baseline > 0) lm.baseline else use_asc;
+                rect_y = line_y + base_y - use_asc;
+                rect_h = use_asc + use_desc;
+            }
+        }
+
+        const idx = total_needed.*;
+        if (idx < out.len) {
+            out[idx] = .{
+                .rect = .{ .x = x0, .y = rect_y, .w = w, .h = rect_h },
+                .line_idx = line_idx,
+                .direction = dir,
+            };
+        }
+        total_needed.* = idx + 1;
+    }
+
+    pub fn selectionRectsBuf(
+        self: Paragraph,
+        start_byte: usize,
+        end_byte: usize,
+        height_style: BoxHeightStyle,
+        out: []TextBox,
+    ) usize {
+        const p = self.inner orelse return 0;
+        if (p.lines.len == 0) return 0;
+
+        const sel_start = @min(@min(start_byte, end_byte), p.text.len);
+        const sel_end = @min(@max(start_byte, end_byte), p.text.len);
+        if (sel_start >= sel_end) return 0;
+
+        var total_needed: usize = 0;
+
+        if (p.clusters.len == 0) {
+            var y_acc: f32 = 0;
+            const resolved_dir: TextDirection = if (p.base_direction == .rtl) .rtl else .ltr;
+            for (p.lines, 0..) |lm, li| {
+                const ov_s = @max(sel_start, lm.start_byte);
+                const ov_e = @min(sel_end, lm.end_byte);
+                if (ov_s < ov_e and lm.width > 0) {
+                    emitSelectionBox(out, &total_needed, y_acc, lm, @intCast(li), lm.left, lm.left + lm.width, lm.ascent, lm.descent, resolved_dir, height_style);
+                }
+                if (lm.is_hard_break and lm.end_byte >= sel_start and lm.end_byte < sel_end) {
+                    const font_sz = if (lm.ascent + lm.descent > 0) (lm.ascent + lm.descent) else @max(1.0, p.avg_advance / 0.55);
+                    const nw = font_sz * 0.35;
+                    const nx0 = if (resolved_dir == .rtl) lm.left - nw else lm.left + lm.width;
+                    emitSelectionBox(out, &total_needed, y_acc, lm, @intCast(li), nx0, nx0 + nw, lm.ascent, lm.descent, resolved_dir, height_style);
+                }
+                y_acc += lm.height;
+            }
+            return total_needed;
+        }
+
+        // Jump to the first cluster overlapping `[sel_start, sel_end)`.
+        var lo: usize = 0;
+        var hi: usize = p.clusters.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (p.clusters[mid].utf8_end <= sel_start) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+
+        var open = false;
+        var run_li: u32 = 0;
+        var run_y: f32 = 0;
+        var run_x0: f32 = 0;
+        var run_x1: f32 = 0;
+        var run_asc: f32 = 0;
+        var run_desc: f32 = 0;
+        var run_dir: TextDirection = .ltr;
+
+        var tracked_li: usize = 0;
+        var tracked_y: f32 = 0;
+
+        for (p.clusters[lo..]) |c| {
+            if (c.utf8_start >= sel_end) break;
+
+            const li = @min(@as(usize, c.line_idx), p.lines.len - 1);
+            while (tracked_li < li) : (tracked_li += 1) {
+                tracked_y += p.lines[tracked_li].height;
+            }
+
+            if (c.flags.is_trailing_ws and !c.flags.is_hard_break and c.advance <= 0) continue;
+
+            var bx0: f32 = 0;
+            var bx1: f32 = 0;
+            var b_asc: f32 = c.ascent;
+            var b_desc: f32 = c.descent;
+            const b_dir: TextDirection = if (c.isRtl())
+                .rtl
+            else if (c.flags.is_hard_break and p.base_direction == .rtl)
+                .rtl
+            else
+                .ltr;
+
+            if (c.flags.is_hard_break) {
+                const lm = p.lines[li];
+                const font_sz = if (c.ascent + c.descent > 0)
+                    (c.ascent + c.descent)
+                else if (lm.ascent + lm.descent > 0)
+                    (lm.ascent + lm.descent)
+                else
+                    @max(1.0, p.avg_advance / 0.55);
+                const narrow_w = font_sz * 0.35;
+                if (b_dir == .rtl) {
+                    bx0 = lm.left - narrow_w;
+                    bx1 = lm.left;
+                } else {
+                    bx0 = lm.left + lm.width;
+                    bx1 = lm.left + lm.width + narrow_w;
+                }
+                if (b_asc <= 0) b_asc = lm.ascent;
+                if (b_desc <= 0) b_desc = lm.descent;
+            } else {
+                if (c.advance <= 0) continue;
+                bx0 = c.visual_x;
+                bx1 = c.visual_x + c.advance;
+            }
+
+            const c_li_u32: u32 = @intCast(li);
+            if (open and run_li == c_li_u32 and run_dir == b_dir and bx0 <= run_x1 + 0.5 and bx1 >= run_x0 - 0.5) {
+                run_x0 = @min(run_x0, bx0);
+                run_x1 = @max(run_x1, bx1);
+                run_asc = @max(run_asc, b_asc);
+                run_desc = @max(run_desc, b_desc);
+            } else {
+                if (open) {
+                    emitSelectionBox(out, &total_needed, run_y, p.lines[run_li], run_li, run_x0, run_x1, run_asc, run_desc, run_dir, height_style);
+                }
+                open = true;
+                run_li = c_li_u32;
+                run_y = tracked_y;
+                run_x0 = bx0;
+                run_x1 = bx1;
+                run_asc = b_asc;
+                run_desc = b_desc;
+                run_dir = b_dir;
+            }
+        }
+
+        if (open) {
+            emitSelectionBox(out, &total_needed, run_y, p.lines[run_li], run_li, run_x0, run_x1, run_asc, run_desc, run_dir, height_style);
+        }
+
+        return total_needed;
+    }
+
+    pub fn selectionRects(
+        self: Paragraph,
+        gpa: std.mem.Allocator,
+        start_byte: usize,
+        end_byte: usize,
+        height_style: BoxHeightStyle,
+    ) ![]TextBox {
+        var stack: [16]TextBox = undefined;
+        const total = self.selectionRectsBuf(start_byte, end_byte, height_style, &stack);
+        if (total == 0) return &.{};
+        const res = try gpa.alloc(TextBox, total);
+        if (total <= stack.len) {
+            @memcpy(res, stack[0..total]);
+        } else {
+            _ = self.selectionRectsBuf(start_byte, end_byte, height_style, res);
+        }
+        return res;
+    }
+
     /// Map a local horizontal X coordinate on `line_idx` to the nearest UTF-8 byte boundary.
     pub fn hitTestByteOnLine(self: Paragraph, line_idx: usize, local_x: f32) usize {
         const p = self.inner orelse return 0;
         if (p.lines.len == 0) return 0;
+        const clamped_idx = @min(line_idx, p.lines.len - 1);
+        const lm = p.lines[clamped_idx];
+        if (p.clusters.len > 0) {
+            const pos = hitTestClustersOnLine(p, clamped_idx, local_x);
+            return std.math.clamp(pos.byte_offset, lm.start_byte, lm.end_byte);
+        }
         if (p.native_para) |np| {
             if (p.native_hit_test) |htFn| {
                 return htFn(np, p.text, p.lines, line_idx, local_x);
             }
         }
-        const clamped_idx = @min(line_idx, p.lines.len - 1);
-        const lm = p.lines[clamped_idx];
         if (local_x <= 0 or p.avg_advance <= 0) return lm.start_byte;
         if (local_x >= lm.width) return lm.end_byte;
 
@@ -964,6 +1590,14 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                         );
                     }
                 }
+                if (self.fonts.hooks.paragraph_build_headless) |headlessFn| {
+                    return headlessFn(
+                        self.gpa,
+                        self.span_ops.items,
+                        self.text_buf.items,
+                        max_width,
+                    );
+                }
                 return self.buildHeadless(max_width);
             }
 
@@ -971,6 +1605,7 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                 const narrow_adv = self.max_font_size * 0.55;
                 const line_h = @ceil(self.max_font_size * self.max_line_mult);
                 const baseline = @ceil(self.max_font_size * 0.82);
+                const descent = @ceil(self.max_font_size * 0.20);
                 const wrap_limit = if (std.math.isFinite(max_width) and max_width > 0) max_width else std.math.inf(f32);
 
                 const owned_text = try self.gpa.dupe(u8, self.text_buf.items);
@@ -978,7 +1613,11 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
 
                 var line_list: std.ArrayListUnmanaged(LineMetric) = .empty;
                 defer line_list.deinit(self.gpa);
+                var cluster_list: std.ArrayListUnmanaged(ClusterRecord) = .empty;
+                defer cluster_list.deinit(self.gpa);
 
+                var min_intrinsic: f32 = 0;
+                var word_acc: f32 = 0;
                 var max_intrinsic: f32 = 0;
                 var longest_line: f32 = 0;
                 var para_intrinsic_acc: f32 = 0;
@@ -987,18 +1626,37 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                 var line_w: f32 = 0;
                 var i: usize = 0;
                 while (i < owned_text.len) {
-                    if (owned_text[i] == '\n') {
+                    const is_crlf = owned_text[i] == '\r' and i + 1 < owned_text.len and owned_text[i + 1] == '\n';
+                    if (is_crlf or owned_text[i] == '\n') {
+                        const brk_len: usize = if (is_crlf) 2 else 1;
+                        min_intrinsic = @max(min_intrinsic, word_acc);
+                        word_acc = 0;
                         max_intrinsic = @max(max_intrinsic, para_intrinsic_acc);
                         para_intrinsic_acc = 0;
                         longest_line = @max(longest_line, line_w);
+                        const cur_li: u32 = @intCast(line_list.items.len);
+                        try cluster_list.append(self.gpa, .{
+                            .utf8_start = @intCast(i),
+                            .utf8_end = @intCast(i + brk_len),
+                            .line_idx = cur_li,
+                            .visual_x = line_w,
+                            .advance = 0,
+                            .ascent = baseline,
+                            .descent = descent,
+                            .flags = .{ .is_hard_break = true },
+                        });
                         try line_list.append(self.gpa, .{
                             .start_byte = line_start,
                             .end_byte = i,
+                            .left = 0,
                             .width = line_w,
                             .height = line_h,
                             .baseline = baseline,
+                            .ascent = baseline,
+                            .descent = descent,
+                            .is_hard_break = true,
                         });
-                        i += 1;
+                        i += brk_len;
                         line_start = i;
                         line_w = 0;
                         continue;
@@ -1009,36 +1667,65 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                     const cp = std.unicode.utf8Decode(owned_text[i..next_i]) catch ' ';
                     const adv = glyphAdvance(cp, narrow_adv);
                     para_intrinsic_acc += adv;
+                    if (cp == ' ' or cp == '\t') {
+                        min_intrinsic = @max(min_intrinsic, word_acc);
+                        word_acc = 0;
+                    } else if (isWideCodepoint(cp)) {
+                        min_intrinsic = @max(min_intrinsic, @max(word_acc, adv));
+                        word_acc = 0;
+                    } else {
+                        word_acc += adv;
+                    }
 
                     if (line_w > 0 and line_w + adv > wrap_limit) {
                         longest_line = @max(longest_line, line_w);
                         try line_list.append(self.gpa, .{
                             .start_byte = line_start,
                             .end_byte = i,
+                            .left = 0,
                             .width = line_w,
                             .height = line_h,
                             .baseline = baseline,
+                            .ascent = baseline,
+                            .descent = descent,
+                            .is_hard_break = false,
                         });
                         line_start = i;
-                        line_w = adv;
-                    } else {
-                        line_w += adv;
+                        line_w = 0;
                     }
+
+                    try cluster_list.append(self.gpa, .{
+                        .utf8_start = @intCast(i),
+                        .utf8_end = @intCast(next_i),
+                        .line_idx = @intCast(line_list.items.len),
+                        .visual_x = line_w,
+                        .advance = adv,
+                        .ascent = baseline,
+                        .descent = descent,
+                    });
+                    line_w += adv;
                     i = next_i;
                 }
 
+                min_intrinsic = @max(min_intrinsic, word_acc);
                 max_intrinsic = @max(max_intrinsic, para_intrinsic_acc);
                 longest_line = @max(longest_line, line_w);
                 try line_list.append(self.gpa, .{
                     .start_byte = line_start,
                     .end_byte = owned_text.len,
+                    .left = 0,
                     .width = line_w,
                     .height = line_h,
                     .baseline = baseline,
+                    .ascent = baseline,
+                    .descent = descent,
+                    .is_hard_break = false,
                 });
 
                 const owned_lines = try self.gpa.dupe(LineMetric, line_list.items);
                 errdefer self.gpa.free(owned_lines);
+                const owned_clusters = try cluster_list.toOwnedSlice(self.gpa);
+                errdefer self.gpa.free(owned_clusters);
 
                 const inner = try self.gpa.create(Paragraph.Inner);
                 const line_count: u32 = @intCast(owned_lines.len);
@@ -1046,9 +1733,11 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                     .gpa = self.gpa,
                     .text = owned_text,
                     .lines = owned_lines,
+                    .clusters = owned_clusters,
                     .avg_advance = narrow_adv,
                     .metrics = .{
                         .width = if (std.math.isFinite(wrap_limit)) wrap_limit else max_intrinsic,
+                        .min_intrinsic_width = min_intrinsic,
                         .max_intrinsic_width = max_intrinsic,
                         .height = line_h * @as(f32, @floatFromInt(line_count)),
                         .alphabetic_baseline = baseline,
@@ -1543,4 +2232,186 @@ test "Recorder P4 ops (clipPath, saveLayer, blend/filters, SweepGradient, stroke
     try std.testing.expectEqual(@as(usize, 6), dl.inner.?.dash_intervals.len);
     try std.testing.expectEqual(@as(usize, 2), dl.inner.?.grad_stops.len);
     try std.testing.expectEqual(@as(u32, 3), path.inner.?.refs.load(.acquire));
+}
+
+test "Paragraph PR-1 editor contract: CaretAffinity, CRLF, RTL BiDi, moveCaretVertical, selectionRectsBuf, placeholders, OOM" {
+    const gpa = std.testing.allocator;
+
+    // 1. Soft-wrap CaretAffinity + moveCaretVertical across short/empty lines + CRLF
+    {
+        var fonts = FontContext.init(gpa);
+        defer fonts.deinit();
+        var pb = ParagraphBuilder.init(&fonts);
+        defer pb.deinit();
+        try pb.pushStyle(.{ .size = 20.0, .line_height_multiplier = 1.25 });
+        // 20 * 0.55 = 11px per ASCII char. Line width 48px fits 4 chars ("abcd") and wraps before "ef".
+        try pb.addText("abcdef\r\n\r\nxy");
+        pb.popStyle();
+
+        var para = try pb.build(48.0);
+        defer para.release();
+
+        // Placeholder rects default to empty slice with 0 allocations.
+        try std.testing.expectEqual(@as(usize, 0), para.placeholderRects().len);
+
+        // Lines: 0="abcd" [0..4], 1="ef" [4..6] (hard break \r\n at 6..8), 2="" (hard break \r\n at 8..10), 3="xy" [10..12]
+        try std.testing.expectEqual(@as(usize, 4), para.lines().len);
+
+        // CRLF at [6..8) is a single grapheme cluster.
+        try std.testing.expectEqual(@as(usize, 8), para.nextGraphemeBoundary(6));
+        try std.testing.expectEqual(@as(usize, 6), para.prevGraphemeBoundary(8));
+        try std.testing.expectEqual(@as(usize, 6), para.snapToGraphemeBoundary(7));
+
+        // Soft-wrap boundary at byte 4: upstream stays on line 0 end; downstream starts line 1.
+        const up = para.caretMetricsForPosition(.{ .byte_offset = 4, .affinity = .upstream });
+        const dn = para.caretMetricsForPosition(.{ .byte_offset = 4, .affinity = .downstream });
+        try std.testing.expectEqual(@as(u32, 0), up.line_idx);
+        try std.testing.expectApproxEqAbs(@as(f32, 44.0), up.x, 1e-4);
+        try std.testing.expectEqual(@as(u32, 1), dn.line_idx);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), dn.x, 1e-4);
+
+        // Clicking past right edge of soft-wrapped line 0 returns byte 4 with .upstream.
+        const hit_wrap_end = para.hitTestPoint(.{ .x = 200.0, .y = 5.0 });
+        try std.testing.expectEqual(@as(usize, 4), hit_wrap_end.byte_offset);
+        try std.testing.expectEqual(CaretAffinity.upstream, hit_wrap_end.affinity);
+
+        // Vertical navigation down across shorter line 1 and empty line 2 preserves preferred_x.
+        const start_pos = TextPosition{ .byte_offset = 3, .affinity = .downstream }; // x = 33.0 on line 0
+        const step1 = para.moveCaretVertical(start_pos, null, 1);
+        try std.testing.expectApproxEqAbs(@as(f32, 33.0), step1.preferred_x, 1e-4);
+        try std.testing.expectEqual(@as(usize, 6), step1.pos.byte_offset); // end of "ef" (width 22)
+
+        const step2 = para.moveCaretVertical(step1.pos, step1.preferred_x, 1);
+        try std.testing.expectEqual(@as(usize, 8), step2.pos.byte_offset); // empty line 2
+
+        const step3 = para.moveCaretVertical(step2.pos, step2.preferred_x, 1);
+        try std.testing.expectApproxEqAbs(@as(f32, 33.0), step3.preferred_x, 1e-4);
+        try std.testing.expectEqual(@as(usize, 12), step3.pos.byte_offset); // end of "xy"
+
+        // `.tight` vs `.strut` height styles + hard-break narrow rect (font_size * 0.35).
+        var box_buf: [1]TextBox = undefined;
+        const needed = para.selectionRectsBuf(4, 11, .tight, &box_buf);
+        try std.testing.expectEqual(@as(usize, 3), needed);
+
+        const rects_tight = try para.selectionRects(gpa, 4, 11, .tight);
+        defer gpa.free(rects_tight);
+        const rects_strut = try para.selectionRects(gpa, 4, 11, .strut);
+        defer gpa.free(rects_strut);
+        try std.testing.expectEqual(@as(usize, 3), rects_tight.len);
+        try std.testing.expectEqual(@as(usize, 3), rects_strut.len);
+        try std.testing.expect(rects_tight[0].rect.h < rects_strut[0].rect.h);
+        // Empty line 2 (`\r\n`) produces a narrow selection rect on line 2.
+        try std.testing.expectEqual(@as(u32, 2), rects_tight[1].line_idx);
+        try std.testing.expect(rects_tight[1].rect.w > 0);
+    }
+
+    // 2. Simulated mixed LTR + RTL line: BiDi boundary affinity, RTL half-hit flip, and non-overlapping selectionRects
+    {
+        const text = try gpa.dupe(u8, "ab\u{05D0}\u{05D1}cd");
+        errdefer gpa.free(text);
+        const lines_arr = try gpa.dupe(LineMetric, &.{.{
+            .start_byte = 0,
+            .end_byte = text.len,
+            .left = 0,
+            .width = 60,
+            .height = 20,
+            .baseline = 16,
+            .ascent = 16,
+            .descent = 4,
+        }});
+        errdefer gpa.free(lines_arr);
+        // Logical bytes: "ab" [0..2) LTR at x=0..20; "אב" [2..6) RTL at x=20..40 (א at 30..40, ב at 20..30); "cd" [6..8) LTR at x=40..60.
+        const clusters_arr = try gpa.dupe(ClusterRecord, &.{
+            .{ .utf8_start = 0, .utf8_end = 1, .line_idx = 0, .visual_x = 0, .advance = 10, .ascent = 16, .descent = 4, .bidi_level = 0 },
+            .{ .utf8_start = 1, .utf8_end = 2, .line_idx = 0, .visual_x = 10, .advance = 10, .ascent = 16, .descent = 4, .bidi_level = 0 },
+            .{ .utf8_start = 2, .utf8_end = 4, .line_idx = 0, .visual_x = 30, .advance = 10, .ascent = 16, .descent = 4, .bidi_level = 1 },
+            .{ .utf8_start = 4, .utf8_end = 6, .line_idx = 0, .visual_x = 20, .advance = 10, .ascent = 16, .descent = 4, .bidi_level = 1 },
+            .{ .utf8_start = 6, .utf8_end = 7, .line_idx = 0, .visual_x = 40, .advance = 10, .ascent = 16, .descent = 4, .bidi_level = 0 },
+            .{ .utf8_start = 7, .utf8_end = 8, .line_idx = 0, .visual_x = 50, .advance = 10, .ascent = 16, .descent = 4, .bidi_level = 0 },
+        });
+        errdefer gpa.free(clusters_arr);
+        const ph_arr = try gpa.dupe(PlaceholderBox, &.{.{
+            .id = 42,
+            .byte_offset = 0,
+            .line_idx = 0,
+            .rect = .{ .x = 0, .y = 0, .w = 10, .h = 10 },
+            .baseline_y = 16,
+        }});
+        errdefer gpa.free(ph_arr);
+
+        const inner = try gpa.create(Paragraph.Inner);
+        inner.* = .{
+            .gpa = gpa,
+            .text = text,
+            .lines = lines_arr,
+            .clusters = clusters_arr,
+            .placeholders = ph_arr,
+            .avg_advance = 10,
+            .metrics = .{
+                .width = 60,
+                .max_intrinsic_width = 60,
+                .height = 20,
+                .alphabetic_baseline = 16,
+                .longest_line_width = 60,
+                .line_count = 1,
+            },
+        };
+        var para = Paragraph{ .inner = inner };
+        defer para.release();
+
+        try std.testing.expectEqual(@as(usize, 1), para.placeholderRects().len);
+        try std.testing.expectEqual(@as(u32, 42), para.placeholderRects()[0].id);
+
+        // BiDi switch boundary at byte 2: upstream attaches to LTR 'b' tail (x=20), downstream to RTL 'א' start (x=40).
+        const bidi_up = para.caretMetricsForPosition(.{ .byte_offset = 2, .affinity = .upstream });
+        const bidi_dn = para.caretMetricsForPosition(.{ .byte_offset = 2, .affinity = .downstream });
+        try std.testing.expectApproxEqAbs(@as(f32, 20.0), bidi_up.x, 1e-4);
+        try std.testing.expectEqual(TextDirection.ltr, bidi_up.direction);
+        try std.testing.expectApproxEqAbs(@as(f32, 40.0), bidi_dn.x, 1e-4);
+        try std.testing.expectEqual(TextDirection.rtl, bidi_dn.direction);
+
+        // RTL half-hit flip on 'א' [30, 40): right half (x=37) -> byte 2/.downstream; left half (x=32) -> byte 4/.upstream.
+        const hit_rtl_r = para.hitTestPoint(.{ .x = 37.0, .y = 10.0 });
+        try std.testing.expectEqual(@as(usize, 2), hit_rtl_r.byte_offset);
+        try std.testing.expectEqual(CaretAffinity.downstream, hit_rtl_r.affinity);
+
+        const hit_rtl_l = para.hitTestPoint(.{ .x = 32.0, .y = 10.0 });
+        try std.testing.expectEqual(@as(usize, 4), hit_rtl_l.byte_offset);
+        try std.testing.expectEqual(CaretAffinity.upstream, hit_rtl_l.affinity);
+
+        // Mixed LTR+RTL selection [1..7) emits 3 non-overlapping directional boxes: LTR [10,20], RTL [20,40], LTR [40,50].
+        const boxes = try para.selectionRects(gpa, 1, 7, .strut);
+        defer gpa.free(boxes);
+        try std.testing.expectEqual(@as(usize, 3), boxes.len);
+        try std.testing.expectEqual(TextDirection.ltr, boxes[0].direction);
+        try std.testing.expectApproxEqAbs(@as(f32, 10.0), boxes[0].rect.x, 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 10.0), boxes[0].rect.w, 1e-4);
+        try std.testing.expectEqual(TextDirection.rtl, boxes[1].direction);
+        try std.testing.expectApproxEqAbs(@as(f32, 20.0), boxes[1].rect.x, 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 20.0), boxes[1].rect.w, 1e-4);
+        try std.testing.expectEqual(TextDirection.ltr, boxes[2].direction);
+        try std.testing.expectApproxEqAbs(@as(f32, 40.0), boxes[2].rect.x, 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 10.0), boxes[2].rect.w, 1e-4);
+    }
+
+    // 3. FailingAllocator OOM zero-leak sweep on buildHeadless & selectionRects
+    {
+        var fail_idx: usize = 0;
+        while (fail_idx < 64) : (fail_idx += 1) {
+            var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
+            const fa = failing.allocator();
+            var fonts = FontContext.init(fa);
+            defer fonts.deinit();
+            var pb = ParagraphBuilder.init(&fonts);
+            defer pb.deinit();
+            pb.pushStyle(.{ .size = 16.0 }) catch continue;
+            pb.addText("Hello\r\nWorld") catch continue;
+            pb.popStyle();
+            var para = pb.build(50.0) catch continue;
+            defer para.release();
+            const rects = para.selectionRects(fa, 0, 12, .tight) catch continue;
+            fa.free(rects);
+            break;
+        }
+    }
 }

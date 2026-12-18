@@ -10,6 +10,8 @@ pub const types = @import("types.zig");
 pub const ttf = @import("ttf.zig");
 pub const dwrite = @import("dwrite.zig");
 pub const glyph_atlas = @import("atlas.zig");
+pub const unicode = @import("unicode.zig");
+pub const layout = @import("layout.zig");
 
 pub const is_apple_ct = types.is_apple_ct;
 pub const is_win_dwrite = types.is_win_dwrite;
@@ -81,6 +83,7 @@ pub const canvas_hooks: ir.CanvasHooks = .{
     .typo_release = hookTypoRelease,
     .typo_register_font = hookTypoRegisterFont,
     .paragraph_build = paragraphBuild,
+    .paragraph_build_headless = layout.paragraphBuildHeadless,
 };
 
 pub const MemoryFontEntry = struct {
@@ -362,6 +365,9 @@ pub fn paragraphBuild(
     var atoms: std.ArrayListUnmanaged(ShapedAtom) = .empty;
     defer atoms.deinit(gpa);
 
+    const gclusters = try unicode.computeClusters(gpa, full_text);
+    defer gpa.free(gclusters);
+
     var max_font_size: f32 = 14.0;
     var default_align: ir.TextAlign = .left;
     var default_style: ir.TextStyle = .{};
@@ -400,31 +406,63 @@ pub fn paragraphBuild(
         }
     }
 
+    // Align line-break opportunities to precomputed UAX #29 / #14 cluster boundaries.
+    if (gclusters.len > 0) {
+        var gc_idx: usize = 0;
+        for (atoms.items) |*at| {
+            if (at.is_newline) {
+                at.can_break_before = false;
+                continue;
+            }
+            while (gc_idx > 0 and gclusters[gc_idx].start > at.utf8_start) gc_idx -= 1;
+            while (gc_idx + 1 < gclusters.len and gclusters[gc_idx].end <= at.utf8_start) gc_idx += 1;
+            const gc = gclusters[gc_idx];
+            if (at.utf8_start >= gc.start and at.utf8_start < gc.end) {
+                at.can_break_before = (at.utf8_start == gc.start) and (gc.break_before == .allowed);
+            } else {
+                at.can_break_before = false;
+            }
+        }
+    }
+
     const owned_text = try gpa.dupe(u8, full_text);
     errdefer gpa.free(owned_text);
 
     const def_font_sz = @max(1.0, default_style.size);
     const def_line_h = @ceil(def_font_sz * @max(1.0, default_style.line_height_multiplier));
     const def_base = @ceil(def_font_sz * 0.82);
+    const def_desc = @ceil(def_font_sz * 0.20);
 
     var lines_list: std.ArrayListUnmanaged(ir.LineMetric) = .empty;
     defer lines_list.deinit(gpa);
+    var clusters_list: std.ArrayListUnmanaged(ir.ClusterRecord) = .empty;
+    defer clusters_list.deinit(gpa);
     var line_lefts_list: std.ArrayListUnmanaged(f32) = .empty;
     defer line_lefts_list.deinit(gpa);
     var glyphs_list: std.ArrayListUnmanaged(PositionedGlyph) = .empty;
     defer glyphs_list.deinit(gpa);
 
     var max_intrinsic: f32 = 0;
+    var min_intrinsic: f32 = 0;
     var para_intr_acc: f32 = 0;
+    var word_acc: f32 = 0;
     for (atoms.items) |at| {
         if (at.is_newline) {
             max_intrinsic = @max(max_intrinsic, para_intr_acc);
+            min_intrinsic = @max(min_intrinsic, word_acc);
             para_intr_acc = 0;
+            word_acc = 0;
         } else {
             para_intr_acc += at.advance;
+            if (at.can_break_before) {
+                min_intrinsic = @max(min_intrinsic, word_acc);
+                word_acc = 0;
+            }
+            if (!at.is_space) word_acc += at.advance;
         }
     }
     max_intrinsic = @max(max_intrinsic, para_intr_acc);
+    min_intrinsic = @max(min_intrinsic, word_acc);
 
     // Line-break atoms into wrapped visual lines.
     var y_cursor: f32 = 0;
@@ -434,16 +472,23 @@ pub fn paragraphBuild(
     var idx: usize = 0;
     while (idx < atoms.items.len) {
         if (atoms.items[idx].is_newline) {
-            const b_pos = atoms.items[idx].utf8_start;
-            const lh = atoms.items[idx].line_height;
-            const bl = atoms.items[idx].ascent;
-            if (lines_list.items.len == 0) first_baseline = bl;
+            const nl = atoms.items[idx];
+            const b_pos = nl.utf8_start;
+            const lh = nl.line_height;
+            const bl = nl.ascent;
+            const cur_li: u32 = @intCast(lines_list.items.len);
+            if (cur_li == 0) first_baseline = bl;
+            try layout.appendLineClustersFromAtoms(gpa, &clusters_list, gclusters, cur_li, 0, &.{}, &.{}, nl);
             try lines_list.append(gpa, .{
                 .start_byte = b_pos,
                 .end_byte = b_pos,
+                .left = 0,
                 .width = 0,
                 .height = lh,
                 .baseline = bl,
+                .ascent = nl.ascent,
+                .descent = nl.descent,
+                .is_hard_break = true,
             });
             try line_lefts_list.append(gpa, 0);
             y_cursor += lh;
@@ -452,9 +497,13 @@ pub fn paragraphBuild(
                 try lines_list.append(gpa, .{
                     .start_byte = owned_text.len,
                     .end_byte = owned_text.len,
+                    .left = 0,
                     .width = 0,
                     .height = lh,
                     .baseline = bl,
+                    .ascent = nl.ascent,
+                    .descent = nl.descent,
+                    .is_hard_break = false,
                 });
                 try line_lefts_list.append(gpa, 0);
                 y_cursor += lh;
@@ -527,7 +576,7 @@ pub fn paragraphBuild(
                 .line_idx = line_idx,
                 .utf8_start = at.utf8_start,
                 .utf8_end = at.utf8_end,
-                .x = pen_x,
+                .x = pen_x + at.x_offset,
                 .baseline_y = y_cursor + baseline_in_line + at.y_offset,
                 .advance = at.advance,
                 .font_size = at.font_size,
@@ -536,9 +585,22 @@ pub fn paragraphBuild(
             pen_x += at.advance;
         }
 
+        const ended_by_hard_break = (line_atom_end < atoms.items.len and atoms.items[line_atom_end].is_newline);
+        const hb_atom: ?ShapedAtom = if (ended_by_hard_break) atoms.items[line_atom_end] else null;
+        try layout.appendLineClustersFromAtoms(
+            gpa,
+            &clusters_list,
+            gclusters,
+            line_idx,
+            line_left,
+            atoms.items[line_atom_start..visible_end],
+            atoms.items[visible_end..line_atom_end],
+            hb_atom,
+        );
+
         const byte_start: usize = atoms.items[line_atom_start].utf8_start;
-        const byte_end: usize = if (visible_end > line_atom_start)
-            atoms.items[visible_end - 1].utf8_end
+        const byte_end: usize = if (ended_by_hard_break)
+            atoms.items[line_atom_end].utf8_start
         else
             atoms.items[line_atom_end - 1].utf8_end;
 
@@ -546,23 +608,31 @@ pub fn paragraphBuild(
         try lines_list.append(gpa, .{
             .start_byte = byte_start,
             .end_byte = byte_end,
+            .left = line_left,
             .width = accum_w,
             .height = max_lh,
             .baseline = baseline_in_line,
+            .ascent = max_asc,
+            .descent = max_desc,
+            .is_hard_break = ended_by_hard_break,
         });
         try line_lefts_list.append(gpa, line_left);
         y_cursor += max_lh;
 
         idx = line_atom_end;
-        if (idx < atoms.items.len and atoms.items[idx].is_newline) {
+        if (ended_by_hard_break) {
             idx += 1;
             if (idx == atoms.items.len) {
                 try lines_list.append(gpa, .{
                     .start_byte = owned_text.len,
                     .end_byte = owned_text.len,
+                    .left = 0,
                     .width = 0,
                     .height = max_lh,
                     .baseline = baseline_in_line,
+                    .ascent = max_asc,
+                    .descent = max_desc,
+                    .is_hard_break = false,
                 });
                 try line_lefts_list.append(gpa, 0);
                 y_cursor += max_lh;
@@ -574,9 +644,13 @@ pub fn paragraphBuild(
         try lines_list.append(gpa, .{
             .start_byte = 0,
             .end_byte = 0,
+            .left = 0,
             .width = 0,
             .height = def_line_h,
             .baseline = def_base,
+            .ascent = def_base,
+            .descent = def_desc,
+            .is_hard_break = false,
         });
         try line_lefts_list.append(gpa, 0);
         y_cursor = def_line_h;
@@ -591,6 +665,8 @@ pub fn paragraphBuild(
 
     const owned_lines = try lines_list.toOwnedSlice(gpa);
     errdefer gpa.free(owned_lines);
+    const owned_clusters = try clusters_list.toOwnedSlice(gpa);
+    errdefer gpa.free(owned_clusters);
     const owned_lefts = try line_lefts_list.toOwnedSlice(gpa);
     errdefer gpa.free(owned_lefts);
     const owned_glyphs = try glyphs_list.toOwnedSlice(gpa);
@@ -630,12 +706,14 @@ pub fn paragraphBuild(
         .gpa = gpa,
         .text = owned_text,
         .lines = owned_lines,
+        .clusters = owned_clusters,
         .avg_advance = max_font_size * 0.55,
         .native_para = @ptrCast(np),
         .native_release = releaseNativeParagraph,
         .native_hit_test = hitTestNativeParagraph,
         .metrics = .{
             .width = if (std.math.isFinite(max_width) and max_width > 0) max_width else max_intrinsic,
+            .min_intrinsic_width = min_intrinsic,
             .max_intrinsic_width = max_intrinsic,
             .height = y_cursor,
             .alphabetic_baseline = first_baseline,
@@ -663,13 +741,17 @@ fn shapeSpanIntoAtoms(
     const line_mult = @max(1.0, st.line_height_multiplier);
     const mem_entry = typo.findAlias(st.family);
 
-    // Split by '\n' first so shaping never crosses explicit hard line breaks.
+    // Split by '\n' / '\r\n' first so shaping never crosses explicit hard line breaks.
     var seg_start: usize = span_start;
     var cursor: usize = span_start;
-    while (cursor <= span_end) : (cursor += 1) {
+    while (cursor <= span_end) {
         const at_end = (cursor == span_end);
-        const is_nl = !at_end and full_text[cursor] == '\n';
-        if (!at_end and !is_nl) continue;
+        const is_crlf = !at_end and full_text[cursor] == '\r' and cursor + 1 < span_end and full_text[cursor + 1] == '\n';
+        const is_lf = !at_end and full_text[cursor] == '\n';
+        if (!at_end and !is_crlf and !is_lf) {
+            cursor += 1;
+            continue;
+        }
 
         if (cursor > seg_start) {
             try shapeLineSegment(
@@ -689,13 +771,14 @@ fn shapeSpanIntoAtoms(
                 atoms,
             );
         }
-        if (is_nl) {
+        if (is_crlf or is_lf) {
+            const brk_len: usize = if (is_crlf) 2 else 1;
             try atoms.append(gpa, .{
                 .source = .{ .fallback_cp = '\n' },
                 .glyph_id = 0,
                 .is_color = false,
                 .utf8_start = @intCast(cursor),
-                .utf8_end = @intCast(cursor + 1),
+                .utf8_end = @intCast(cursor + brk_len),
                 .advance = 0,
                 .y_offset = 0,
                 .ascent = @ceil(safe_size * 0.82),
@@ -708,8 +791,11 @@ fn shapeSpanIntoAtoms(
                 .is_space = false,
                 .can_break_before = false,
             });
+            cursor += brk_len;
+        } else {
+            cursor += 1;
         }
-        seg_start = cursor + 1;
+        seg_start = cursor;
     }
 }
 
