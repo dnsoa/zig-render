@@ -171,6 +171,36 @@ pub const Mat2D = struct {
         };
     }
 
+    /// Right-multiply `self * other` in 2D affine form.
+    pub fn concat(self: Mat2D, other: Mat2D) Mat2D {
+        return .{
+            .a = self.a * other.a + self.c * other.b,
+            .b = self.b * other.a + self.d * other.b,
+            .c = self.a * other.c + self.c * other.d,
+            .d = self.b * other.c + self.d * other.d,
+            .tx = self.a * other.tx + self.c * other.ty + self.tx,
+            .ty = self.b * other.tx + self.d * other.ty + self.ty,
+        };
+    }
+
+    pub fn invert(self: Mat2D) ?Mat2D {
+        const det = self.a * self.d - self.b * self.c;
+        if (@abs(det) < 1e-8 or !std.math.isFinite(det)) return null;
+        const inv_det = 1.0 / det;
+        const ia = self.d * inv_det;
+        const ib = -self.b * inv_det;
+        const ic = -self.c * inv_det;
+        const id = self.a * inv_det;
+        return .{
+            .a = ia,
+            .b = ib,
+            .c = ic,
+            .d = id,
+            .tx = -(ia * self.tx + ic * self.ty),
+            .ty = -(ib * self.tx + id * self.ty),
+        };
+    }
+
     pub fn applyTransform(self: Mat2D, xf: LayerTransform, pivot_w: f32, pivot_h: f32) Mat2D {
         const ox = xf.origin_x * pivot_w;
         const oy = xf.origin_y * pivot_h;
@@ -321,6 +351,13 @@ pub const SweepGradient = struct {
     stops: []const GradientStop,
 };
 
+pub const PaintBrush = union(enum) {
+    solid: Color,
+    linear_gradient: LinearGradient,
+    radial_gradient: RadialGradient,
+    sweep_gradient: SweepGradient,
+};
+
 pub const StrokeCap = enum(u8) {
     butt,
     round,
@@ -343,13 +380,31 @@ pub const StrokeStyle = struct {
 };
 
 pub const BlendMode = enum(u8) {
-    clear,
-    source,
-    source_over,
-    destination_out,
-    plus,
-    multiply,
+    clear = 0,
+    source = 1,
+    source_over = 2,
+    destination_out = 3,
+    plus = 4,
+    multiply = 5,
+    screen = 6,
+    overlay = 7,
+    darken = 8,
+    lighten = 9,
+    source_in = 10,
+    source_atop = 11,
+    destination_over = 12,
+    destination_in = 13,
+    xor = 14,
+    difference = 15,
 };
+
+fn overlayChannel(sc: f32, sa: f32, dc: f32, da: f32) f32 {
+    const b = if (2.0 * dc <= da)
+        2.0 * sc * dc
+    else
+        sa * da - 2.0 * (da - dc) * (sa - sc);
+    return sc * (1.0 - da) + dc * (1.0 - sa) + b;
+}
 
 /// Exact premultiplied W3C / Porter-Duff blend evaluation on `[0..max_val]` RGBA.
 pub fn blendPremulWithHeadroom(src: [4]f32, dst: [4]f32, mode: BlendMode, max_val: f32) [4]f32 {
@@ -366,32 +421,97 @@ pub fn blendPremulWithHeadroom(src: [4]f32, dst: [4]f32, mode: BlendMode, max_va
         std.math.clamp(dst[2], 0.0, hi),
         std.math.clamp(dst[3], 0.0, 1.0),
     };
+    const sa = s[3];
+    const da = d[3];
+    const inv_sa = 1.0 - sa;
+    const inv_da = 1.0 - da;
+    const union_a = std.math.clamp(sa + da * inv_sa, 0.0, 1.0);
     return switch (mode) {
         .clear => .{ 0, 0, 0, 0 },
         .source => s,
         .source_over => .{
-            std.math.clamp(s[0] + d[0] * (1.0 - s[3]), 0.0, hi),
-            std.math.clamp(s[1] + d[1] * (1.0 - s[3]), 0.0, hi),
-            std.math.clamp(s[2] + d[2] * (1.0 - s[3]), 0.0, hi),
-            std.math.clamp(s[3] + d[3] * (1.0 - s[3]), 0.0, 1.0),
+            std.math.clamp(s[0] + d[0] * inv_sa, 0.0, hi),
+            std.math.clamp(s[1] + d[1] * inv_sa, 0.0, hi),
+            std.math.clamp(s[2] + d[2] * inv_sa, 0.0, hi),
+            union_a,
         },
         .destination_out => .{
-            d[0] * (1.0 - s[3]),
-            d[1] * (1.0 - s[3]),
-            d[2] * (1.0 - s[3]),
-            d[3] * (1.0 - s[3]),
+            d[0] * inv_sa,
+            d[1] * inv_sa,
+            d[2] * inv_sa,
+            d[3] * inv_sa,
         },
         .plus => .{
             @min(hi, s[0] + d[0]),
             @min(hi, s[1] + d[1]),
             @min(hi, s[2] + d[2]),
-            @min(1.0, s[3] + d[3]),
+            @min(1.0, sa + da),
         },
         .multiply => .{
-            std.math.clamp(s[0] * (1.0 - d[3]) + d[0] * (1.0 - s[3]) + s[0] * d[0], 0.0, hi),
-            std.math.clamp(s[1] * (1.0 - d[3]) + d[1] * (1.0 - s[3]) + s[1] * d[1], 0.0, hi),
-            std.math.clamp(s[2] * (1.0 - d[3]) + d[2] * (1.0 - s[3]) + s[2] * d[2], 0.0, hi),
-            std.math.clamp(s[3] + d[3] * (1.0 - s[3]), 0.0, 1.0),
+            std.math.clamp(s[0] * inv_da + d[0] * inv_sa + s[0] * d[0], 0.0, hi),
+            std.math.clamp(s[1] * inv_da + d[1] * inv_sa + s[1] * d[1], 0.0, hi),
+            std.math.clamp(s[2] * inv_da + d[2] * inv_sa + s[2] * d[2], 0.0, hi),
+            union_a,
+        },
+        .screen => .{
+            std.math.clamp(s[0] + d[0] - s[0] * d[0], 0.0, hi),
+            std.math.clamp(s[1] + d[1] - s[1] * d[1], 0.0, hi),
+            std.math.clamp(s[2] + d[2] - s[2] * d[2], 0.0, hi),
+            union_a,
+        },
+        .overlay => .{
+            std.math.clamp(overlayChannel(s[0], sa, d[0], da), 0.0, hi),
+            std.math.clamp(overlayChannel(s[1], sa, d[1], da), 0.0, hi),
+            std.math.clamp(overlayChannel(s[2], sa, d[2], da), 0.0, hi),
+            union_a,
+        },
+        .darken => .{
+            std.math.clamp(s[0] * inv_da + d[0] * inv_sa + @min(s[0] * da, d[0] * sa), 0.0, hi),
+            std.math.clamp(s[1] * inv_da + d[1] * inv_sa + @min(s[1] * da, d[1] * sa), 0.0, hi),
+            std.math.clamp(s[2] * inv_da + d[2] * inv_sa + @min(s[2] * da, d[2] * sa), 0.0, hi),
+            union_a,
+        },
+        .lighten => .{
+            std.math.clamp(s[0] * inv_da + d[0] * inv_sa + @max(s[0] * da, d[0] * sa), 0.0, hi),
+            std.math.clamp(s[1] * inv_da + d[1] * inv_sa + @max(s[1] * da, d[1] * sa), 0.0, hi),
+            std.math.clamp(s[2] * inv_da + d[2] * inv_sa + @max(s[2] * da, d[2] * sa), 0.0, hi),
+            union_a,
+        },
+        .source_in => .{
+            std.math.clamp(s[0] * da, 0.0, hi),
+            std.math.clamp(s[1] * da, 0.0, hi),
+            std.math.clamp(s[2] * da, 0.0, hi),
+            std.math.clamp(sa * da, 0.0, 1.0),
+        },
+        .source_atop => .{
+            std.math.clamp(s[0] * da + d[0] * inv_sa, 0.0, hi),
+            std.math.clamp(s[1] * da + d[1] * inv_sa, 0.0, hi),
+            std.math.clamp(s[2] * da + d[2] * inv_sa, 0.0, hi),
+            da,
+        },
+        .destination_over => .{
+            std.math.clamp(s[0] * inv_da + d[0], 0.0, hi),
+            std.math.clamp(s[1] * inv_da + d[1], 0.0, hi),
+            std.math.clamp(s[2] * inv_da + d[2], 0.0, hi),
+            union_a,
+        },
+        .destination_in => .{
+            std.math.clamp(d[0] * sa, 0.0, hi),
+            std.math.clamp(d[1] * sa, 0.0, hi),
+            std.math.clamp(d[2] * sa, 0.0, hi),
+            std.math.clamp(da * sa, 0.0, 1.0),
+        },
+        .xor => .{
+            std.math.clamp(s[0] * inv_da + d[0] * inv_sa, 0.0, hi),
+            std.math.clamp(s[1] * inv_da + d[1] * inv_sa, 0.0, hi),
+            std.math.clamp(s[2] * inv_da + d[2] * inv_sa, 0.0, hi),
+            std.math.clamp(sa * inv_da + da * inv_sa, 0.0, 1.0),
+        },
+        .difference => .{
+            std.math.clamp(s[0] * inv_da + d[0] * inv_sa + @abs(s[0] * da - d[0] * sa), 0.0, hi),
+            std.math.clamp(s[1] * inv_da + d[1] * inv_sa + @abs(s[1] * da - d[1] * sa), 0.0, hi),
+            std.math.clamp(s[2] * inv_da + d[2] * inv_sa + @abs(s[2] * da - d[2] * sa), 0.0, hi),
+            union_a,
         },
     };
 }
@@ -881,6 +1001,7 @@ pub const BackdropFilter = struct {
     blur_sigma: f32 = 0,
     tint: Color = Color.rgba(0, 0, 0, 0),
     opacity: f32 = 1.0,
+    color_filter: ?ColorFilter = null,
 };
 
 test "Rect intersection, union, and Mat2D hash stability" {
@@ -1026,4 +1147,97 @@ test "Display P3 / Rec.2020 gamut round-trip, PQ/HLG EOTF-OETF invertibility, HD
     try std.testing.expectApproxEqAbs(@as(f32, 0.73536), lin_mix.g, 1e-3);
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), lin_mix.b, 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), lin_mix.a, 1e-5);
+}
+
+test "Mat2D.concat/invert, 10 extended BlendModes, ColorFilter.blend & BackdropFilter.color_filter" {
+    const shear = Mat2D{ .a = 1.0, .b = 0.25, .c = 0.5, .d = 1.0, .tx = 12.0, .ty = 8.0 };
+    const tr = Mat2D.identity().translate(4.0, -2.0).concat(shear);
+    const pt = tr.mapPoint(10.0, 20.0);
+    const sheared = shear.mapPoint(10.0, 20.0);
+    const expected_pt = Mat2D.identity().translate(4.0, -2.0).mapPoint(sheared.x, sheared.y);
+    try std.testing.expectApproxEqAbs(expected_pt.x, pt.x, 1e-4);
+    try std.testing.expectApproxEqAbs(expected_pt.y, pt.y, 1e-4);
+
+    const inv = tr.invert().?;
+    const round_trip = tr.concat(inv);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), round_trip.a, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), round_trip.b, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), round_trip.c, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), round_trip.d, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), round_trip.tx, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), round_trip.ty, 1e-4);
+    try std.testing.expect((Mat2D{ .a = 1, .b = 2, .c = 2, .d = 4 }).invert() == null);
+
+    const src = [4]f32{ 0.4, 0.25, 0.1, 0.5 };
+    const dst = [4]f32{ 0.2, 0.4, 0.5, 0.5 };
+
+    const out_screen = blendPremul(src, dst, .screen);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.52), out_screen[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.55), out_screen[1], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.55), out_screen[2], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.75), out_screen[3], 1e-5);
+
+    const out_overlay = blendPremul(src, dst, .overlay);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.46), out_overlay[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.525), out_overlay[1], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.55), out_overlay[2], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.75), out_overlay[3], 1e-5);
+
+    const out_darken = blendPremul(src, dst, .darken);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.40), out_darken[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.45), out_darken[1], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.35), out_darken[2], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.75), out_darken[3], 1e-5);
+
+    const out_lighten = blendPremul(src, dst, .lighten);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.50), out_lighten[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.525), out_lighten[1], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.55), out_lighten[2], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.75), out_lighten[3], 1e-5);
+
+    const out_sin = blendPremul(src, dst, .source_in);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.20), out_sin[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.125), out_sin[1], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.05), out_sin[2], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), out_sin[3], 1e-5);
+
+    const out_satop = blendPremul(src, dst, .source_atop);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.30), out_satop[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.325), out_satop[1], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.30), out_satop[2], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.50), out_satop[3], 1e-5);
+
+    const out_dover = blendPremul(src, dst, .destination_over);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.40), out_dover[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.525), out_dover[1], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.55), out_dover[2], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.75), out_dover[3], 1e-5);
+
+    const out_din = blendPremul(src, dst, .destination_in);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.10), out_din[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.20), out_din[1], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), out_din[2], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), out_din[3], 1e-5);
+
+    const out_xor = blendPremul(src, dst, .xor);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.30), out_xor[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.325), out_xor[1], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.30), out_xor[2], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.50), out_xor[3], 1e-5);
+
+    const out_diff = blendPremul(src, dst, .difference);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.40), out_diff[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.40), out_diff[1], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.50), out_diff[2], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.75), out_diff[3], 1e-5);
+
+    const screen_cf = ColorFilter.tint(Color.rgba(0.5, 0.0, 0.0, 1.0), .screen).evalPremul(.{ 0.5, 0.5, 0.5, 1.0 });
+    try std.testing.expectApproxEqAbs(@as(f32, 0.75), screen_cf[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.50), screen_cf[1], 1e-5);
+
+    const bf = BackdropFilter{
+        .rect = .{ .x = 0, .y = 0, .w = 10, .h = 10 },
+        .color_filter = ColorFilter.grayscale(),
+    };
+    try std.testing.expect(bf.color_filter != null);
 }
