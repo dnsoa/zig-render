@@ -1,10 +1,22 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+const pkg_sheenbidi = @import("pkg/sheenbidi/build.zig");
+const pkg_zlib = @import("pkg/zlib/build.zig");
+const pkg_libpng = @import("pkg/libpng/build.zig");
+const pkg_freetype = @import("pkg/freetype/build.zig");
+const pkg_harfbuzz = @import("pkg/harfbuzz/build.zig");
+
 pub const Backend = enum {
     headless,
     impeller,
     native,
+};
+
+pub const TextShaperMode = enum {
+    auto,
+    harfbuzz,
+    pure_zig,
 };
 
 pub const NativeDriverOptions = struct {
@@ -36,7 +48,24 @@ const AppleSdkCache = struct {
     }
 };
 
-fn createBuildOptionsModule(b: *std.Build, backend: Backend, drivers: NativeDriverOptions) *std.Build.Module {
+fn resolveTextFlags(backend: Backend, t: std.Target, mode: TextShaperMode) struct { use_harfbuzz: bool, use_freetype: bool } {
+    const use_hb = switch (mode) {
+        .harfbuzz => true,
+        .pure_zig => false,
+        .auto => backend == .native,
+    };
+    // FreeType serves Linux/Android builds and `-Dbackend=headless -Dtext-shaper=harfbuzz` host tests.
+    const use_ft = use_hb and (t.os.tag == .linux or backend == .headless);
+    return .{ .use_harfbuzz = use_hb, .use_freetype = use_ft };
+}
+
+fn createBuildOptionsModule(
+    b: *std.Build,
+    backend: Backend,
+    drivers: NativeDriverOptions,
+    use_harfbuzz: bool,
+    use_freetype: bool,
+) *std.Build.Module {
     const opts = b.addOptions();
     opts.addOption(Backend, "backend", backend);
     opts.addOption(bool, "native_metal", drivers.metal);
@@ -44,7 +73,143 @@ fn createBuildOptionsModule(b: *std.Build, backend: Backend, drivers: NativeDriv
     opts.addOption(bool, "native_d3d11", drivers.d3d11);
     opts.addOption(bool, "native_vulkan", drivers.vulkan);
     opts.addOption(bool, "native_sw", drivers.sw);
+    opts.addOption(bool, "use_harfbuzz", use_harfbuzz);
+    opts.addOption(bool, "use_freetype", use_freetype);
     return opts.createModule();
+}
+
+const TextShaperLibs = struct {
+    sheenbidi: ?*std.Build.Step.Compile = null,
+    harfbuzz: ?*std.Build.Step.Compile = null,
+    freetype: ?*std.Build.Step.Compile = null,
+    libpng: ?*std.Build.Step.Compile = null,
+    zlib: ?*std.Build.Step.Compile = null,
+    sys_harfbuzz: bool = false,
+    sys_freetype: bool = false,
+    sys_libpng: bool = false,
+    sys_zlib: bool = false,
+    link_cpp: bool = false,
+
+    fn applyTo(self: TextShaperLibs, mod: *std.Build.Module, enable_ft: bool) void {
+        if (self.sheenbidi == null and self.harfbuzz == null and !self.sys_harfbuzz) return;
+        mod.link_libc = true;
+        if (self.link_cpp) mod.link_libcpp = true;
+        if (self.sheenbidi) |sb| mod.linkLibrary(sb);
+        if (self.harfbuzz) |hb| {
+            mod.linkLibrary(hb);
+        } else if (self.sys_harfbuzz) {
+            mod.linkSystemLibrary("harfbuzz", .{});
+        }
+        if (enable_ft) {
+            if (self.freetype) |ft| {
+                mod.linkLibrary(ft);
+            } else if (self.sys_freetype) {
+                mod.linkSystemLibrary("freetype", .{});
+            }
+            if (self.libpng) |pl| {
+                mod.linkLibrary(pl);
+            } else if (self.sys_libpng) {
+                mod.linkSystemLibrary("png", .{});
+            }
+            if (self.zlib) |zl| {
+                mod.linkLibrary(zl);
+            } else if (self.sys_zlib) {
+                mod.linkSystemLibrary("z", .{});
+            }
+        }
+    }
+};
+
+fn buildTextShaperLibs(
+    b: *std.Build,
+    sdk_cache: *AppleSdkCache,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    use_harfbuzz: bool,
+    use_freetype: bool,
+) !TextShaperLibs {
+    if (!use_harfbuzz) return .{};
+
+    var out: TextShaperLibs = .{};
+    const need_apple_sdk = target.result.os.tag == .macos and builtin.os.tag == .macos and !target.query.isNativeOs();
+
+    const sb_dep = b.dependencyLazy("sheenbidi_src", .{}) catch return error.LazyDependencyNeeded;
+    const sb_lib = pkg_sheenbidi.build(b, sb_dep, .{ .target = target, .optimize = optimize });
+    if (need_apple_sdk) sdk_cache.addPaths(b, sb_lib.root_module, null);
+    out.sheenbidi = sb_lib;
+
+    var ft_lib: ?*std.Build.Step.Compile = null;
+    var ft_inc: ?std.Build.LazyPath = null;
+    const ft_custom_inc: std.Build.LazyPath = b.path("pkg/freetype/include");
+    if (use_freetype) {
+        const sys_zlib = b.systemIntegrationOption("zlib", .{});
+        const sys_png = b.systemIntegrationOption("libpng", .{});
+        const sys_ft = b.systemIntegrationOption("freetype", .{});
+        out.sys_zlib = sys_zlib;
+        out.sys_libpng = sys_png;
+        out.sys_freetype = sys_ft;
+
+        var zlib_inc: ?std.Build.LazyPath = null;
+        if (!sys_zlib) {
+            const z_dep = b.dependencyLazy("zlib_src", .{}) catch return error.LazyDependencyNeeded;
+            const z_lib = pkg_zlib.build(b, z_dep, .{ .target = target, .optimize = optimize });
+            if (need_apple_sdk) sdk_cache.addPaths(b, z_lib.root_module, null);
+            out.zlib = z_lib;
+            zlib_inc = z_dep.path(pkg_zlib.include_subpath);
+        }
+
+        var png_inc: ?std.Build.LazyPath = null;
+        var png_gen_inc: ?std.Build.LazyPath = null;
+        if (!sys_png) {
+            const png_dep = b.dependencyLazy("libpng_src", .{}) catch return error.LazyDependencyNeeded;
+            const png_out = pkg_libpng.build(b, png_dep, .{
+                .target = target,
+                .optimize = optimize,
+                .zlib_lib = out.zlib,
+                .zlib_inc = zlib_inc,
+            });
+            if (need_apple_sdk) sdk_cache.addPaths(b, png_out.lib.root_module, null);
+            out.libpng = png_out.lib;
+            png_inc = png_dep.path(pkg_libpng.include_subpath);
+            png_gen_inc = png_out.gen_include_dir;
+        }
+
+        if (!sys_ft) {
+            const ft_dep = b.dependencyLazy("freetype_src", .{}) catch return error.LazyDependencyNeeded;
+            const built_ft = pkg_freetype.build(b, ft_dep, ft_custom_inc, .{
+                .target = target,
+                .optimize = optimize,
+                .libpng_lib = out.libpng,
+                .libpng_inc = png_inc,
+                .libpng_gen_inc = png_gen_inc,
+                .zlib_lib = out.zlib,
+                .zlib_inc = zlib_inc,
+            });
+            if (need_apple_sdk) sdk_cache.addPaths(b, built_ft.root_module, null);
+            ft_lib = built_ft;
+            ft_inc = ft_dep.path(pkg_freetype.include_subpath);
+            out.freetype = built_ft;
+        }
+    }
+
+    const sys_hb = b.systemIntegrationOption("harfbuzz", .{});
+    out.sys_harfbuzz = sys_hb;
+    if (!sys_hb) {
+        const hb_dep = b.dependencyLazy("harfbuzz_src", .{}) catch return error.LazyDependencyNeeded;
+        const hb_lib = pkg_harfbuzz.build(b, hb_dep, .{
+            .target = target,
+            .optimize = optimize,
+            .enable_freetype = use_freetype,
+            .freetype_lib = ft_lib,
+            .freetype_inc = ft_inc,
+            .freetype_custom_inc = if (use_freetype and ft_lib != null) ft_custom_inc else null,
+        });
+        if (need_apple_sdk) sdk_cache.addPaths(b, hb_lib.root_module, null);
+        out.harfbuzz = hb_lib;
+        out.link_cpp = target.result.abi != .msvc;
+    }
+
+    return out;
 }
 
 pub fn impellerDepName(t: std.Target) ?[]const u8 {
@@ -306,6 +471,7 @@ pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const backend = b.option(Backend, "backend", "Rendering backend (headless | impeller | native)") orelse .headless;
+    const text_shaper = b.option(TextShaperMode, "text-shaper", "Text shaping engine (auto | harfbuzz | pure_zig)") orelse .auto;
     const static_impeller = b.option(
         bool,
         "static-impeller",
@@ -331,7 +497,8 @@ pub fn build(b: *std.Build) !void {
     };
 
     var sdk_cache: AppleSdkCache = .{};
-    const build_options_mod = createBuildOptionsModule(b, backend, native_drivers);
+    const text_flags = resolveTextFlags(backend, target.result, text_shaper);
+    const build_options_mod = createBuildOptionsModule(b, backend, native_drivers, text_flags.use_harfbuzz, text_flags.use_freetype);
 
     const mod = b.addModule("zig_render", .{
         .root_source_file = b.path("src/lib.zig"),
@@ -346,6 +513,10 @@ pub fn build(b: *std.Build) !void {
         .optimize = optimize,
     });
     test_mod.addImport("build_options", build_options_mod);
+
+    const host_text_libs = try buildTextShaperLibs(b, &sdk_cache, target, optimize, text_flags.use_harfbuzz, text_flags.use_freetype);
+    host_text_libs.applyTo(mod, text_flags.use_freetype);
+    host_text_libs.applyTo(test_mod, text_flags.use_freetype);
 
     var macos_angle_dep: ?*std.Build.Dependency = null;
     var active_impeller_inc: ?std.Build.LazyPath = null;
@@ -506,7 +677,7 @@ pub fn build(b: *std.Build) !void {
             .target = resolved,
             .optimize = .debug,
         });
-        cross_mod.addImport("build_options", createBuildOptionsModule(b, .headless, .{}));
+        cross_mod.addImport("build_options", createBuildOptionsModule(b, .headless, .{}, false, false));
         const obj = b.addObject(.{
             .name = b.fmt("check-{s}", .{triple}),
             .root_module = cross_mod,
@@ -536,7 +707,7 @@ pub fn build(b: *std.Build) !void {
                 .optimize = .debug,
                 .link_libc = true,
             });
-            cross_mod.addImport("build_options", createBuildOptionsModule(b, .impeller, .{}));
+            cross_mod.addImport("build_options", createBuildOptionsModule(b, .impeller, .{}, false, false));
             cross_mod.addImport("c_imp", cross_tc.createModule());
             const obj = b.addObject(.{
                 .name = b.fmt("check-impeller-{s}", .{triple}),
@@ -547,6 +718,7 @@ pub fn build(b: *std.Build) !void {
     }
 
     if (backend == .native) {
+        const tier1_opts_mod = createBuildOptionsModule(b, .native, native_drivers, false, false);
         for ([_][]const u8{
             "aarch64-macos",
             "x86_64-macos",
@@ -558,26 +730,85 @@ pub fn build(b: *std.Build) !void {
         }) |triple| {
             const query = std.Target.Query.parse(.{ .arch_os_abi = triple }) catch @panic("invalid target triple");
             const resolved = b.resolveTargetQuery(query);
-            const cross_opts_mod = createBuildOptionsModule(b, .native, native_drivers);
             const cross_mod = b.createModule(.{
                 .root_source_file = b.path("src/lib.zig"),
                 .target = resolved,
                 .optimize = .debug,
             });
-            cross_mod.addImport("build_options", cross_opts_mod);
+            cross_mod.addImport("build_options", tier1_opts_mod);
             const obj = b.addObject(.{
                 .name = b.fmt("check-native-{s}", .{triple}),
                 .root_module = cross_mod,
             });
             check_step.dependOn(&obj.step);
 
-            if (resolved.result.os.tag == .windows) {
+            if (text_shaper != .pure_zig) {
+                const is_builtin_libc_cross = (resolved.result.os.tag == .linux and resolved.result.abi == .gnu) or
+                    (resolved.result.os.tag == .windows and resolved.result.abi == .gnu) or
+                    (builtin.os.tag == .macos and resolved.result.os.tag == .macos and resolved.result.cpu.arch == builtin.cpu.arch);
+                if (is_builtin_libc_cross) {
+                    const hb_ft = (resolved.result.os.tag == .linux);
+                    const hb_opts_mod = createBuildOptionsModule(b, .native, native_drivers, true, hb_ft);
+                    const hb_libs = try buildTextShaperLibs(b, &sdk_cache, resolved, .debug, true, hb_ft);
+                    if (resolved.result.os.tag == .windows) {
+                        // COFF `build-obj` cannot link static `.lib` archives directly; `win_test_exe`
+                        // and `win_ex_exe` link the full Windows-GNU stack below.
+                        if (hb_libs.sheenbidi) |sb| check_step.dependOn(&sb.step);
+                        if (hb_libs.harfbuzz) |hb| check_step.dependOn(&hb.step);
+
+                        const win_test_mod = b.createModule(.{
+                            .root_source_file = b.path("src/lib.zig"),
+                            .target = resolved,
+                            .optimize = .debug,
+                        });
+                        win_test_mod.addImport("build_options", hb_opts_mod);
+                        hb_libs.applyTo(win_test_mod, false);
+                        const win_test_exe = b.addTest(.{
+                            .name = b.fmt("check-test-native-{s}", .{triple}),
+                            .root_module = win_test_mod,
+                        });
+                        check_step.dependOn(&win_test_exe.step);
+
+                        const win_ex_mod = b.createModule(.{
+                            .root_source_file = b.path("src/example.zig"),
+                            .target = resolved,
+                            .optimize = .debug,
+                        });
+                        const win_zig_mod = b.createModule(.{
+                            .root_source_file = b.path("src/lib.zig"),
+                            .target = resolved,
+                            .optimize = .debug,
+                        });
+                        win_zig_mod.addImport("build_options", hb_opts_mod);
+                        hb_libs.applyTo(win_zig_mod, false);
+                        win_ex_mod.addImport("zig_render", win_zig_mod);
+                        const win_ex_exe = b.addExecutable(.{
+                            .name = b.fmt("check-exe-native-{s}", .{triple}),
+                            .root_module = win_ex_mod,
+                        });
+                        check_step.dependOn(&win_ex_exe.step);
+                    } else {
+                        const hb_cross_mod = b.createModule(.{
+                            .root_source_file = b.path("src/lib.zig"),
+                            .target = resolved,
+                            .optimize = .debug,
+                        });
+                        hb_cross_mod.addImport("build_options", hb_opts_mod);
+                        hb_libs.applyTo(hb_cross_mod, hb_ft);
+                        const hb_obj = b.addObject(.{
+                            .name = b.fmt("check-native-hb-{s}", .{triple}),
+                            .root_module = hb_cross_mod,
+                        });
+                        check_step.dependOn(&hb_obj.step);
+                    }
+                }
+            } else if (resolved.result.os.tag == .windows) {
                 const win_test_mod = b.createModule(.{
                     .root_source_file = b.path("src/lib.zig"),
                     .target = resolved,
                     .optimize = .debug,
                 });
-                win_test_mod.addImport("build_options", cross_opts_mod);
+                win_test_mod.addImport("build_options", tier1_opts_mod);
                 const win_test_exe = b.addTest(.{
                     .name = b.fmt("check-test-native-{s}", .{triple}),
                     .root_module = win_test_mod,

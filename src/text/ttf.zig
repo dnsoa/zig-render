@@ -77,6 +77,25 @@ pub const TtfFont = struct {
         return false;
     }
 
+    pub fn looksLikeSfntHeader(hdr: []const u8) bool {
+        if (looksLikeTrueTypeHeader(hdr)) return true;
+        if (hdr.len < 12) return false;
+        const top = readU32(hdr, 0) orelse return false;
+        if (top == 0x4F54544F) return true; // 'OTTO' CFF OpenType
+        if (top == 0x74746366) {
+            if (hdr.len < 16) return false;
+            const num_fonts = readU32(hdr, 8) orelse return false;
+            if (num_fonts == 0) return false;
+            const dir_off = readU32(hdr, 12) orelse return false;
+            if (@as(u64, dir_off) + 4 <= hdr.len) {
+                const sub_ver = readU32(hdr, dir_off) orelse return false;
+                return sub_ver == 0x4F54544F or sub_ver == 0x00010000 or sub_ver == 0x74727565;
+            }
+            return true;
+        }
+        return false;
+    }
+
     pub fn parse(data: []const u8) !TtfFont {
         return parseFace(data, 0);
     }

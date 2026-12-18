@@ -8,10 +8,12 @@ const ir = @import("../core/ir.zig");
 
 pub const types = @import("types.zig");
 pub const ttf = @import("ttf.zig");
+pub const ft = @import("freetype.zig");
 pub const dwrite = @import("dwrite.zig");
 pub const glyph_atlas = @import("atlas.zig");
 pub const unicode = @import("unicode.zig");
 pub const layout = @import("layout.zig");
+pub const shaper_hb = @import("shaper_hb.zig");
 
 pub const is_apple_ct = types.is_apple_ct;
 pub const is_win_dwrite = types.is_win_dwrite;
@@ -96,6 +98,8 @@ pub const MemoryFontEntry = struct {
     apple_cgfont: ?*anyopaque = null,
     dw_blob: ?*win_dwrite.DwMemBlob = null,
     dw_face: ?*anyopaque = null,
+    ft_face: ?*ft.FtFace = null,
+    hb_face: ?*anyopaque = null,
 };
 
 pub const TypoContext = struct {
@@ -132,11 +136,27 @@ pub const TypoContext = struct {
     };
 
     gpa: std.mem.Allocator,
+    mu: types.AtomicSpinLock = .{},
+    ft_lib: ft.FtLibrary = .{},
     fonts: std.ArrayListUnmanaged(MemoryFontEntry) = .empty,
+    hb_mem_fonts: std.ArrayListUnmanaged(shaper_hb.MemoryFontRef) = .empty,
+    sys_ft_cache: std.ArrayListUnmanaged(shaper_hb.SysFtCacheEntry) = .empty,
+    hb_face_cache: std.ArrayListUnmanaged(shaper_hb.HbFaceCacheEntry) = .empty,
     sys_sans: SysFontSlot = .{},
     sys_mono: SysFontSlot = .{},
     sys_serif: SysFontSlot = .{},
     sys_cjk: SysFontSlot = .{},
+
+    pub fn asBridge(self: *TypoContext) shaper_hb.TypoBridge {
+        return .{
+            .gpa = self.gpa,
+            .mu = &self.mu,
+            .ft_lib = &self.ft_lib,
+            .mem_fonts = &self.hb_mem_fonts,
+            .sys_ft_cache = &self.sys_ft_cache,
+            .hb_face_cache = &self.hb_face_cache,
+        };
+    }
 
     pub fn create(gpa: std.mem.Allocator) ?*TypoContext {
         const ctx = gpa.create(TypoContext) catch return null;
@@ -147,6 +167,8 @@ pub const TypoContext = struct {
     pub fn destroy(self: *TypoContext) void {
         const gpa = self.gpa;
         for (self.fonts.items) |entry| {
+            shaper_hb.releaseHbFace(entry.hb_face);
+            if (entry.ft_face) |ff| ff.release();
             if (comptime is_apple_ct) {
                 if (entry.apple_cgfont) |cg| types.zrCtReleaseRefFn(cg);
             }
@@ -159,6 +181,18 @@ pub const TypoContext = struct {
             gpa.free(entry.alias);
         }
         self.fonts.deinit(gpa);
+        self.hb_mem_fonts.deinit(gpa);
+        for (self.sys_ft_cache.items) |se| {
+            shaper_hb.releaseHbFace(se.hb_face);
+            if (se.face) |ff| ff.release();
+            gpa.free(se.path);
+        }
+        self.sys_ft_cache.deinit(gpa);
+        for (self.hb_face_cache.items) |he| {
+            shaper_hb.releaseHbFace(he.hb_face);
+        }
+        self.hb_face_cache.deinit(gpa);
+        self.ft_lib.deinit();
         self.sys_sans.deinit();
         self.sys_mono.deinit();
         self.sys_serif.deinit();
@@ -177,6 +211,19 @@ pub const TypoContext = struct {
             bytes_moved_to_shared = true;
         } else |_| {}
         errdefer if (shared_ttf) |sb| sb.release();
+
+        var ft_face: ?*ft.FtFace = null;
+        var hb_face: ?*anyopaque = null;
+        if (comptime types.use_freetype) {
+            if (ft.FtFace.createFromBytes(self.gpa, &self.ft_lib, font_bytes, 0)) |ff| {
+                ft_face = ff;
+                if (comptime types.use_harfbuzz) {
+                    hb_face = shaper_hb.createHbFaceFromBytes(ff.owned_bytes, 0);
+                }
+            } else |_| {}
+        }
+        errdefer shaper_hb.releaseHbFace(hb_face);
+        errdefer if (ft_face) |ff| ff.release();
 
         var cg_font: ?*anyopaque = null;
         if (comptime is_apple_ct) {
@@ -202,7 +249,7 @@ pub const TypoContext = struct {
             if (dw_blob) |db| db.release();
         };
 
-        if (shared_ttf == null and cg_font == null and dw_face == null) {
+        if (shared_ttf == null and cg_font == null and dw_face == null and ft_face == null) {
             return error.InvalidFontData;
         }
 
@@ -214,6 +261,8 @@ pub const TypoContext = struct {
             bytes_moved_to_shared = true;
         }
 
+        self.mu.lock();
+        defer self.mu.unlock();
         try self.fonts.append(self.gpa, .{
             .alias = owned_alias,
             .shared_ttf = shared_ttf,
@@ -221,10 +270,26 @@ pub const TypoContext = struct {
             .apple_cgfont = cg_font,
             .dw_blob = dw_blob,
             .dw_face = dw_face,
+            .ft_face = ft_face,
+            .hb_face = hb_face,
         });
+        self.hb_mem_fonts.append(self.gpa, .{
+            .alias = owned_alias,
+            .shared_ttf = shared_ttf,
+            .apple_cgfont = cg_font,
+            .dw_blob = dw_blob,
+            .dw_face = dw_face,
+            .ft_face = ft_face,
+            .hb_face = hb_face,
+        }) catch |err| {
+            _ = self.fonts.pop();
+            return err;
+        };
     }
 
-    pub fn findAlias(self: *const TypoContext, family: []const u8) ?*const MemoryFontEntry {
+    pub fn findAlias(self: *TypoContext, family: []const u8) ?*const MemoryFontEntry {
+        self.mu.lock();
+        defer self.mu.unlock();
         var i = self.fonts.items.len;
         while (i > 0) {
             i -= 1;
@@ -258,6 +323,7 @@ pub const NativeParagraph = struct {
     retained_dw_faces: []*anyopaque,
     retained_dw_blobs: []*win_dwrite.DwMemBlob,
     retained_shared_ttfs: []*SharedFontBlob,
+    retained_ft_faces: []*ft.FtFaceInstance = &.{},
 
     pub fn destroy(self: *NativeParagraph) void {
         const gpa = self.gpa;
@@ -269,6 +335,8 @@ pub const NativeParagraph = struct {
         }
         for (self.retained_dw_blobs) |db| db.release();
         for (self.retained_shared_ttfs) |sb| sb.release();
+        for (self.retained_ft_faces) |fi| fi.release();
+        if (self.retained_ft_faces.len > 0) gpa.free(self.retained_ft_faces);
         if (self.retained_shared_ttfs.len > 0) gpa.free(self.retained_shared_ttfs);
         if (self.retained_dw_blobs.len > 0) gpa.free(self.retained_dw_blobs);
         if (self.retained_dw_faces.len > 0) gpa.free(self.retained_dw_faces);
@@ -366,8 +434,11 @@ pub fn paragraphBuild(
         shared_ttfs.deinit(gpa);
     }
 
-    var style_stack: std.ArrayListUnmanaged(ir.TextStyle) = .empty;
-    defer style_stack.deinit(gpa);
+    var ft_faces: std.ArrayListUnmanaged(*ft.FtFaceInstance) = .empty;
+    errdefer {
+        for (ft_faces.items) |fi| fi.release();
+        ft_faces.deinit(gpa);
+    }
 
     var atoms: std.ArrayListUnmanaged(ShapedAtom) = .empty;
     defer atoms.deinit(gpa);
@@ -381,66 +452,89 @@ pub fn paragraphBuild(
     var has_default_style = false;
     var text_pos: u32 = 0;
 
-    for (span_ops) |op| {
-        switch (op) {
-            .push => |st| {
-                max_font_size = @max(max_font_size, @max(1.0, st.size));
-                if (!has_default_style and atoms.items.len == 0) {
-                    default_align = para_style.text_align orelse st.text_align;
-                    default_style = st;
-                    has_default_style = true;
-                }
-                try style_stack.append(gpa, st);
-            },
-            .pop => {
-                if (style_stack.items.len > 0) _ = style_stack.pop();
-            },
-            .placeholder => |spec| {
-                const st = if (style_stack.items.len > 0) style_stack.items[style_stack.items.len - 1] else default_style;
-                const ph_start = @min(@as(usize, text_pos), full_text.len);
-                const ph_end = @min(ph_start + 3, full_text.len);
-                text_pos = @intCast(ph_end);
-                const pm = layout.placeholderLineMetrics(spec);
-                try atoms.append(gpa, .{
-                    .source = .{ .fallback_cp = 0xFFFC },
-                    .glyph_id = 0,
-                    .is_color = false,
-                    .utf8_start = @intCast(ph_start),
-                    .utf8_end = @intCast(ph_end),
-                    .advance = @max(0.0, spec.width),
-                    .y_offset = 0,
-                    .ascent = pm.ascent,
-                    .descent = pm.descent,
-                    .line_height = pm.line_height,
-                    .font_size = @max(1.0, st.size),
-                    .color = st.color,
-                    .text_align = st.text_align,
-                    .is_newline = false,
-                    .is_space = false,
-                    .can_break_before = atoms.items.len > 0 and !atoms.items[atoms.items.len - 1].is_newline,
-                    .is_placeholder = true,
-                    .placeholder_spec = spec,
-                });
-            },
-            .text => |sl| {
-                const st = if (style_stack.items.len > 0) style_stack.items[style_stack.items.len - 1] else default_style;
-                const end_b = @min(@as(usize, sl.start) + @as(usize, sl.len), full_text.len);
-                text_pos = @max(text_pos, @as(u32, @intCast(end_b)));
-                if (end_b <= sl.start) continue;
-                try shapeSpanIntoAtoms(
-                    gpa,
-                    typo,
-                    st,
-                    full_text,
-                    sl.start,
-                    @intCast(end_b),
-                    &ct_fonts,
-                    &dw_faces,
-                    &dw_blobs,
-                    &shared_ttfs,
-                    &atoms,
-                );
-            },
+    if (comptime types.use_harfbuzz) {
+        const bridge = typo.asBridge();
+        try shaper_hb.shapeParagraph(
+            gpa,
+            &bridge,
+            para_style,
+            span_ops,
+            full_text,
+            gclusters,
+            &ct_fonts,
+            &dw_faces,
+            &dw_blobs,
+            &ft_faces,
+            &atoms,
+            &default_style,
+            &default_align,
+            &max_font_size,
+        );
+    } else {
+        var style_stack: std.ArrayListUnmanaged(ir.TextStyle) = .empty;
+        defer style_stack.deinit(gpa);
+
+        for (span_ops) |op| {
+            switch (op) {
+                .push => |st| {
+                    max_font_size = @max(max_font_size, @max(1.0, st.size));
+                    if (!has_default_style and atoms.items.len == 0) {
+                        default_align = para_style.text_align orelse st.text_align;
+                        default_style = st;
+                        has_default_style = true;
+                    }
+                    try style_stack.append(gpa, st);
+                },
+                .pop => {
+                    if (style_stack.items.len > 0) _ = style_stack.pop();
+                },
+                .placeholder => |spec| {
+                    const st = if (style_stack.items.len > 0) style_stack.items[style_stack.items.len - 1] else default_style;
+                    const ph_start = @min(@as(usize, text_pos), full_text.len);
+                    const ph_end = @min(ph_start + 3, full_text.len);
+                    text_pos = @intCast(ph_end);
+                    const pm = layout.placeholderLineMetrics(spec);
+                    try atoms.append(gpa, .{
+                        .source = .{ .fallback_cp = 0xFFFC },
+                        .glyph_id = 0,
+                        .is_color = false,
+                        .utf8_start = @intCast(ph_start),
+                        .utf8_end = @intCast(ph_end),
+                        .advance = @max(0.0, spec.width),
+                        .y_offset = 0,
+                        .ascent = pm.ascent,
+                        .descent = pm.descent,
+                        .line_height = pm.line_height,
+                        .font_size = @max(1.0, st.size),
+                        .color = st.color,
+                        .text_align = st.text_align,
+                        .is_newline = false,
+                        .is_space = false,
+                        .can_break_before = atoms.items.len > 0 and !atoms.items[atoms.items.len - 1].is_newline,
+                        .is_placeholder = true,
+                        .placeholder_spec = spec,
+                    });
+                },
+                .text => |sl| {
+                    const st = if (style_stack.items.len > 0) style_stack.items[style_stack.items.len - 1] else default_style;
+                    const end_b = @min(@as(usize, sl.start) + @as(usize, sl.len), full_text.len);
+                    text_pos = @max(text_pos, @as(u32, @intCast(end_b)));
+                    if (end_b <= sl.start) continue;
+                    try shapeSpanIntoAtoms(
+                        gpa,
+                        typo,
+                        st,
+                        full_text,
+                        sl.start,
+                        @intCast(end_b),
+                        &ct_fonts,
+                        &dw_faces,
+                        &dw_blobs,
+                        &shared_ttfs,
+                        &atoms,
+                    );
+                },
+            }
         }
     }
 
@@ -592,22 +686,37 @@ pub fn paragraphBuild(
                     var ell_st = default_style;
                     ell_st.letter_spacing = 0;
                     ell_st.word_spacing = 0;
-                    try shapeLineSegment(
-                        gpa,
-                        typo,
-                        typo.findAlias(ell_st.family),
-                        ell_st,
-                        @max(1.0, ell_st.size),
-                        @max(1.0, ell_st.line_height_multiplier),
-                        para_style.ellipsis,
-                        0,
-                        @intCast(para_style.ellipsis.len),
-                        &ct_fonts,
-                        &dw_faces,
-                        &dw_blobs,
-                        &shared_ttfs,
-                        &ellipsis_atoms,
-                    );
+                    if (comptime types.use_harfbuzz) {
+                        const bridge = typo.asBridge();
+                        try shaper_hb.shapeStandaloneText(
+                            gpa,
+                            &bridge,
+                            ell_st,
+                            para_style.ellipsis,
+                            &ct_fonts,
+                            &dw_faces,
+                            &dw_blobs,
+                            &ft_faces,
+                            &ellipsis_atoms,
+                        );
+                    } else {
+                        try shapeLineSegment(
+                            gpa,
+                            typo,
+                            typo.findAlias(ell_st.family),
+                            ell_st,
+                            @max(1.0, ell_st.size),
+                            @max(1.0, ell_st.line_height_multiplier),
+                            para_style.ellipsis,
+                            0,
+                            @intCast(para_style.ellipsis.len),
+                            &ct_fonts,
+                            &dw_faces,
+                            &dw_blobs,
+                            &shared_ttfs,
+                            &ellipsis_atoms,
+                        );
+                    }
                     for (ellipsis_atoms.items) |ea| ell_w += ea.advance;
                     var pen_x: f32 = 0;
                     for (ellipsis_atoms.items) |ea| {
@@ -731,22 +840,37 @@ pub fn paragraphBuild(
                 }
                 ell_st.letter_spacing = 0;
                 ell_st.word_spacing = 0;
-                try shapeLineSegment(
-                    gpa,
-                    typo,
-                    typo.findAlias(ell_st.family),
-                    ell_st,
-                    @max(1.0, ell_st.size),
-                    @max(1.0, ell_st.line_height_multiplier),
-                    para_style.ellipsis,
-                    0,
-                    @intCast(para_style.ellipsis.len),
-                    &ct_fonts,
-                    &dw_faces,
-                    &dw_blobs,
-                    &shared_ttfs,
-                    &ellipsis_atoms,
-                );
+                if (comptime types.use_harfbuzz) {
+                    const bridge = typo.asBridge();
+                    try shaper_hb.shapeStandaloneText(
+                        gpa,
+                        &bridge,
+                        ell_st,
+                        para_style.ellipsis,
+                        &ct_fonts,
+                        &dw_faces,
+                        &dw_blobs,
+                        &ft_faces,
+                        &ellipsis_atoms,
+                    );
+                } else {
+                    try shapeLineSegment(
+                        gpa,
+                        typo,
+                        typo.findAlias(ell_st.family),
+                        ell_st,
+                        @max(1.0, ell_st.size),
+                        @max(1.0, ell_st.line_height_multiplier),
+                        para_style.ellipsis,
+                        0,
+                        @intCast(para_style.ellipsis.len),
+                        &ct_fonts,
+                        &dw_faces,
+                        &dw_blobs,
+                        &shared_ttfs,
+                        &ellipsis_atoms,
+                    );
+                }
                 for (ellipsis_atoms.items) |ea| ell_w += ea.advance;
             }
             while (visible_end > line_atom_start) {
@@ -770,6 +894,23 @@ pub fn paragraphBuild(
             while (visible_end > line_atom_start and atoms.items[visible_end - 1].is_space) {
                 visible_end -= 1;
                 accum_w = @max(0.0, accum_w - atoms.items[visible_end].advance);
+            }
+            if (comptime types.use_harfbuzz) {
+                const bridge = typo.asBridge();
+                try shaper_hb.reshapeTruncatedCursiveTail(
+                    gpa,
+                    &bridge,
+                    &atoms,
+                    line_atom_start,
+                    &visible_end,
+                    &accum_w,
+                    full_text,
+                    resolved_base_dir,
+                    &ct_fonts,
+                    &dw_faces,
+                    &dw_blobs,
+                    &ft_faces,
+                );
             }
         }
 
@@ -874,6 +1015,9 @@ pub fn paragraphBuild(
 
         const container_w = if (std.math.isFinite(max_width) and max_width > 0) max_width else accum_w;
         const line_left = layout.resolveLineLeft(eff_align, resolved_base_dir, container_w, accum_w, justified);
+        const ell_byte: u32 = if (visible_end > line_atom_start) atoms.items[visible_end - 1].utf8_end else atoms.items[line_atom_start].utf8_start;
+
+        const has_bidi_line = try shaper_hb.reorderLineVisual(gpa, atoms.items[line_atom_start..visible_end], resolved_base_dir);
 
         var pen_x = line_left;
         var atom_i: usize = line_atom_start;
@@ -913,7 +1057,6 @@ pub fn paragraphBuild(
             });
             pen_x += at.advance;
         }
-        const ell_byte: u32 = if (visible_end > line_atom_start) atoms.items[visible_end - 1].utf8_end else atoms.items[line_atom_start].utf8_start;
         for (ellipsis_atoms.items) |ea| {
             try glyphs_list.append(gpa, .{
                 .source = ea.source,
@@ -943,24 +1086,48 @@ pub fn paragraphBuild(
         );
 
         const hb_atom: ?ShapedAtom = if (ended_by_hard_break and !line_truncated) atoms.items[line_atom_end] else null;
-        try layout.appendLineClustersFromAtoms(
-            gpa,
-            &clusters_list,
-            gclusters,
-            line_idx,
-            line_left,
-            atoms.items[line_atom_start..visible_end],
-            if (line_truncated) &.{} else atoms.items[visible_end..line_atom_end],
-            hb_atom,
-        );
+        if (has_bidi_line) {
+            try shaper_hb.appendVisualLineClusters(
+                gpa,
+                &clusters_list,
+                gclusters,
+                line_idx,
+                line_left,
+                atoms.items[line_atom_start..visible_end],
+                if (line_truncated) &.{} else atoms.items[visible_end..line_atom_end],
+                hb_atom,
+            );
+        } else {
+            try layout.appendLineClustersFromAtoms(
+                gpa,
+                &clusters_list,
+                gclusters,
+                line_idx,
+                line_left,
+                atoms.items[line_atom_start..visible_end],
+                if (line_truncated) &.{} else atoms.items[visible_end..line_atom_end],
+                hb_atom,
+            );
+        }
 
-        const byte_start: usize = atoms.items[line_atom_start].utf8_start;
-        const byte_end: usize = if (line_truncated)
-            (if (visible_end > line_atom_start) atoms.items[visible_end - 1].utf8_end else byte_start)
-        else if (ended_by_hard_break)
-            atoms.items[line_atom_end].utf8_start
-        else
-            atoms.items[line_atom_end - 1].utf8_end;
+        var byte_start: usize = atoms.items[line_atom_start].utf8_start;
+        var byte_end: usize = byte_start;
+        if (visible_end > line_atom_start) {
+            byte_start = std.math.maxInt(usize);
+            byte_end = 0;
+            for (atoms.items[line_atom_start..visible_end]) |a| {
+                byte_start = @min(byte_start, a.utf8_start);
+                byte_end = @max(byte_end, a.utf8_end);
+            }
+        }
+        if (!line_truncated and ended_by_hard_break) {
+            byte_end = @max(byte_end, atoms.items[line_atom_end].utf8_start);
+        } else if (!line_truncated and line_atom_end > visible_end) {
+            for (atoms.items[visible_end..line_atom_end]) |a| {
+                byte_start = @min(byte_start, a.utf8_start);
+                byte_end = @max(byte_end, a.utf8_end);
+            }
+        }
 
         longest_line = @max(longest_line, accum_w);
         try lines_list.append(gpa, .{
@@ -1055,6 +1222,11 @@ pub fn paragraphBuild(
         gpa.free(owned_dw_blobs);
     }
     const owned_shared_ttfs = try shared_ttfs.toOwnedSlice(gpa);
+    errdefer {
+        for (owned_shared_ttfs) |sb| sb.release();
+        gpa.free(owned_shared_ttfs);
+    }
+    const owned_ft_faces = try ft_faces.toOwnedSlice(gpa);
 
     np.* = .{
         .gpa = gpa,
@@ -1065,6 +1237,7 @@ pub fn paragraphBuild(
         .retained_dw_faces = owned_dw_faces,
         .retained_dw_blobs = owned_dw_blobs,
         .retained_shared_ttfs = owned_shared_ttfs,
+        .retained_ft_faces = owned_ft_faces,
     };
 
     inner.* = .{
@@ -1448,8 +1621,9 @@ pub fn paragraphHitTestByteOnLine(
 
     for (np.glyphs) |g| {
         if (g.line_idx != clamped) continue;
-        if (local_x < g.x + g.advance * 0.5) {
-            return std.math.clamp(@as(usize, g.utf8_start), lm.start_byte, lm.end_byte);
+        if (local_x >= g.x and local_x < g.x + g.advance) {
+            const hit = if (local_x < g.x + g.advance * 0.5) g.utf8_start else g.utf8_end;
+            return std.math.clamp(@as(usize, hit), lm.start_byte, lm.end_byte);
         }
     }
     return lm.end_byte;
@@ -1758,6 +1932,269 @@ test "PR-2 rich-text: decoration coalescing, letter/word spacing, cursive protec
     }
 }
 
+test "PR-3: multithreaded concurrent paragraphBuild sharing one TypoContext and SFNT/varfont hash checks" {
+    const gpa = std.testing.allocator;
+
+    // 1. Verify SFNT header discrimination (.otf accepted by looksLikeSfntHeader, rejected by looksLikeTrueTypeHeader)
+    const otto_hdr = "OTTO\x00\x01\x00\x10\x00\x00\x00\x00\x00\x00\x00\x00";
+    try std.testing.expect(TtfFont.looksLikeSfntHeader(otto_hdr));
+    try std.testing.expect(!TtfFont.looksLikeTrueTypeHeader(otto_hdr));
+
+    // 2. Verify stable font_id variation hash collision-freedom and canonical axis ordering
+    const h200 = types.computeFontHash(42, 0, &.{.{ .tag = "wght".*, .value = 200.0 }});
+    const h800 = types.computeFontHash(42, 0, &.{.{ .tag = "wght".*, .value = 800.0 }});
+    try std.testing.expect(h200 != h800);
+    const h_ab = types.computeFontHash(42, 0, &.{
+        .{ .tag = "wght".*, .value = 600.0 },
+        .{ .tag = "wdth".*, .value = 85.0 },
+    });
+    const h_ba = types.computeFontHash(42, 0, &.{
+        .{ .tag = "wdth".*, .value = 85.0 },
+        .{ .tag = "wght".*, .value = 600.0 },
+    });
+    try std.testing.expectEqual(h_ab, h_ba);
+
+    // 3. Multithreaded concurrent paragraphBuild stress test on one shared *TypoContext
+    const ttf_bytes = try buildMinimalTestTtf(gpa);
+    defer gpa.free(ttf_bytes);
+
+    const ctx = TypoContext.create(gpa).?;
+    defer ctx.destroy();
+    try ctx.registerFont(ttf_bytes, "MtTri");
+
+    const Worker = struct {
+        ctx: *TypoContext,
+        failed: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            const alloc = std.testing.allocator;
+            const text = "AA Hello العالم 世界\xEF\xBF\xBCAA AA\nLine2 العربية";
+            const ph_pos = std.mem.indexOf(u8, text, "\xEF\xBF\xBC").?;
+            const spans = [_]ir.SpanOp{
+                .{ .push = .{
+                    .family = "MtTri",
+                    .size = 18.0,
+                    .letter_spacing = 1.5,
+                    .decoration = .{ .underline = true },
+                } },
+                .{ .text = .{ .start = 0, .len = @intCast(ph_pos) } },
+                .{ .placeholder = .{ .id = 7, .width = 16.0, .height = 14.0 } },
+                .{ .text = .{ .start = @intCast(ph_pos + 3), .len = @intCast(text.len - (ph_pos + 3)) } },
+                .pop,
+            };
+            const pstyle = ir.ParagraphStyle{ .max_lines = 2, .ellipsis = "…", .base_direction = .auto };
+            var iter: usize = 0;
+            while (iter < 24) : (iter += 1) {
+                var para = paragraphBuild(alloc, self.ctx, pstyle, &spans, text, 140.0) catch {
+                    self.failed.store(true, .release);
+                    return;
+                };
+                defer para.release();
+                if (para.lines().len == 0 or para.metrics().longest_line_width <= 0) {
+                    self.failed.store(true, .release);
+                    return;
+                }
+            }
+        }
+    };
+
+    var w = Worker{ .ctx = ctx };
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*t| {
+        t.* = try std.Thread.spawn(.{}, Worker.run, .{&w});
+    }
+    for (&threads) |t| t.join();
+    try std.testing.expect(!w.failed.load(.acquire));
+}
+
+test "PR-3: HarfBuzz + SheenBidi BiDi, OTF CFF, variable font wght sync, and FailingAllocator OOM sweep" {
+    if (comptime !types.use_harfbuzz) return;
+    const gpa = std.testing.allocator;
+
+    const ttf_bytes = try buildMinimalTestTtf(gpa);
+    defer gpa.free(ttf_bytes);
+
+    const ctx = TypoContext.create(gpa).?;
+    defer ctx.destroy();
+    try ctx.registerFont(ttf_bytes, "HbTri");
+
+    // 1. FailingAllocator OOM sweep across HarfBuzz + SheenBidi pipeline (0 leaks)
+    {
+        const text = "AA Hello العالم\xEF\xBF\xBCAA AA";
+        const ph_pos = std.mem.indexOf(u8, text, "\xEF\xBF\xBC").?;
+        const spans = [_]ir.SpanOp{
+            .{ .push = .{ .family = "HbTri", .size = 16.0, .decoration = .{ .underline = true } } },
+            .{ .text = .{ .start = 0, .len = @intCast(ph_pos) } },
+            .{ .placeholder = .{ .id = 3, .width = 14.0, .height = 12.0 } },
+            .{ .text = .{ .start = @intCast(ph_pos + 3), .len = @intCast(text.len - (ph_pos + 3)) } },
+            .pop,
+        };
+        const pstyle = ir.ParagraphStyle{ .max_lines = 1, .ellipsis = "…" };
+
+        var fail_at: usize = 0;
+        var saw_ok = false;
+        while (fail_at < 160) : (fail_at += 1) {
+            var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_at });
+            if (paragraphBuild(failing.allocator(), ctx, pstyle, &spans, text, 90.0)) |p_val| {
+                var p = p_val;
+                defer p.release();
+                try std.testing.expectEqual(@as(u32, 1), p.metrics().line_count);
+                saw_ok = true;
+                break;
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+            }
+        }
+        try std.testing.expect(saw_ok);
+    }
+
+    // 2. OTF ('OTTO') CFF + Variable Font (wght 200 vs 800) sync & GlyphAtlas verification when present on POSIX host
+    if (comptime ttf.is_posix_fs) {
+        const readMaxFile = struct {
+            fn load(alloc: std.mem.Allocator, path: []const u8) ?[]u8 {
+                const fd = std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch return null;
+                defer std.Io.Threaded.closeFd(fd);
+                var buf: std.ArrayListUnmanaged(u8) = .empty;
+                var tmp: [32768]u8 = undefined;
+                while (true) {
+                    const n = std.posix.read(fd, &tmp) catch {
+                        buf.deinit(alloc);
+                        return null;
+                    };
+                    if (n == 0) break;
+                    if (buf.items.len + n > 32 * 1024 * 1024) {
+                        buf.deinit(alloc);
+                        return null;
+                    }
+                    buf.appendSlice(alloc, tmp[0..n]) catch {
+                        buf.deinit(alloc);
+                        return null;
+                    };
+                }
+                return buf.toOwnedSlice(alloc) catch {
+                    buf.deinit(alloc);
+                    return null;
+                };
+            }
+        }.load;
+
+        if (readMaxFile(gpa, "/System/Library/Fonts/Supplemental/STIXGeneral.otf")) |otf_bytes| {
+            defer gpa.free(otf_bytes);
+            try ctx.registerFont(otf_bytes, "OtfTest");
+            const otf_text = "HM";
+            const otf_spans = [_]ir.SpanOp{
+                .{ .push = .{ .family = "OtfTest", .size = 24.0 } },
+                .{ .text = .{ .start = 0, .len = @intCast(otf_text.len) } },
+                .pop,
+            };
+            var otf_p = try paragraphBuild(gpa, ctx, .{}, &otf_spans, otf_text, 400.0);
+            defer otf_p.release();
+            const np: *const NativeParagraph = @ptrCast(@alignCast(otf_p.inner.?.native_para.?));
+            try std.testing.expect(np.glyphs.len >= 2);
+            var atlas = GlyphAtlas.init(gpa);
+            defer atlas.deinit();
+            var grew: ?u32 = null;
+            const entry = try atlas.resolveGlyph(np.glyphs[0], 1.0, &grew);
+            try std.testing.expect(entry.has_ink);
+        }
+
+        if (readMaxFile(gpa, "/System/Library/Fonts/SFNS.ttf")) |var_bytes| {
+            defer gpa.free(var_bytes);
+            try ctx.registerFont(var_bytes, "VarSf");
+            const vtext = "MMMM";
+            const v200 = [_]ir.FontVariation{.{ .tag = "wght".*, .value = 200.0 }};
+            const v800 = [_]ir.FontVariation{.{ .tag = "wght".*, .value = 800.0 }};
+            const s200 = [_]ir.SpanOp{
+                .{ .push = .{ .family = "VarSf", .size = 28.0, .variations = &v200 } },
+                .{ .text = .{ .start = 0, .len = @intCast(vtext.len) } },
+                .pop,
+            };
+            const s800 = [_]ir.SpanOp{
+                .{ .push = .{ .family = "VarSf", .size = 28.0, .variations = &v800 } },
+                .{ .text = .{ .start = 0, .len = @intCast(vtext.len) } },
+                .pop,
+            };
+            var p200 = try paragraphBuild(gpa, ctx, .{}, &s200, vtext, 400.0);
+            defer p200.release();
+            var p800 = try paragraphBuild(gpa, ctx, .{}, &s800, vtext, 400.0);
+            defer p800.release();
+
+            const np200: *const NativeParagraph = @ptrCast(@alignCast(p200.inner.?.native_para.?));
+            const np800: *const NativeParagraph = @ptrCast(@alignCast(p800.inner.?.native_para.?));
+            try std.testing.expect(np200.glyphs.len > 0 and np800.glyphs.len > 0);
+            const h200 = switch (np200.glyphs[0].source) {
+                .ct_font => |cf| cf.font_hash,
+                .ft_face => |ff| ff.font_hash,
+                .dw_face => |df| df.font_hash,
+                else => @as(u64, 0),
+            };
+            const h800 = switch (np800.glyphs[0].source) {
+                .ct_font => |cf| cf.font_hash,
+                .ft_face => |ff| ff.font_hash,
+                .dw_face => |df| df.font_hash,
+                else => @as(u64, 0),
+            };
+            try std.testing.expect(h200 != 0 and h800 != 0 and h200 != h800);
+            try std.testing.expect(p800.lines()[0].width > p200.lines()[0].width);
+        }
+    }
+}
+
+test "R1-H1: BiDi visual reordering preserves ClusterRecord utf8_start ordering for ir.zig binary search queries" {
+    if (comptime !types.use_harfbuzz) return;
+    const gpa = std.testing.allocator;
+
+    const ttf_bytes = try buildMinimalTestTtf(gpa);
+    defer gpa.free(ttf_bytes);
+
+    const ctx = TypoContext.create(gpa).?;
+    defer ctx.destroy();
+    try ctx.registerFont(ttf_bytes, "BidiTri");
+
+    const text = "ab\u{05D0}\u{05D1}cd";
+    const spans = [_]ir.SpanOp{
+        .{ .push = .{ .family = "BidiTri", .size = 18.0 } },
+        .{ .text = .{ .start = 0, .len = @intCast(text.len) } },
+        .pop,
+    };
+
+    var para = try paragraphBuild(gpa, ctx, .{}, &spans, text, 500.0);
+    defer para.release();
+
+    const pi = para.inner.?;
+    try std.testing.expectEqual(@as(usize, 6), pi.clusters.len);
+    const expected_starts = [_]u32{ 0, 1, 2, 4, 6, 7 };
+    for (pi.clusters, 0..) |c, i| {
+        try std.testing.expectEqual(expected_starts[i], c.utf8_start);
+        if (i > 0) try std.testing.expect(c.utf8_start > pi.clusters[i - 1].utf8_start);
+    }
+
+    // Hebrew run [2..4] ('א') and [4..6] ('ב') must be visually reversed (L->R: ב then א).
+    try std.testing.expectEqual(@as(u8, 1), pi.clusters[2].bidi_level);
+    try std.testing.expectEqual(@as(u8, 1), pi.clusters[3].bidi_level);
+    try std.testing.expect(pi.clusters[3].visual_x < pi.clusters[2].visual_x);
+
+    // Editor queries depending on `lowerBoundStart` / `lineClusterSlice` must resolve accurately.
+    try std.testing.expectEqual(@as(usize, 2), para.snapToGraphemeBoundary(3));
+    try std.testing.expectEqual(@as(usize, 4), para.snapToGraphemeBoundary(5));
+
+    const cm = para.caretMetricsForPosition(.{ .byte_offset = 2, .affinity = .downstream });
+    try std.testing.expectEqual(ir.TextDirection.rtl, cm.direction);
+    try std.testing.expectApproxEqAbs(pi.clusters[2].visual_x + pi.clusters[2].advance, cm.x, 1e-3);
+
+    var sel_boxes: [8]ir.TextBox = undefined;
+    const sel_count = para.selectionRectsBuf(2, 6, .tight, &sel_boxes);
+    try std.testing.expect(sel_count >= 1);
+    const expected_left = pi.clusters[3].visual_x;
+    const expected_right = pi.clusters[2].visual_x + pi.clusters[2].advance;
+    try std.testing.expectApproxEqAbs(expected_left, sel_boxes[0].rect.x, 1e-3);
+    try std.testing.expectApproxEqAbs(expected_right, sel_boxes[0].rect.x + sel_boxes[0].rect.w, 1e-3);
+
+    const hit_heb2 = para.hitTestPoint(.{ .x = pi.clusters[3].visual_x + pi.clusters[3].advance * 0.25, .y = 4.0 });
+    try std.testing.expect(hit_heb2.byte_offset == 4 or hit_heb2.byte_offset == 6);
+}
+
 test {
     _ = glyph_atlas;
+    _ = shaper_hb;
 }
