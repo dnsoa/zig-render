@@ -120,6 +120,13 @@ const TextShaperLibs = struct {
     }
 };
 
+pub const TextLibSourceOptions = struct {
+    system_zlib: bool = false,
+    system_libpng: bool = false,
+    system_freetype: bool = false,
+    system_harfbuzz: bool = false,
+};
+
 fn buildTextShaperLibs(
     b: *std.Build,
     sdk_cache: *AppleSdkCache,
@@ -127,6 +134,7 @@ fn buildTextShaperLibs(
     optimize: std.builtin.OptimizeMode,
     use_harfbuzz: bool,
     use_freetype: bool,
+    sources: TextLibSourceOptions,
 ) !TextShaperLibs {
     if (!use_harfbuzz) return .{};
 
@@ -140,9 +148,9 @@ fn buildTextShaperLibs(
 
     if (use_freetype) {
         const ft_custom_inc: std.Build.LazyPath = b.path("pkg/freetype/include");
-        const sys_zlib = b.systemIntegrationOption("zlib", .{});
-        const sys_png = b.systemIntegrationOption("libpng", .{});
-        const sys_ft = b.systemIntegrationOption("freetype", .{});
+        const sys_zlib = sources.system_zlib;
+        const sys_png = sources.system_libpng;
+        const sys_ft = sources.system_freetype;
         out.sys_zlib = sys_zlib;
         out.sys_libpng = sys_png;
         out.sys_freetype = sys_ft;
@@ -188,7 +196,7 @@ fn buildTextShaperLibs(
         }
     }
 
-    const sys_hb = b.systemIntegrationOption("harfbuzz", .{});
+    const sys_hb = sources.system_harfbuzz;
     out.sys_harfbuzz = sys_hb;
     if (!sys_hb) {
         const hb_dep = b.dependencyLazy("harfbuzz_src", .{}) catch return error.LazyDependencyNeeded;
@@ -488,6 +496,29 @@ pub fn build(b: *std.Build) !void {
         .sw = b.option(bool, "native-sw", "Enable SIMD CPU software driver in native backend (default: true)") orelse true,
     };
 
+    const text_lib_sources: TextLibSourceOptions = .{
+        .system_zlib = b.option(
+            bool,
+            "system-zlib",
+            "Link system libz instead of vendored zlib (also enabled by -fsys=zlib)",
+        ) orelse b.systemIntegrationOption("zlib", .{}),
+        .system_libpng = b.option(
+            bool,
+            "system-libpng",
+            "Link system libpng instead of vendored libpng (also enabled by -fsys=libpng)",
+        ) orelse b.systemIntegrationOption("libpng", .{}),
+        .system_freetype = b.option(
+            bool,
+            "system-freetype",
+            "Link system freetype instead of vendored freetype (also enabled by -fsys=freetype)",
+        ) orelse b.systemIntegrationOption("freetype", .{}),
+        .system_harfbuzz = b.option(
+            bool,
+            "system-harfbuzz",
+            "Link system harfbuzz instead of vendored harfbuzz (also enabled by -fsys=harfbuzz)",
+        ) orelse b.systemIntegrationOption("harfbuzz", .{}),
+    };
+
     var sdk_cache: AppleSdkCache = .{};
     const text_flags = resolveTextFlags(backend, target.result, text_shaper);
     const build_options_mod = createBuildOptionsModule(b, backend, native_drivers, text_flags.use_harfbuzz, text_flags.use_freetype);
@@ -506,7 +537,7 @@ pub fn build(b: *std.Build) !void {
     });
     test_mod.addImport("build_options", build_options_mod);
 
-    const host_text_libs = try buildTextShaperLibs(b, &sdk_cache, target, optimize, text_flags.use_harfbuzz, text_flags.use_freetype);
+    const host_text_libs = try buildTextShaperLibs(b, &sdk_cache, target, optimize, text_flags.use_harfbuzz, text_flags.use_freetype, text_lib_sources);
     host_text_libs.applyTo(mod, text_flags.use_freetype);
     host_text_libs.applyTo(test_mod, text_flags.use_freetype);
 
@@ -621,6 +652,51 @@ pub fn build(b: *std.Build) !void {
         }
     }
     test_step.dependOn(&run_tests.step);
+
+    // Verify vendored zlib/libpng export zero unprefixed symbols that would collide
+    // with a host application's own static zlib or libpng.
+    if (host_text_libs.zlib != null and host_text_libs.libpng != null and host_text_libs.freetype != null) {
+        const iso_wf = b.addWriteFiles();
+        const iso_src = iso_wf.add("symbol_isolation_test.zig",
+            \\extern fn FT_Init_FreeType(alibrary: *?*anyopaque) c_int;
+            \\extern fn FT_Done_FreeType(library: ?*anyopaque) c_int;
+            \\extern fn z_zlibVersion() [*:0]const u8;
+            \\extern fn zr_png_access_version_number() u32;
+            \\
+            \\// Deliberately define conflicting unprefixed host zlib & libpng symbols.
+            \\export fn inflate(_: ?*anyopaque, _: c_int) c_int { return 0; }
+            \\export fn deflate(_: ?*anyopaque, _: c_int) c_int { return 0; }
+            \\export fn crc32(_: c_ulong, _: ?*const u8, _: c_uint) c_ulong { return 0; }
+            \\export fn adler32(_: c_ulong, _: ?*const u8, _: c_uint) c_ulong { return 0; }
+            \\export var z_errmsg: [10]?[*:0]const u8 = @splat(null);
+            \\export fn png_create_read_struct(_: ?[*:0]const u8, _: ?*anyopaque, _: ?*anyopaque, _: ?*anyopaque) ?*anyopaque { return null; }
+            \\export fn png_read_info(_: ?*anyopaque, _: ?*anyopaque) void {}
+            \\export fn png_destroy_read_struct(_: ?*?*anyopaque, _: ?*?*anyopaque, _: ?*?*anyopaque) void {}
+            \\
+            \\test "vendored zlib/libpng symbols do not collide with host zlib/libpng" {
+            \\    var lib: ?*anyopaque = null;
+            \\    try @import("std").testing.expectEqual(@as(c_int, 0), FT_Init_FreeType(&lib));
+            \\    defer _ = FT_Done_FreeType(lib);
+            \\    try @import("std").testing.expect(z_zlibVersion()[0] != 0);
+            \\    try @import("std").testing.expect(zr_png_access_version_number() >= 10600);
+            \\}
+            \\
+        );
+        const iso_mod = b.createModule(.{
+            .root_source_file = iso_src,
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        iso_mod.linkLibrary(host_text_libs.freetype.?);
+        iso_mod.linkLibrary(host_text_libs.libpng.?);
+        iso_mod.linkLibrary(host_text_libs.zlib.?);
+        const iso_test = b.addTest(.{
+            .name = "check-zlib-libpng-symbol-isolation",
+            .root_module = iso_mod,
+        });
+        test_step.dependOn(&b.addRunArtifact(iso_test).step);
+    }
 
     const example_mod = b.createModule(.{
         .root_source_file = b.path("src/example.zig"),
@@ -741,7 +817,7 @@ pub fn build(b: *std.Build) !void {
                 if (is_builtin_libc_cross) {
                     const hb_ft = (resolved.result.os.tag == .linux);
                     const hb_opts_mod = createBuildOptionsModule(b, .native, native_drivers, true, hb_ft);
-                    const hb_libs = try buildTextShaperLibs(b, &sdk_cache, resolved, .debug, true, hb_ft);
+                    const hb_libs = try buildTextShaperLibs(b, &sdk_cache, resolved, .debug, true, hb_ft, .{});
                     if (resolved.result.os.tag == .windows) {
                         // COFF `build-obj` cannot link static `.lib` archives directly; `win_test_exe`
                         // and `win_ex_exe` link the full Windows-GNU stack below.
