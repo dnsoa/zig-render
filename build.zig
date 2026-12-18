@@ -260,11 +260,10 @@ fn installNamedRuntimeLib(
     dest_dir: std.Build.InstallDir,
     named_key: []const u8,
     dest_name: []const u8,
-) bool {
-    const lp = zb.named_lazy_paths.get(named_key) orelse return false;
+) void {
+    const lp = zb.named_lazy_paths.get(named_key) orelse return;
     const inst = b.addInstallFileWithDir(lp, dest_dir, dest_name);
     step.dependOn(&inst.step);
-    return true;
 }
 
 /// Stage dynamic runtime shared libraries (`impeller.dll`, `libimpeller.dylib`,
@@ -276,7 +275,7 @@ pub fn installRuntimeLibs(
     step: *std.Build.Step,
     target: std.Build.ResolvedTarget,
     dest_dir: std.Build.InstallDir,
-) !void {
+) error{LazyDependencyNeeded}!void {
     return installRuntimeLibsFromBuilder(b, zr_dep.builder, step, target, dest_dir);
 }
 
@@ -286,37 +285,21 @@ fn installRuntimeLibsFromBuilder(
     step: *std.Build.Step,
     target: std.Build.ResolvedTarget,
     dest_dir: std.Build.InstallDir,
-) !void {
+) error{LazyDependencyNeeded}!void {
     const t = target.result;
-    var missing_lazy = false;
 
     if (t.os.tag == .windows) {
-        _ = installNamedRuntimeLib(b, zb, step, dest_dir, "impeller_runtime_lib", "impeller.dll");
-        const has_angle_named = installNamedRuntimeLib(b, zb, step, dest_dir, "angle_runtime_egl", "libEGL.dll");
-        _ = installNamedRuntimeLib(b, zb, step, dest_dir, "angle_runtime_gles", "libGLESv2.dll");
-        _ = installNamedRuntimeLib(b, zb, step, dest_dir, "angle_runtime_d3dcompiler", "d3dcompiler_47.dll");
-        if (!has_angle_named) {
-            if (angleDepName(t)) |ang| {
-                if (zb.dependencyLazy(ang.dep, .{})) |ang_dep| {
-                    for ([_][]const u8{ "libEGL.dll", "libGLESv2.dll", "d3dcompiler_47.dll" }) |dll| {
-                        const src_rel = b.fmt("{s}bin/{s}", .{ ang.prefix, dll });
-                        const inst = b.addInstallFileWithDir(ang_dep.path(src_rel), dest_dir, dll);
-                        step.dependOn(&inst.step);
-                    }
-                } else |_| {
-                    missing_lazy = true;
-                }
-            }
-        }
+        installNamedRuntimeLib(b, zb, step, dest_dir, "impeller_runtime_lib", "impeller.dll");
+        installNamedRuntimeLib(b, zb, step, dest_dir, "angle_runtime_egl", "libEGL.dll");
+        installNamedRuntimeLib(b, zb, step, dest_dir, "angle_runtime_gles", "libGLESv2.dll");
+        installNamedRuntimeLib(b, zb, step, dest_dir, "angle_runtime_d3dcompiler", "d3dcompiler_47.dll");
     } else if (t.os.tag == .macos) {
-        _ = installNamedRuntimeLib(b, zb, step, dest_dir, "impeller_runtime_lib", "libimpeller.dylib");
-        _ = installNamedRuntimeLib(b, zb, step, dest_dir, "angle_runtime_egl", "libEGL.dylib");
-        _ = installNamedRuntimeLib(b, zb, step, dest_dir, "angle_runtime_gles", "libGLESv2.dylib");
+        installNamedRuntimeLib(b, zb, step, dest_dir, "impeller_runtime_lib", "libimpeller.dylib");
+        installNamedRuntimeLib(b, zb, step, dest_dir, "angle_runtime_egl", "libEGL.dylib");
+        installNamedRuntimeLib(b, zb, step, dest_dir, "angle_runtime_gles", "libGLESv2.dylib");
     } else if (t.os.tag == .linux and t.abi != .android) {
-        _ = installNamedRuntimeLib(b, zb, step, dest_dir, "impeller_runtime_lib", "libimpeller.so");
+        installNamedRuntimeLib(b, zb, step, dest_dir, "impeller_runtime_lib", "libimpeller.so");
     }
-
-    if (missing_lazy) return error.LazyDependencyNeeded;
 }
 
 pub fn build(b: *std.Build) !void {
