@@ -477,6 +477,21 @@ pub fn build(b: *std.Build) !void {
     example_step.dependOn(&install_example.step);
 
     const check_step = b.step("check", "Cross-target semantic check across desktop & mobile triples");
+
+    // Hard architectural guardrail: `src/core/ir.zig` must compile and pass its unit tests
+    // in complete isolation (zero `build_options`, zero `link_libc`/C modules, zero `text/` or `backends/`).
+    const core_iso_test = b.addTest(.{
+        .name = "check-core-ir-isolation",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/core/ir.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_core_iso_test = b.addRunArtifact(core_iso_test);
+    test_step.dependOn(&run_core_iso_test.step);
+    check_step.dependOn(&core_iso_test.step);
+
     for ([_][]const u8{
         "aarch64-macos",
         "x86_64-linux-gnu",
