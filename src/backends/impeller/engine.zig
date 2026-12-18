@@ -33,7 +33,9 @@ const zrMetalBackingDestroy = metal_ffi.zrMetalBackingDestroy;
 const zrMetalBackingInvalidate = metal_ffi.zrMetalBackingInvalidate;
 const zrMetalBackingIsValid = metal_ffi.zrMetalBackingIsValid;
 const zrMetalSeedDrawableCreate = metal_ffi.zrMetalSeedDrawableCreate;
+const zrMetalSeedDrawableCreateWithPipeline = metal_ffi.zrMetalSeedDrawableCreateWithPipeline;
 const zrMetalTileDrawableCreate = metal_ffi.zrMetalTileDrawableCreate;
+const zrMetalTileDrawableCreateWithPipeline = metal_ffi.zrMetalTileDrawableCreateWithPipeline;
 const zrMetalPresentVideoOnly = metal_ffi.zrMetalPresentVideoOnly;
 const zrMetalStageIosurfaceToRgba = metal_ffi.zrMetalStageIosurfaceToRgba;
 
@@ -66,13 +68,36 @@ fn freeMallocBlob(raw: ?*anyopaque) callconv(.c) void {
     free(raw);
 }
 
+threadlocal var active_imp_pipeline: geom.ColorPipeline = .{};
+threadlocal var active_imp_engine: ?*Engine = null;
+
+fn isNonBt709Active() bool {
+    return active_imp_pipeline.primaries != .bt709 and active_imp_pipeline.primaries != .bt601;
+}
+
 fn toImpColor(c: geom.Color) imp.ImpellerColor {
+    if (isNonBt709Active()) {
+        const ui_pipe = geom.ColorPipeline{
+            .primaries = active_imp_pipeline.primaries,
+            .transfer = .srgb,
+            .sdr_white_nits = active_imp_pipeline.sdr_white_nits,
+            .max_headroom = 1.0,
+        };
+        const mapped = color_conv.mapColorToPipeline(.{ c.r, c.g, c.b }, geom.ColorSpace.srgb, ui_pipe, true);
+        return .{
+            .red = mapped[0],
+            .green = mapped[1],
+            .blue = mapped[2],
+            .alpha = c.a,
+            .color_space = imp.kImpellerColorSpaceSRGB,
+        };
+    }
     return .{
         .red = c.r,
         .green = c.g,
         .blue = c.b,
         .alpha = c.a,
-        .color_space = imp.kImpellerColorSpaceSRGB,
+        .color_space = if (c.isExtended()) imp.kImpellerColorSpaceExtendedSRGB else imp.kImpellerColorSpaceSRGB,
     };
 }
 
@@ -604,70 +629,65 @@ fn encodeBoxShadow(b: imp.ImpellerDisplayListBuilder, s: canvas.BoxShadow) void 
 
 pub const convertNv12ToRgbaCpu = color_conv.convertNv12ToRgbaCpu;
 
-fn stageExternalFrameAsImpellerTexture(
+fn stageExternalSubRectAsImpellerTexture(
     ctx: imp.ImpellerContext,
     frame: ext.ExternalFrame,
+    raw_sub: color_conv.SubRect,
 ) imp.ImpellerTexture {
     if (frame.width == 0 or frame.height == 0) return null;
-    const px_count = std.math.mul(usize, frame.width, frame.height) catch return null;
+    const sub = raw_sub.clampTo(frame.width, frame.height);
+    if (sub.w == 0 or sub.h == 0) return null;
+
+    const px_count = std.math.mul(usize, sub.w, sub.h) catch return null;
     const byte_len = std.math.mul(usize, px_count, 4) catch return null;
 
     const blob_raw = malloc(byte_len) orelse return null;
     const dst: []u8 = @as([*]u8, @ptrCast(blob_raw))[0..byte_len];
 
+    const sdr_pipe = geom.ColorPipeline{
+        .primaries = active_imp_pipeline.primaries,
+        .transfer = .srgb,
+        .sdr_white_nits = active_imp_pipeline.sdr_white_nits,
+        .max_headroom = 1.0,
+    };
+
     var staged_ok = false;
     switch (frame.buffer) {
         .iosurface => |ios| {
             if (comptime is_apple_metal) {
-                staged_ok = zrMetalStageIosurfaceToRgba(
-                    ios.surface,
-                    formatToMetalCode(ios.format),
-                    if (frame.color_space.matrix == .bt601) 1 else 0,
-                    if (frame.color_space.range == .full) 1 else 0,
-                    dst.ptr,
-                    frame.width,
-                    frame.height,
-                ) != 0;
+                staged_ok = metal_ffi.stageIosurfaceSubRect(ios.surface, ios.format, frame.color_space, sdr_pipe, sub, dst);
+                if (!staged_ok and sub.x == 0 and sub.y == 0 and sub.w == frame.width and sub.h == frame.height) {
+                    staged_ok = zrMetalStageIosurfaceToRgba(
+                        ios.surface,
+                        formatToMetalCode(ios.format),
+                        if (frame.color_space.matrix == .bt601) 1 else 0,
+                        if (frame.color_space.range == .full) 1 else 0,
+                        dst.ptr,
+                        frame.width,
+                        frame.height,
+                    ) != 0;
+                }
             }
         },
         .cpu => |cpu| {
-            switch (cpu.format) {
-                .rgba8 => {
-                    const stride: usize = if (cpu.strides[0] >= frame.width * 4) cpu.strides[0] else frame.width * 4;
-                    if (cpu.planes[0].len >= stride * (frame.height - 1) + frame.width * 4) {
-                        var row: usize = 0;
-                        while (row < frame.height) : (row += 1) {
-                            const s_off = row * stride;
-                            const d_off = row * frame.width * 4;
-                            @memcpy(dst[d_off .. d_off + frame.width * 4], cpu.planes[0][s_off .. s_off + frame.width * 4]);
-                        }
-                        staged_ok = true;
-                    }
-                },
-                .bgra8 => {
-                    const stride: usize = if (cpu.strides[0] >= frame.width * 4) cpu.strides[0] else frame.width * 4;
-                    if (cpu.planes[0].len >= stride * (frame.height - 1) + frame.width * 4) {
-                        var row: usize = 0;
-                        while (row < frame.height) : (row += 1) {
-                            const s_row = cpu.planes[0][row * stride ..];
-                            const d_row = dst[row * frame.width * 4 ..];
-                            var x: usize = 0;
-                            while (x < frame.width) : (x += 1) {
-                                d_row[x * 4 + 0] = s_row[x * 4 + 2];
-                                d_row[x * 4 + 1] = s_row[x * 4 + 1];
-                                d_row[x * 4 + 2] = s_row[x * 4 + 0];
-                                d_row[x * 4 + 3] = s_row[x * 4 + 3];
-                            }
-                        }
-                        staged_ok = true;
-                    }
-                },
-                .nv12 => {
-                    staged_ok = convertNv12ToRgbaCpu(cpu, frame.color_space, frame.width, frame.height, dst);
-                },
+            staged_ok = color_conv.stageCpuSubRectToRgba(cpu, frame.color_space, sdr_pipe, frame.width, frame.height, sub, dst);
+        },
+        .dmabuf, .dxgi_shared, .ahardware_buffer => {
+            if (active_imp_engine) |eng| {
+                if (eng.mode == .gles and eng.gl_procs != null) {
+                    staged_ok = eng.gles_video.stageExternalSubRect(
+                        eng.gl_procs.?,
+                        eng.egl_procs,
+                        eng.egl_display,
+                        frame,
+                        sub,
+                        sdr_pipe,
+                        false,
+                        dst,
+                    );
+                }
             }
         },
-        else => {},
     }
 
     if (!staged_ok) {
@@ -677,7 +697,7 @@ fn stageExternalFrameAsImpellerTexture(
 
     const desc = imp.ImpellerTextureDescriptor{
         .pixel_format = imp.kImpellerPixelFormatRGBA8888,
-        .size = .{ .width = frame.width, .height = frame.height },
+        .size = .{ .width = @intCast(sub.w), .height = @intCast(sub.h) },
         .mip_count = 1,
     };
     const mapping = imp.ImpellerMapping{
@@ -693,36 +713,65 @@ fn stageExternalFrameAsImpellerTexture(
     return tex;
 }
 
-fn drawInlineExternalTexture(
+fn stageExternalFrameAsImpellerTexture(
+    ctx: imp.ImpellerContext,
+    frame: ext.ExternalFrame,
+) imp.ImpellerTexture {
+    return stageExternalSubRectAsImpellerTexture(
+        ctx,
+        frame,
+        .{ .x = 0, .y = 0, .w = frame.width, .h = frame.height },
+    );
+}
+
+fn rotationQuarters(rot: geom.Rotation) u2 {
+    return switch (rot) {
+        .r0 => 0,
+        .r90 => 1,
+        .r180 => 2,
+        .r270 => 3,
+    };
+}
+
+fn drawInlineExternalTextureSub(
     b: imp.ImpellerDisplayListBuilder,
     ctx: imp.ImpellerContext,
     frame: ext.ExternalFrame,
     cmd: canvas.ExternalTextureCommand,
+    sub_dst_opt: ?geom.Rect,
     paint: imp.ImpellerPaint,
 ) void {
-    if (!cmd.dst.isValid()) return;
-    const tex = stageExternalFrameAsImpellerTexture(ctx, frame) orelse return;
+    if (!cmd.dst.isValid() or frame.width == 0 or frame.height == 0) return;
+    const crop = color_conv.computeCroppedExternalSubRect(
+        frame.width,
+        frame.height,
+        cmd.dst,
+        sub_dst_opt,
+        rotationQuarters(cmd.rotation),
+        cmd.mirror_x,
+    ) orelse return;
+
+    const tex = stageExternalSubRectAsImpellerTexture(ctx, frame, crop.sub) orelse return;
     defer imp.ImpellerTextureRelease(tex);
 
     var src = imp.ImpellerRect{
         .x = 0,
         .y = 0,
-        .width = @floatFromInt(frame.width),
-        .height = @floatFromInt(frame.height),
+        .width = @floatFromInt(crop.sub.w),
+        .height = @floatFromInt(crop.sub.h),
     };
     const sampling: imp.ImpellerTextureSampling = if (cmd.sampling == .nearest)
         imp.kImpellerTextureSamplingNearestNeighbor
     else
         imp.kImpellerTextureSamplingLinear;
 
-    if (cmd.rotation == .r0 and !cmd.mirror_x) {
-        var dst = toImpRect(cmd.dst);
-        imp.ImpellerDisplayListBuilderDrawTextureRect(b, tex, &src, &dst, sampling, paint);
-        return;
-    }
-
     imp.ImpellerDisplayListBuilderSave(b);
     defer imp.ImpellerDisplayListBuilderRestore(b);
+
+    if (sub_dst_opt != null) {
+        var clip_r = toImpRect(crop.draw_dst);
+        imp.ImpellerDisplayListBuilderClipRect(b, &clip_r, imp.kImpellerClipOperationIntersect);
+    }
 
     const cx = cmd.dst.x + cmd.dst.w * 0.5;
     const cy = cmd.dst.y + cmd.dst.h * 0.5;
@@ -734,13 +783,25 @@ fn drawInlineExternalTexture(
     const swapped = cmd.rotation == .r90 or cmd.rotation == .r270;
     const local_w = if (swapped) cmd.dst.h else cmd.dst.w;
     const local_h = if (swapped) cmd.dst.w else cmd.dst.h;
+    const sx_scale = local_w / @as(f32, @floatFromInt(frame.width));
+    const sy_scale = local_h / @as(f32, @floatFromInt(frame.height));
     var local_dst = imp.ImpellerRect{
-        .x = -local_w * 0.5,
-        .y = -local_h * 0.5,
-        .width = local_w,
-        .height = local_h,
+        .x = -local_w * 0.5 + @as(f32, @floatFromInt(crop.sub.x)) * sx_scale,
+        .y = -local_h * 0.5 + @as(f32, @floatFromInt(crop.sub.y)) * sy_scale,
+        .width = @as(f32, @floatFromInt(crop.sub.w)) * sx_scale,
+        .height = @as(f32, @floatFromInt(crop.sub.h)) * sy_scale,
     };
     imp.ImpellerDisplayListBuilderDrawTextureRect(b, tex, &src, &local_dst, sampling, paint);
+}
+
+fn drawInlineExternalTexture(
+    b: imp.ImpellerDisplayListBuilder,
+    ctx: imp.ImpellerContext,
+    frame: ext.ExternalFrame,
+    cmd: canvas.ExternalTextureCommand,
+    paint: imp.ImpellerPaint,
+) void {
+    drawInlineExternalTextureSub(b, ctx, frame, cmd, null, paint);
 }
 
 fn ensureTextureUploaded(ctx: imp.ImpellerContext, tex: canvas.Texture) imp.ImpellerTexture {
@@ -879,7 +940,10 @@ fn ensureDisplayListCompiled(
     dl: canvas.DisplayList,
 ) imp.ImpellerDisplayList {
     const d = dl.inner orelse return null;
-    if (d.native_dl) |nd| return @ptrCast(nd);
+    const non_bt709 = isNonBt709Active();
+    if (!non_bt709) {
+        if (d.native_dl) |nd| return @ptrCast(nd);
+    }
 
     var has_dynamic_external = false;
     for (d.ops) |op| {
@@ -898,7 +962,7 @@ fn ensureDisplayListCompiled(
         d.grad_stops,
         d.dash_intervals,
     ) orelse return null;
-    if (!has_dynamic_external) {
+    if (!has_dynamic_external and !non_bt709) {
         d.native_dl = @ptrCast(built);
     }
     return built;
@@ -1296,9 +1360,10 @@ fn buildImpellerDisplayList(
             },
             .draw_display_list => |dd| {
                 const child_ci = dd.child.inner orelse continue;
-                const was_cached = child_ci.native_dl != null;
+                const non_bt709 = isNonBt709Active();
+                const was_cached = !non_bt709 and child_ci.native_dl != null;
                 const child_imp = ensureDisplayListCompiled(ctx, ext_reg, window_id, frame_seq, dd.child) orelse continue;
-                defer if (!was_cached and child_ci.native_dl == null) imp.ImpellerDisplayListRelease(child_imp);
+                defer if (non_bt709 or (!was_cached and child_ci.native_dl == null)) imp.ImpellerDisplayListRelease(child_imp);
 
                 if (cur_state.hasEffect()) {
                     const alpha = std.math.clamp(dd.opacity, 0.0, 1.0);
@@ -1692,6 +1757,8 @@ const WindowSlot = struct {
     window_id: u32,
     metal_backing: ?*anyopaque = null,
     gl: GlBacking = .{},
+    last_color_pipeline: geom.ColorPipeline = .{},
+    has_last_pipeline: bool = false,
 
     fn destroy(self: *WindowSlot, gl_procs: ?GlProcs) void {
         if (comptime is_apple_metal) {
@@ -1701,6 +1768,7 @@ const WindowSlot = struct {
             }
         }
         self.gl.destroyAll(gl_procs);
+        self.has_last_pipeline = false;
     }
 };
 
@@ -1742,7 +1810,7 @@ pub const Engine = struct {
                     .io = io,
                     .mode = .metal,
                     .ctx = ctx,
-                    .caps = .{ .iosurface = true, .nv12 = true },
+                    .caps = .{ .iosurface = true, .nv12 = true, .p010 = true, .rgba16f = true },
                 };
             },
             .gles => |g| {
@@ -2093,6 +2161,14 @@ pub const Engine = struct {
         ext_reg: ?*ext.ExternalTextureRegistry,
     ) imp.ImpellerDisplayList {
         const ctx = self.ctx orelse return null;
+        const prev_pipe = active_imp_pipeline;
+        const prev_eng = active_imp_engine;
+        active_imp_pipeline = plan.color_pipeline;
+        active_imp_engine = self;
+        defer {
+            active_imp_pipeline = prev_pipe;
+            active_imp_engine = prev_eng;
+        }
         var full_cull = imp.ImpellerRect{
             .x = 0,
             .y = 0,
@@ -2155,9 +2231,10 @@ pub const Engine = struct {
                     if (dl_idx >= plan.retained_dls.len) continue;
                     const dl = plan.retained_dls[dl_idx];
                     const di = dl.inner orelse continue;
-                    const was_cached = di.native_dl != null;
+                    const non_bt709 = isNonBt709Active();
+                    const was_cached = !non_bt709 and di.native_dl != null;
                     const imp_dl = ensureDisplayListCompiled(ctx, ext_reg, window_id, frame_seq, dl) orelse continue;
-                    defer if (!was_cached and di.native_dl == null) imp.ImpellerDisplayListRelease(imp_dl);
+                    defer if (non_bt709 or (!was_cached and di.native_dl == null)) imp.ImpellerDisplayListRelease(imp_dl);
                     imp.ImpellerDisplayListBuilderDrawDisplayList(b, imp_dl, 1.0);
                 },
                 .external_slot => |slot_idx| {
@@ -2170,7 +2247,12 @@ pub const Engine = struct {
                         .inline_dl => {
                             if (ext_reg) |reg| {
                                 if (reg.acquireForPresent(es.cmd.stream, window_id, frame_seq)) |acq| {
-                                    drawInlineExternalTexture(b, ctx, acq.frame, es.cmd, null);
+                                    drawInlineExternalTextureSub(b, ctx, acq.frame, es.cmd, es.local_backdrop_rect, null);
+                                }
+                            }
+                            if (es.hasUnderlayQuads()) {
+                                for (es.localPunchRects()) |pr| {
+                                    punchHoleOnBuilder(b, .{ .rect = pr });
                                 }
                             }
                         },
@@ -2212,15 +2294,30 @@ pub const Engine = struct {
             slot.metal_backing = zrMetalBackingCreate() orelse return false;
         }
         const mb = slot.metal_backing.?;
-        const backing_valid = zrMetalBackingIsValid(mb, phys_w, phys_h) != 0;
+        const pipe = plan.color_pipeline;
+        var backing_valid = zrMetalBackingIsValid(mb, phys_w, phys_h) != 0;
+        if (slot.has_last_pipeline and !slot.last_color_pipeline.eql(pipe)) {
+            zrMetalBackingInvalidate(mb, 0, 0);
+            backing_valid = false;
+        }
 
-        var quads: [compositor.MAX_PRESENT_UNDERLAY_SLOTS]ZrMetalVideoQuad = undefined;
-        const quad_count = collectMetalQuads(plan.external_slots, plan.paint_scale, slot.window_id, frame_seq, ext_reg, &quads);
+        var quads: [metal_ffi.MAX_VIDEO_QUADS]ZrMetalVideoQuad = undefined;
+        const quad_count = metal_ffi.collectMetalQuadsWithPipeline(
+            plan.external_slots,
+            plan.paint_scale,
+            pipe,
+            slot.window_id,
+            frame_seq,
+            ext_reg,
+            &quads,
+        );
         const quads_ptr: ?[*]const ZrMetalVideoQuad = if (quad_count > 0) &quads else null;
 
         // Zero-Impeller fast path: static UI + new external video frame.
         if (plan.canSkipUiRaster() and backing_valid and quad_count > 0) {
             if (zrMetalPresentVideoOnly(mb, layer_ptr, test_dest_ptr, phys_w, phys_h, &quads, @intCast(quad_count)) != 0) {
+                slot.last_color_pipeline = pipe;
+                slot.has_last_pipeline = true;
                 self.video_only_frames +|= 1;
                 return true;
             }
@@ -2232,7 +2329,7 @@ pub const Engine = struct {
         const partial: compositor.PartialPlan = if (!backing_valid or plan.full_repaint or !plan.damage.hasAny())
             .full
         else
-            compositor.computePartialPlan(phys_w, phys_h, plan.paint_scale, plan.damage.slice(), plan.backdrop_halo_px);
+            compositor.computePartialPlanForComposite(phys_w, phys_h, plan);
 
         switch (partial) {
             .atlas => |*atlas| {
@@ -2251,7 +2348,7 @@ pub const Engine = struct {
                         };
                     }
 
-                    if (zrMetalTileDrawableCreate(
+                    if (zrMetalTileDrawableCreateWithPipeline(
                         mb,
                         layer_ptr,
                         test_dest_ptr,
@@ -2263,11 +2360,17 @@ pub const Engine = struct {
                         @intCast(atlas.count),
                         quads_ptr,
                         @intCast(quad_count),
+                        @intCast(@backingInt(pipe.primaries)),
+                        @intCast(@backingInt(pipe.transfer)),
+                        pipe.sdr_white_nits,
+                        pipe.max_headroom,
                     )) |drawable| {
                         defer zrMetalOffscreenRelease(drawable);
                         if (imp.ImpellerSurfaceCreateWrappedMetalDrawableNew(ctx, drawable)) |surf| {
                             defer imp.ImpellerSurfaceRelease(surf);
                             if (imp.ImpellerSurfaceDrawDisplayList(surf, wrapper) and imp.ImpellerSurfacePresent(surf)) {
+                                slot.last_color_pipeline = pipe;
+                                slot.has_last_pipeline = true;
                                 self.partial_tile_frames +|= 1;
                                 return true;
                             }
@@ -2279,7 +2382,7 @@ pub const Engine = struct {
             .full => {},
         }
 
-        const seed_drawable = zrMetalSeedDrawableCreate(
+        const seed_drawable = zrMetalSeedDrawableCreateWithPipeline(
             mb,
             layer_ptr,
             test_dest_ptr,
@@ -2287,6 +2390,10 @@ pub const Engine = struct {
             phys_h,
             quads_ptr,
             @intCast(quad_count),
+            @intCast(@backingInt(pipe.primaries)),
+            @intCast(@backingInt(pipe.transfer)),
+            pipe.sdr_white_nits,
+            pipe.max_headroom,
         ) orelse return false;
         defer zrMetalOffscreenRelease(seed_drawable);
 
@@ -2294,17 +2401,12 @@ pub const Engine = struct {
         defer imp.ImpellerSurfaceRelease(seed_surf);
 
         if (imp.ImpellerSurfaceDrawDisplayList(seed_surf, frame_dl) and imp.ImpellerSurfacePresent(seed_surf)) {
+            slot.last_color_pipeline = pipe;
+            slot.has_last_pipeline = true;
             self.seed_frames +|= 1;
             return true;
         }
         zrMetalBackingInvalidate(mb, 0, 0);
-        return false;
-    }
-
-    fn hasUnderlaySlots(plan: *const compositor.CompositePlan) bool {
-        for (plan.external_slots) |s| {
-            if (s.mode == .present_underlay) return true;
-        }
         return false;
     }
 
@@ -2322,8 +2424,8 @@ pub const Engine = struct {
     ) bool {
         gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, target_fbo);
         defer gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, target_fbo);
-        if (ext_reg != null and hasUnderlaySlots(plan)) {
-            return self.gles_video.compositePresent(
+        if (ext_reg != null and plan.hasAnyUnderlayQuads()) {
+            return self.gles_video.compositePresentWithPipeline(
                 gl,
                 self.egl_procs,
                 self.egl_display,
@@ -2332,7 +2434,20 @@ pub const Engine = struct {
                 frame_seq,
                 plan.external_slots,
                 plan.paint_scale,
+                plan.color_pipeline,
                 glb.backing_gl_tex,
+                false,
+                target_fbo,
+                phys_w,
+                phys_h,
+            );
+        }
+        if (plan.color_pipeline.transfer != .srgb) {
+            return self.gles_video.presentBackingOnlyWithPipeline(
+                gl,
+                glb.backing_gl_tex,
+                false,
+                plan.color_pipeline,
                 target_fbo,
                 phys_w,
                 phys_h,
@@ -2369,12 +2484,16 @@ pub const Engine = struct {
             else => return false,
         };
 
+        const pipe = plan.color_pipeline;
+        if (slot.has_last_pipeline and !slot.last_color_pipeline.eql(pipe)) {
+            slot.gl.valid = false;
+        }
         const backing_valid = slot.gl.valid and slot.gl.full_w == phys_w and slot.gl.full_h == phys_h and slot.gl.backing_gl_tex != 0;
 
         // Zero-Impeller fast path: static UI + new external video frame.
-        if (plan.canSkipUiRaster() and backing_valid and ext_reg != null and hasUnderlaySlots(plan)) {
+        if (plan.canSkipUiRaster() and backing_valid and ext_reg != null and plan.hasAnyUnderlayQuads()) {
             gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, target_fbo);
-            if (self.gles_video.compositePresent(
+            if (self.gles_video.compositePresentWithPipeline(
                 gl,
                 self.egl_procs,
                 self.egl_display,
@@ -2383,11 +2502,15 @@ pub const Engine = struct {
                 frame_seq,
                 plan.external_slots,
                 plan.paint_scale,
+                pipe,
                 slot.gl.backing_gl_tex,
+                false,
                 target_fbo,
                 phys_w,
                 phys_h,
             )) {
+                slot.last_color_pipeline = pipe;
+                slot.has_last_pipeline = true;
                 self.video_only_frames +|= 1;
                 return true;
             }
@@ -2399,7 +2522,7 @@ pub const Engine = struct {
         const partial: compositor.PartialPlan = if (!backing_valid or plan.full_repaint or !plan.damage.hasAny())
             .full
         else
-            compositor.computePartialPlan(phys_w, phys_h, plan.paint_scale, plan.damage.slice(), plan.backdrop_halo_px);
+            compositor.computePartialPlanForComposite(phys_w, phys_h, plan);
 
         switch (partial) {
             .atlas => |*atlas| {
@@ -2455,6 +2578,8 @@ pub const Engine = struct {
                                 if (scissor_was_on) gl.enable(GlProcs.GL_SCISSOR_TEST);
 
                                 if (self.presentGlesBackingToTarget(&slot.gl, gl, target_fbo, phys_w, phys_h, slot.window_id, frame_seq, plan, ext_reg)) {
+                                    slot.last_color_pipeline = pipe;
+                                    slot.has_last_pipeline = true;
                                     self.partial_tile_frames +|= 1;
                                     return true;
                                 }
@@ -2487,6 +2612,8 @@ pub const Engine = struct {
             slot.gl.valid = false;
             return false;
         }
+        slot.last_color_pipeline = pipe;
+        slot.has_last_pipeline = true;
         self.seed_frames +|= 1;
         return true;
     }

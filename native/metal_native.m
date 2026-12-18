@@ -95,7 +95,7 @@ typedef struct ZrTransientTexDesc {
   uint32_t width;
   uint32_t height;
   uint32_t stride;
-  uint32_t _pad;
+  uint32_t format; // 0 = RGBA8_UNORM, 1 = RGBA16F
 } ZrTransientTexDesc;
 
 _Static_assert(sizeof(ZrGpuVertex) == 48, "ZrGpuVertex must be 48 bytes");
@@ -256,34 +256,63 @@ static NSString* const kZrNative2DMslSource = @
     "  return cov;\n"
     "}\n"
     "\n"
+    "static float zrSrgbToLinear1(float c) {\n"
+    "  float s = (c < 0.0) ? -1.0 : 1.0;\n"
+    "  float a = abs(c);\n"
+    "  float lin = (a <= 0.04045) ? (a / 12.92) : pow((a + 0.055) / 1.055, 2.4);\n"
+    "  return s * lin;\n"
+    "}\n"
+    "\n"
+    "static float3 zrDecodeSrgbToBacking(float3 srgb, int linear_mode) {\n"
+    "  if (linear_mode <= 0) return srgb;\n"
+    "  float3 lin = float3(zrSrgbToLinear1(srgb.r), zrSrgbToLinear1(srgb.g), zrSrgbToLinear1(srgb.b));\n"
+    "  if (linear_mode == 2) {\n"
+    "    return float3(\n"
+    "      0.8224621 * lin.r + 0.1775380 * lin.g,\n"
+    "      0.0331941 * lin.r + 0.9668058 * lin.g,\n"
+    "      0.0170827 * lin.r + 0.0723974 * lin.g + 0.9105199 * lin.b\n"
+    "    );\n"
+    "  }\n"
+    "  if (linear_mode == 3) {\n"
+    "    return float3(\n"
+    "      0.6274039 * lin.r + 0.3292830 * lin.g + 0.0433131 * lin.b,\n"
+    "      0.0690973 * lin.r + 0.9195404 * lin.g + 0.0113623 * lin.b,\n"
+    "      0.0163914 * lin.r + 0.0880133 * lin.g + 0.8955953 * lin.b\n"
+    "    );\n"
+    "  }\n"
+    "  return lin;\n"
+    "}\n"
+    "\n"
     "static float4 zrApplyColorFilter(\n"
-    "    float4 pm, int flags, float4 r0, float4 r1, float4 r2, float4 r3, float4 aux) {\n"
+    "    float4 pm, int flags, float4 r0, float4 r1, float4 r2, float4 r3, float4 aux, int linear_mode) {\n"
     "  int cf_kind = (flags >> 2) & 3;\n"
     "  if (cf_kind == 0) return pm;\n"
+    "  float min_rgb = (linear_mode > 0) ? -65504.0 : 0.0;\n"
+    "  float max_rgb = (linear_mode > 0) ? 65504.0 : 1.0;\n"
     "  if (cf_kind == 1) {\n"
     "    float a = clamp(pm.a, 0.0, 1.0);\n"
-    "    float3 u = (a > 1e-5) ? clamp(pm.rgb / a, float3(0.0), float3(1.0)) : float3(0.0);\n"
+    "    float3 u = (a > 1e-5) ? clamp(pm.rgb / a, float3(min_rgb), float3(max_rgb)) : float3(0.0);\n"
     "    float4 rgba = float4(u, a);\n"
-    "    float4 out_u = clamp(float4(\n"
+    "    float3 out_rgb = clamp(float3(\n"
     "      dot(r0, rgba) + aux.x,\n"
     "      dot(r1, rgba) + aux.y,\n"
-    "      dot(r2, rgba) + aux.z,\n"
-    "      dot(r3, rgba) + aux.w\n"
-    "    ), float4(0.0), float4(1.0));\n"
-    "    return float4(out_u.rgb * out_u.a, out_u.a);\n"
+    "      dot(r2, rgba) + aux.z\n"
+    "    ), float3(min_rgb), float3(max_rgb));\n"
+    "    float out_a = clamp(dot(r3, rgba) + aux.w, 0.0, 1.0);\n"
+    "    return float4(out_rgb * out_a, out_a);\n"
     "  }\n"
-    "  float4 fg = clamp(aux, float4(0.0), float4(1.0));\n"
-    "  float4 bg = clamp(pm, float4(0.0), float4(1.0));\n"
+    "  float4 fg = float4(clamp(aux.rgb, float3(min_rgb), float3(max_rgb)), clamp(aux.a, 0.0, 1.0));\n"
+    "  float4 bg = float4(clamp(pm.rgb, float3(min_rgb), float3(max_rgb)), clamp(pm.a, 0.0, 1.0));\n"
     "  int bmode = (flags >> 4) & 7;\n"
     "  if (bmode == 0) return float4(0.0);\n"
     "  if (bmode == 1) return fg;\n"
-    "  if (bmode == 2) return clamp(fg + bg * (1.0 - fg.a), float4(0.0), float4(1.0));\n"
+    "  if (bmode == 2) return float4(clamp(fg.rgb + bg.rgb * (1.0 - fg.a), float3(min_rgb), float3(max_rgb)), clamp(fg.a + bg.a * (1.0 - fg.a), 0.0, 1.0));\n"
     "  if (bmode == 3) return bg * (1.0 - fg.a);\n"
-    "  if (bmode == 4) return min(float4(1.0), fg + bg);\n"
+    "  if (bmode == 4) return float4(clamp(fg.rgb + bg.rgb, float3(min_rgb), float3(max_rgb)), min(1.0, fg.a + bg.a));\n"
     "  if (bmode == 5) {\n"
     "    float3 rgb = fg.rgb * (1.0 - bg.a) + bg.rgb * (1.0 - fg.a) + fg.rgb * bg.rgb;\n"
-    "    float oa = fg.a + bg.a * (1.0 - fg.a);\n"
-    "    return clamp(float4(rgb, oa), float4(0.0), float4(1.0));\n"
+    "    float oa = clamp(fg.a + bg.a * (1.0 - fg.a), 0.0, 1.0);\n"
+    "    return float4(clamp(rgb, float3(min_rgb), float3(max_rgb)), oa);\n"
     "  }\n"
     "  return pm;\n"
     "}\n"
@@ -314,6 +343,7 @@ static NSString* const kZrNative2DMslSource = @
     "    texture2d<float> tex0 [[texture(0)]],\n"
     "    sampler samp [[sampler(0)]]) {\n"
     "  ZrGpuPrim prim = prims[in.prim_idx];\n"
+    "  int linear_mode = int(u._pad.y + 0.5);\n"
     "  float2 root_px = in.pos.xy + u.target_origin;\n"
     "  float clip_cov = zrEvalClips(root_px, prim.clip_idx, clips);\n"
     "  if (clip_cov <= 0.0) return float4(0.0);\n"
@@ -389,20 +419,32 @@ static NSString* const kZrNative2DMslSource = @
     "    } else if (base_mode == 1) {\n"
     "      geom_cov = 1.0;\n"
     "      float4 c = tex0.sample(samp, in.uv * u.tex_uv_scale);\n"
-    "      c = zrApplyColorFilter(c, prim.flags, prim.rect, prim.radii, prim.p0, prim.p1, prim.aux_rect);\n"
+    "      if ((prim.flags & 128) != 0 && linear_mode > 0) {\n"
+    "        float a = clamp(c.a, 0.0, 1.0);\n"
+    "        float3 uu = (a > 1e-5) ? zrDecodeSrgbToBacking(clamp(c.rgb / a, float3(0.0), float3(1.0)), linear_mode) : float3(0.0);\n"
+    "        c = float4(uu * a, a);\n"
+    "      }\n"
+    "      c = zrApplyColorFilter(c, prim.flags, prim.rect, prim.radii, prim.p0, prim.p1, prim.aux_rect, linear_mode);\n"
     "      out_col = c * prim.color0.a;\n"
     "    } else {\n"
     "      geom_cov = 1.0;\n"
     "      float4 raw = tex0.sample(samp, in.uv * u.tex_uv_scale);\n"
-    "      float4 c = float4(raw.rgb * raw.a, raw.a);\n"
-    "      c = zrApplyColorFilter(c, prim.flags, prim.rect, prim.radii, prim.p0, prim.p1, prim.aux_rect);\n"
+    "      float3 rgb = ((prim.flags & 128) != 0) ? zrDecodeSrgbToBacking(raw.rgb, linear_mode) : raw.rgb;\n"
+    "      float4 c = float4(rgb * raw.a, raw.a);\n"
+    "      c = zrApplyColorFilter(c, prim.flags, prim.rect, prim.radii, prim.p0, prim.p1, prim.aux_rect, linear_mode);\n"
     "      out_col = c * prim.color0.a;\n"
     "    }\n"
     "  } else if (prim.kind == 8) {\n"
     "    float4 s = tex0.sample(samp, in.uv);\n"
     "    geom_cov = s.a;\n"
     "    if ((prim.flags & 1) != 0) {\n"
-    "      float4 c = zrApplyColorFilter(s, prim.flags, prim.rect, prim.radii, prim.p0, prim.p1, prim.aux_rect);\n"
+    "      float4 s_col = s;\n"
+    "      if ((prim.flags & 128) != 0 && linear_mode > 0) {\n"
+    "        float a = clamp(s.a, 0.0, 1.0);\n"
+    "        float3 uu = (a > 1e-5) ? zrDecodeSrgbToBacking(clamp(s.rgb / a, float3(0.0), float3(1.0)), linear_mode) : float3(0.0);\n"
+    "        s_col = float4(uu * a, a);\n"
+    "      }\n"
+    "      float4 c = zrApplyColorFilter(s_col, prim.flags, prim.rect, prim.radii, prim.p0, prim.p1, prim.aux_rect, linear_mode);\n"
     "      out_col = c * in.color.a;\n"
     "    } else {\n"
     "      out_col = in.color * s.a;\n"
@@ -681,14 +723,18 @@ static NSString* const kZrNative2DMslSource = @
                     rgba:(const uint8_t*)rgba
                    width:(uint32_t)w
                   height:(uint32_t)h
-                dirtyY0:(uint32_t)dirtyY0
-                dirtyY1:(uint32_t)dirtyY1 {
+                 dirtyY0:(uint32_t)dirtyY0
+                 dirtyY1:(uint32_t)dirtyY1
+                   isF16:(BOOL)isF16 {
   if (_device == nil || rgba == NULL || w == 0 || h == 0) return;
+  MTLPixelFormat expectedFmt = isF16 ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
+  size_t bpp = isF16 ? 8u : 4u;
   id<MTLTexture> tex = *ioTex;
   BOOL recreated = NO;
-  if (tex == nil || (uint32_t)tex.width != w || (uint32_t)tex.height != h) {
+  if (tex == nil || (uint32_t)tex.width != w || (uint32_t)tex.height != h ||
+      tex.pixelFormat != expectedFmt) {
     MTLTextureDescriptor* desc =
-        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:expectedFmt
                                                            width:w
                                                           height:h
                                                        mipmapped:NO];
@@ -703,8 +749,8 @@ static NSString* const kZrNative2DMslSource = @
   if (y1 > y0) {
     [tex replaceRegion:MTLRegionMake2D(0, y0, w, y1 - y0)
            mipmapLevel:0
-             withBytes:(rgba + (size_t)y0 * (size_t)w * 4u)
-           bytesPerRow:(size_t)w * 4u];
+             withBytes:(rgba + (size_t)y0 * (size_t)w * bpp)
+           bytesPerRow:(size_t)w * bpp];
   }
 }
 
@@ -863,7 +909,7 @@ static BOOL zrApplyScissor(id<MTLRenderCommandEncoder> enc,
   return YES;
 }
 
-int zrMetalNative2DRender(
+int zrMetalNative2DRenderWithPipeline(
     void* renderer_ptr,
     void* backing_ptr,
     void* layer_ptr,
@@ -894,8 +940,14 @@ int zrMetalNative2DRender(
     uint32_t grad_w,
     uint32_t grad_h,
     uint32_t grad_dirty_rows,
+    int grad_is_f16,
     const ZrTransientTexDesc* transients,
-    uint32_t transient_count) {
+    uint32_t transient_count,
+    int backing_linear_mode,
+    int dst_primaries,
+    int dst_transfer,
+    float sdr_white_nits,
+    float max_headroom) {
   if (renderer_ptr == NULL || backing_ptr == NULL ||
       (layer_ptr == NULL && test_dest_ptr == NULL) ||
       full_w <= 0 || full_h <= 0) {
@@ -913,17 +965,20 @@ int zrMetalNative2DRender(
     r.lastStatus = 0;
 
     id<MTLDevice> dev = nil;
-    MTLPixelFormat fmt = MTLPixelFormatBGRA8Unorm;
-    zrResolveTarget(layer_ptr, test_dest_ptr, full_w, full_h, &dev, &fmt);
+    MTLPixelFormat dstFmt = MTLPixelFormatBGRA8Unorm;
+    zrResolveTarget(layer_ptr, test_dest_ptr, full_w, full_h, &dev, &dstFmt);
     if (dev == nil) {
       r.lastStatus = 2;
       return 0;
     }
 
+    int linMode = backing_linear_mode > 0 ? backing_linear_mode : 0;
+    MTLPixelFormat fmt = (linMode > 0) ? MTLPixelFormatRGBA16Float : dstFmt;
+
     if (is_tile) {
       if (!b.backingValid || b.backingTexture == nil ||
           b.fullWidth != full_w || b.fullHeight != full_h ||
-          b.device != dev || b.pixelFormat != fmt) {
+          b.device != dev || b.pixelFormat != fmt || b.backingLinearMode != linMode) {
         b.backingValid = NO;
         r.lastStatus = 1;
         return 0;
@@ -942,6 +997,12 @@ int zrMetalNative2DRender(
         return 0;
       }
     }
+
+    b.backingLinearMode = linMode;
+    b.dstPrimaries = dst_primaries;
+    b.dstTransfer = dst_transfer;
+    b.sdrWhiteNits = sdr_white_nits;
+    b.maxHeadroom = max_headroom;
 
     if (b.commandQueue == nil) {
       b.commandQueue = [dev newCommandQueue];
@@ -962,7 +1023,8 @@ int zrMetalNative2DRender(
                     width:glyph_w
                    height:glyph_h
                   dirtyY0:glyph_dirty_y0
-                  dirtyY1:glyph_dirty_y1];
+                  dirtyY1:glyph_dirty_y1
+                    isF16:NO];
       r.glyphTex = gTex;
     }
     if (grad_rgba != NULL && grad_w > 0 && grad_h > 0) {
@@ -972,7 +1034,8 @@ int zrMetalNative2DRender(
                     width:grad_w
                    height:grad_h
                   dirtyY0:0
-                  dirtyY1:grad_dirty_rows];
+                  dirtyY1:grad_dirty_rows
+                    isF16:(grad_is_f16 != 0)];
       r.gradTex = grTex;
     }
 
@@ -982,15 +1045,18 @@ int zrMetalNative2DRender(
       for (uint32_t i = 0; i < transient_count; ++i) {
         const ZrTransientTexDesc* td = &transients[i];
         if (td->rgba_ptr != NULL && td->width > 0 && td->height > 0) {
+          BOOL tdIsF16 = (td->format == 1);
+          MTLPixelFormat tdFmt = tdIsF16 ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
+          uint32_t minStride = td->width * (tdIsF16 ? 8u : 4u);
           MTLTextureDescriptor* tdesc =
-              [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+              [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:tdFmt
                                                                  width:td->width
                                                                 height:td->height
                                                              mipmapped:NO];
           tdesc.usage = MTLTextureUsageShaderRead;
           id<MTLTexture> t = [dev newTextureWithDescriptor:tdesc];
           if (t != nil) {
-            uint32_t stride = td->stride >= td->width * 4u ? td->stride : td->width * 4u;
+            uint32_t stride = td->stride >= minStride ? td->stride : minStride;
             [t replaceRegion:MTLRegionMake2D(0, 0, td->width, td->height)
                  mipmapLevel:0
                    withBytes:td->rgba_ptr
@@ -1078,7 +1144,7 @@ int zrMetalNative2DRender(
         u.tex_uv_scale[0] = 1.0f;
         u.tex_uv_scale[1] = 1.0f;
         u._pad[0] = 0.0f;
-        u._pad[1] = 0.0f;
+        u._pad[1] = (float)linMode;
         [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
 
         id<MTLTexture> bindTex = r.whiteTex;
@@ -1274,7 +1340,7 @@ int zrMetalNative2DRender(
             u.tex_uv_scale[0] = (float)child.logic_w / (float)compTexW;
             u.tex_uv_scale[1] = (float)child.logic_h / (float)compTexH;
             u._pad[0] = 0.0f;
-            u._pad[1] = 0.0f;
+            u._pad[1] = (float)linMode;
             [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
             [enc setFragmentTexture:compTex atIndex:0];
             [enc setFragmentSamplerState:r.linearSampler atIndex:0];
@@ -1426,7 +1492,7 @@ int zrMetalNative2DRender(
             u.tex_uv_scale[0] = (float)sw / (float)r.blurPong.width;
             u.tex_uv_scale[1] = (float)sh / (float)r.blurPong.height;
             u._pad[0] = 0.0f;
-            u._pad[1] = 0.0f;
+            u._pad[1] = (float)linMode;
             [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
             [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
             [enc setFragmentTexture:r.blurPong atIndex:0];
@@ -1506,8 +1572,13 @@ int zrMetalNative2DRender(
     }
 
     if (dstTex != nil && b.backingValid) {
+      BOOL needShaderPresent =
+          (quad_count > 0 && quads != NULL) ||
+          (linMode != 0) ||
+          (dst_transfer != 0) ||
+          (b.backingTexture.pixelFormat != dstTex.pixelFormat);
       BOOL composited = NO;
-      if (quad_count > 0 && quads != NULL) {
+      if (needShaderPresent) {
         composited = [b encodeVideoAndBackingComposite:cb
                                                 dstTex:dstTex
                                                  quads:quads
@@ -1556,6 +1627,48 @@ int zrMetalNative2DRender(
     }
   }
   return ok;
+}
+
+int zrMetalNative2DRender(
+    void* renderer_ptr,
+    void* backing_ptr,
+    void* layer_ptr,
+    void* test_dest_ptr,
+    int full_w,
+    int full_h,
+    int is_tile,
+    int tile_w,
+    int tile_h,
+    const ZrMetalCopyRegion* regions,
+    int region_count,
+    const ZrMetalVideoQuad* quads,
+    int quad_count,
+    const ZrGpuVertex* verts,
+    uint32_t vert_count,
+    const ZrGpuPrim* prims,
+    uint32_t prim_count,
+    const ZrGpuClip* clips,
+    uint32_t clip_count,
+    const ZrGpuCmdC* cmds,
+    uint32_t cmd_count,
+    const uint8_t* glyph_rgba,
+    uint32_t glyph_w,
+    uint32_t glyph_h,
+    uint32_t glyph_dirty_y0,
+    uint32_t glyph_dirty_y1,
+    const uint8_t* grad_rgba,
+    uint32_t grad_w,
+    uint32_t grad_h,
+    uint32_t grad_dirty_rows,
+    const ZrTransientTexDesc* transients,
+    uint32_t transient_count) {
+  return zrMetalNative2DRenderWithPipeline(
+      renderer_ptr, backing_ptr, layer_ptr, test_dest_ptr, full_w, full_h,
+      is_tile, tile_w, tile_h, regions, region_count, quads, quad_count,
+      verts, vert_count, prims, prim_count, clips, clip_count, cmds, cmd_count,
+      glyph_rgba, glyph_w, glyph_h, glyph_dirty_y0, glyph_dirty_y1,
+      grad_rgba, grad_w, grad_h, grad_dirty_rows, 0,
+      transients, transient_count, 0, 0, 0, 203.0f, 1.0f);
 }
 
 // ---- CoreText + CoreGraphics Typography & Glyph Rasterization Bridge --------

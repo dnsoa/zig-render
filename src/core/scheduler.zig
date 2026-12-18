@@ -77,9 +77,17 @@ pub const VulkanSwapchainTarget = struct {
 
 pub const CpuRgbaFormat = enum(u8) {
     /// Premultiplied-alpha RGBA8 (`R*a, G*a, B*a, A`) — 1:1 with GPU `RGBA8_UNORM` render targets.
-    rgba8_premul,
+    rgba8_premul = 0,
     /// Straight (unpremultiplied) RGBA8 (`R, G, B, A`) — ready for direct PNG / `Canvas2D.toPng` encoding.
-    rgba8_straight,
+    rgba8_straight = 1,
+    /// Packed 10-bit `R10G10B10A2_UNORM` (`u32` little-endian, 4 bytes/pixel) — 1:1 with HDR10 / Display P3 10-bit targets.
+    rgb10a2_unorm = 2,
+    /// Premultiplied IEEE-754 half-float `[4]f16` (`8` bytes/pixel) — 1:1 with `RGBA16Float` linear/EDR/HDR targets.
+    rgba16f_premul = 3,
+
+    pub fn bytesPerPixel(self: CpuRgbaFormat) usize {
+        return if (self == .rgba16f_premul) 8 else 4;
+    }
 };
 
 pub const CpuRgbaTarget = struct {
@@ -488,7 +496,8 @@ pub const RasterThread = struct {
 pub fn coalescePlans(older: *const compositor.CompositePlan, newer: *compositor.CompositePlan) void {
     const scale_or_vp_changed = @abs(older.paint_scale - newer.paint_scale) > 1e-3 or
         @abs(older.viewport.w - newer.viewport.w) > 0.5 or
-        @abs(older.viewport.h - newer.viewport.h) > 0.5;
+        @abs(older.viewport.h - newer.viewport.h) > 0.5 or
+        !older.color_pipeline.approxEq(newer.color_pipeline);
     newer.ui_dirty = older.ui_dirty or newer.ui_dirty or scale_or_vp_changed;
     newer.full_repaint = older.full_repaint or newer.full_repaint or scale_or_vp_changed;
     newer.backdrop_halo_px = @max(older.backdrop_halo_px, newer.backdrop_halo_px);

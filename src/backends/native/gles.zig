@@ -7,6 +7,7 @@
 //! and Windows/macOS (ANGLE).
 
 const std = @import("std");
+const geom = @import("../../core/geom.zig");
 const compositor = @import("../../core/compositor.zig");
 const scheduler = @import("../../core/scheduler.zig");
 const gles_comp = @import("../gles_compositor.zig");
@@ -86,9 +87,35 @@ const kNative2DFsBody: [:0]const u8 =
     \\uniform vec2 u_target_size;
     \\uniform vec2 u_tex_uv_scale;
     \\uniform float u_mask_only;
+    \\uniform int u_linear_mode;
     \\uniform sampler2D u_tex0;
     \\uniform usampler2D u_prim_tex;
     \\uniform usampler2D u_clip_tex;
+    \\
+    \\float zrSrgbToLinear1(float c) {
+    \\  float a = abs(c);
+    \\  float lin = (a <= 0.04045) ? (a / 12.92) : pow((a + 0.055) / 1.055, 2.4);
+    \\  return (c < 0.0) ? -lin : lin;
+    \\}
+    \\
+    \\vec3 zrDecodeSrgbToBacking(vec3 rgb, int mode) {
+    \\  vec3 lin = vec3(zrSrgbToLinear1(rgb.r), zrSrgbToLinear1(rgb.g), zrSrgbToLinear1(rgb.b));
+    \\  if (mode == 2) {
+    \\    return vec3(
+    \\      0.8224621 * lin.r + 0.1775380 * lin.g,
+    \\      0.0331941 * lin.r + 0.9668058 * lin.g,
+    \\      0.0170827 * lin.r + 0.0723974 * lin.g + 0.9105199 * lin.b
+    \\    );
+    \\  }
+    \\  if (mode == 3) {
+    \\    return vec3(
+    \\      0.6274040 * lin.r + 0.3292820 * lin.g + 0.0433136 * lin.b,
+    \\      0.0690970 * lin.r + 0.9195400 * lin.g + 0.0113612 * lin.b,
+    \\      0.0163916 * lin.r + 0.0880132 * lin.g + 0.8955950 * lin.b
+    \\    );
+    \\  }
+    \\  return lin;
+    \\}
     \\
     \\float zrRRectSdf(vec2 p, vec4 rect, vec4 radii) {
     \\  vec2 half_sz = max(rect.zw * 0.5, vec2(0.0));
@@ -192,30 +219,33 @@ const kNative2DFsBody: [:0]const u8 =
     \\vec4 zrApplyColorFilter(vec4 pm, int flags, vec4 r0, vec4 r1, vec4 r2, vec4 r3, vec4 aux) {
     \\  int cf_kind = (flags >> 2) & 3;
     \\  if (cf_kind == 0) return pm;
+    \\  bool is_hdr = (u_linear_mode > 0);
+    \\  vec3 min_rgb = is_hdr ? vec3(-65504.0) : vec3(0.0);
+    \\  vec3 max_rgb = is_hdr ? vec3(65504.0) : vec3(1.0);
     \\  if (cf_kind == 1) {
     \\    float a = clamp(pm.a, 0.0, 1.0);
-    \\    vec3 u = (a > 1e-5) ? clamp(pm.rgb / a, vec3(0.0), vec3(1.0)) : vec3(0.0);
+    \\    vec3 u = (a > 1e-5) ? clamp(pm.rgb / a, min_rgb, max_rgb) : vec3(0.0);
     \\    vec4 rgba = vec4(u, a);
-    \\    vec4 out_u = clamp(vec4(
+    \\    vec3 out_rgb = clamp(vec3(
     \\      dot(r0, rgba) + aux.x,
     \\      dot(r1, rgba) + aux.y,
-    \\      dot(r2, rgba) + aux.z,
-    \\      dot(r3, rgba) + aux.w
-    \\    ), vec4(0.0), vec4(1.0));
-    \\    return vec4(out_u.rgb * out_u.a, out_u.a);
+    \\      dot(r2, rgba) + aux.z
+    \\    ), min_rgb, max_rgb);
+    \\    float out_a = clamp(dot(r3, rgba) + aux.w, 0.0, 1.0);
+    \\    return vec4(out_rgb * out_a, out_a);
     \\  }
-    \\  vec4 fg = clamp(aux, vec4(0.0), vec4(1.0));
-    \\  vec4 bg = clamp(pm, vec4(0.0), vec4(1.0));
+    \\  vec4 fg = vec4(clamp(aux.rgb, min_rgb, max_rgb), clamp(aux.a, 0.0, 1.0));
+    \\  vec4 bg = vec4(clamp(pm.rgb, min_rgb, max_rgb), clamp(pm.a, 0.0, 1.0));
     \\  int bmode = (flags >> 4) & 7;
     \\  if (bmode == 0) return vec4(0.0);
     \\  if (bmode == 1) return fg;
-    \\  if (bmode == 2) return clamp(fg + bg * (1.0 - fg.a), vec4(0.0), vec4(1.0));
+    \\  if (bmode == 2) return vec4(clamp(fg.rgb + bg.rgb * (1.0 - fg.a), min_rgb, max_rgb), clamp(fg.a + bg.a * (1.0 - fg.a), 0.0, 1.0));
     \\  if (bmode == 3) return bg * (1.0 - fg.a);
-    \\  if (bmode == 4) return min(vec4(1.0), fg + bg);
+    \\  if (bmode == 4) return vec4(clamp(fg.rgb + bg.rgb, min_rgb, max_rgb), min(1.0, fg.a + bg.a));
     \\  if (bmode == 5) {
     \\    vec3 rgb = fg.rgb * (1.0 - bg.a) + bg.rgb * (1.0 - fg.a) + fg.rgb * bg.rgb;
     \\    float oa = fg.a + bg.a * (1.0 - fg.a);
-    \\    return clamp(vec4(rgb, oa), vec4(0.0), vec4(1.0));
+    \\    return vec4(clamp(rgb, min_rgb, max_rgb), clamp(oa, 0.0, 1.0));
     \\  }
     \\  return pm;
     \\}
@@ -351,7 +381,10 @@ const kNative2DFsBody: [:0]const u8 =
     \\    } else {
     \\      geom_cov = 1.0;
     \\      vec4 raw = texture(u_tex0, v_uv * u_tex_uv_scale);
-    \\      vec4 c = vec4(raw.rgb * raw.a, raw.a);
+    \\      vec3 rgb = ((prim_flags & 128) != 0 && u_linear_mode > 0)
+    \\        ? max(vec3(0.0), zrDecodeSrgbToBacking(raw.rgb, u_linear_mode))
+    \\        : raw.rgb;
+    \\      vec4 c = vec4(rgb * raw.a, raw.a);
     \\      if (((prim_flags >> 2) & 3) != 0) {
     \\        vec4 r0 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 1, prow), 0));
     \\        vec4 r1 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 2, prow), 0));
@@ -367,6 +400,10 @@ const kNative2DFsBody: [:0]const u8 =
     \\    geom_cov = s.a;
     \\    if ((prim_flags & 1) != 0) {
     \\      vec4 c = s;
+    \\      if ((prim_flags & 128) != 0 && u_linear_mode > 0 && c.a > 1e-5) {
+    \\        vec3 lin = max(vec3(0.0), zrDecodeSrgbToBacking(c.rgb / c.a, u_linear_mode));
+    \\        c = vec4(lin * c.a, c.a);
+    \\      }
     \\      if (((prim_flags >> 2) & 3) != 0) {
     \\        vec4 r0 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 1, prow), 0));
     \\        vec4 r1 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 2, prow), 0));
@@ -476,8 +513,48 @@ const kBlurFsGlsl330: [:0]const u8 = kGlsl330Header ++ kBlurFsBody;
 
 // ---- Per-Window Persistent 1x Backing + 64px Dirty-Tile Color FBOs ----------
 
-fn createColorTarget(gl: GlProcs, w: i32, h: i32) ?struct { fbo: u32, tex: u32 } {
+fn createColorTargetFormat(gl: GlProcs, w: i32, h: i32, want_f16: bool) ?struct { fbo: u32, tex: u32, is_f16: bool } {
     if (w <= 0 or h <= 0) return null;
+    if (want_f16) {
+        _ = gl.getError();
+        var tex16: u32 = 0;
+        gl.genTextures(1, &tex16);
+        if (tex16 != 0) {
+            gl.bindTexture(GlProcs.GL_TEXTURE_2D, tex16);
+            gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_MIN_FILTER, GlProcs.GL_LINEAR);
+            gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_MAG_FILTER, GlProcs.GL_LINEAR);
+            gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_WRAP_S, GlProcs.GL_CLAMP_TO_EDGE);
+            gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_WRAP_T, GlProcs.GL_CLAMP_TO_EDGE);
+            gl.texImage2D(
+                GlProcs.GL_TEXTURE_2D,
+                0,
+                @intCast(GlProcs.GL_RGBA16F),
+                w,
+                h,
+                0,
+                GlProcs.GL_RGBA,
+                GlProcs.GL_HALF_FLOAT,
+                null,
+            );
+            gl.bindTexture(GlProcs.GL_TEXTURE_2D, 0);
+            if (gl.getError() == GlProcs.GL_NO_ERROR) {
+                var fbo16: u32 = 0;
+                gl.genFramebuffers(1, &fbo16);
+                if (fbo16 != 0) {
+                    gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, fbo16);
+                    gl.framebufferTexture2D(GlProcs.GL_FRAMEBUFFER, GlProcs.GL_COLOR_ATTACHMENT0, GlProcs.GL_TEXTURE_2D, tex16, 0);
+                    const complete16 = gl.checkFramebufferStatus(GlProcs.GL_FRAMEBUFFER) == GlProcs.GL_FRAMEBUFFER_COMPLETE;
+                    gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, 0);
+                    if (complete16 and gl.getError() == GlProcs.GL_NO_ERROR) {
+                        return .{ .fbo = fbo16, .tex = tex16, .is_f16 = true };
+                    }
+                    gl.deleteFramebuffers(1, &fbo16);
+                }
+            }
+            gl.deleteTextures(1, &tex16);
+        }
+    }
+
     var tex: u32 = 0;
     gl.genTextures(1, &tex);
     if (tex == 0) return null;
@@ -515,7 +592,7 @@ fn createColorTarget(gl: GlProcs, w: i32, h: i32) ?struct { fbo: u32, tex: u32 }
         gl.deleteTextures(1, &tex);
         return null;
     }
-    return .{ .fbo = fbo, .tex = tex };
+    return .{ .fbo = fbo, .tex = tex, .is_f16 = false };
 }
 
 pub const NativeGlBacking = struct {
@@ -523,12 +600,16 @@ pub const NativeGlBacking = struct {
     backing_tex: u32 = 0,
     full_w: i32 = 0,
     full_h: i32 = 0,
+    backing_is_f16: bool = false,
+    backing_req_f16: bool = false,
     valid: bool = false,
 
     tile_fbo: u32 = 0,
     tile_tex: u32 = 0,
     tile_w: i32 = 0,
     tile_h: i32 = 0,
+    tile_is_f16: bool = false,
+    tile_req_f16: bool = false,
     tile_shrink_streak: u8 = 0,
 
     pub fn destroyBacking(self: *NativeGlBacking, gl_opt: ?GlProcs) void {
@@ -540,6 +621,8 @@ pub const NativeGlBacking = struct {
         self.backing_tex = 0;
         self.full_w = 0;
         self.full_h = 0;
+        self.backing_is_f16 = false;
+        self.backing_req_f16 = false;
         self.valid = false;
     }
 
@@ -552,6 +635,8 @@ pub const NativeGlBacking = struct {
         self.tile_tex = 0;
         self.tile_w = 0;
         self.tile_h = 0;
+        self.tile_is_f16 = false;
+        self.tile_req_f16 = false;
         self.tile_shrink_streak = 0;
     }
 
@@ -561,29 +646,43 @@ pub const NativeGlBacking = struct {
     }
 
     pub fn isValidFor(self: *const NativeGlBacking, w: i32, h: i32) bool {
+        return self.isValidForFormat(w, h, false);
+    }
+
+    pub fn isValidForFormat(self: *const NativeGlBacking, w: i32, h: i32, want_f16: bool) bool {
         return self.valid and self.backing_fbo != 0 and self.backing_tex != 0 and
-            self.full_w == w and self.full_h == h;
+            self.full_w == w and self.full_h == h and self.backing_req_f16 == want_f16;
     }
 
     pub fn ensureBacking(self: *NativeGlBacking, gl: GlProcs, w: i32, h: i32) bool {
-        if (self.backing_fbo != 0 and self.backing_tex != 0 and self.full_w == w and self.full_h == h) {
+        return self.ensureBackingFormat(gl, w, h, false);
+    }
+
+    pub fn ensureBackingFormat(self: *NativeGlBacking, gl: GlProcs, w: i32, h: i32, want_f16: bool) bool {
+        if (self.backing_fbo != 0 and self.backing_tex != 0 and self.full_w == w and self.full_h == h and self.backing_req_f16 == want_f16) {
             return true;
         }
         self.destroyBacking(gl);
-        const rt = createColorTarget(gl, w, h) orelse return false;
+        const rt = createColorTargetFormat(gl, w, h, want_f16) orelse return false;
         self.backing_fbo = rt.fbo;
         self.backing_tex = rt.tex;
         self.full_w = w;
         self.full_h = h;
+        self.backing_is_f16 = rt.is_f16;
+        self.backing_req_f16 = want_f16;
         self.valid = false;
         return true;
     }
 
     pub fn ensureTile(self: *NativeGlBacking, gl: GlProcs, w: i32, h: i32) bool {
+        return self.ensureTileFormat(gl, w, h, false);
+    }
+
+    pub fn ensureTileFormat(self: *NativeGlBacking, gl: GlProcs, w: i32, h: i32, want_f16: bool) bool {
         if (w <= 0 or h <= 0) return false;
         const want_w: i32 = (w + 63) & ~@as(i32, 63);
         const want_h: i32 = (h + 63) & ~@as(i32, 63);
-        if (self.tile_fbo != 0 and self.tile_tex != 0 and self.tile_w >= want_w and self.tile_h >= want_h) {
+        if (self.tile_fbo != 0 and self.tile_tex != 0 and self.tile_req_f16 == want_f16 and self.tile_w >= want_w and self.tile_h >= want_h) {
             const cur_area: i64 = @as(i64, self.tile_w) * @as(i64, self.tile_h);
             const want_area: i64 = @as(i64, want_w) * @as(i64, want_h);
             if (cur_area > want_area * 4 and cur_area > 512 * 512) {
@@ -596,16 +695,18 @@ pub const NativeGlBacking = struct {
         }
         var alloc_w = want_w;
         var alloc_h = want_h;
-        if (self.tile_fbo != 0 and self.tile_shrink_streak < 64) {
+        if (self.tile_fbo != 0 and self.tile_req_f16 == want_f16 and self.tile_shrink_streak < 64) {
             if (self.tile_w > alloc_w) alloc_w = self.tile_w;
             if (self.tile_h > alloc_h) alloc_h = self.tile_h;
         }
         self.destroyTile(gl);
-        const rt = createColorTarget(gl, alloc_w, alloc_h) orelse return false;
+        const rt = createColorTargetFormat(gl, alloc_w, alloc_h, want_f16) orelse return false;
         self.tile_fbo = rt.fbo;
         self.tile_tex = rt.tex;
         self.tile_w = alloc_w;
         self.tile_h = alloc_h;
+        self.tile_is_f16 = rt.is_f16;
+        self.tile_req_f16 = want_f16;
         self.tile_shrink_streak = 0;
         return true;
     }
@@ -619,6 +720,7 @@ const Prog2D = struct {
     u_target_size: i32 = -1,
     u_tex_uv_scale: i32 = -1,
     u_mask_only: i32 = -1,
+    u_linear_mode: i32 = -1,
     u_tex0: i32 = -1,
     u_prim_tex: i32 = -1,
     u_clip_tex: i32 = -1,
@@ -643,6 +745,8 @@ const PooledTarget = struct {
     tex: u32 = 0,
     w: i32 = 0,
     h: i32 = 0,
+    is_f16: bool = false,
+    req_f16: bool = false,
 
     fn destroy(self: *PooledTarget, gl_opt: ?GlProcs) void {
         if (gl_opt) |gl| {
@@ -652,23 +756,25 @@ const PooledTarget = struct {
         self.* = .{};
     }
 
-    fn ensure(self: *PooledTarget, gl: GlProcs, min_w: i32, min_h: i32) bool {
+    fn ensure(self: *PooledTarget, gl: GlProcs, min_w: i32, min_h: i32, want_f16: bool) bool {
         if (min_w <= 0 or min_h <= 0) return false;
         var alloc_w: i32 = (min_w + 63) & ~@as(i32, 63);
         var alloc_h: i32 = (min_h + 63) & ~@as(i32, 63);
-        if (self.fbo != 0 and self.tex != 0 and self.w >= alloc_w and self.h >= alloc_h) {
+        if (self.fbo != 0 and self.tex != 0 and self.req_f16 == want_f16 and self.w >= alloc_w and self.h >= alloc_h) {
             return true;
         }
-        if (self.fbo != 0) {
+        if (self.fbo != 0 and self.req_f16 == want_f16) {
             if (self.w > alloc_w) alloc_w = self.w;
             if (self.h > alloc_h) alloc_h = self.h;
         }
         self.destroy(gl);
-        const rt = createColorTarget(gl, alloc_w, alloc_h) orelse return false;
+        const rt = createColorTargetFormat(gl, alloc_w, alloc_h, want_f16) orelse return false;
         self.fbo = rt.fbo;
         self.tex = rt.tex;
         self.w = alloc_w;
         self.h = alloc_h;
+        self.is_f16 = rt.is_f16;
+        self.req_f16 = want_f16;
         return true;
     }
 };
@@ -685,9 +791,11 @@ pub const NativeGles2D = struct {
     glyph_tex: u32 = 0,
     glyph_w: u32 = 0,
     glyph_h: u32 = 0,
+    glyph_is_f16: bool = false,
     grad_tex: u32 = 0,
     grad_w: u32 = 0,
     grad_h: u32 = 0,
+    grad_is_f16: bool = false,
     prim_tex: u32 = 0,
     prim_tex_rows: u32 = 0,
     clip_tex: u32 = 0,
@@ -803,6 +911,7 @@ pub const NativeGles2D = struct {
                 .u_target_size = gl.getUniformLocation(prog, "u_target_size"),
                 .u_tex_uv_scale = gl.getUniformLocation(prog, "u_tex_uv_scale"),
                 .u_mask_only = gl.getUniformLocation(prog, "u_mask_only"),
+                .u_linear_mode = gl.getUniformLocation(prog, "u_linear_mode"),
                 .u_tex0 = gl.getUniformLocation(prog, "u_tex0"),
                 .u_prim_tex = gl.getUniformLocation(prog, "u_prim_tex"),
                 .u_clip_tex = gl.getUniformLocation(prog, "u_clip_tex"),
@@ -906,25 +1015,32 @@ pub const NativeGles2D = struct {
         io_tex: *u32,
         io_w: *u32,
         io_h: *u32,
+        io_is_f16: *bool,
         rgba: []const u8,
         w: u32,
         h: u32,
         dirty_y0: u32,
         dirty_y1: u32,
+        is_f16: bool,
     ) void {
         if (rgba.len == 0 or w == 0 or h == 0) return;
-        const row_bytes = @as(usize, w) * 4;
+        const bpp: usize = if (is_f16) 8 else 4;
+        const row_bytes = @as(usize, w) * bpp;
         if (rgba.len < row_bytes * @as(usize, h)) return;
 
         gl.activeTexture(GlProcs.GL_TEXTURE0);
-        gl.pixelStorei(GlProcs.GL_UNPACK_ALIGNMENT, 1);
+        gl.pixelStorei(GlProcs.GL_UNPACK_ALIGNMENT, if (is_f16) 2 else 1);
         gl.pixelStorei(GlProcs.GL_UNPACK_ROW_LENGTH, 0);
 
-        if (io_tex.* == 0 or io_w.* != w or io_h.* != h) {
+        const internal_fmt: i32 = if (is_f16) @intCast(GlProcs.GL_RGBA16F) else @intCast(GlProcs.GL_RGBA8);
+        const px_type: u32 = if (is_f16) GlProcs.GL_HALF_FLOAT else GlProcs.GL_UNSIGNED_BYTE;
+
+        if (io_tex.* == 0 or io_w.* != w or io_h.* != h or io_is_f16.* != is_f16) {
             if (io_tex.* == 0) gl.genTextures(1, io_tex);
             if (io_tex.* == 0) return;
             io_w.* = w;
             io_h.* = h;
+            io_is_f16.* = is_f16;
             gl.bindTexture(GlProcs.GL_TEXTURE_2D, io_tex.*);
             gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_MIN_FILTER, GlProcs.GL_LINEAR);
             gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_MAG_FILTER, GlProcs.GL_LINEAR);
@@ -933,12 +1049,12 @@ pub const NativeGles2D = struct {
             gl.texImage2D(
                 GlProcs.GL_TEXTURE_2D,
                 0,
-                @intCast(GlProcs.GL_RGBA8),
+                internal_fmt,
                 @intCast(w),
                 @intCast(h),
                 0,
                 GlProcs.GL_RGBA,
-                GlProcs.GL_UNSIGNED_BYTE,
+                px_type,
                 rgba.ptr,
             );
             return;
@@ -956,7 +1072,7 @@ pub const NativeGles2D = struct {
                 @intCast(w),
                 @intCast(y1 - y0),
                 GlProcs.GL_RGBA,
-                GlProcs.GL_UNSIGNED_BYTE,
+                px_type,
                 rgba.ptr + @as(usize, y0) * row_bytes,
             );
         }
@@ -1098,6 +1214,61 @@ pub const NativeGles2D = struct {
         grad_dirty_rows: u32,
         transients: []const n2d.TransientTexDesc,
     ) bool {
+        return self.renderWithPipeline(
+            gpa,
+            gl,
+            backing,
+            is_tile,
+            full_w,
+            full_h,
+            tile_w,
+            tile_h,
+            tiles,
+            verts,
+            prims,
+            clips,
+            cmds,
+            glyph_rgba,
+            glyph_w,
+            glyph_h,
+            glyph_dirty_y0,
+            glyph_dirty_y1,
+            grad_rgba,
+            grad_w,
+            grad_h,
+            grad_dirty_rows,
+            transients,
+            .srgb,
+        );
+    }
+
+    pub fn renderWithPipeline(
+        self: *NativeGles2D,
+        gpa: std.mem.Allocator,
+        gl: GlProcs,
+        backing: *NativeGlBacking,
+        is_tile: bool,
+        full_w: i32,
+        full_h: i32,
+        tile_w: i32,
+        tile_h: i32,
+        tiles: []const compositor.TileRects,
+        verts: []const n2d.GpuVertex,
+        prims: []const n2d.GpuPrim,
+        clips: []const n2d.GpuClip,
+        cmds: []const n2d.GpuCmdC,
+        glyph_rgba: []const u8,
+        glyph_w: u32,
+        glyph_h: u32,
+        glyph_dirty_y0: u32,
+        glyph_dirty_y1: u32,
+        grad_rgba: []const u8,
+        grad_w: u32,
+        grad_h: u32,
+        grad_dirty_rows: u32,
+        transients: []const n2d.TransientTexDesc,
+        pipeline: geom.ColorPipeline,
+    ) bool {
         self.last_err = null;
         if (full_w <= 0 or full_h <= 0) return false;
         if (self.checkDeviceHealth(gl, .{}) != null) {
@@ -1105,25 +1276,30 @@ pub const NativeGles2D = struct {
             return false;
         }
 
+        const want_f16 = pipeline.useLinearBacking();
+
         const guard = gles_comp.GlStateGuard.capture(gl);
         defer guard.restore(gl);
 
         if (is_tile) {
-            if (!backing.isValidFor(full_w, full_h)) {
+            if (!backing.isValidForFormat(full_w, full_h, want_f16)) {
                 backing.valid = false;
                 return false;
             }
             if (tile_w <= 0 or tile_h <= 0 or tiles.len == 0) return false;
-            if (!backing.ensureTile(gl, tile_w, tile_h)) {
+            if (!backing.ensureTileFormat(gl, tile_w, tile_h, want_f16)) {
                 _ = self.checkDeviceHealth(gl, .{});
                 return false;
             }
         } else {
-            if (!backing.ensureBacking(gl, full_w, full_h)) {
+            if (!backing.ensureBackingFormat(gl, full_w, full_h, want_f16)) {
                 _ = self.checkDeviceHealth(gl, .{});
                 return false;
             }
         }
+
+        const active_f16 = backing.backing_is_f16;
+        const lin_mode: i32 = if (active_f16) @intCast(n2d.linearBackingMode(pipeline)) else 0;
 
         if (!self.ensurePipelines(gl)) {
             _ = self.checkDeviceHealth(gl, .{});
@@ -1136,8 +1312,9 @@ pub const NativeGles2D = struct {
         const bdata = gl.bufferData.?;
         const u1f = gl.uniform1f.?;
 
-        syncAtlasTexture(gl, &self.glyph_tex, &self.glyph_w, &self.glyph_h, glyph_rgba, glyph_w, glyph_h, glyph_dirty_y0, glyph_dirty_y1);
-        syncAtlasTexture(gl, &self.grad_tex, &self.grad_w, &self.grad_h, grad_rgba, grad_w, grad_h, 0, grad_dirty_rows);
+        syncAtlasTexture(gl, &self.glyph_tex, &self.glyph_w, &self.glyph_h, &self.glyph_is_f16, glyph_rgba, glyph_w, glyph_h, glyph_dirty_y0, glyph_dirty_y1, false);
+        const grad_is_f16 = want_f16 and grad_rgba.len >= @as(usize, grad_w) * @as(usize, grad_h) * 8;
+        syncAtlasTexture(gl, &self.grad_tex, &self.grad_w, &self.grad_h, &self.grad_is_f16, grad_rgba, grad_w, grad_h, 0, grad_dirty_rows, grad_is_f16);
 
         var stack_trans: [32]u32 = @splat(0);
         var heap_trans: ?[]u32 = null;
@@ -1161,7 +1338,6 @@ pub const NativeGles2D = struct {
 
         if (transients.len > 0) {
             gl.activeTexture(GlProcs.GL_TEXTURE0);
-            gl.pixelStorei(GlProcs.GL_UNPACK_ALIGNMENT, 1);
             for (transients, 0..) |td, i| {
                 const ptr = td.rgba_ptr orelse continue;
                 if (td.width == 0 or td.height == 0) continue;
@@ -1169,25 +1345,28 @@ pub const NativeGles2D = struct {
                 gl.genTextures(1, &tid);
                 if (tid == 0) continue;
                 trans_slice[i] = tid;
+                const td_f16 = (td.format == 1);
+                const bpp: u32 = if (td_f16) 8 else 4;
+                gl.pixelStorei(GlProcs.GL_UNPACK_ALIGNMENT, if (td_f16) 2 else 1);
                 gl.bindTexture(GlProcs.GL_TEXTURE_2D, tid);
                 gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_MIN_FILTER, GlProcs.GL_LINEAR);
                 gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_MAG_FILTER, GlProcs.GL_LINEAR);
                 gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_WRAP_S, GlProcs.GL_CLAMP_TO_EDGE);
                 gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_WRAP_T, GlProcs.GL_CLAMP_TO_EDGE);
-                const row_len: i32 = if (td.stride > td.width * 4 and td.stride % 4 == 0)
-                    @intCast(td.stride / 4)
+                const row_len: i32 = if (td.stride > td.width * bpp and td.stride % bpp == 0)
+                    @intCast(td.stride / bpp)
                 else
                     0;
                 gl.pixelStorei(GlProcs.GL_UNPACK_ROW_LENGTH, row_len);
                 gl.texImage2D(
                     GlProcs.GL_TEXTURE_2D,
                     0,
-                    @intCast(GlProcs.GL_RGBA8),
+                    if (td_f16) @intCast(GlProcs.GL_RGBA16F) else @intCast(GlProcs.GL_RGBA8),
                     @intCast(td.width),
                     @intCast(td.height),
                     0,
                     GlProcs.GL_RGBA,
-                    GlProcs.GL_UNSIGNED_BYTE,
+                    if (td_f16) GlProcs.GL_HALF_FLOAT else GlProcs.GL_UNSIGNED_BYTE,
                     ptr,
                 );
             }
@@ -1270,6 +1449,7 @@ pub const NativeGles2D = struct {
         gl.blendEquation(GlProcs.GL_FUNC_ADD);
         bva(self.vao);
         gl.useProgram(p2d.prog);
+        if (p2d.u_linear_mode >= 0) gl.uniform1i(p2d.u_linear_mode, lin_mode);
 
         for (cmds) |cmd| {
             const kind: n2d.CmdKind = @fromBackingInt(cmd.kind);
@@ -1315,7 +1495,7 @@ pub const NativeGles2D = struct {
                     }
                     const lw = cmd.rect_px[2];
                     const lh = cmd.rect_px[3];
-                    if (lw <= 0 or lh <= 0 or !self.layer_pool[sp].ensure(gl, lw, lh)) {
+                    if (lw <= 0 or lh <= 0 or !self.layer_pool[sp].ensure(gl, lw, lh, active_f16)) {
                         skipped_layers += 1;
                         continue;
                     }
@@ -1354,8 +1534,8 @@ pub const NativeGles2D = struct {
                     const sig_x = if (std.math.isNan(cmd.params[0])) @as(f32, 0.0) else std.math.clamp(cmd.params[0], 0.0, 16.0);
                     const sig_y = if (std.math.isNan(cmd.params[1])) @as(f32, 0.0) else std.math.clamp(cmd.params[1], 0.0, 16.0);
                     if ((sig_x > 0.05 or sig_y > 0.05) and child.logic_w > 0 and child.logic_h > 0 and
-                        self.blur_ping.ensure(gl, child.logic_w, child.logic_h) and
-                        self.blur_pong.ensure(gl, child.logic_w, child.logic_h))
+                        self.blur_ping.ensure(gl, child.logic_w, child.logic_h, active_f16) and
+                        self.blur_pong.ensure(gl, child.logic_w, child.logic_h, active_f16))
                     {
                         const lw = child.logic_w;
                         const lh = child.logic_h;
@@ -1431,7 +1611,7 @@ pub const NativeGles2D = struct {
                     const sw = cmd.rect_px[2];
                     const sh = cmd.rect_px[3];
                     if (sw <= 0 or sh <= 0) continue;
-                    if (!self.blur_ping.ensure(gl, sw, sh) or !self.blur_pong.ensure(gl, sw, sh)) continue;
+                    if (!self.blur_ping.ensure(gl, sw, sh, active_f16) or !self.blur_pong.ensure(gl, sw, sh, active_f16)) continue;
 
                     const sigma = if (std.math.isNan(cmd.params[1])) @as(f32, 0.0) else std.math.clamp(cmd.params[1], 0.0, 16.0);
                     const radius: i32 = if (sigma > 0.1) @intFromFloat(@ceil(sigma * 3.0)) else 0;

@@ -11,6 +11,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const geom = @import("../../core/geom.zig");
 const ext = @import("../../core/external_texture.zig");
+const color_mod = @import("../../core/color.zig");
 const compositor = @import("../../core/compositor.zig");
 const scheduler = @import("../../core/scheduler.zig");
 const n2d = @import("native_2d.zig");
@@ -50,13 +51,18 @@ pub const IID_IDXGIKeyedMutex = GUID{
 
 pub const DXGI_FORMAT_UNKNOWN: u32 = 0x0;
 pub const DXGI_FORMAT_R32G32B32A32_FLOAT: u32 = 0x2;
+pub const DXGI_FORMAT_R16G16B16A16_FLOAT: u32 = 0x0a;
 pub const DXGI_FORMAT_R32G32_FLOAT: u32 = 0x10;
+pub const DXGI_FORMAT_R10G10B10A2_UNORM: u32 = 0x18;
 pub const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 0x1c;
+pub const DXGI_FORMAT_R16G16_UNORM: u32 = 0x23;
 pub const DXGI_FORMAT_R32_UINT: u32 = 0x2a;
 pub const DXGI_FORMAT_R8G8_UNORM: u32 = 0x31;
+pub const DXGI_FORMAT_R16_UNORM: u32 = 0x38;
 pub const DXGI_FORMAT_R8_UNORM: u32 = 0x3d;
 pub const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 0x57;
 pub const DXGI_FORMAT_NV12: u32 = 0x67;
+pub const DXGI_FORMAT_P010: u32 = 0x68;
 
 pub const S_OK: i32 = 0;
 pub const DXGI_ERROR_INVALID_CALL: i32 = @bitCast(@as(u32, 0x887A0001));
@@ -854,40 +860,71 @@ pub const kD3d112dHlsl: []const u8 =
     \\  return cov;
     \\}
     \\
+    \\float zrSrgbToLinear1(float c) {
+    \\  float a = abs(c);
+    \\  float lin = (a <= 0.04045) ? (a / 12.92) : pow((a + 0.055) / 1.055, 2.4);
+    \\  return (c < 0.0) ? -lin : lin;
+    \\}
+    \\
+    \\float3 zrDecodeSrgbToBacking(float3 rgb, int mode) {
+    \\  if (mode <= 0) return rgb;
+    \\  float3 lin = float3(zrSrgbToLinear1(rgb.r), zrSrgbToLinear1(rgb.g), zrSrgbToLinear1(rgb.b));
+    \\  if (mode == 2) {
+    \\    return float3(
+    \\      0.8224621 * lin.r + 0.1775380 * lin.g,
+    \\      0.0331941 * lin.r + 0.9668058 * lin.g,
+    \\      0.0170827 * lin.r + 0.0723974 * lin.g + 0.9105199 * lin.b
+    \\    );
+    \\  }
+    \\  if (mode == 3) {
+    \\    return float3(
+    \\      0.6274040 * lin.r + 0.3292820 * lin.g + 0.0433136 * lin.b,
+    \\      0.0690970 * lin.r + 0.9195400 * lin.g + 0.0113612 * lin.b,
+    \\      0.0163916 * lin.r + 0.0880132 * lin.g + 0.8955950 * lin.b
+    \\    );
+    \\  }
+    \\  return lin;
+    \\}
+    \\
     \\float4 zrApplyColorFilter(
-    \\    float4 pm, int flags, float4 r0, float4 r1, float4 r2, float4 r3, float4 aux) {
+    \\    float4 pm, int flags, float4 r0, float4 r1, float4 r2, float4 r3, float4 aux, int linear_mode) {
     \\  int cf_kind = (flags >> 2) & 3;
     \\  if (cf_kind == 0) return pm;
+    \\  float min_v = (linear_mode > 0) ? -65504.0 : 0.0;
+    \\  float max_v = (linear_mode > 0) ? 65504.0 : 1.0;
+    \\  float3 min_rgb = float3(min_v, min_v, min_v);
+    \\  float3 max_rgb = float3(max_v, max_v, max_v);
     \\  if (cf_kind == 1) {
     \\    float a = saturate(pm.a);
-    \\    float3 u = (a > 1e-5) ? saturate(pm.rgb / a) : float3(0.0, 0.0, 0.0);
+    \\    float3 u = (a > 1e-5) ? clamp(pm.rgb / a, min_rgb, max_rgb) : float3(0.0, 0.0, 0.0);
     \\    float4 rgba = float4(u, a);
-    \\    float4 out_u = saturate(float4(
+    \\    float3 out_rgb = clamp(float3(
     \\      dot(r0, rgba) + aux.x,
     \\      dot(r1, rgba) + aux.y,
-    \\      dot(r2, rgba) + aux.z,
-    \\      dot(r3, rgba) + aux.w
-    \\    ));
-    \\    return float4(out_u.rgb * out_u.a, out_u.a);
+    \\      dot(r2, rgba) + aux.z
+    \\    ), min_rgb, max_rgb);
+    \\    float out_a = saturate(dot(r3, rgba) + aux.w);
+    \\    return float4(out_rgb * out_a, out_a);
     \\  }
-    \\  float4 fg = saturate(aux);
-    \\  float4 bg = saturate(pm);
+    \\  float4 fg = float4(clamp(aux.rgb, min_rgb, max_rgb), saturate(aux.a));
+    \\  float4 bg = float4(clamp(pm.rgb, min_rgb, max_rgb), saturate(pm.a));
     \\  int bmode = (flags >> 4) & 7;
     \\  if (bmode == 0) return float4(0.0, 0.0, 0.0, 0.0);
     \\  if (bmode == 1) return fg;
-    \\  if (bmode == 2) return saturate(fg + bg * (1.0 - fg.a));
+    \\  if (bmode == 2) return float4(clamp(fg.rgb + bg.rgb * (1.0 - fg.a), min_rgb, max_rgb), saturate(fg.a + bg.a * (1.0 - fg.a)));
     \\  if (bmode == 3) return bg * (1.0 - fg.a);
-    \\  if (bmode == 4) return min(float4(1.0, 1.0, 1.0, 1.0), fg + bg);
+    \\  if (bmode == 4) return float4(clamp(fg.rgb + bg.rgb, min_rgb, max_rgb), min(1.0, fg.a + bg.a));
     \\  if (bmode == 5) {
     \\    float3 rgb = fg.rgb * (1.0 - bg.a) + bg.rgb * (1.0 - fg.a) + fg.rgb * bg.rgb;
-    \\    float oa = fg.a + bg.a * (1.0 - fg.a);
-    \\    return saturate(float4(rgb, oa));
+    \\    float oa = saturate(fg.a + bg.a * (1.0 - fg.a));
+    \\    return float4(clamp(rgb, min_rgb, max_rgb), oa);
     \\  }
     \\  return pm;
     \\}
     \\
     \\float4 ps_2d(PsIn inp) : SV_TARGET {
     \\  ZrGpuPrim prim = g_prims[inp.prim_idx];
+    \\  int linear_mode = (int)(_pad0.y + 0.5);
     \\  float2 root_px = inp.sv_pos.xy + u_target_origin;
     \\  float clip_cov = zrEvalClips(root_px, prim.clip_idx);
     \\  if (clip_cov <= 0.0) return float4(0.0, 0.0, 0.0, 0.0);
@@ -957,20 +994,32 @@ pub const kD3d112dHlsl: []const u8 =
     \\    } else if (base_mode == 1) {
     \\      geom_cov = 1.0;
     \\      float4 c = g_tex0.SampleLevel(g_samp0, inp.uv * u_tex_uv_scale, 0.0);
-    \\      c = zrApplyColorFilter(c, prim.flags, prim.rect, prim.radii, prim.p0, prim.p1, prim.aux_rect);
+    \\      if ((prim.flags & 128) != 0 && linear_mode > 0) {
+    \\        float a = saturate(c.a);
+    \\        float3 u = (a > 1e-5) ? zrDecodeSrgbToBacking(saturate(c.rgb / a), linear_mode) : float3(0.0, 0.0, 0.0);
+    \\        c = float4(u * a, a);
+    \\      }
+    \\      c = zrApplyColorFilter(c, prim.flags, prim.rect, prim.radii, prim.p0, prim.p1, prim.aux_rect, linear_mode);
     \\      out_col = c * prim.color0.a;
     \\    } else {
     \\      geom_cov = 1.0;
     \\      float4 raw = g_tex0.SampleLevel(g_samp0, inp.uv * u_tex_uv_scale, 0.0);
-    \\      float4 c = float4(raw.rgb * raw.a, raw.a);
-    \\      c = zrApplyColorFilter(c, prim.flags, prim.rect, prim.radii, prim.p0, prim.p1, prim.aux_rect);
+    \\      float3 rgb = ((prim.flags & 128) != 0) ? zrDecodeSrgbToBacking(raw.rgb, linear_mode) : raw.rgb;
+    \\      float4 c = float4(rgb * raw.a, raw.a);
+    \\      c = zrApplyColorFilter(c, prim.flags, prim.rect, prim.radii, prim.p0, prim.p1, prim.aux_rect, linear_mode);
     \\      out_col = c * prim.color0.a;
     \\    }
     \\  } else if (prim.kind == 8) {
     \\    float4 s = g_tex0.SampleLevel(g_samp0, inp.uv, 0.0);
     \\    geom_cov = s.a;
     \\    if ((prim.flags & 1) != 0) {
-    \\      float4 c = zrApplyColorFilter(s, prim.flags, prim.rect, prim.radii, prim.p0, prim.p1, prim.aux_rect);
+    \\      float4 s_col = s;
+    \\      if ((prim.flags & 128) != 0 && linear_mode > 0) {
+    \\        float a = saturate(s.a);
+    \\        float3 u = (a > 1e-5) ? zrDecodeSrgbToBacking(saturate(s.rgb / a), linear_mode) : float3(0.0, 0.0, 0.0);
+    \\        s_col = float4(u * a, a);
+    \\      }
+    \\      float4 c = zrApplyColorFilter(s_col, prim.flags, prim.rect, prim.radii, prim.p0, prim.p1, prim.aux_rect, linear_mode);
     \\      out_col = c * inp.color.a;
     \\    } else {
     \\      out_col = inp.color * s.a;
@@ -1054,7 +1103,15 @@ pub const kD3d11VideoHlsl: []const u8 =
     \\  int u_full_range;
     \\  int u_rotation;
     \\  int u_mirror_x;
-    \\  int _pad_v;
+    \\  int u_backing_linear;
+    \\  int u_src_primaries;
+    \\  int u_src_transfer;
+    \\  int u_dst_primaries;
+    \\  int u_dst_transfer;
+    \\  float u_sdr_white_nits;
+    \\  float u_max_headroom;
+    \\  float u_p010_scale;
+    \\  float _pad_v2;
     \\};
     \\
     \\Texture2D<float4> g_tex0 : register(t0);
@@ -1083,6 +1140,122 @@ pub const kD3d11VideoHlsl: []const u8 =
     \\  return o;
     \\}
     \\
+    \\float zrVidSrgbToLinear1(float c) {
+    \\  float a = abs(c);
+    \\  float lin = (a <= 0.04045) ? (a / 12.92) : pow((a + 0.055) / 1.055, 2.4);
+    \\  return (c < 0.0) ? -lin : lin;
+    \\}
+    \\float zrVidLinearToSrgb1(float l) {
+    \\  float a = abs(l);
+    \\  float enc = (a <= 0.0031308) ? (a * 12.92) : (1.055 * pow(a, 1.0 / 2.4) - 0.055);
+    \\  return (l < 0.0) ? -enc : enc;
+    \\}
+    \\float zrVidPqToLinear1(float e, float white_nits) {
+    \\  float v = saturate(e);
+    \\  if (v <= 0.0) return 0.0;
+    \\  float vp = pow(v, 1.0 / 78.84375);
+    \\  float num = max(vp - 0.8359375, 0.0);
+    \\  float den = max(18.8515625 - 18.6875 * vp, 1e-6);
+    \\  float l_norm = pow(num / den, 1.0 / 0.1593017578125);
+    \\  return (l_norm * 10000.0) / max(white_nits, 80.0);
+    \\}
+    \\float zrVidLinearToPq1(float l, float white_nits) {
+    \\  if (l <= 0.0) return 0.0;
+    \\  float y = saturate((l * max(white_nits, 80.0)) / 10000.0);
+    \\  float ym = pow(y, 0.1593017578125);
+    \\  return pow((0.8359375 + 18.8515625 * ym) / (1.0 + 18.6875 * ym), 78.84375);
+    \\}
+    \\float zrVidHlgInvOetf1(float e) {
+    \\  float v = saturate(e);
+    \\  return (v <= 0.5) ? ((v * v) / 3.0) : ((exp((v - 0.55991073) / 0.17883277) + 0.28466892) / 12.0);
+    \\}
+    \\float zrVidHlgOetf1(float s) {
+    \\  float v = saturate(s);
+    \\  return (v <= (1.0 / 12.0)) ? sqrt(3.0 * v) : (0.17883277 * log(12.0 * v - 0.28466892) + 0.55991073);
+    \\}
+    \\float3 zrVidDecodeTransfer(float3 v, int xfer, float white_nits) {
+    \\  if (xfer == 1) return v;
+    \\  if (xfer == 2) return float3(zrVidPqToLinear1(v.r, white_nits), zrVidPqToLinear1(v.g, white_nits), zrVidPqToLinear1(v.b, white_nits));
+    \\  if (xfer == 3) {
+    \\    float3 s = float3(zrVidHlgInvOetf1(v.r), zrVidHlgInvOetf1(v.g), zrVidHlgInvOetf1(v.b));
+    \\    float ys = max(0.2627 * s.r + 0.6780 * s.g + 0.0593 * s.b, 1e-6);
+    \\    return s * (pow(ys, 0.2) * (1000.0 / max(white_nits, 80.0)));
+    \\  }
+    \\  return float3(zrVidSrgbToLinear1(v.r), zrVidSrgbToLinear1(v.g), zrVidSrgbToLinear1(v.b));
+    \\}
+    \\float3 zrVidEncodeTransfer(float3 lin, int xfer, float white_nits) {
+    \\  if (xfer == 1) return lin;
+    \\  if (xfer == 2) return float3(zrVidLinearToPq1(lin.r, white_nits), zrVidLinearToPq1(lin.g, white_nits), zrVidLinearToPq1(lin.b, white_nits));
+    \\  if (xfer == 3) {
+    \\    float scale = max(white_nits, 80.0) / 1000.0;
+    \\    float3 d = max(lin * scale, float3(0.0, 0.0, 0.0));
+    \\    float yd = 0.2627 * d.r + 0.6780 * d.g + 0.0593 * d.b;
+    \\    if (yd <= 1e-7) return float3(0.0, 0.0, 0.0);
+    \\    float inv_ootf = pow(yd, -0.2 / 1.2);
+    \\    return float3(zrVidHlgOetf1(d.r * inv_ootf), zrVidHlgOetf1(d.g * inv_ootf), zrVidHlgOetf1(d.b * inv_ootf));
+    \\  }
+    \\  return float3(zrVidLinearToSrgb1(lin.r), zrVidLinearToSrgb1(lin.g), zrVidLinearToSrgb1(lin.b));
+    \\}
+    \\float3 zrVidToneMapHdrToSdr(float3 rgb) {
+    \\  float3 c = max(rgb, float3(0.0, 0.0, 0.0));
+    \\  float m = max(c.r, max(c.g, c.b));
+    \\  if (m <= 0.75) return c;
+    \\  float mapped = 0.75 + 0.25 * ((m - 0.75) / (m - 0.5));
+    \\  return c * (mapped / m);
+    \\}
+    \\float3 zrVidConvertGamut(float3 c, int src_p, int dst_p) {
+    \\  int s = (src_p == 1) ? 0 : src_p;
+    \\  int d = (dst_p == 1) ? 0 : dst_p;
+    \\  if (s == d) return c;
+    \\  float3 b = c;
+    \\  if (s == 2) {
+    \\    b = float3(
+    \\      1.2249401 * c.r - 0.2249402 * c.g,
+    \\     -0.0420569 * c.r + 1.0420571 * c.g,
+    \\     -0.0196376 * c.r - 0.0786361 * c.g + 1.0982735 * c.b
+    \\    );
+    \\  } else if (s == 3) {
+    \\    b = float3(
+    \\      1.6604910 * c.r - 0.5876411 * c.g - 0.0728499 * c.b,
+    \\     -0.1245505 * c.r + 1.1328999 * c.g - 0.0083494 * c.b,
+    \\     -0.0181508 * c.r - 0.1005789 * c.g + 1.1187297 * c.b
+    \\    );
+    \\  }
+    \\  if (d == 2) {
+    \\    return float3(
+    \\      0.8224621 * b.r + 0.1775380 * b.g,
+    \\      0.0331941 * b.r + 0.9668058 * b.g,
+    \\      0.0170827 * b.r + 0.0723974 * b.g + 0.9105199 * b.b
+    \\    );
+    \\  }
+    \\  if (d == 3) {
+    \\    return float3(
+    \\      0.6274040 * b.r + 0.3292820 * b.g + 0.0433136 * b.b,
+    \\      0.0690970 * b.r + 0.9195400 * b.g + 0.0113612 * b.b,
+    \\      0.0163916 * b.r + 0.0880132 * b.g + 0.8955950 * b.b
+    \\    );
+    \\  }
+    \\  return b;
+    \\}
+    \\float3 zrVidMapColor(float3 rgb_enc, int src_p, int src_t, int dst_p, int dst_t, float white_nits, float headroom) {
+    \\  if (src_p <= 1 && dst_p <= 1 && src_t == 0 && dst_t == 0 && headroom <= 1.001 &&
+    \\      rgb_enc.r >= 0.0 && rgb_enc.r <= 1.0 &&
+    \\      rgb_enc.g >= 0.0 && rgb_enc.g <= 1.0 &&
+    \\      rgb_enc.b >= 0.0 && rgb_enc.b <= 1.0) {
+    \\    return rgb_enc;
+    \\  }
+    \\  float3 in_c = (src_t == 2 || src_t == 3) ? saturate(rgb_enc) : rgb_enc;
+    \\  float3 lin = zrVidDecodeTransfer(in_c, src_t, white_nits);
+    \\  float3 dst_lin = zrVidConvertGamut(lin, src_p, dst_p);
+    \\  if (headroom <= 1.001 && (src_t == 2 || src_t == 3 || (src_t == 1 && max(dst_lin.r, max(dst_lin.g, dst_lin.b)) > 1.01))) {
+    \\    dst_lin = zrVidToneMapHdrToSdr(dst_lin);
+    \\  }
+    \\  float hmax = max(headroom, 1.0);
+    \\  dst_lin = clamp(dst_lin, float3(0.0, 0.0, 0.0), float3(hmax, hmax, hmax));
+    \\  if (dst_t == 1) return dst_lin;
+    \\  return saturate(zrVidEncodeTransfer(dst_lin, dst_t, white_nits));
+    \\}
+    \\
     \\float vidRRectCov(float2 p, float4 rect, float4 radii) {
     \\  float2 half_sz = max(rect.zw * 0.5, float2(0.0, 0.0));
     \\  float2 q = p - (rect.xy + half_sz);
@@ -1097,7 +1270,15 @@ pub const kD3d11VideoHlsl: []const u8 =
     \\
     \\float4 ps_vid(VidPsIn inp) : SV_TARGET {
     \\  if (u_mode == 2) {
-    \\    return g_tex0.SampleLevel(g_samp, inp.uv, 0.0);
+    \\    float4 c = g_tex0.SampleLevel(g_samp, inp.uv, 0.0);
+    \\    if (u_backing_linear != 0 && u_dst_transfer != 1) {
+    \\      float a = saturate(c.a);
+    \\      if (a <= 1e-5) return float4(0.0, 0.0, 0.0, 0.0);
+    \\      float3 s_lin = max(float3(0.0, 0.0, 0.0), c.rgb / a);
+    \\      float3 enc = saturate(zrVidEncodeTransfer(s_lin, u_dst_transfer, u_sdr_white_nits));
+    \\      return float4(enc * a, a);
+    \\    }
+    \\    return c;
     \\  }
     \\  float cov = vidRRectCov(inp.sv_pos.xy, u_clip_rect, u_radii);
     \\  if (cov <= 0.0) return float4(0.0, 0.0, 0.0, 0.0);
@@ -1110,21 +1291,39 @@ pub const kD3d11VideoHlsl: []const u8 =
     \\
     \\  if (u_mode == 1) {
     \\    float4 c = g_tex0.SampleLevel(g_samp, uv, 0.0);
-    \\    float a = c.a * cov;
-    \\    return float4(c.rgb * a, a);
+    \\    float3 mapped = zrVidMapColor(c.rgb, u_src_primaries, u_src_transfer, u_dst_primaries, u_dst_transfer, u_sdr_white_nits, u_max_headroom);
+    \\    float a = saturate(c.a) * cov;
+    \\    return float4(mapped * a, a);
     \\  }
     \\
-    \\  float y_raw = g_tex0.SampleLevel(g_samp, uv, 0.0).r;
-    \\  float2 uv_raw = g_tex1.SampleLevel(g_samp, uv, 0.0);
-    \\  float y_val = (u_full_range != 0) ? y_raw : ((y_raw - (16.0 / 255.0)) * (255.0 / 219.0));
-    \\  float cb = (u_full_range != 0) ? (uv_raw.x - (128.0 / 255.0)) : ((uv_raw.x - (128.0 / 255.0)) * (255.0 / 224.0));
-    \\  float cr = (u_full_range != 0) ? (uv_raw.y - (128.0 / 255.0)) : ((uv_raw.y - (128.0 / 255.0)) * (255.0 / 224.0));
+    \\  float y_val = 0.0;
+    \\  float cb = 0.0;
+    \\  float cr = 0.0;
+    \\  if (u_mode == 3) {
+    \\    float y10 = g_tex0.SampleLevel(g_samp, uv, 0.0).r * u_p010_scale;
+    \\    float2 uv10 = g_tex1.SampleLevel(g_samp, uv, 0.0) * u_p010_scale;
+    \\    y_val = (u_full_range != 0) ? (y10 / 1023.0) : ((y10 - 64.0) / 876.0);
+    \\    cb = (u_full_range != 0) ? ((uv10.x - 512.0) / 1023.0) : ((uv10.x - 512.0) / 896.0);
+    \\    cr = (u_full_range != 0) ? ((uv10.y - 512.0) / 1023.0) : ((uv10.y - 512.0) / 896.0);
+    \\  } else {
+    \\    float y_raw = g_tex0.SampleLevel(g_samp, uv, 0.0).r;
+    \\    float2 uv_raw = g_tex1.SampleLevel(g_samp, uv, 0.0);
+    \\    y_val = (u_full_range != 0) ? y_raw : ((y_raw - (16.0 / 255.0)) * (255.0 / 219.0));
+    \\    cb = (u_full_range != 0) ? (uv_raw.x - (128.0 / 255.0)) : ((uv_raw.x - (128.0 / 255.0)) * (255.0 / 224.0));
+    \\    cr = (u_full_range != 0) ? (uv_raw.y - (128.0 / 255.0)) : ((uv_raw.y - (128.0 / 255.0)) * (255.0 / 224.0));
+    \\  }
     \\  float3 rgb;
     \\  if (u_color_matrix == 1) {
     \\    rgb = float3(
     \\      y_val + 1.402 * cr,
     \\      y_val - 0.344136 * cb - 0.714136 * cr,
     \\      y_val + 1.772 * cb
+    \\    );
+    \\  } else if (u_color_matrix == 2) {
+    \\    rgb = float3(
+    \\      y_val + 1.4746 * cr,
+    \\      y_val - 0.164553 * cb - 0.571353 * cr,
+    \\      y_val + 1.8814 * cb
     \\    );
     \\  } else {
     \\    rgb = float3(
@@ -1134,7 +1333,8 @@ pub const kD3d11VideoHlsl: []const u8 =
     \\    );
     \\  }
     \\  rgb = saturate(rgb);
-    \\  return float4(rgb * cov, cov);
+    \\  float3 mapped_yuv = zrVidMapColor(rgb, u_src_primaries, u_src_transfer, u_dst_primaries, u_dst_transfer, u_sdr_white_nits, u_max_headroom);
+    \\  return float4(mapped_yuv * cov, cov);
     \\}
 ;
 
@@ -1167,13 +1367,21 @@ const VideoCbuf = extern struct {
     full_range: i32,
     rotation: i32,
     mirror_x: i32,
-    _pad_v: i32 = 0,
+    backing_linear: i32 = 0,
+    src_primaries: i32 = 0,
+    src_transfer: i32 = 0,
+    dst_primaries: i32 = 0,
+    dst_transfer: i32 = 0,
+    sdr_white_nits: f32 = 203.0,
+    max_headroom: f32 = 1.0,
+    p010_scale: f32 = 1.0,
+    _pad_v2: f32 = 0.0,
 };
 
 comptime {
     std.debug.assert(@sizeOf(DrawCbuf) == 32);
     std.debug.assert(@sizeOf(BlurCbuf) == 64);
-    std.debug.assert(@sizeOf(VideoCbuf) == 80);
+    std.debug.assert(@sizeOf(VideoCbuf) == 112);
 }
 
 // ---- Render-Target Surface, Per-Window Backing & Offscreen Readback ---------
@@ -1184,6 +1392,7 @@ pub const RenderTex = struct {
     srv: ?*ComObj = null,
     w: i32 = 0,
     h: i32 = 0,
+    fmt: u32 = DXGI_FORMAT_R8G8B8A8_UNORM,
 
     pub fn destroy(self: *RenderTex) void {
         comRelease(self.srv);
@@ -1193,26 +1402,36 @@ pub const RenderTex = struct {
     }
 
     pub fn ensureExact(self: *RenderTex, dev: *ComObj, w: i32, h: i32) bool {
+        return self.ensureExactFormat(dev, w, h, DXGI_FORMAT_R8G8B8A8_UNORM);
+    }
+
+    pub fn ensureExactFormat(self: *RenderTex, dev: *ComObj, w: i32, h: i32, fmt: u32) bool {
         if (w <= 0 or h <= 0) return false;
-        if (self.tex != null and self.rtv != null and self.srv != null and self.w == w and self.h == h) return true;
+        if (self.tex != null and self.rtv != null and self.srv != null and self.w == w and self.h == h and self.fmt == fmt) return true;
         self.destroy();
-        return self.alloc(dev, w, h);
+        return self.alloc(dev, w, h, fmt);
     }
 
     pub fn ensureGrowOnly(self: *RenderTex, dev: *ComObj, min_w: i32, min_h: i32) bool {
-        if (min_w <= 0 or min_h <= 0) return false;
-        if (self.tex != null and self.rtv != null and self.srv != null and self.w >= min_w and self.h >= min_h) return true;
-        const nw = @max(self.w, @as(i32, @intCast(std.mem.alignForward(u32, @intCast(min_w), 64))));
-        const nh = @max(self.h, @as(i32, @intCast(std.mem.alignForward(u32, @intCast(min_h), 64))));
-        self.destroy();
-        return self.alloc(dev, nw, nh);
+        return self.ensureGrowOnlyFormat(dev, min_w, min_h, DXGI_FORMAT_R8G8B8A8_UNORM);
     }
 
-    fn alloc(self: *RenderTex, dev: *ComObj, w: i32, h: i32) bool {
+    pub fn ensureGrowOnlyFormat(self: *RenderTex, dev: *ComObj, min_w: i32, min_h: i32, fmt: u32) bool {
+        if (min_w <= 0 or min_h <= 0) return false;
+        if (self.tex != null and self.rtv != null and self.srv != null and self.fmt == fmt and self.w >= min_w and self.h >= min_h) return true;
+        const prev_w: i32 = if (self.fmt == fmt) self.w else 0;
+        const prev_h: i32 = if (self.fmt == fmt) self.h else 0;
+        const nw = @max(prev_w, @as(i32, @intCast(std.mem.alignForward(u32, @intCast(min_w), 64))));
+        const nh = @max(prev_h, @as(i32, @intCast(std.mem.alignForward(u32, @intCast(min_h), 64))));
+        self.destroy();
+        return self.alloc(dev, nw, nh, fmt);
+    }
+
+    fn alloc(self: *RenderTex, dev: *ComObj, w: i32, h: i32, fmt: u32) bool {
         const desc = D3D11_TEXTURE2D_DESC{
             .Width = @intCast(w),
             .Height = @intCast(h),
-            .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+            .Format = fmt,
             .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
         };
         const tex = devCreateTexture2D(dev, &desc, null) orelse return false;
@@ -1225,7 +1444,7 @@ pub const RenderTex = struct {
             comRelease(tex);
             return false;
         };
-        self.* = .{ .tex = tex, .rtv = rtv, .srv = srv, .w = w, .h = h };
+        self.* = .{ .tex = tex, .rtv = rtv, .srv = srv, .w = w, .h = h, .fmt = fmt };
         return true;
     }
 };
@@ -1236,7 +1455,11 @@ pub const NativeD3d11Backing = struct {
     valid: bool = false,
 
     pub fn isValidFor(self: *const NativeD3d11Backing, w: i32, h: i32) bool {
-        return self.valid and self.backing.tex != null and self.backing.w == w and self.backing.h == h;
+        return self.isValidForFormat(w, h, DXGI_FORMAT_R8G8B8A8_UNORM);
+    }
+
+    pub fn isValidForFormat(self: *const NativeD3d11Backing, w: i32, h: i32, fmt: u32) bool {
+        return self.valid and self.backing.tex != null and self.backing.w == w and self.backing.h == h and self.backing.fmt == fmt;
     }
 
     pub fn destroyAll(self: *NativeD3d11Backing) void {
@@ -1246,8 +1469,8 @@ pub const NativeD3d11Backing = struct {
     }
 };
 
-/// Offscreen Direct3D 11 RGBA8 render target paired with a `D3D11_USAGE_STAGING`
-/// CPU-readback surface for headless Windows CI & WARP pixel verification.
+/// Offscreen Direct3D 11 render target (`RGBA8` / `RGB10A2` / `RGBA16F`) paired with a
+/// `D3D11_USAGE_STAGING` CPU-readback surface for headless Windows CI & WARP pixel verification.
 pub const D3d11OffscreenTarget = struct {
     dev: *ComObj,
     ctx: *ComObj,
@@ -1255,21 +1478,26 @@ pub const D3d11OffscreenTarget = struct {
     staging: ?*ComObj = null,
     width: u32,
     height: u32,
+    format: u32 = DXGI_FORMAT_R8G8B8A8_UNORM,
 
     pub fn init(raw_device: *anyopaque, width: u32, height: u32) !D3d11OffscreenTarget {
+        return initWithFormat(raw_device, width, height, DXGI_FORMAT_R8G8B8A8_UNORM);
+    }
+
+    pub fn initWithFormat(raw_device: *anyopaque, width: u32, height: u32, dxgi_format: u32) !D3d11OffscreenTarget {
         if (width == 0 or height == 0) return error.InvalidDimensions;
         const dev: *ComObj = @ptrCast(@alignCast(raw_device));
         const ctx = devGetImmediateContext(dev) orelse return error.D3d11OffscreenAllocFailed;
         errdefer comRelease(ctx);
 
         var rt: RenderTex = .{};
-        if (!rt.ensureExact(dev, @intCast(width), @intCast(height))) return error.D3d11OffscreenAllocFailed;
+        if (!rt.ensureExactFormat(dev, @intCast(width), @intCast(height), dxgi_format)) return error.D3d11OffscreenAllocFailed;
         errdefer rt.destroy();
 
         const st_desc = D3D11_TEXTURE2D_DESC{
             .Width = width,
             .Height = height,
-            .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+            .Format = dxgi_format,
             .Usage = D3D11_USAGE_STAGING,
             .BindFlags = 0,
             .CPUAccessFlags = D3D11_CPU_ACCESS_READ,
@@ -1284,6 +1512,7 @@ pub const D3d11OffscreenTarget = struct {
             .staging = staging,
             .width = width,
             .height = height,
+            .format = dxgi_format,
         };
     }
 
@@ -1299,9 +1528,15 @@ pub const D3d11OffscreenTarget = struct {
         return .{ .d3d11_offscreen = @ptrCast(self) };
     }
 
-    pub fn readRgba(self: *D3d11OffscreenTarget, out_rgba: []u8) bool {
-        const needed = @as(usize, self.width) * @as(usize, self.height) * 4;
-        if (out_rgba.len < needed) return false;
+    pub fn bytesPerPixel(self: *const D3d11OffscreenTarget) usize {
+        return if (self.format == DXGI_FORMAT_R16G16B16A16_FLOAT) 8 else 4;
+    }
+
+    pub fn readBytes(self: *D3d11OffscreenTarget, out_bytes: []u8) bool {
+        const bpp = self.bytesPerPixel();
+        const row_bytes = @as(usize, self.width) * bpp;
+        const needed = row_bytes * @as(usize, self.height);
+        if (out_bytes.len < needed) return false;
         const src = self.rt.tex orelse return false;
         const st = self.staging orelse return false;
 
@@ -1310,14 +1545,17 @@ pub const D3d11OffscreenTarget = struct {
         defer ctxUnmap(self.ctx, st);
 
         const base: [*]const u8 = @ptrCast(mapped.pData.?);
-        const row_bytes = @as(usize, self.width) * 4;
         var y: usize = 0;
         while (y < self.height) : (y += 1) {
             const s_off = y * @as(usize, mapped.RowPitch);
             const d_off = y * row_bytes;
-            @memcpy(out_rgba[d_off .. d_off + row_bytes], base[s_off .. s_off + row_bytes]);
+            @memcpy(out_bytes[d_off .. d_off + row_bytes], base[s_off .. s_off + row_bytes]);
         }
         return true;
+    }
+
+    pub fn readRgba(self: *D3d11OffscreenTarget, out_rgba: []u8) bool {
+        return self.readBytes(out_rgba);
     }
 };
 
@@ -1403,10 +1641,12 @@ pub const NativeD3d112D = struct {
     grad_srv: ?*ComObj = null,
     grad_w: u32 = 0,
     grad_h: u32 = 0,
+    grad_is_f16: bool = false,
 
     layer_pool: [MAX_LAYER_STACK]RenderTex = @splat(.{}),
     blur_ping: RenderTex = .{},
     blur_pong: RenderTex = .{},
+    linear_comp: RenderTex = .{},
 
     pub fn initDevice(host_device: ?*anyopaque, prefer_warp: bool) !NativeD3d112D {
         if (comptime !is_windows) return error.UnsupportedBackend;
@@ -1485,6 +1725,7 @@ pub const NativeD3d112D = struct {
         for (&self.layer_pool) |*l| l.destroy();
         self.blur_ping.destroy();
         self.blur_pong.destroy();
+        self.linear_comp.destroy();
 
         comRelease(self.grad_srv);
         comRelease(self.grad_tex);
@@ -1830,12 +2071,15 @@ pub const NativeD3d112D = struct {
         w: u32,
         h: u32,
         used_rows: u32,
+        is_f16: bool,
     ) void {
         if (pixels.len == 0 or w == 0 or h == 0 or used_rows == 0) return;
+        const bpp: u32 = if (is_f16) 8 else 4;
+        if (pixels.len < @as(usize, w) * @as(usize, h) * bpp) return;
         const dev = self.dev orelse return;
         const ctx = self.ctx orelse return;
 
-        if (self.grad_tex == null or self.grad_w != w or self.grad_h != h) {
+        if (self.grad_tex == null or self.grad_w != w or self.grad_h != h or self.grad_is_f16 != is_f16) {
             comRelease(self.grad_srv);
             comRelease(self.grad_tex);
             self.grad_srv = null;
@@ -1844,12 +2088,12 @@ pub const NativeD3d112D = struct {
             const desc = D3D11_TEXTURE2D_DESC{
                 .Width = w,
                 .Height = h,
-                .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+                .Format = if (is_f16) DXGI_FORMAT_R16G16B16A16_FLOAT else DXGI_FORMAT_R8G8B8A8_UNORM,
                 .BindFlags = D3D11_BIND_SHADER_RESOURCE,
             };
             const init_data = D3D11_SUBRESOURCE_DATA{
                 .pSysMem = pixels.ptr,
-                .SysMemPitch = w * 4,
+                .SysMemPitch = w * bpp,
             };
             const tex = devCreateTexture2D(dev, &desc, &init_data) orelse return;
             const srv = devCreateSrv(dev, tex, null) orelse {
@@ -1860,6 +2104,7 @@ pub const NativeD3d112D = struct {
             self.grad_srv = srv;
             self.grad_w = w;
             self.grad_h = h;
+            self.grad_is_f16 = is_f16;
             return;
         }
 
@@ -1870,7 +2115,7 @@ pub const NativeD3d112D = struct {
             .right = w,
             .bottom = rows,
         };
-        ctxUpdateSubresource(ctx, self.grad_tex.?, &box, pixels.ptr, w * 4);
+        ctxUpdateSubresource(ctx, self.grad_tex.?, &box, pixels.ptr, w * bpp);
     }
 
     pub fn render(
@@ -1898,6 +2143,59 @@ pub const NativeD3d112D = struct {
         grad_used_rows: u32,
         transients: []const n2d.TransientTexDesc,
     ) bool {
+        return self.renderWithPipeline(
+            gpa,
+            backing,
+            is_tile,
+            phys_w,
+            phys_h,
+            tile_w,
+            tile_h,
+            tiles,
+            verts,
+            prims,
+            clips,
+            cmds,
+            glyph_rgba,
+            glyph_w,
+            glyph_h,
+            glyph_dirty_y0,
+            glyph_dirty_y1,
+            grad_rgba,
+            grad_w,
+            grad_h,
+            grad_used_rows,
+            transients,
+            .srgb,
+        );
+    }
+
+    pub fn renderWithPipeline(
+        self: *NativeD3d112D,
+        gpa: std.mem.Allocator,
+        backing: *NativeD3d11Backing,
+        is_tile: bool,
+        phys_w: i32,
+        phys_h: i32,
+        tile_w: i32,
+        tile_h: i32,
+        tiles: []const compositor.TileRects,
+        verts: []const n2d.GpuVertex,
+        prims: []const n2d.GpuPrim,
+        clips: []const n2d.GpuClip,
+        cmds: []const n2d.GpuCmdC,
+        glyph_rgba: []const u8,
+        glyph_w: u32,
+        glyph_h: u32,
+        glyph_dirty_y0: u32,
+        glyph_dirty_y1: u32,
+        grad_rgba: []const u8,
+        grad_w: u32,
+        grad_h: u32,
+        grad_used_rows: u32,
+        transients: []const n2d.TransientTexDesc,
+        pipeline: geom.ColorPipeline,
+    ) bool {
         self.last_hr = S_OK;
         if (phys_w <= 0 or phys_h <= 0) return false;
         if (!self.ensurePipelineReady()) {
@@ -1907,12 +2205,16 @@ pub const NativeD3d112D = struct {
         const dev = self.dev.?;
         const ctx = self.ctx.?;
 
-        if (!backing.backing.ensureExact(dev, phys_w, phys_h)) {
+        const want_f16 = pipeline.useLinearBacking();
+        const rt_fmt: u32 = if (want_f16) DXGI_FORMAT_R16G16B16A16_FLOAT else DXGI_FORMAT_R8G8B8A8_UNORM;
+        const lin_mode_f: f32 = if (want_f16) @floatFromInt(n2d.linearBackingMode(pipeline)) else 0.0;
+
+        if (!backing.backing.ensureExactFormat(dev, phys_w, phys_h, rt_fmt)) {
             self.recordDeviceRemovedIfHealthy();
             return false;
         }
         if (is_tile) {
-            if (!backing.tile.ensureGrowOnly(dev, tile_w, tile_h)) {
+            if (!backing.tile.ensureGrowOnlyFormat(dev, tile_w, tile_h, rt_fmt)) {
                 self.recordDeviceRemovedIfHealthy();
                 return false;
             }
@@ -1922,7 +2224,8 @@ pub const NativeD3d112D = struct {
         defer guard.restore(ctx);
 
         self.syncGlyphAtlas(glyph_rgba, glyph_w, glyph_h, glyph_dirty_y0, glyph_dirty_y1);
-        self.syncGradAtlas(grad_rgba, grad_w, grad_h, grad_used_rows);
+        const grad_is_f16 = want_f16 and grad_rgba.len >= @as(usize, grad_w) * @as(usize, grad_h) * 8;
+        self.syncGradAtlas(grad_rgba, grad_w, grad_h, grad_used_rows, grad_is_f16);
 
         if (!self.uploadVertexBuffer(verts)) return false;
         if (!uploadStructuredBuf(dev, ctx, n2d.GpuPrim, &self.prim_buf, &self.prim_srv, &self.prim_cap, prims)) return false;
@@ -1937,16 +2240,18 @@ pub const NativeD3d112D = struct {
             transient_srvs.ensureTotalCapacity(gpa, transients.len) catch return false;
             for (transients) |td| {
                 const srv: ?*ComObj = if (td.rgba_ptr) |ptr| blk: {
+                    const td_f16 = (td.format == 1);
+                    const bpp: u32 = if (td_f16) 8 else 4;
                     const desc = D3D11_TEXTURE2D_DESC{
                         .Width = td.width,
                         .Height = td.height,
-                        .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+                        .Format = if (td_f16) DXGI_FORMAT_R16G16B16A16_FLOAT else DXGI_FORMAT_R8G8B8A8_UNORM,
                         .Usage = D3D11_USAGE_IMMUTABLE,
                         .BindFlags = D3D11_BIND_SHADER_RESOURCE,
                     };
                     const init_d = D3D11_SUBRESOURCE_DATA{
                         .pSysMem = ptr,
-                        .SysMemPitch = if (td.stride >= td.width * 4) td.stride else td.width * 4,
+                        .SysMemPitch = if (td.stride >= td.width * bpp) td.stride else td.width * bpp,
                     };
                     const t = devCreateTexture2D(dev, &desc, &init_d) orelse break :blk null;
                     defer comRelease(t);
@@ -2052,6 +2357,7 @@ pub const NativeD3d112D = struct {
                         .target_origin = .{ @floatFromInt(cur.origin_x), @floatFromInt(cur.origin_y) },
                         .target_size = .{ @floatFromInt(cur.tex_w), @floatFromInt(cur.tex_h) },
                         .tex_uv_scale = .{ 1.0, 1.0 },
+                        ._pad0 = .{ 0.0, lin_mode_f },
                     };
                     switch (bkind) {
                         .source => {
@@ -2092,7 +2398,7 @@ pub const NativeD3d112D = struct {
                     const lh = cmd.rect_px[3];
                     if (lw <= 0 or lh <= 0) continue;
                     const pool_entry = &self.layer_pool[sp];
-                    if (!pool_entry.ensureGrowOnly(dev, lw, lh)) continue;
+                    if (!pool_entry.ensureGrowOnlyFormat(dev, lw, lh, rt_fmt)) continue;
 
                     sp += 1;
                     stack[sp] = .{
@@ -2120,8 +2426,8 @@ pub const NativeD3d112D = struct {
                     const sig_x = if (std.math.isNan(cmd.params[0])) @as(f32, 0.0) else std.math.clamp(cmd.params[0], 0.0, 16.0);
                     const sig_y = if (std.math.isNan(cmd.params[1])) @as(f32, 0.0) else std.math.clamp(cmd.params[1], 0.0, 16.0);
                     if ((sig_x > 0.05 or sig_y > 0.05) and child.logic_w > 0 and child.logic_h > 0 and
-                        self.blur_ping.ensureGrowOnly(dev, child.logic_w, child.logic_h) and
-                        self.blur_pong.ensureGrowOnly(dev, child.logic_w, child.logic_h))
+                        self.blur_ping.ensureGrowOnlyFormat(dev, child.logic_w, child.logic_h, rt_fmt) and
+                        self.blur_pong.ensureGrowOnlyFormat(dev, child.logic_w, child.logic_h, rt_fmt))
                     {
                         const lw = child.logic_w;
                         const lh = child.logic_h;
@@ -2196,7 +2502,6 @@ pub const NativeD3d112D = struct {
                         comp_tex_h = self.blur_pong.h;
                     }
 
-                    // Bind `parent.rtv` first to unbind `child.rtv` / `blur_pong.rtv` from OM before binding to PS.
                     bind2dPass(self, ctx, parent);
 
                     if (cmd.aux_prim_vert_count >= 6) {
@@ -2222,6 +2527,7 @@ pub const NativeD3d112D = struct {
                                     @as(f32, @floatFromInt(child.logic_w)) / @as(f32, @floatFromInt(comp_tex_w)),
                                     @as(f32, @floatFromInt(child.logic_h)) / @as(f32, @floatFromInt(comp_tex_h)),
                                 },
+                                ._pad0 = .{ 0.0, lin_mode_f },
                             };
                             switch (bkind) {
                                 .source => {
@@ -2267,7 +2573,7 @@ pub const NativeD3d112D = struct {
                     const sw = cmd.rect_px[2];
                     const sh = cmd.rect_px[3];
                     if (sw <= 0 or sh <= 0) continue;
-                    if (!self.blur_ping.ensureGrowOnly(dev, sw, sh) or !self.blur_pong.ensureGrowOnly(dev, sw, sh)) continue;
+                    if (!self.blur_ping.ensureGrowOnlyFormat(dev, sw, sh, rt_fmt) or !self.blur_pong.ensureGrowOnlyFormat(dev, sw, sh, rt_fmt)) continue;
 
                     const sigma = if (std.math.isNan(cmd.params[1])) @as(f32, 0.0) else std.math.clamp(cmd.params[1], 0.0, 16.0);
                     const radius: i32 = if (sigma > 0.1) @intFromFloat(@ceil(sigma * 3.0)) else 0;
@@ -2285,7 +2591,6 @@ pub const NativeD3d112D = struct {
                     ctxPsSetCbuf(ctx, 0, self.cb_blur);
                     ctxPsSetSampler(ctx, 0, self.samp_linear);
 
-                    // Pass 1: Horizontal Gaussian blur (`cur.srv` -> `blur_ping.rtv`).
                     ctxOmSetRenderTarget(ctx, self.blur_ping.rtv, null);
                     const vp1 = D3D11_VIEWPORT{
                         .TopLeftX = 0,
@@ -2313,7 +2618,6 @@ pub const NativeD3d112D = struct {
                     const unbind0 = [1]?*ComObj{null};
                     ctxPsSetSrvs(ctx, 0, &unbind0);
 
-                    // Pass 2: Vertical Gaussian blur (`blur_ping.srv` -> `blur_pong.rtv`).
                     ctxOmSetRenderTarget(ctx, self.blur_pong.rtv, null);
                     const vp2 = D3D11_VIEWPORT{
                         .TopLeftX = 0,
@@ -2339,7 +2643,6 @@ pub const NativeD3d112D = struct {
                     ctxDraw(ctx, 6, 0);
                     ctxPsSetSrvs(ctx, 0, &unbind0);
 
-                    // Composite blurred backdrop + optional tint back onto `cur.rtv`.
                     bind2dPass(self, ctx, cur);
                     const sc_x = cmd.scissor[0] - cur.origin_x;
                     const sc_y = cmd.scissor[1] - cur.origin_y;
@@ -2359,6 +2662,7 @@ pub const NativeD3d112D = struct {
                                 f_sw / @as(f32, @floatFromInt(self.blur_pong.w)),
                                 f_sh / @as(f32, @floatFromInt(self.blur_pong.h)),
                             },
+                            ._pad0 = .{ 0.0, lin_mode_f },
                         };
                         _ = writeConstBuf(ctx, self.cb_draw.?, DrawCbuf, &dc);
                         const s_pong = [1]?*ComObj{self.blur_pong.srv};
@@ -2484,6 +2788,19 @@ pub const NativeD3d112D = struct {
         full_h: i32,
         swap_interval: i32,
     ) bool {
+        return self.presentBackingOnlyWithPipeline(backing_srv, false, .srgb, target, full_w, full_h, swap_interval);
+    }
+
+    pub fn presentBackingOnlyWithPipeline(
+        self: *NativeD3d112D,
+        backing_srv: *ComObj,
+        backing_is_f16: bool,
+        pipeline: geom.ColorPipeline,
+        target: scheduler.PresentTarget,
+        full_w: i32,
+        full_h: i32,
+        swap_interval: i32,
+    ) bool {
         self.last_hr = S_OK;
         if (full_w <= 0 or full_h <= 0) return false;
         if (!self.ensurePipelineReady()) {
@@ -2536,6 +2853,11 @@ pub const NativeD3d112D = struct {
                 .full_range = 1,
                 .rotation = 0,
                 .mirror_x = 0,
+                .backing_linear = if (backing_is_f16) 1 else 0,
+                .dst_primaries = @intCast(@backingInt(pipeline.primaries)),
+                .dst_transfer = @intCast(@backingInt(pipeline.transfer)),
+                .sdr_white_nits = pipeline.sdr_white_nits,
+                .max_headroom = pipeline.max_headroom,
             };
             _ = writeConstBuf(ctx, self.cb_vid.?, VideoCbuf, &vc);
             const srvs = [2]?*ComObj{ backing_srv, null };
@@ -2563,6 +2885,37 @@ pub const NativeD3d112D = struct {
         full_h: i32,
         swap_interval: i32,
     ) bool {
+        return self.compositePresentWithPipeline(
+            reg,
+            window_id,
+            present_seq,
+            slots,
+            paint_scale,
+            backing_srv,
+            false,
+            .srgb,
+            target,
+            full_w,
+            full_h,
+            swap_interval,
+        );
+    }
+
+    pub fn compositePresentWithPipeline(
+        self: *NativeD3d112D,
+        reg: *ext.ExternalTextureRegistry,
+        window_id: u32,
+        present_seq: u64,
+        slots: []const compositor.PlannedExternalSlot,
+        paint_scale: f32,
+        backing_srv: *ComObj,
+        backing_is_f16: bool,
+        pipeline: geom.ColorPipeline,
+        target: scheduler.PresentTarget,
+        full_w: i32,
+        full_h: i32,
+        swap_interval: i32,
+    ) bool {
         self.last_hr = S_OK;
         if (full_w <= 0 or full_h <= 0) return false;
         if (!self.ensurePipelineReady()) {
@@ -2583,9 +2936,15 @@ pub const NativeD3d112D = struct {
             const guard = D3d11StateGuard.capture(ctx);
             defer guard.restore(ctx);
 
-            ctxOmSetRenderTarget(ctx, target_rtv, null);
+            const need_linear_comp = backing_is_f16 and pipeline.transfer != .linear and
+                self.linear_comp.ensureExactFormat(dev, full_w, full_h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            const comp_rtv = if (need_linear_comp) self.linear_comp.rtv.? else target_rtv;
+            var comp_pipe = pipeline;
+            if (need_linear_comp) comp_pipe.transfer = .linear;
+
+            ctxOmSetRenderTarget(ctx, comp_rtv, null);
             const clear_zero = [4]f32{ 0, 0, 0, 0 };
-            ctxClearRtv(ctx, target_rtv, &clear_zero);
+            ctxClearRtv(ctx, comp_rtv, &clear_zero);
 
             const vp = D3D11_VIEWPORT{
                 .TopLeftX = 0,
@@ -2610,9 +2969,11 @@ pub const NativeD3d112D = struct {
             const scale = if (std.math.isFinite(paint_scale) and paint_scale > 0) paint_scale else 1.0;
 
             for (slots) |slot| {
-                if (slot.mode != .present_underlay) continue;
+                if (!slot.hasUnderlayQuads()) continue;
                 const acq = reg.acquireForPresent(slot.cmd.stream, window_id, present_seq) orelse continue;
-                self.drawExternalQuad(dev, ctx, acq.frame, slot, scale, fw, fh);
+                for (slot.underlayClips()) |uclip| {
+                    self.drawExternalQuad(dev, ctx, acq.frame, slot, uclip, comp_pipe, scale, fw, fh);
+                }
             }
 
             // Overlay persistent 1x UI backing (`mode = 2`) with premultiplied SrcOver.
@@ -2626,6 +2987,11 @@ pub const NativeD3d112D = struct {
                 .full_range = 1,
                 .rotation = 0,
                 .mirror_x = 0,
+                .backing_linear = if (backing_is_f16 and !need_linear_comp) 1 else 0,
+                .dst_primaries = @intCast(@backingInt(comp_pipe.primaries)),
+                .dst_transfer = @intCast(@backingInt(comp_pipe.transfer)),
+                .sdr_white_nits = comp_pipe.sdr_white_nits,
+                .max_headroom = comp_pipe.max_headroom,
             };
             _ = writeConstBuf(ctx, self.cb_vid.?, VideoCbuf, &vc);
             ctxPsSetSampler(ctx, 0, self.samp_linear);
@@ -2634,6 +3000,33 @@ pub const NativeD3d112D = struct {
             ctxDraw(ctx, 6, 0);
             const unbind = [2]?*ComObj{ null, null };
             ctxPsSetSrvs(ctx, 0, &unbind);
+
+            if (need_linear_comp) {
+                ctxOmSetRenderTarget(ctx, target_rtv, null);
+                ctxOmSetBlendState(ctx, self.blend_opaque, &bf, 0xFFFFFFFF);
+                const resolve_vc = VideoCbuf{
+                    .viewport = .{ fw, fh },
+                    .mode = 2,
+                    .color_matrix = 0,
+                    .dst_rect = .{ 0, 0, fw, fh },
+                    .clip_rect = .{ 0, 0, fw, fh },
+                    .radii = .{ 0, 0, 0, 0 },
+                    .full_range = 1,
+                    .rotation = 0,
+                    .mirror_x = 0,
+                    .backing_linear = 1,
+                    .dst_primaries = @intCast(@backingInt(pipeline.primaries)),
+                    .dst_transfer = @intCast(@backingInt(pipeline.transfer)),
+                    .sdr_white_nits = pipeline.sdr_white_nits,
+                    .max_headroom = pipeline.max_headroom,
+                };
+                _ = writeConstBuf(ctx, self.cb_vid.?, VideoCbuf, &resolve_vc);
+                const lin_srvs = [2]?*ComObj{ self.linear_comp.srv, null };
+                ctxPsSetSrvs(ctx, 0, &lin_srvs);
+                ctxDraw(ctx, 6, 0);
+                ctxPsSetSrvs(ctx, 0, &unbind);
+            }
+
             ctxOmSetRenderTarget(ctx, null, null);
         }
         const ok = presentSwapchainIfNeeded(sc_obj, swap_interval, &self.last_hr);
@@ -2647,6 +3040,8 @@ pub const NativeD3d112D = struct {
         ctx: *ComObj,
         frame: ext.ExternalFrame,
         slot: compositor.PlannedExternalSlot,
+        clip_rrect: geom.RRect,
+        pipeline: geom.ColorPipeline,
         scale: f32,
         fw: f32,
         fh: f32,
@@ -2655,7 +3050,7 @@ pub const NativeD3d112D = struct {
         var vc = VideoCbuf{
             .viewport = .{ fw, fh },
             .mode = 0,
-            .color_matrix = if (frame.color_space.matrix == .bt601) 1 else 0,
+            .color_matrix = @intCast(@backingInt(frame.color_space.matrix)),
             .dst_rect = .{
                 slot.world_rect.x * scale,
                 slot.world_rect.y * scale,
@@ -2663,20 +3058,27 @@ pub const NativeD3d112D = struct {
                 slot.world_rect.h * scale,
             },
             .clip_rect = .{
-                slot.clip_rrect.rect.x * scale,
-                slot.clip_rrect.rect.y * scale,
-                slot.clip_rrect.rect.w * scale,
-                slot.clip_rrect.rect.h * scale,
+                clip_rrect.rect.x * scale,
+                clip_rrect.rect.y * scale,
+                clip_rrect.rect.w * scale,
+                clip_rrect.rect.h * scale,
             },
             .radii = .{
-                slot.clip_rrect.radii.top_left * scale,
-                slot.clip_rrect.radii.top_right * scale,
-                slot.clip_rrect.radii.bottom_right * scale,
-                slot.clip_rrect.radii.bottom_left * scale,
+                clip_rrect.radii.top_left * scale,
+                clip_rrect.radii.top_right * scale,
+                clip_rrect.radii.bottom_right * scale,
+                clip_rrect.radii.bottom_left * scale,
             },
             .full_range = if (frame.color_space.range == .full) 1 else 0,
             .rotation = @intCast(@backingInt(slot.cmd.rotation)),
             .mirror_x = if (slot.cmd.mirror_x) 1 else 0,
+            .src_primaries = @intCast(@backingInt(frame.color_space.primaries)),
+            .src_transfer = @intCast(@backingInt(frame.color_space.transfer)),
+            .dst_primaries = @intCast(@backingInt(pipeline.primaries)),
+            .dst_transfer = @intCast(@backingInt(pipeline.transfer)),
+            .sdr_white_nits = pipeline.sdr_white_nits,
+            .max_headroom = pipeline.max_headroom,
+            .p010_scale = 1.0,
         };
 
         ctxPsSetSampler(ctx, 0, if (slot.cmd.sampling == .nearest) self.samp_nearest else self.samp_linear);
@@ -2693,7 +3095,32 @@ pub const NativeD3d112D = struct {
                 }
 
                 const tdesc = tex2dGetDesc(opened.tex);
-                if (dx.format == .nv12 or tdesc.Format == DXGI_FORMAT_NV12) {
+                if (dx.format == .p010 or tdesc.Format == DXGI_FORMAT_P010) {
+                    const y_desc = D3D11_SHADER_RESOURCE_VIEW_DESC{
+                        .Format = DXGI_FORMAT_R16_UNORM,
+                        .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
+                        .u0 = 0,
+                        .u1 = 1,
+                    };
+                    const uv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC{
+                        .Format = DXGI_FORMAT_R16G16_UNORM,
+                        .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
+                        .u0 = 0,
+                        .u1 = 1,
+                    };
+                    const y_srv = devCreateSrv(dev, opened.tex, &y_desc) orelse return;
+                    defer comRelease(y_srv);
+                    const uv_srv = devCreateSrv(dev, opened.tex, &uv_desc) orelse return;
+                    defer comRelease(uv_srv);
+
+                    vc.mode = 3;
+                    vc.p010_scale = 65535.0 / 64.0;
+                    _ = writeConstBuf(ctx, self.cb_vid.?, VideoCbuf, &vc);
+                    const srvs = [2]?*ComObj{ y_srv, uv_srv };
+                    ctxPsSetSrvs(ctx, 0, &srvs);
+                    ctxDraw(ctx, 6, 0);
+                    ctxPsSetSrvs(ctx, 0, &unbind);
+                } else if (dx.format == .nv12 or tdesc.Format == DXGI_FORMAT_NV12) {
                     const y_desc = D3D11_SHADER_RESOURCE_VIEW_DESC{
                         .Format = DXGI_FORMAT_R8_UNORM,
                         .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
@@ -2773,6 +3200,49 @@ pub const NativeD3d112D = struct {
                         ctxDraw(ctx, 6, 0);
                         ctxPsSetSrvs(ctx, 0, &unbind);
                     },
+                    .p010 => {
+                        if (cpu.planes[0].len == 0 or cpu.planes[1].len == 0) return;
+                        const s0: u32 = if (cpu.strides[0] >= frame.width * 2) cpu.strides[0] else frame.width * 2;
+                        const uv_w: u32 = (frame.width + 1) / 2;
+                        const uv_h: u32 = (frame.height + 1) / 2;
+                        const s1: u32 = if (cpu.strides[1] >= uv_w * 4) cpu.strides[1] else uv_w * 4;
+                        if (cpu.planes[0].len < @as(usize, s0) * (frame.height - 1) + frame.width * 2) return;
+                        if (cpu.planes[1].len < @as(usize, s1) * (uv_h - 1) + uv_w * 4) return;
+
+                        const yd = D3D11_TEXTURE2D_DESC{
+                            .Width = frame.width,
+                            .Height = frame.height,
+                            .Format = DXGI_FORMAT_R16_UNORM,
+                            .Usage = D3D11_USAGE_IMMUTABLE,
+                            .BindFlags = D3D11_BIND_SHADER_RESOURCE,
+                        };
+                        const yi = D3D11_SUBRESOURCE_DATA{ .pSysMem = cpu.planes[0].ptr, .SysMemPitch = s0 };
+                        const y_tex = devCreateTexture2D(dev, &yd, &yi) orelse return;
+                        defer comRelease(y_tex);
+                        const y_srv = devCreateSrv(dev, y_tex, null) orelse return;
+                        defer comRelease(y_srv);
+
+                        const uvd = D3D11_TEXTURE2D_DESC{
+                            .Width = uv_w,
+                            .Height = uv_h,
+                            .Format = DXGI_FORMAT_R16G16_UNORM,
+                            .Usage = D3D11_USAGE_IMMUTABLE,
+                            .BindFlags = D3D11_BIND_SHADER_RESOURCE,
+                        };
+                        const uvi = D3D11_SUBRESOURCE_DATA{ .pSysMem = cpu.planes[1].ptr, .SysMemPitch = s1 };
+                        const uv_tex = devCreateTexture2D(dev, &uvd, &uvi) orelse return;
+                        defer comRelease(uv_tex);
+                        const uv_srv = devCreateSrv(dev, uv_tex, null) orelse return;
+                        defer comRelease(uv_srv);
+
+                        vc.mode = 3;
+                        vc.p010_scale = 65535.0 / 64.0;
+                        _ = writeConstBuf(ctx, self.cb_vid.?, VideoCbuf, &vc);
+                        const srvs = [2]?*ComObj{ y_srv, uv_srv };
+                        ctxPsSetSrvs(ctx, 0, &srvs);
+                        ctxDraw(ctx, 6, 0);
+                        ctxPsSetSrvs(ctx, 0, &unbind);
+                    },
                     .rgba8, .bgra8 => {
                         if (cpu.planes[0].len == 0) return;
                         const s0: u32 = if (cpu.strides[0] >= frame.width * 4) cpu.strides[0] else frame.width * 4;
@@ -2797,24 +3267,49 @@ pub const NativeD3d112D = struct {
                         ctxDraw(ctx, 6, 0);
                         ctxPsSetSrvs(ctx, 0, &unbind);
                     },
+                    .rgba16f => {
+                        if (cpu.planes[0].len == 0) return;
+                        const s0: u32 = if (cpu.strides[0] >= frame.width * 8) cpu.strides[0] else frame.width * 8;
+                        if (cpu.planes[0].len < @as(usize, s0) * (frame.height - 1) + frame.width * 8) return;
+                        const td = D3D11_TEXTURE2D_DESC{
+                            .Width = frame.width,
+                            .Height = frame.height,
+                            .Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
+                            .Usage = D3D11_USAGE_IMMUTABLE,
+                            .BindFlags = D3D11_BIND_SHADER_RESOURCE,
+                        };
+                        const ti = D3D11_SUBRESOURCE_DATA{ .pSysMem = cpu.planes[0].ptr, .SysMemPitch = s0 };
+                        const tex = devCreateTexture2D(dev, &td, &ti) orelse return;
+                        defer comRelease(tex);
+                        const srv = devCreateSrv(dev, tex, null) orelse return;
+                        defer comRelease(srv);
+
+                        vc.mode = 1;
+                        _ = writeConstBuf(ctx, self.cb_vid.?, VideoCbuf, &vc);
+                        const srvs = [2]?*ComObj{ srv, null };
+                        ctxPsSetSrvs(ctx, 0, &srvs);
+                        ctxDraw(ctx, 6, 0);
+                        ctxPsSetSrvs(ctx, 0, &unbind);
+                    },
                 }
             },
             else => {},
         }
     }
 
-    /// Optical `.inline_dl` fallback staging for shared DXGI `NV12` / `BGRA8` / `RGBA8` textures
-    /// when overlapped by a `BackdropFilter` or fractional opacity group.
-    pub fn stageDxgiSharedToRgba(
+    pub fn stageDxgiSharedSubRect(
         self: *NativeD3d112D,
         dx: @FieldType(ext.PlatformBuffer, "dxgi_shared"),
         cs: geom.ColorSpace,
+        pipeline: geom.ColorPipeline,
         w: u32,
         h: u32,
-        dst_rgba: []u8,
-        nv12_convert: *const fn (ext.CpuPlanes, geom.ColorSpace, u32, u32, []u8) bool,
+        sub: color_mod.SubRect,
+        want_f16: bool,
+        dst_bytes: []u8,
     ) bool {
-        if (w == 0 or h == 0 or dst_rgba.len < @as(usize, w) * @as(usize, h) * 4) return false;
+        const bpp: usize = if (want_f16) 8 else 4;
+        if (w == 0 or h == 0 or sub.w == 0 or sub.h == 0 or dst_bytes.len < @as(usize, sub.w) * @as(usize, sub.h) * bpp) return false;
         const dev = self.dev orelse return false;
         const ctx = self.ctx orelse return false;
 
@@ -2844,41 +3339,59 @@ pub const NativeD3d112D = struct {
 
         const base: [*]const u8 = @ptrCast(mapped.pData.?);
         const pitch = mapped.RowPitch;
-        if (tdesc.Format == DXGI_FORMAT_NV12 or dx.format == .nv12) {
+
+        const cpu: ext.CpuPlanes = if (tdesc.Format == DXGI_FORMAT_P010 or dx.format == .p010) blk: {
             const y_len = @as(usize, pitch) * @as(usize, tdesc.Height);
             const uv_h = (@as(usize, h) + 1) / 2;
             const uv_len = @as(usize, pitch) * uv_h;
-            return nv12_convert(
-                .{
-                    .planes = .{ base[0..y_len], (base + y_len)[0..uv_len] },
-                    .strides = .{ pitch, pitch },
-                    .format = .nv12,
-                },
-                cs,
-                w,
-                h,
-                dst_rgba,
-            );
-        }
+            break :blk .{
+                .planes = .{ base[0..y_len], (base + y_len)[0..uv_len] },
+                .strides = .{ pitch, pitch },
+                .format = .p010,
+            };
+        } else if (tdesc.Format == DXGI_FORMAT_NV12 or dx.format == .nv12) blk: {
+            const y_len = @as(usize, pitch) * @as(usize, tdesc.Height);
+            const uv_h = (@as(usize, h) + 1) / 2;
+            const uv_len = @as(usize, pitch) * uv_h;
+            break :blk .{
+                .planes = .{ base[0..y_len], (base + y_len)[0..uv_len] },
+                .strides = .{ pitch, pitch },
+                .format = .nv12,
+            };
+        } else if (tdesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT or dx.format == .rgba16f) blk: {
+            const len = @as(usize, pitch) * @as(usize, tdesc.Height);
+            break :blk .{
+                .planes = .{ base[0..len], &.{} },
+                .strides = .{ pitch, 0 },
+                .format = .rgba16f,
+            };
+        } else blk: {
+            const len = @as(usize, pitch) * @as(usize, tdesc.Height);
+            const is_bgra = (tdesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM or dx.format == .bgra8);
+            break :blk .{
+                .planes = .{ base[0..len], &.{} },
+                .strides = .{ pitch, 0 },
+                .format = if (is_bgra) .bgra8 else .rgba8,
+            };
+        };
 
-        const is_bgra = (tdesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM or dx.format == .bgra8);
-        var row: usize = 0;
-        while (row < h) : (row += 1) {
-            const s_row = base[row * @as(usize, pitch) ..];
-            const d_row = dst_rgba[row * @as(usize, w) * 4 ..];
-            if (!is_bgra) {
-                @memcpy(d_row[0 .. @as(usize, w) * 4], s_row[0 .. @as(usize, w) * 4]);
-            } else {
-                var x: usize = 0;
-                while (x < w) : (x += 1) {
-                    d_row[x * 4 + 0] = s_row[x * 4 + 2];
-                    d_row[x * 4 + 1] = s_row[x * 4 + 1];
-                    d_row[x * 4 + 2] = s_row[x * 4 + 0];
-                    d_row[x * 4 + 3] = s_row[x * 4 + 3];
-                }
-            }
-        }
-        return true;
+        return if (want_f16)
+            color_mod.stageCpuSubRectToRgba16f(cpu, cs, pipeline, w, h, sub, dst_bytes)
+        else
+            color_mod.stageCpuSubRectToRgba(cpu, cs, pipeline, w, h, sub, dst_bytes);
+    }
+
+    /// Optical `.inline_dl` fallback staging for shared DXGI `NV12` / `P010` / `BGRA8` / `RGBA8` / `RGBA16F` textures.
+    pub fn stageDxgiSharedToRgba(
+        self: *NativeD3d112D,
+        dx: @FieldType(ext.PlatformBuffer, "dxgi_shared"),
+        cs: geom.ColorSpace,
+        w: u32,
+        h: u32,
+        dst_rgba: []u8,
+        _: *const fn (ext.CpuPlanes, geom.ColorSpace, u32, u32, []u8) bool,
+    ) bool {
+        return self.stageDxgiSharedSubRect(dx, cs, .srgb, w, h, .{ .x = 0, .y = 0, .w = w, .h = h }, false, dst_rgba);
     }
 };
 
@@ -2887,7 +3400,7 @@ pub const NativeD3d112D = struct {
 test "D3D11 ABI layout, HLSL SM 5.0 shader sources, and dirty-tile CopySubresourceRegion box clipping" {
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(DrawCbuf));
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(BlurCbuf));
-    try std.testing.expectEqual(@as(usize, 80), @sizeOf(VideoCbuf));
+    try std.testing.expectEqual(@as(usize, 112), @sizeOf(VideoCbuf));
 
     try std.testing.expect(std.mem.find(u8, kD3d112dHlsl, "StructuredBuffer<ZrGpuPrim> g_prims : register(t1);") != null);
     try std.testing.expect(std.mem.find(u8, kD3d112dHlsl, "StructuredBuffer<ZrGpuClip> g_clips : register(t2);") != null);

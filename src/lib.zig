@@ -60,7 +60,10 @@ pub const Sampling = geom.Sampling;
 pub const Rotation = geom.Rotation;
 pub const ColorMatrix = geom.ColorMatrix;
 pub const ColorRange = geom.ColorRange;
+pub const ColorPrimaries = geom.ColorPrimaries;
+pub const ColorTransfer = geom.ColorTransfer;
 pub const ColorSpace = geom.ColorSpace;
+pub const ColorPipeline = geom.ColorPipeline;
 pub const BackdropFilter = geom.BackdropFilter;
 
 pub const FontWeight = canvas.FontWeight;
@@ -94,6 +97,7 @@ pub const LayerId = compositor.LayerId;
 pub const LayerKind = compositor.LayerKind;
 pub const LayerNode = compositor.LayerNode;
 pub const LayerTree = compositor.LayerTree;
+pub const TileGridMask = compositor.TileGridMask;
 pub const DamageList = compositor.DamageList;
 pub const DamageResult = compositor.DamageResult;
 pub const DamageTracker = compositor.DamageTracker;
@@ -105,6 +109,7 @@ pub const TileRects = compositor.TileRects;
 pub const AtlasPlan = compositor.AtlasPlan;
 pub const PartialPlan = compositor.PartialPlan;
 pub const computePartialPlan = compositor.computePartialPlan;
+pub const computePartialPlanForComposite = compositor.computePartialPlanForComposite;
 
 pub const ProcAddressFn = scheduler.ProcAddressFn;
 pub const BackendDesc = scheduler.BackendDesc;
@@ -147,7 +152,7 @@ pub const HeadlessEngine = struct {
     }
 
     pub fn importCaps(self: *const HeadlessEngine) ImportCaps {
-        return if (self.sw != null) .{ .nv12 = true } else .headless;
+        return if (self.sw != null) .{ .nv12 = true, .p010 = true, .rgba16f = true } else .headless;
     }
 
     pub fn destroyWindow(self: *HeadlessEngine, window_id: u32) void {
@@ -289,7 +294,7 @@ pub const HeadlessEngine = struct {
             self.video_only_frames +|= 1;
             return .video_only;
         } else if (!plan.full_repaint and plan.damage.hasAny() and
-            computePartialPlan(phys_w, phys_h, plan.paint_scale, plan.damage.slice(), plan.backdrop_halo_px) == .atlas)
+            computePartialPlanForComposite(phys_w, phys_h, plan) == .atlas)
         {
             self.partial_tile_frames +|= 1;
             return .partial_tile;

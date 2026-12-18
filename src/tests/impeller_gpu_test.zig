@@ -991,3 +991,226 @@ test "Impeller Metal GPU P4: clipPath, 6 BlendModes, strokePathStyled (cap/join/
     try std.testing.expect(blur_x_halo[1] > 40 and blur_x_halo[2] > 40);
     try expectColorNear(pixelAt(rb, W, 264, 194), .{ 13, 15, 20, 255 }, 4);
 }
+
+test "Impeller Metal GPU P4 Items 3 & 4: Display P3 wide-gamut UI + 10-bit P010 HDR (SDR tonemap & RGB10A2 PQ) + 12-tile PartialPlan.atlas + BackdropFilter-over-video 4-strip split" {
+    if (comptime !is_apple_metal) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var engine = try Engine.init(gpa, io, .metal);
+    defer engine.deinit();
+    try std.testing.expect(engine.importCaps().p010);
+    try std.testing.expect(engine.importCaps().rgba16f);
+
+    var ext_reg = ext.ExternalTextureRegistry.init(gpa, io);
+    defer ext_reg.deinit();
+
+    // ---- 1. Wide-gamut Display P3 UI + zero-copy P010 ('x420') BT.2020 PQ video ----
+    const W1: u32 = 240;
+    const H1: u32 = 120;
+    var off1 = try OffscreenTarget.initMetal(W1, H1);
+    defer off1.deinit();
+
+    const VW: u32 = 64;
+    const VH: u32 = 40;
+    const p010_y = try gpa.alloc(u8, VW * VH * 2);
+    defer gpa.free(p010_y);
+    const p010_uv = try gpa.alloc(u8, VW * (VH / 2) * 2);
+    defer gpa.free(p010_uv);
+    for (0..VH) |y| {
+        for (0..VW) |x| {
+            const y10: u16 = if (x < 32) 520 else 769;
+            std.mem.writeInt(u16, p010_y[(y * VW + x) * 2 ..][0..2], y10 << 6, .little);
+        }
+    }
+    for (0..(VW * (VH / 2))) |i| std.mem.writeInt(u16, p010_uv[i * 2 ..][0..2], 512 << 6, .little);
+
+    var ios_p010 = try TestIosurface.initP010(VW, VH, p010_y, VW * 2, p010_uv, VW * 2);
+    defer ios_p010.deinit();
+
+    const pq_stream = try ext_reg.register();
+    defer ext_reg.unregister(pq_stream);
+    const pq_cs = geom.ColorSpace{ .primaries = .bt2020, .transfer = .pq, .matrix = .bt2020_ncl, .range = .full };
+    try std.testing.expect(ext_reg.publish(pq_stream, .{
+        .width = VW,
+        .height = VH,
+        .color_space = pq_cs,
+        .buffer = .{ .iosurface = .{ .surface = ios_p010.handle.?, .format = .p010 } },
+    }));
+
+    const vp1 = geom.Rect{ .x = 0, .y = 0, .w = W1, .h = H1 };
+    var rec1 = canvas.Recorder.init(gpa, vp1);
+    defer rec1.deinit();
+    try rec1.fillRect(vp1, geom.Color.rgba(0.06, 0.07, 0.10, 1.0));
+    try rec1.fillRect(.{ .x = 16, .y = 16, .w = 48, .h = 40 }, geom.Color.rgba(1.0, 0.0, 0.0, 1.0));
+    try rec1.fillRect(.{ .x = 80, .y = 16, .w = 48, .h = 40 }, geom.Color.displayP3(1.0, 0.0, 0.0, 1.0));
+    try rec1.clearRoundedRect(.{ .x = 16, .y = 68, .w = 64, .h = 40 }, .{});
+    var dl1 = try rec1.finish();
+    defer dl1.release();
+
+    var tree_p3: compositor.LayerTree = .{ .color_pipeline = geom.ColorPipeline.display_p3 };
+    defer tree_p3.deinit(gpa);
+    const r_p3 = try tree_p3.addRoot(gpa);
+    _ = try tree_p3.addExternalTexture(gpa, r_p3, 1, .{
+        .cmd = .{ .stream = pq_stream, .dst = .{ .x = 16, .y = 68, .w = 64, .h = 40 } },
+        .frame_gen = ext_reg.frameGen(pq_stream),
+    });
+    _ = try tree_p3.addDisplayList(gpa, r_p3, 2, .{ .dl = dl1, .local_bounds = vp1, .dl_gen = 1 });
+
+    var tr_p3: compositor.DamageTracker = .{};
+    defer tr_p3.deinit(gpa);
+    const dmg_p3 = try tr_p3.compute(gpa, &tree_p3, vp1);
+    var plan_p3 = try compositor.CompositePlan.build(gpa, &tree_p3, dmg_p3, vp1, 1.0);
+    defer plan_p3.deinit(gpa);
+
+    try std.testing.expect(engine.presentPlan(81, off1.presentTarget(), W1, H1, 1, &plan_p3, &ext_reg));
+    const rb1 = try gpa.alloc(u8, W1 * H1 * 4);
+    defer gpa.free(rb1);
+    try std.testing.expect(off1.readRgba(rb1));
+    try expectColorNear(pixelAt(rb1, W1, 40, 36), .{ 234, 51, 35, 255 }, 4);
+    try expectColorNear(pixelAt(rb1, W1, 104, 36), .{ 255, 0, 0, 255 }, 3);
+    try std.testing.expect(@as(u16, pixelAt(rb1, W1, 64, 88)[0]) > @as(u16, pixelAt(rb1, W1, 32, 88)[0]) + 40);
+
+    // Direct 10-bit RGB10A2 BT.2020 PQ output preserves 1000-nit headroom over 203-nit SDR white!
+    var off_10a2 = try OffscreenTarget.initMetalWithFormat(W1, H1, .rgb10a2_unorm);
+    defer off_10a2.deinit();
+    tree_p3.color_pipeline = geom.ColorPipeline.bt2020_pq;
+    const dmg_pq = try tr_p3.compute(gpa, &tree_p3, vp1);
+    var plan_pq = try compositor.CompositePlan.build(gpa, &tree_p3, dmg_pq, vp1, 1.0);
+    defer plan_pq.deinit(gpa);
+    try std.testing.expect(engine.presentPlan(82, off_10a2.presentTarget(), W1, H1, 2, &plan_pq, &ext_reg));
+    try std.testing.expect(off_10a2.readRaw(rb1));
+    const pq_203 = OffscreenTarget.pixelAt10a2(rb1, W1, 32, 88);
+    const pq_1000 = OffscreenTarget.pixelAt10a2(rb1, W1, 64, 88);
+    try std.testing.expect(@abs(@as(i32, pq_203[0]) - 520) <= 16);
+    try std.testing.expect(@abs(@as(i32, pq_1000[0]) - 769) <= 16);
+
+    // ---- 2. 12-Scattered-Badge PartialPlan.atlas + BackdropFilter-over-Video 4-Strip Split ----
+    const W2: u32 = 480;
+    const H2: u32 = 320;
+    var off2 = try OffscreenTarget.initMetal(W2, H2);
+    defer off2.deinit();
+    const vp2 = geom.Rect{ .x = 0, .y = 0, .w = W2, .h = H2 };
+
+    var bg_rec = canvas.Recorder.init(gpa, vp2);
+    defer bg_rec.deinit();
+    try bg_rec.fillRect(vp2, geom.Color.rgba(0.10, 0.12, 0.18, 1.0));
+    var bg_dl = try bg_rec.finish();
+    defer bg_dl.release();
+
+    const makeBadge = struct {
+        fn build(alloc: std.mem.Allocator, col: geom.Color) !canvas.DisplayList {
+            const r = geom.Rect{ .x = 0, .y = 0, .w = 24, .h = 24 };
+            var rec = canvas.Recorder.init(alloc, r);
+            defer rec.deinit();
+            try rec.fillRect(r, col);
+            return rec.finish();
+        }
+    }.build;
+    var b1 = try makeBadge(gpa, geom.Color.rgba(0.2, 0.6, 0.9, 1.0));
+    defer b1.release();
+    var b2 = try makeBadge(gpa, geom.Color.rgba(0.95, 0.35, 0.15, 1.0));
+    defer b2.release();
+
+    const badge_pos = [12][2]f32{
+        .{ 8, 8 },   .{ 136, 8 },   .{ 264, 8 },   .{ 392, 8 },
+        .{ 8, 136 }, .{ 136, 136 }, .{ 264, 136 }, .{ 392, 136 },
+        .{ 8, 264 }, .{ 136, 264 }, .{ 264, 264 }, .{ 392, 264 },
+    };
+
+    var tr12: compositor.DamageTracker = .{};
+    defer tr12.deinit(gpa);
+    var t12_1: compositor.LayerTree = .{};
+    defer t12_1.deinit(gpa);
+    {
+        const r = try t12_1.addRoot(gpa);
+        _ = try t12_1.addDisplayList(gpa, r, 1, .{ .dl = bg_dl, .local_bounds = vp2, .dl_gen = 1 });
+        for (badge_pos, 0..) |pos, idx| {
+            const off_n = try t12_1.addOffset(gpa, r, @intCast(100 + idx), .{ .x = pos[0], .y = pos[1] });
+            _ = try t12_1.addDisplayList(gpa, off_n, @intCast(200 + idx), .{ .dl = b1, .local_bounds = .{ .x = 0, .y = 0, .w = 24, .h = 24 }, .dl_gen = 1 });
+        }
+    }
+    const d12_1 = try tr12.compute(gpa, &t12_1, vp2);
+    var p12_1 = try compositor.CompositePlan.build(gpa, &t12_1, d12_1, vp2, 1.0);
+    defer p12_1.deinit(gpa);
+    try std.testing.expectEqual(scheduler.PresentOutcome.seed, try engine.presentPlanDetailed(83, off2.presentTarget(), W2, H2, 10, &p12_1, &ext_reg, 1));
+
+    var t12_2: compositor.LayerTree = .{};
+    defer t12_2.deinit(gpa);
+    {
+        const r = try t12_2.addRoot(gpa);
+        _ = try t12_2.addDisplayList(gpa, r, 1, .{ .dl = bg_dl, .local_bounds = vp2, .dl_gen = 1 });
+        for (badge_pos, 0..) |pos, idx| {
+            const off_n = try t12_2.addOffset(gpa, r, @intCast(100 + idx), .{ .x = pos[0], .y = pos[1] });
+            _ = try t12_2.addDisplayList(gpa, off_n, @intCast(200 + idx), .{ .dl = b2, .local_bounds = .{ .x = 0, .y = 0, .w = 24, .h = 24 }, .dl_gen = 2 });
+        }
+    }
+    const d12_2 = try tr12.compute(gpa, &t12_2, vp2);
+    var p12_2 = try compositor.CompositePlan.build(gpa, &t12_2, d12_2, vp2, 1.0);
+    defer p12_2.deinit(gpa);
+    try std.testing.expectEqual(scheduler.PresentOutcome.partial_tile, try engine.presentPlanDetailed(83, off2.presentTarget(), W2, H2, 11, &p12_2, &ext_reg, 1));
+
+    const rb2 = try gpa.alloc(u8, W2 * H2 * 4);
+    defer gpa.free(rb2);
+    try std.testing.expect(off2.readRgba(rb2));
+    for (badge_pos) |pos| {
+        const bx: u32 = @as(u32, @intFromFloat(pos[0])) + 6;
+        const by: u32 = @as(u32, @intFromFloat(pos[1])) + 6;
+        try expectColorNear(pixelAt(rb2, W2, bx, by), .{ 242, 89, 38, 255 }, 4);
+    }
+
+    // BackdropFilter-over-Video 4-strip split on Impeller Metal
+    const vstream = try ext_reg.register();
+    defer ext_reg.unregister(vstream);
+    const vid_bgra = try gpa.alloc(u8, 128 * 96 * 4);
+    defer gpa.free(vid_bgra);
+    for (0..96) |y| {
+        for (0..128) |x| {
+            const off = (y * 128 + x) * 4;
+            if (x < 64) {
+                vid_bgra[off + 0] = 20;
+                vid_bgra[off + 1] = 20;
+                vid_bgra[off + 2] = 240;
+            } else {
+                vid_bgra[off + 0] = 240;
+                vid_bgra[off + 1] = 60;
+                vid_bgra[off + 2] = 20;
+            }
+            vid_bgra[off + 3] = 255;
+        }
+    }
+    var ios_bgra = try TestIosurface.initBgra(128, 96, vid_bgra, 128 * 4);
+    defer ios_bgra.deinit();
+    try std.testing.expect(ext_reg.publish(vstream, .{
+        .width = 128,
+        .height = 96,
+        .color_space = geom.ColorSpace.srgb,
+        .buffer = .{ .iosurface = .{ .surface = ios_bgra.handle.?, .format = .bgra8 } },
+    }));
+
+    var tr_bf: compositor.DamageTracker = .{};
+    defer tr_bf.deinit(gpa);
+    var vt: compositor.LayerTree = .{};
+    defer vt.deinit(gpa);
+    {
+        const vr = try vt.addRoot(gpa);
+        _ = try vt.addExternalTexture(gpa, vr, 1, .{
+            .cmd = .{ .stream = vstream, .dst = .{ .x = 40, .y = 30, .w = 400, .h = 260 } },
+            .frame_gen = ext_reg.frameGen(vstream),
+        });
+        _ = try vt.addBackdropFilter(gpa, vr, 2, .{
+            .filter = .{ .rect = .{ .x = 200, .y = 120, .w = 80, .h = 60 }, .radii = geom.CornerRadii.all(8), .blur_sigma = 8.0 },
+            .dl_gen = 1,
+        });
+    }
+    const vdmg = try tr_bf.compute(gpa, &vt, vp2);
+    var vplan = try compositor.CompositePlan.build(gpa, &vt, vdmg, vp2, 1.0);
+    defer vplan.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 4), vplan.external_slots[0].underlayClips().len);
+    try std.testing.expectEqual(scheduler.PresentOutcome.seed, try engine.presentPlanDetailed(84, off2.presentTarget(), W2, H2, 20, &vplan, &ext_reg, 1));
+    try std.testing.expect(off2.readRgba(rb2));
+    try expectColorNear(pixelAt(rb2, W2, 100, 150), .{ 240, 20, 20, 255 }, 4);
+    try expectColorNear(pixelAt(rb2, W2, 380, 150), .{ 20, 60, 240, 255 }, 4);
+    const mid = pixelAt(rb2, W2, 240, 150);
+    try std.testing.expect(mid[0] > 80 and mid[0] < 185 and mid[2] > 80 and mid[2] < 185);
+}

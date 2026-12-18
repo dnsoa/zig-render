@@ -11,6 +11,7 @@ const geom = @import("../core/geom.zig");
 const ext = @import("../core/external_texture.zig");
 const compositor = @import("../core/compositor.zig");
 const scheduler = @import("../core/scheduler.zig");
+const color_conv = @import("../core/color.zig");
 const ProcAddressFn = scheduler.ProcAddressFn;
 
 pub const GlProcs = struct {
@@ -58,11 +59,18 @@ pub const GlProcs = struct {
     pub const GL_RGBA: u32 = 0x1908;
     pub const GL_BGRA_EXT: u32 = 0x80E1;
     pub const GL_RGBA8: u32 = 0x8058;
+    pub const GL_RGB10_A2: u32 = 0x8059;
+    pub const GL_R16F: u32 = 0x822D;
+    pub const GL_RG16F: u32 = 0x822F;
+    pub const GL_RGBA16F: u32 = 0x881A;
     pub const GL_RGBA32UI: u32 = 0x8D70;
     pub const GL_RGBA_INTEGER: u32 = 0x8D99;
     pub const GL_UNSIGNED_BYTE: u32 = 0x1401;
+    pub const GL_UNSIGNED_SHORT: u32 = 0x1403;
     pub const GL_UNSIGNED_INT: u32 = 0x1405;
     pub const GL_FLOAT: u32 = 0x1406;
+    pub const GL_HALF_FLOAT: u32 = 0x140B;
+    pub const GL_UNSIGNED_INT_2_10_10_10_REV: u32 = 0x8368;
     pub const GL_COLOR_BUFFER_BIT: u32 = 0x00004000;
     pub const GL_VERSION: u32 = 0x1F02;
     pub const GL_EXTENSIONS: u32 = 0x1F03;
@@ -310,6 +318,7 @@ pub const EglProcs = struct {
     pub const EGL_YUV_COLOR_SPACE_HINT_EXT: i32 = 0x327B;
     pub const EGL_ITU_REC601_EXT: i32 = 0x327F;
     pub const EGL_ITU_REC709_EXT: i32 = 0x3280;
+    pub const EGL_ITU_REC2020_EXT: i32 = 0x3281;
     pub const EGL_SAMPLE_RANGE_HINT_EXT: i32 = 0x327C;
     pub const EGL_YUV_FULL_RANGE_EXT: i32 = 0x3282;
     pub const EGL_YUV_NARROW_RANGE_EXT: i32 = 0x3283;
@@ -387,7 +396,11 @@ pub fn hasToken(haystack: []const u8, needle: []const u8) bool {
 
 /// Probe runtime GLES + EGL extension strings and report zero-copy `ImportCaps`.
 pub fn detectImportCaps(gl: GlProcs, egl: EglProcs, egl_display: ?*anyopaque) ext.ImportCaps {
-    var caps: ext.ImportCaps = .{};
+    var caps: ext.ImportCaps = .{
+        .nv12 = true,
+        .p010 = true,
+        .rgba16f = true,
+    };
     const has_egl_image = egl.createImageKHR != null and egl.destroyImageKHR != null and gl.eglImageTargetTexture2DOES != null;
     if (!has_egl_image) return caps;
 
@@ -397,12 +410,16 @@ pub fn detectImportCaps(gl: GlProcs, egl: EglProcs, egl_display: ?*anyopaque) ex
     if (has_oes_ext and egl.hasExtension(egl_display, "EGL_EXT_image_dma_buf_import")) {
         caps.dmabuf = true;
         caps.nv12 = true;
+        caps.p010 = true;
+        caps.rgba16f = true;
     }
     if (has_oes_ext and egl.getNativeClientBufferANDROID != null and
         egl.hasExtension(egl_display, "EGL_ANDROID_image_native_buffer"))
     {
         caps.ahardware_buffer = true;
         caps.nv12 = true;
+        caps.p010 = true;
+        caps.rgba16f = true;
     }
     if (builtin.target.os.tag == .windows) {
         if (egl.hasExtension(egl_display, "EGL_ANGLE_d3d_texture_client_buffer") and
@@ -410,6 +427,8 @@ pub fn detectImportCaps(gl: GlProcs, egl: EglProcs, egl_display: ?*anyopaque) ex
         {
             caps.dxgi_shared = true;
             caps.nv12 = true;
+            caps.p010 = true;
+            caps.rgba16f = true;
         }
     }
     return caps;
@@ -484,9 +503,13 @@ fn buildDmabufEglAttrs(
             n += 4;
         }
     }
-    if (dma.format == .nv12) {
+    if (dma.format == .nv12 or dma.format == .p010) {
         attrs[n] = EglProcs.EGL_YUV_COLOR_SPACE_HINT_EXT;
-        attrs[n + 1] = if (color_space.matrix == .bt601) EglProcs.EGL_ITU_REC601_EXT else EglProcs.EGL_ITU_REC709_EXT;
+        attrs[n + 1] = switch (color_space.matrix) {
+            .bt601 => EglProcs.EGL_ITU_REC601_EXT,
+            .bt2020_ncl => EglProcs.EGL_ITU_REC2020_EXT,
+            .bt709 => EglProcs.EGL_ITU_REC709_EXT,
+        };
         attrs[n + 2] = EglProcs.EGL_SAMPLE_RANGE_HINT_EXT;
         attrs[n + 3] = if (color_space.range == .full) EglProcs.EGL_YUV_FULL_RANGE_EXT else EglProcs.EGL_YUV_NARROW_RANGE_EXT;
         n += 4;
@@ -621,6 +644,128 @@ const kQuadVertexBody: [:0]const u8 =
     \\}
 ;
 
+const kColorMathGlsl: [:0]const u8 =
+    \\float zrSrgbToLinear1(float c) {
+    \\  float a = abs(c);
+    \\  float lin = (a <= 0.04045) ? (a / 12.92) : pow((a + 0.055) / 1.055, 2.4);
+    \\  return (c < 0.0) ? -lin : lin;
+    \\}
+    \\float zrLinearToSrgb1(float l) {
+    \\  float a = abs(l);
+    \\  float enc = (a <= 0.0031308) ? (a * 12.92) : (1.055 * pow(a, 1.0 / 2.4) - 0.055);
+    \\  return (l < 0.0) ? -enc : enc;
+    \\}
+    \\float zrPqToLinear1(float e, float white_nits) {
+    \\  float v = clamp(e, 0.0, 1.0);
+    \\  if (v <= 0.0) return 0.0;
+    \\  float vp = pow(v, 1.0 / 78.84375);
+    \\  float num = max(vp - 0.8359375, 0.0);
+    \\  float den = max(18.8515625 - 18.6875 * vp, 1e-6);
+    \\  float l_norm = pow(num / den, 1.0 / 0.1593017578125);
+    \\  return (l_norm * 10000.0) / max(white_nits, 80.0);
+    \\}
+    \\float zrLinearToPq1(float l, float white_nits) {
+    \\  if (l <= 0.0) return 0.0;
+    \\  float y = clamp((l * max(white_nits, 80.0)) / 10000.0, 0.0, 1.0);
+    \\  float ym = pow(y, 0.1593017578125);
+    \\  return pow((0.8359375 + 18.8515625 * ym) / (1.0 + 18.6875 * ym), 78.84375);
+    \\}
+    \\float zrHlgInvOetf1(float e) {
+    \\  float v = clamp(e, 0.0, 1.0);
+    \\  return (v <= 0.5) ? ((v * v) / 3.0) : ((exp((v - 0.55991073) / 0.17883277) + 0.28466892) / 12.0);
+    \\}
+    \\float zrHlgOetf1(float s) {
+    \\  float v = clamp(s, 0.0, 1.0);
+    \\  return (v <= (1.0 / 12.0)) ? sqrt(3.0 * v) : (0.17883277 * log(12.0 * v - 0.28466892) + 0.55991073);
+    \\}
+    \\vec3 zrDecodeTransfer(vec3 v, int xfer, float white_nits) {
+    \\  if (xfer == 1) return v;
+    \\  if (xfer == 2) {
+    \\    return vec3(zrPqToLinear1(v.r, white_nits), zrPqToLinear1(v.g, white_nits), zrPqToLinear1(v.b, white_nits));
+    \\  }
+    \\  if (xfer == 3) {
+    \\    vec3 s = vec3(zrHlgInvOetf1(v.r), zrHlgInvOetf1(v.g), zrHlgInvOetf1(v.b));
+    \\    float ys = max(0.2627 * s.r + 0.6780 * s.g + 0.0593 * s.b, 1e-6);
+    \\    float ootf = pow(ys, 0.2) * (1000.0 / max(white_nits, 80.0));
+    \\    return s * ootf;
+    \\  }
+    \\  return vec3(zrSrgbToLinear1(v.r), zrSrgbToLinear1(v.g), zrSrgbToLinear1(v.b));
+    \\}
+    \\vec3 zrEncodeTransfer(vec3 lin, int xfer, float white_nits) {
+    \\  if (xfer == 1) return lin;
+    \\  if (xfer == 2) {
+    \\    return vec3(zrLinearToPq1(lin.r, white_nits), zrLinearToPq1(lin.g, white_nits), zrLinearToPq1(lin.b, white_nits));
+    \\  }
+    \\  if (xfer == 3) {
+    \\    float scale = max(white_nits, 80.0) / 1000.0;
+    \\    vec3 d = max(lin * scale, vec3(0.0));
+    \\    float yd = 0.2627 * d.r + 0.6780 * d.g + 0.0593 * d.b;
+    \\    if (yd <= 1e-7) return vec3(0.0);
+    \\    float inv_ootf = pow(yd, -0.2 / 1.2);
+    \\    return vec3(zrHlgOetf1(d.r * inv_ootf), zrHlgOetf1(d.g * inv_ootf), zrHlgOetf1(d.b * inv_ootf));
+    \\  }
+    \\  return vec3(zrLinearToSrgb1(lin.r), zrLinearToSrgb1(lin.g), zrLinearToSrgb1(lin.b));
+    \\}
+    \\vec3 zrToneMapHdrToSdr(vec3 rgb) {
+    \\  vec3 c = max(rgb, vec3(0.0));
+    \\  float m = max(c.r, max(c.g, c.b));
+    \\  if (m <= 0.75) return c;
+    \\  float mapped = 0.75 + 0.25 * ((m - 0.75) / (m - 0.5));
+    \\  return c * (mapped / m);
+    \\}
+    \\vec3 zrConvertGamut(vec3 c, int src_p, int dst_p) {
+    \\  int s = (src_p == 1) ? 0 : src_p;
+    \\  int d = (dst_p == 1) ? 0 : dst_p;
+    \\  if (s == d) return c;
+    \\  vec3 b = c;
+    \\  if (s == 2) {
+    \\    b = vec3(
+    \\      1.2249401 * c.r - 0.2249402 * c.g,
+    \\     -0.0420569 * c.r + 1.0420571 * c.g,
+    \\     -0.0196376 * c.r - 0.0786361 * c.g + 1.0982735 * c.b
+    \\    );
+    \\  } else if (s == 3) {
+    \\    b = vec3(
+    \\      1.6604910 * c.r - 0.5876411 * c.g - 0.0728499 * c.b,
+    \\     -0.1245505 * c.r + 1.1328999 * c.g - 0.0083494 * c.b,
+    \\     -0.0181508 * c.r - 0.1005789 * c.g + 1.1187297 * c.b
+    \\    );
+    \\  }
+    \\  if (d == 2) {
+    \\    return vec3(
+    \\      0.8224621 * b.r + 0.1775380 * b.g,
+    \\      0.0331941 * b.r + 0.9668058 * b.g,
+    \\      0.0170827 * b.r + 0.0723974 * b.g + 0.9105199 * b.b
+    \\    );
+    \\  }
+    \\  if (d == 3) {
+    \\    return vec3(
+    \\      0.6274040 * b.r + 0.3292820 * b.g + 0.0433136 * b.b,
+    \\      0.0690970 * b.r + 0.9195400 * b.g + 0.0113612 * b.b,
+    \\      0.0163916 * b.r + 0.0880132 * b.g + 0.8955950 * b.b
+    \\    );
+    \\  }
+    \\  return b;
+    \\}
+    \\vec3 zrMapVideoColor(vec3 rgb_enc, int src_p, int src_t, int dst_p, int dst_t, float white_nits, float headroom) {
+    \\  if (src_p <= 1 && dst_p <= 1 && src_t == 0 && dst_t == 0 && headroom <= 1.001 &&
+    \\      rgb_enc.r >= 0.0 && rgb_enc.r <= 1.0 &&
+    \\      rgb_enc.g >= 0.0 && rgb_enc.g <= 1.0 &&
+    \\      rgb_enc.b >= 0.0 && rgb_enc.b <= 1.0) {
+    \\    return rgb_enc;
+    \\  }
+    \\  vec3 in_c = (src_t == 2 || src_t == 3) ? clamp(rgb_enc, vec3(0.0), vec3(1.0)) : rgb_enc;
+    \\  vec3 lin = zrDecodeTransfer(in_c, src_t, white_nits);
+    \\  vec3 dst_lin = zrConvertGamut(lin, src_p, dst_p);
+    \\  if (headroom <= 1.001 && (src_t == 2 || src_t == 3 || (src_t == 1 && max(dst_lin.r, max(dst_lin.g, dst_lin.b)) > 1.01))) {
+    \\    dst_lin = zrToneMapHdrToSdr(dst_lin);
+    \\  }
+    \\  dst_lin = clamp(dst_lin, vec3(0.0), vec3(max(headroom, 1.0)));
+    \\  if (dst_t == 1) return dst_lin;
+    \\  return clamp(zrEncodeTransfer(dst_lin, dst_t, white_nits), vec3(0.0), vec3(1.0));
+    \\}
+;
+
 const kPlanarFragmentBody: [:0]const u8 =
     \\in vec2 v_uv;
     \\out vec4 out_color;
@@ -632,8 +777,19 @@ const kPlanarFragmentBody: [:0]const u8 =
     \\uniform int u_full_range;
     \\uniform int u_rotation;
     \\uniform int u_mirror_x;
+    \\uniform int u_swizzle_rb;
+    \\uniform int u_src_primaries;
+    \\uniform int u_src_transfer;
+    \\uniform int u_dst_primaries;
+    \\uniform int u_dst_transfer;
+    \\uniform int u_backing_linear;
+    \\uniform float u_sdr_white_nits;
+    \\uniform float u_max_headroom;
+    \\uniform float u_p010_scale;
     \\uniform sampler2D u_tex0;
     \\uniform sampler2D u_tex1;
+    \\
+++ kColorMathGlsl ++
     \\
     \\float rrectSdf(vec2 p, vec4 clip_rect, vec4 radii) {
     \\  vec2 half_sz = clip_rect.zw * 0.5;
@@ -649,7 +805,19 @@ const kPlanarFragmentBody: [:0]const u8 =
     \\
     \\void main() {
     \\  if (u_mode == 2) {
-    \\    out_color = texture(u_tex0, vec2(v_uv.x, 1.0 - v_uv.y));
+    \\    vec4 c = texture(u_tex0, vec2(v_uv.x, 1.0 - v_uv.y));
+    \\    if (u_backing_linear != 0 && u_dst_transfer != 1) {
+    \\      float a = clamp(c.a, 0.0, 1.0);
+    \\      if (a <= 1e-5) {
+    \\        out_color = vec4(0.0);
+    \\      } else {
+    \\        vec3 s_lin = max(vec3(0.0), c.rgb / a);
+    \\        vec3 enc = clamp(zrEncodeTransfer(s_lin, u_dst_transfer, u_sdr_white_nits), vec3(0.0), vec3(1.0));
+    \\        out_color = vec4(enc * a, a);
+    \\      }
+    \\      return;
+    \\    }
+    \\    out_color = c;
     \\    return;
     \\  }
     \\  vec2 frag_px = vec2(gl_FragCoord.x, u_viewport.y - gl_FragCoord.y);
@@ -666,20 +834,36 @@ const kPlanarFragmentBody: [:0]const u8 =
     \\  else if (u_rotation == 270) uv = vec2(1.0 - u0.y, u0.x);
     \\  if (u_mode == 0) {
     \\    vec4 c = texture(u_tex0, uv);
-    \\    float a = c.a * cov;
-    \\    out_color = vec4(c.rgb * a, a);
+    \\    vec3 raw_rgb = (u_swizzle_rb != 0) ? c.bgr : c.rgb;
+    \\    vec3 mapped = zrMapVideoColor(raw_rgb, u_src_primaries, u_src_transfer, u_dst_primaries, u_dst_transfer, u_sdr_white_nits, u_max_headroom);
+    \\    float a = clamp(c.a, 0.0, 1.0) * cov;
+    \\    out_color = vec4(mapped * a, a);
     \\    return;
     \\  }
-    \\  float y_raw = texture(u_tex0, uv).r;
-    \\  vec2 uv_raw = texture(u_tex1, uv).rg;
-    \\  float y = (u_full_range == 0) ? (y_raw - (16.0 / 255.0)) * (255.0 / 219.0) : y_raw;
-    \\  float cb = (u_full_range == 0) ? (uv_raw.x - (128.0 / 255.0)) * (255.0 / 224.0) : (uv_raw.x - (128.0 / 255.0));
-    \\  float cr = (u_full_range == 0) ? (uv_raw.y - (128.0 / 255.0)) * (255.0 / 224.0) : (uv_raw.y - (128.0 / 255.0));
+    \\  float y = 0.0;
+    \\  float cb = 0.0;
+    \\  float cr = 0.0;
+    \\  if (u_mode == 3) {
+    \\    float y10 = texture(u_tex0, uv).r * u_p010_scale;
+    \\    vec2 uv10 = texture(u_tex1, uv).rg * u_p010_scale;
+    \\    y = (u_full_range == 0) ? ((y10 - 64.0) / 876.0) : (y10 / 1023.0);
+    \\    cb = (u_full_range == 0) ? ((uv10.x - 512.0) / 896.0) : ((uv10.x - 512.0) / 1023.0);
+    \\    cr = (u_full_range == 0) ? ((uv10.y - 512.0) / 896.0) : ((uv10.y - 512.0) / 1023.0);
+    \\  } else {
+    \\    float y_raw = texture(u_tex0, uv).r;
+    \\    vec2 uv_raw = texture(u_tex1, uv).rg;
+    \\    y = (u_full_range == 0) ? (y_raw - (16.0 / 255.0)) * (255.0 / 219.0) : y_raw;
+    \\    cb = (u_full_range == 0) ? (uv_raw.x - (128.0 / 255.0)) * (255.0 / 224.0) : (uv_raw.x - (128.0 / 255.0));
+    \\    cr = (u_full_range == 0) ? (uv_raw.y - (128.0 / 255.0)) * (255.0 / 224.0) : (uv_raw.y - (128.0 / 255.0));
+    \\  }
     \\  vec3 rgb = (u_color_matrix == 1)
     \\    ? vec3(y + 1.402 * cr, y - 0.344136 * cb - 0.714136 * cr, y + 1.772 * cb)
-    \\    : vec3(y + 1.5748 * cr, y - 0.187324 * cb - 0.468124 * cr, y + 1.8556 * cb);
-    \\  rgb = clamp(rgb, 0.0, 1.0);
-    \\  out_color = vec4(rgb * cov, cov);
+    \\    : ((u_color_matrix == 2)
+    \\        ? vec3(y + 1.4746 * cr, y - 0.164553 * cb - 0.571353 * cr, y + 1.8814 * cb)
+    \\        : vec3(y + 1.5748 * cr, y - 0.187324 * cb - 0.468124 * cr, y + 1.8556 * cb));
+    \\  rgb = clamp(rgb, vec3(0.0), vec3(1.0));
+    \\  vec3 mapped = zrMapVideoColor(rgb, u_src_primaries, u_src_transfer, u_dst_primaries, u_dst_transfer, u_sdr_white_nits, u_max_headroom);
+    \\  out_color = vec4(mapped * cov, cov);
     \\}
 ;
 
@@ -699,7 +883,15 @@ const kExternalOesFragmentEssl300: [:0]const u8 =
     \\uniform vec4 u_radii;
     \\uniform int u_rotation;
     \\uniform int u_mirror_x;
+    \\uniform int u_src_primaries;
+    \\uniform int u_src_transfer;
+    \\uniform int u_dst_primaries;
+    \\uniform int u_dst_transfer;
+    \\uniform float u_sdr_white_nits;
+    \\uniform float u_max_headroom;
     \\uniform samplerExternalOES u_ext_tex;
+    \\
+++ kColorMathGlsl ++
     \\
     \\float rrectSdf(vec2 p, vec4 clip_rect, vec4 radii) {
     \\  vec2 half_sz = clip_rect.zw * 0.5;
@@ -727,8 +919,9 @@ const kExternalOesFragmentEssl300: [:0]const u8 =
     \\  else if (u_rotation == 180) uv = vec2(1.0 - u0.x, 1.0 - u0.y);
     \\  else if (u_rotation == 270) uv = vec2(1.0 - u0.y, u0.x);
     \\  vec4 c = texture(u_ext_tex, uv);
-    \\  float a = c.a * cov;
-    \\  out_color = vec4(c.rgb * a, a);
+    \\  vec3 mapped = zrMapVideoColor(c.rgb, u_src_primaries, u_src_transfer, u_dst_primaries, u_dst_transfer, u_sdr_white_nits, u_max_headroom);
+    \\  float a = clamp(c.a, 0.0, 1.0) * cov;
+    \\  out_color = vec4(mapped * a, a);
     \\}
 ;
 
@@ -743,6 +936,15 @@ const ProgramUniforms = struct {
     u_full_range: i32 = -1,
     u_rotation: i32 = -1,
     u_mirror_x: i32 = -1,
+    u_swizzle_rb: i32 = -1,
+    u_src_primaries: i32 = -1,
+    u_src_transfer: i32 = -1,
+    u_dst_primaries: i32 = -1,
+    u_dst_transfer: i32 = -1,
+    u_backing_linear: i32 = -1,
+    u_sdr_white_nits: i32 = -1,
+    u_max_headroom: i32 = -1,
+    u_p010_scale: i32 = -1,
     u_tex0: i32 = -1,
     u_tex1: i32 = -1,
 };
@@ -795,6 +997,15 @@ fn compileProgram(gl: GlProcs, vs_src: [:0]const u8, fs_src: [:0]const u8) ?Prog
         .u_full_range = gl.getUniformLocation(prog, "u_full_range"),
         .u_rotation = gl.getUniformLocation(prog, "u_rotation"),
         .u_mirror_x = gl.getUniformLocation(prog, "u_mirror_x"),
+        .u_swizzle_rb = gl.getUniformLocation(prog, "u_swizzle_rb"),
+        .u_src_primaries = gl.getUniformLocation(prog, "u_src_primaries"),
+        .u_src_transfer = gl.getUniformLocation(prog, "u_src_transfer"),
+        .u_dst_primaries = gl.getUniformLocation(prog, "u_dst_primaries"),
+        .u_dst_transfer = gl.getUniformLocation(prog, "u_dst_transfer"),
+        .u_backing_linear = gl.getUniformLocation(prog, "u_backing_linear"),
+        .u_sdr_white_nits = gl.getUniformLocation(prog, "u_sdr_white_nits"),
+        .u_max_headroom = gl.getUniformLocation(prog, "u_max_headroom"),
+        .u_p010_scale = gl.getUniformLocation(prog, "u_p010_scale"),
         .u_tex0 = blk: {
             const loc = gl.getUniformLocation(prog, "u_tex0");
             break :blk if (loc >= 0) loc else gl.getUniformLocation(prog, "u_ext_tex");
@@ -917,6 +1128,10 @@ pub const GlesVideoCompositor = struct {
     external_oes: ?ProgramUniforms = null,
     oes_checked: bool = false,
     empty_vao: u32 = 0,
+    linear_comp_fbo: u32 = 0,
+    linear_comp_tex: u32 = 0,
+    linear_comp_w: i32 = 0,
+    linear_comp_h: i32 = 0,
 
     pub fn destroy(self: *GlesVideoCompositor, gl_opt: ?GlProcs) void {
         if (gl_opt) |gl| {
@@ -925,8 +1140,65 @@ pub const GlesVideoCompositor = struct {
             if (self.empty_vao != 0) {
                 if (gl.deleteVertexArrays) |dva| dva(1, &self.empty_vao);
             }
+            if (self.linear_comp_fbo != 0) gl.deleteFramebuffers(1, &self.linear_comp_fbo);
+            if (self.linear_comp_tex != 0) gl.deleteTextures(1, &self.linear_comp_tex);
         }
         self.* = .{};
+    }
+
+    fn ensureLinearCompTarget(self: *GlesVideoCompositor, gl: GlProcs, w: i32, h: i32) bool {
+        if (w <= 0 or h <= 0) return false;
+        if (self.linear_comp_fbo != 0 and self.linear_comp_tex != 0 and
+            self.linear_comp_w == w and self.linear_comp_h == h)
+        {
+            return true;
+        }
+        if (self.linear_comp_fbo != 0) {
+            gl.deleteFramebuffers(1, &self.linear_comp_fbo);
+            self.linear_comp_fbo = 0;
+        }
+        if (self.linear_comp_tex != 0) {
+            gl.deleteTextures(1, &self.linear_comp_tex);
+            self.linear_comp_tex = 0;
+        }
+        gl.genTextures(1, &self.linear_comp_tex);
+        if (self.linear_comp_tex == 0) return false;
+        gl.activeTexture(GlProcs.GL_TEXTURE0);
+        gl.bindTexture(GlProcs.GL_TEXTURE_2D, self.linear_comp_tex);
+        setupTex2DParams(gl, GlProcs.GL_LINEAR);
+        gl.texImage2D(
+            GlProcs.GL_TEXTURE_2D,
+            0,
+            @intCast(GlProcs.GL_RGBA16F),
+            w,
+            h,
+            0,
+            GlProcs.GL_RGBA,
+            GlProcs.GL_HALF_FLOAT,
+            null,
+        );
+        gl.bindTexture(GlProcs.GL_TEXTURE_2D, 0);
+
+        gl.genFramebuffers(1, &self.linear_comp_fbo);
+        if (self.linear_comp_fbo == 0) {
+            gl.deleteTextures(1, &self.linear_comp_tex);
+            self.linear_comp_tex = 0;
+            return false;
+        }
+        gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, self.linear_comp_fbo);
+        gl.framebufferTexture2D(GlProcs.GL_FRAMEBUFFER, GlProcs.GL_COLOR_ATTACHMENT0, GlProcs.GL_TEXTURE_2D, self.linear_comp_tex, 0);
+        const ok = gl.checkFramebufferStatus(GlProcs.GL_FRAMEBUFFER) == GlProcs.GL_FRAMEBUFFER_COMPLETE;
+        gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, 0);
+        if (!ok) {
+            gl.deleteFramebuffers(1, &self.linear_comp_fbo);
+            gl.deleteTextures(1, &self.linear_comp_tex);
+            self.linear_comp_fbo = 0;
+            self.linear_comp_tex = 0;
+            return false;
+        }
+        self.linear_comp_w = w;
+        self.linear_comp_h = h;
+        return true;
     }
 
     fn ensureReady(self: *GlesVideoCompositor, gl: GlProcs) bool {
@@ -955,12 +1227,51 @@ pub const GlesVideoCompositor = struct {
         return self.external_oes;
     }
 
-    /// Copy persistent 1x UI `backing_gl_tex` directly onto `target_fbo` (works on both
-    /// single-sampled and multisampled default framebuffers without `glBlitFramebuffer` restrictions).
+    fn drawBackingOverlay(
+        gl: GlProcs,
+        p: ProgramUniforms,
+        tex_id: u32,
+        fw: f32,
+        fh: f32,
+        backing_is_linear: bool,
+        pipeline: geom.ColorPipeline,
+    ) void {
+        gl.useProgram(p.prog);
+        gl.uniform2f(p.u_viewport, fw, fh);
+        gl.uniform4f(p.u_dst_rect, 0, 0, fw, fh);
+        gl.uniform1i(p.u_mode, 2);
+        if (p.u_backing_linear >= 0) gl.uniform1i(p.u_backing_linear, if (backing_is_linear) 1 else 0);
+        if (p.u_dst_primaries >= 0) gl.uniform1i(p.u_dst_primaries, @intCast(@backingInt(pipeline.primaries)));
+        if (p.u_dst_transfer >= 0) gl.uniform1i(p.u_dst_transfer, @intCast(@backingInt(pipeline.transfer)));
+        if (gl.uniform1f) |u1f| {
+            if (p.u_sdr_white_nits >= 0) u1f(p.u_sdr_white_nits, pipeline.effectiveSdrWhiteNits());
+            if (p.u_max_headroom >= 0) u1f(p.u_max_headroom, pipeline.effectiveHeadroom());
+        }
+        gl.uniform1i(p.u_tex0, 0);
+        if (p.u_tex1 >= 0) gl.uniform1i(p.u_tex1, 0);
+        gl.activeTexture(GlProcs.GL_TEXTURE0);
+        gl.bindTexture(GlProcs.GL_TEXTURE_2D, tex_id);
+        gl.drawArrays(GlProcs.GL_TRIANGLES, 0, 6);
+    }
+
+    /// Copy persistent 1x UI `backing_gl_tex` directly onto `target_fbo`.
     pub fn presentBackingOnly(
         self: *GlesVideoCompositor,
         gl: GlProcs,
         backing_gl_tex: u32,
+        target_fbo: u32,
+        full_w: i32,
+        full_h: i32,
+    ) bool {
+        return self.presentBackingOnlyWithPipeline(gl, backing_gl_tex, false, .{}, target_fbo, full_w, full_h);
+    }
+
+    pub fn presentBackingOnlyWithPipeline(
+        self: *GlesVideoCompositor,
+        gl: GlProcs,
+        backing_gl_tex: u32,
+        backing_is_linear: bool,
+        pipeline: geom.ColorPipeline,
         target_fbo: u32,
         full_w: i32,
         full_h: i32,
@@ -981,24 +1292,19 @@ pub const GlesVideoCompositor = struct {
         gl.disable(GlProcs.GL_BLEND);
         if (gl.bindVertexArray) |bva| bva(self.empty_vao);
 
-        const fw: f32 = @floatFromInt(full_w);
-        const fh: f32 = @floatFromInt(full_h);
-        const p = self.planar.?;
-        gl.useProgram(p.prog);
-        gl.uniform2f(p.u_viewport, fw, fh);
-        gl.uniform4f(p.u_dst_rect, 0, 0, fw, fh);
-        gl.uniform1i(p.u_mode, 2);
-        gl.uniform1i(p.u_tex0, 0);
-        if (p.u_tex1 >= 0) gl.uniform1i(p.u_tex1, 0);
-        gl.activeTexture(GlProcs.GL_TEXTURE0);
-        gl.bindTexture(GlProcs.GL_TEXTURE_2D, backing_gl_tex);
-        gl.drawArrays(GlProcs.GL_TRIANGLES, 0, 6);
-
+        drawBackingOverlay(
+            gl,
+            self.planar.?,
+            backing_gl_tex,
+            @floatFromInt(full_w),
+            @floatFromInt(full_h),
+            backing_is_linear,
+            pipeline,
+        );
         return true;
     }
 
-    /// Composite all `.present_underlay` external streams + persistent 1x UI `backing_gl_tex`
-    /// directly onto `target_fbo` (typically `FBO 0`).
+    /// Composite all external underlay quads + persistent 1x UI `backing_gl_tex` onto `target_fbo`.
     pub fn compositePresent(
         self: *GlesVideoCompositor,
         gl: GlProcs,
@@ -1014,13 +1320,57 @@ pub const GlesVideoCompositor = struct {
         full_w: i32,
         full_h: i32,
     ) bool {
+        return self.compositePresentWithPipeline(
+            gl,
+            egl,
+            egl_display,
+            reg,
+            window_id,
+            present_seq,
+            slots,
+            paint_scale,
+            .{},
+            backing_gl_tex,
+            false,
+            target_fbo,
+            full_w,
+            full_h,
+        );
+    }
+
+    pub fn compositePresentWithPipeline(
+        self: *GlesVideoCompositor,
+        gl: GlProcs,
+        egl: EglProcs,
+        egl_display: ?*anyopaque,
+        reg: *ext.ExternalTextureRegistry,
+        window_id: u32,
+        present_seq: u64,
+        slots: []const compositor.PlannedExternalSlot,
+        paint_scale: f32,
+        pipeline: geom.ColorPipeline,
+        backing_gl_tex: u32,
+        backing_is_linear: bool,
+        target_fbo: u32,
+        full_w: i32,
+        full_h: i32,
+    ) bool {
         if (backing_gl_tex == 0 or full_w <= 0 or full_h <= 0) return false;
         if (!self.ensureReady(gl)) return false;
 
         const guard = GlStateGuard.capture(gl);
         defer guard.restore(gl);
 
-        gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, target_fbo);
+        const use_linear_comp = backing_is_linear and pipeline.transfer != .linear and
+            self.ensureLinearCompTarget(gl, full_w, full_h);
+
+        const comp_fbo: u32 = if (use_linear_comp) self.linear_comp_fbo else target_fbo;
+        var quad_pipeline = pipeline;
+        if (use_linear_comp) {
+            quad_pipeline.transfer = .linear;
+        }
+
+        gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, comp_fbo);
         gl.viewport(0, 0, full_w, full_h);
         gl.colorMask(1, 1, 1, 1);
         gl.disable(GlProcs.GL_SCISSOR_TEST);
@@ -1039,29 +1389,25 @@ pub const GlesVideoCompositor = struct {
         const fh: f32 = @floatFromInt(full_h);
 
         for (slots) |slot| {
-            if (slot.mode != .present_underlay) continue;
+            if (!slot.hasUnderlayQuads()) continue;
             const acq = reg.acquireForPresent(slot.cmd.stream, window_id, present_seq) orelse continue;
-            self.drawExternalQuad(gl, egl, egl_display, acq.frame, slot, paint_scale, fw, fh);
+            for (slot.underlayClips()) |clip_rr| {
+                self.drawExternalQuadClip(gl, egl, egl_display, acq.frame, slot, clip_rr, quad_pipeline, paint_scale, fw, fh);
+            }
         }
 
-        // Overlay persistent 1x UI backing FBO texture (`mode = 2`, flips FBO Y=0).
-        const p = self.planar.?;
-        gl.useProgram(p.prog);
-        gl.uniform2f(p.u_viewport, fw, fh);
-        gl.uniform4f(p.u_dst_rect, 0, 0, fw, fh);
-        gl.uniform1i(p.u_mode, 2);
-        gl.uniform1i(p.u_tex0, 0);
-        if (p.u_tex1 >= 0) gl.uniform1i(p.u_tex1, 0);
-        gl.activeTexture(GlProcs.GL_TEXTURE0);
-        gl.bindTexture(GlProcs.GL_TEXTURE_2D, backing_gl_tex);
-        gl.drawArrays(GlProcs.GL_TRIANGLES, 0, 6);
+        drawBackingOverlay(gl, self.planar.?, backing_gl_tex, fw, fh, backing_is_linear, quad_pipeline);
+
+        if (use_linear_comp) {
+            gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, target_fbo);
+            gl.viewport(0, 0, full_w, full_h);
+            gl.disable(GlProcs.GL_BLEND);
+            drawBackingOverlay(gl, self.planar.?, self.linear_comp_tex, fw, fh, true, pipeline);
+        }
 
         return true;
     }
 
-    /// Stage a hardware-backed `ExternalFrame` (`dmabuf`, `ahardware_buffer`, or ANGLE `dxgi_shared`)
-    /// into caller-owned top-down RGBA8 bytes for `.inline_dl` optical fallback (e.g. BackdropFilter
-    /// blur or fractional opacity over hardware video) instead of silently dropping the frame.
     pub fn stageExternalToRgba(
         self: *GlesVideoCompositor,
         gl: GlProcs,
@@ -1070,11 +1416,36 @@ pub const GlesVideoCompositor = struct {
         frame: ext.ExternalFrame,
         dst_rgba: []u8,
     ) bool {
+        return self.stageExternalSubRect(
+            gl,
+            egl,
+            egl_display,
+            frame,
+            .{ .x = 0, .y = 0, .w = frame.width, .h = frame.height },
+            .{},
+            false,
+            dst_rgba,
+        );
+    }
+
+    pub fn stageExternalSubRect(
+        self: *GlesVideoCompositor,
+        gl: GlProcs,
+        egl: EglProcs,
+        egl_display: ?*anyopaque,
+        frame: ext.ExternalFrame,
+        sub: color_conv.SubRect,
+        pipeline: geom.ColorPipeline,
+        want_f16: bool,
+        dst_bytes: []u8,
+    ) bool {
         const read_px = gl.readPixels orelse return false;
-        if (frame.width == 0 or frame.height == 0) return false;
-        const row_bytes = std.math.mul(usize, frame.width, 4) catch return false;
-        const need = std.math.mul(usize, row_bytes, frame.height) catch return false;
-        if (dst_rgba.len < need) return false;
+        if (frame.width == 0 or frame.height == 0 or sub.w == 0 or sub.h == 0) return false;
+        if (sub.x + sub.w > frame.width or sub.y + sub.h > frame.height) return false;
+        const bpp: usize = if (want_f16) 8 else 4;
+        const row_bytes = std.math.mul(usize, sub.w, bpp) catch return false;
+        const need = std.math.mul(usize, row_bytes, sub.h) catch return false;
+        if (dst_bytes.len < need) return false;
         if (!self.ensureReady(gl)) return false;
 
         const guard = GlStateGuard.capture(gl);
@@ -1086,6 +1457,9 @@ pub const GlesVideoCompositor = struct {
         if (tex == 0) return false;
         defer gl.deleteTextures(1, &tex);
 
+        const internal_fmt: i32 = if (want_f16) @intCast(GlProcs.GL_RGBA16F) else @intCast(GlProcs.GL_RGBA8);
+        const pixel_type: u32 = if (want_f16) GlProcs.GL_HALF_FLOAT else GlProcs.GL_UNSIGNED_BYTE;
+
         gl.activeTexture(GlProcs.GL_TEXTURE0);
         gl.bindTexture(GlProcs.GL_TEXTURE_2D, tex);
         gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_MIN_FILTER, GlProcs.GL_NEAREST);
@@ -1093,12 +1467,12 @@ pub const GlesVideoCompositor = struct {
         gl.texImage2D(
             GlProcs.GL_TEXTURE_2D,
             0,
-            @intCast(GlProcs.GL_RGBA8),
-            @intCast(frame.width),
-            @intCast(frame.height),
+            internal_fmt,
+            @intCast(sub.w),
+            @intCast(sub.h),
             0,
             GlProcs.GL_RGBA,
-            GlProcs.GL_UNSIGNED_BYTE,
+            pixel_type,
             null,
         );
 
@@ -1110,7 +1484,7 @@ pub const GlesVideoCompositor = struct {
         gl.framebufferTexture2D(GlProcs.GL_FRAMEBUFFER, GlProcs.GL_COLOR_ATTACHMENT0, GlProcs.GL_TEXTURE_2D, tex, 0);
         if (gl.checkFramebufferStatus(GlProcs.GL_FRAMEBUFFER) != GlProcs.GL_FRAMEBUFFER_COMPLETE) return false;
 
-        gl.viewport(0, 0, @intCast(frame.width), @intCast(frame.height));
+        gl.viewport(0, 0, @intCast(sub.w), @intCast(sub.h));
         gl.disable(GlProcs.GL_SCISSOR_TEST);
         gl.disable(GlProcs.GL_DEPTH_TEST);
         gl.disable(GlProcs.GL_STENCIL_TEST);
@@ -1127,29 +1501,38 @@ pub const GlesVideoCompositor = struct {
 
         const fw: f32 = @floatFromInt(frame.width);
         const fh: f32 = @floatFromInt(frame.height);
-        const full_rect = geom.Rect{ .x = 0, .y = 0, .w = fw, .h = fh };
+        const sub_wf: f32 = @floatFromInt(sub.w);
+        const sub_hf: f32 = @floatFromInt(sub.h);
+        const shifted_world = geom.Rect{
+            .x = -@as(f32, @floatFromInt(sub.x)),
+            .y = -@as(f32, @floatFromInt(sub.y)),
+            .w = fw,
+            .h = fh,
+        };
+        const sub_clip = geom.RRect{ .rect = .{ .x = 0, .y = 0, .w = sub_wf, .h = sub_hf } };
         const fake_slot = compositor.PlannedExternalSlot{
             .layer_id = 0,
-            .cmd = .{ .stream = .invalid, .dst = full_rect, .sampling = .nearest },
-            .world_rect = full_rect,
-            .clip_rrect = .{ .rect = full_rect },
+            .cmd = .{ .stream = .invalid, .dst = shifted_world, .sampling = .nearest },
+            .world_rect = shifted_world,
+            .clip_rrect = sub_clip,
             .opacity = 1.0,
             .mode = .present_underlay,
         };
-        self.drawExternalQuad(gl, egl, egl_display, frame, fake_slot, 1.0, fw, fh);
+        var stage_pipe = pipeline;
+        if (want_f16) stage_pipe.transfer = .linear;
+        self.drawExternalQuadClip(gl, egl, egl_display, frame, fake_slot, sub_clip, stage_pipe, 1.0, sub_wf, sub_hf);
 
         gl.pixelStorei(GlProcs.GL_PACK_ALIGNMENT, 1);
-        read_px(0, 0, @intCast(frame.width), @intCast(frame.height), GlProcs.GL_RGBA, GlProcs.GL_UNSIGNED_BYTE, dst_rgba.ptr);
+        read_px(0, 0, @intCast(sub.w), @intCast(sub.h), GlProcs.GL_RGBA, pixel_type, dst_bytes.ptr);
 
-        // OpenGL FBO origin is bottom-left while `drawExternalQuad` renders top-down into NDC +Y -> flip rows.
         var y_top: usize = 0;
-        var y_bot: usize = @as(usize, frame.height) - 1;
+        var y_bot: usize = @as(usize, sub.h) - 1;
         while (y_top < y_bot) : ({
             y_top += 1;
             y_bot -= 1;
         }) {
-            const top_row = dst_rgba[y_top * row_bytes ..][0..row_bytes];
-            const bot_row = dst_rgba[y_bot * row_bytes ..][0..row_bytes];
+            const top_row = dst_bytes[y_top * row_bytes ..][0..row_bytes];
+            const bot_row = dst_bytes[y_bot * row_bytes ..][0..row_bytes];
             for (top_row, bot_row) |*a, *b| {
                 const tmp = a.*;
                 a.* = b.*;
@@ -1159,13 +1542,15 @@ pub const GlesVideoCompositor = struct {
         return true;
     }
 
-    fn drawExternalQuad(
+    fn drawExternalQuadClip(
         self: *GlesVideoCompositor,
         gl: GlProcs,
         egl: EglProcs,
         egl_display: ?*anyopaque,
         frame: ext.ExternalFrame,
         slot: compositor.PlannedExternalSlot,
+        clip_rr: geom.RRect,
+        pipeline: geom.ColorPipeline,
         scale: f32,
         fw: f32,
         fh: f32,
@@ -1175,17 +1560,17 @@ pub const GlesVideoCompositor = struct {
         const dst_y = slot.world_rect.y * scale;
         const dst_w = slot.world_rect.w * scale;
         const dst_h = slot.world_rect.h * scale;
-        const clip_x = slot.clip_rrect.rect.x * scale;
-        const clip_y = slot.clip_rrect.rect.y * scale;
-        const clip_w = slot.clip_rrect.rect.w * scale;
-        const clip_h = slot.clip_rrect.rect.h * scale;
-        const r_tl = slot.clip_rrect.radii.top_left * scale;
-        const r_tr = slot.clip_rrect.radii.top_right * scale;
-        const r_br = slot.clip_rrect.radii.bottom_right * scale;
-        const r_bl = slot.clip_rrect.radii.bottom_left * scale;
+        const clip_x = clip_rr.rect.x * scale;
+        const clip_y = clip_rr.rect.y * scale;
+        const clip_w = clip_rr.rect.w * scale;
+        const clip_h = clip_rr.rect.h * scale;
+        const r_tl = clip_rr.radii.top_left * scale;
+        const r_tr = clip_rr.radii.top_right * scale;
+        const r_br = clip_rr.radii.bottom_right * scale;
+        const r_bl = clip_rr.radii.bottom_left * scale;
         const rot: i32 = @intCast(@backingInt(slot.cmd.rotation));
         const mir: i32 = if (slot.cmd.mirror_x) 1 else 0;
-        const cm: i32 = if (frame.color_space.matrix == .bt601) 1 else 0;
+        const cm: i32 = @intCast(@backingInt(frame.color_space.matrix));
         const fr: i32 = if (frame.color_space.range == .full) 1 else 0;
 
         switch (frame.buffer) {
@@ -1218,15 +1603,7 @@ pub const GlesVideoCompositor = struct {
                 gl.texParameteri(GlProcs.GL_TEXTURE_EXTERNAL_OES, GlProcs.GL_TEXTURE_WRAP_T, GlProcs.GL_CLAMP_TO_EDGE);
                 img_target(GlProcs.GL_TEXTURE_EXTERNAL_OES, img);
 
-                gl.useProgram(oes_prog.prog);
-                gl.uniform2f(oes_prog.u_viewport, fw, fh);
-                gl.uniform4f(oes_prog.u_dst_rect, dst_x, dst_y, dst_w, dst_h);
-                gl.uniform4f(oes_prog.u_clip_rect, clip_x, clip_y, clip_w, clip_h);
-                gl.uniform4f(oes_prog.u_radii, r_tl, r_tr, r_br, r_bl);
-                gl.uniform1i(oes_prog.u_rotation, rot);
-                gl.uniform1i(oes_prog.u_mirror_x, mir);
-                gl.uniform1i(oes_prog.u_tex0, 0);
-                gl.drawArrays(GlProcs.GL_TRIANGLES, 0, 6);
+                bindOesUniformsAndDraw(gl, oes_prog, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, rot, mir, frame.color_space, pipeline);
                 gl.bindTexture(GlProcs.GL_TEXTURE_EXTERNAL_OES, 0);
             },
             .ahardware_buffer => |ahb| {
@@ -1255,15 +1632,7 @@ pub const GlesVideoCompositor = struct {
                 gl.texParameteri(GlProcs.GL_TEXTURE_EXTERNAL_OES, GlProcs.GL_TEXTURE_WRAP_T, GlProcs.GL_CLAMP_TO_EDGE);
                 img_target(GlProcs.GL_TEXTURE_EXTERNAL_OES, img);
 
-                gl.useProgram(oes_prog.prog);
-                gl.uniform2f(oes_prog.u_viewport, fw, fh);
-                gl.uniform4f(oes_prog.u_dst_rect, dst_x, dst_y, dst_w, dst_h);
-                gl.uniform4f(oes_prog.u_clip_rect, clip_x, clip_y, clip_w, clip_h);
-                gl.uniform4f(oes_prog.u_radii, r_tl, r_tr, r_br, r_bl);
-                gl.uniform1i(oes_prog.u_rotation, rot);
-                gl.uniform1i(oes_prog.u_mirror_x, mir);
-                gl.uniform1i(oes_prog.u_tex0, 0);
-                gl.drawArrays(GlProcs.GL_TRIANGLES, 0, 6);
+                bindOesUniformsAndDraw(gl, oes_prog, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, rot, mir, frame.color_space, pipeline);
                 gl.bindTexture(GlProcs.GL_TEXTURE_EXTERNAL_OES, 0);
             },
             .dxgi_shared => |dxgi| {
@@ -1283,7 +1652,7 @@ pub const GlesVideoCompositor = struct {
                 }
 
                 const p = self.planar.?;
-                if (dxgi.format == .nv12) {
+                if (dxgi.format == .nv12 or dxgi.format == .p010) {
                     const attrs0 = [_]i32{ EglProcs.EGL_D3D11_TEXTURE_PLANE_ANGLE, 0, EglProcs.EGL_NONE };
                     const attrs1 = [_]i32{ EglProcs.EGL_D3D11_TEXTURE_PLANE_ANGLE, 1, EglProcs.EGL_NONE };
                     const img0 = create_img(dpy, EglProcs.EGL_NO_CONTEXT, EglProcs.EGL_D3D_TEXTURE_ANGLE, opened.tex, &attrs0) orelse return;
@@ -1311,7 +1680,9 @@ pub const GlesVideoCompositor = struct {
                     setupTex2DParams(gl, filter);
                     img_target(GlProcs.GL_TEXTURE_2D, img1);
 
-                    bindPlanarUniformsAndDraw(gl, p, 1, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, cm, fr, rot, mir);
+                    const mode: i32 = if (dxgi.format == .p010) 3 else 1;
+                    const p010_scale: f32 = if (dxgi.format == .p010) (65535.0 / 64.0) else 1.0;
+                    bindPlanarUniformsAndDraw(gl, p, mode, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, cm, fr, rot, mir, 0, frame.color_space, pipeline, p010_scale);
                 } else {
                     const attrs = [_]i32{EglProcs.EGL_NONE};
                     const img = create_img(dpy, EglProcs.EGL_NO_CONTEXT, EglProcs.EGL_D3D_TEXTURE_ANGLE, opened.tex, &attrs) orelse return;
@@ -1327,14 +1698,64 @@ pub const GlesVideoCompositor = struct {
                     setupTex2DParams(gl, filter);
                     img_target(GlProcs.GL_TEXTURE_2D, img);
 
-                    bindPlanarUniformsAndDraw(gl, p, 0, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, cm, fr, rot, mir);
+                    bindPlanarUniformsAndDraw(gl, p, 0, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, cm, fr, rot, mir, 0, frame.color_space, pipeline, 1.0);
                 }
             },
             .cpu => |cpu| {
-                self.drawCpuQuad(gl, cpu, frame.width, frame.height, filter, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, cm, fr, rot, mir);
+                self.drawCpuQuad(gl, cpu, frame.width, frame.height, filter, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, cm, fr, rot, mir, frame.color_space, pipeline);
             },
             .iosurface => {},
         }
+    }
+
+    fn uploadP010PlaneF16(
+        gl: GlProcs,
+        internal_fmt: u32,
+        format: u32,
+        components: u32,
+        w: u32,
+        h: u32,
+        src_bytes: []const u8,
+        stride_bytes: u32,
+    ) bool {
+        const min_row = @as(usize, w) * @as(usize, components) * 2;
+        const row_stride: usize = if (stride_bytes >= min_row) stride_bytes else min_row;
+        if (src_bytes.len < row_stride * (@as(usize, h) - 1) + min_row) return false;
+
+        gl.pixelStorei(GlProcs.GL_UNPACK_ROW_LENGTH, 0);
+        gl.texImage2D(GlProcs.GL_TEXTURE_2D, 0, @intCast(internal_fmt), @intCast(w), @intCast(h), 0, format, GlProcs.GL_HALF_FLOAT, null);
+
+        var row_f16: [4096]u16 = undefined;
+        const chunk_texels: u32 = @intCast(row_f16.len / components);
+        var y: u32 = 0;
+        while (y < h) : (y += 1) {
+            const row_src = src_bytes[@as(usize, y) * row_stride ..];
+            var x: u32 = 0;
+            while (x < w) {
+                const cw = @min(chunk_texels, w - x);
+                const samples = @as(usize, cw) * @as(usize, components);
+                const base_byte = @as(usize, x) * @as(usize, components) * 2;
+                var i: usize = 0;
+                while (i < samples) : (i += 1) {
+                    const raw_u16 = std.mem.readInt(u16, row_src[base_byte + i * 2 ..][0..2], .little);
+                    const s10: f16 = @floatFromInt(raw_u16 >> 6);
+                    row_f16[i] = @bitCast(s10);
+                }
+                gl.texSubImage2D(
+                    GlProcs.GL_TEXTURE_2D,
+                    0,
+                    @intCast(x),
+                    @intCast(y),
+                    @intCast(cw),
+                    1,
+                    format,
+                    GlProcs.GL_HALF_FLOAT,
+                    &row_f16,
+                );
+                x += cw;
+            }
+        }
+        return true;
     }
 
     fn drawCpuQuad(
@@ -1362,59 +1783,104 @@ pub const GlesVideoCompositor = struct {
         fr: i32,
         rot: i32,
         mir: i32,
+        src_cs: geom.ColorSpace,
+        pipeline: geom.ColorPipeline,
     ) void {
         if (cpu.planes[0].len == 0 or w == 0 or h == 0) return;
         const p = self.planar.?;
         gl.pixelStorei(GlProcs.GL_UNPACK_ALIGNMENT, 1);
         defer gl.pixelStorei(GlProcs.GL_UNPACK_ROW_LENGTH, 0);
 
-        if (cpu.format == .nv12) {
-            if (cpu.planes[1].len == 0 or w < 2 or h < 2) return;
-            var t0: u32 = 0;
-            var t1: u32 = 0;
-            gl.genTextures(1, &t0);
-            gl.genTextures(1, &t1);
-            defer {
-                if (t0 != 0) gl.deleteTextures(1, &t0);
-                if (t1 != 0) gl.deleteTextures(1, &t1);
-            }
-            if (t0 == 0 or t1 == 0) return;
+        switch (cpu.format) {
+            .nv12 => {
+                if (cpu.planes[1].len == 0 or w < 2 or h < 2) return;
+                var t0: u32 = 0;
+                var t1: u32 = 0;
+                gl.genTextures(1, &t0);
+                gl.genTextures(1, &t1);
+                defer {
+                    if (t0 != 0) gl.deleteTextures(1, &t0);
+                    if (t1 != 0) gl.deleteTextures(1, &t1);
+                }
+                if (t0 == 0 or t1 == 0) return;
 
-            const uv_w = (w + 1) / 2;
-            const uv_h = (h + 1) / 2;
+                const uv_w = (w + 1) / 2;
+                const uv_h = (h + 1) / 2;
 
-            gl.activeTexture(GlProcs.GL_TEXTURE0);
-            gl.bindTexture(GlProcs.GL_TEXTURE_2D, t0);
-            setupTex2DParams(gl, filter);
-            gl.pixelStorei(GlProcs.GL_UNPACK_ROW_LENGTH, if (cpu.strides[0] > w) @intCast(cpu.strides[0]) else 0);
-            gl.texImage2D(GlProcs.GL_TEXTURE_2D, 0, @intCast(GlProcs.GL_R8), @intCast(w), @intCast(h), 0, GlProcs.GL_RED, GlProcs.GL_UNSIGNED_BYTE, cpu.planes[0].ptr);
+                gl.activeTexture(GlProcs.GL_TEXTURE0);
+                gl.bindTexture(GlProcs.GL_TEXTURE_2D, t0);
+                setupTex2DParams(gl, filter);
+                gl.pixelStorei(GlProcs.GL_UNPACK_ROW_LENGTH, if (cpu.strides[0] > w) @intCast(cpu.strides[0]) else 0);
+                gl.texImage2D(GlProcs.GL_TEXTURE_2D, 0, @intCast(GlProcs.GL_R8), @intCast(w), @intCast(h), 0, GlProcs.GL_RED, GlProcs.GL_UNSIGNED_BYTE, cpu.planes[0].ptr);
 
-            gl.activeTexture(GlProcs.GL_TEXTURE1);
-            gl.bindTexture(GlProcs.GL_TEXTURE_2D, t1);
-            setupTex2DParams(gl, filter);
-            gl.pixelStorei(GlProcs.GL_UNPACK_ROW_LENGTH, if (cpu.strides[1] > uv_w * 2) @intCast(cpu.strides[1] / 2) else 0);
-            gl.texImage2D(GlProcs.GL_TEXTURE_2D, 0, @intCast(GlProcs.GL_RG8), @intCast(uv_w), @intCast(uv_h), 0, GlProcs.GL_RG, GlProcs.GL_UNSIGNED_BYTE, cpu.planes[1].ptr);
+                gl.activeTexture(GlProcs.GL_TEXTURE1);
+                gl.bindTexture(GlProcs.GL_TEXTURE_2D, t1);
+                setupTex2DParams(gl, filter);
+                gl.pixelStorei(GlProcs.GL_UNPACK_ROW_LENGTH, if (cpu.strides[1] > uv_w * 2) @intCast(cpu.strides[1] / 2) else 0);
+                gl.texImage2D(GlProcs.GL_TEXTURE_2D, 0, @intCast(GlProcs.GL_RG8), @intCast(uv_w), @intCast(uv_h), 0, GlProcs.GL_RG, GlProcs.GL_UNSIGNED_BYTE, cpu.planes[1].ptr);
 
-            bindPlanarUniformsAndDraw(gl, p, 1, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, cm, fr, rot, mir);
-            return;
+                bindPlanarUniformsAndDraw(gl, p, 1, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, cm, fr, rot, mir, 0, src_cs, pipeline, 1.0);
+            },
+            .p010 => {
+                if (cpu.planes[1].len == 0 or w < 2 or h < 2) return;
+                var t0: u32 = 0;
+                var t1: u32 = 0;
+                gl.genTextures(1, &t0);
+                gl.genTextures(1, &t1);
+                defer {
+                    if (t0 != 0) gl.deleteTextures(1, &t0);
+                    if (t1 != 0) gl.deleteTextures(1, &t1);
+                }
+                if (t0 == 0 or t1 == 0) return;
+
+                const uv_w = (w + 1) / 2;
+                const uv_h = (h + 1) / 2;
+
+                gl.activeTexture(GlProcs.GL_TEXTURE0);
+                gl.bindTexture(GlProcs.GL_TEXTURE_2D, t0);
+                setupTex2DParams(gl, filter);
+                if (!uploadP010PlaneF16(gl, GlProcs.GL_R16F, GlProcs.GL_RED, 1, w, h, cpu.planes[0], cpu.strides[0])) return;
+
+                gl.activeTexture(GlProcs.GL_TEXTURE1);
+                gl.bindTexture(GlProcs.GL_TEXTURE_2D, t1);
+                setupTex2DParams(gl, filter);
+                if (!uploadP010PlaneF16(gl, GlProcs.GL_RG16F, GlProcs.GL_RG, 2, uv_w, uv_h, cpu.planes[1], cpu.strides[1])) return;
+
+                bindPlanarUniformsAndDraw(gl, p, 3, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, cm, fr, rot, mir, 0, src_cs, pipeline, 1.0);
+            },
+            .rgba8, .bgra8 => {
+                var t0: u32 = 0;
+                gl.genTextures(1, &t0);
+                if (t0 == 0) return;
+                defer gl.deleteTextures(1, &t0);
+
+                gl.activeTexture(GlProcs.GL_TEXTURE0);
+                gl.bindTexture(GlProcs.GL_TEXTURE_2D, t0);
+                setupTex2DParams(gl, filter);
+                gl.pixelStorei(GlProcs.GL_UNPACK_ROW_LENGTH, if (cpu.strides[0] > w * 4) @intCast(cpu.strides[0] / 4) else 0);
+                const use_bgra_ext = cpu.format == .bgra8 and gl.hasExtension("GL_EXT_texture_format_BGRA8888");
+                const src_fmt: u32 = if (use_bgra_ext) GlProcs.GL_BGRA_EXT else GlProcs.GL_RGBA;
+                const internal_fmt: i32 = if (use_bgra_ext) @intCast(GlProcs.GL_BGRA_EXT) else @intCast(GlProcs.GL_RGBA8);
+                const swizzle_rb: i32 = if (cpu.format == .bgra8 and !use_bgra_ext) 1 else 0;
+                gl.texImage2D(GlProcs.GL_TEXTURE_2D, 0, internal_fmt, @intCast(w), @intCast(h), 0, src_fmt, GlProcs.GL_UNSIGNED_BYTE, cpu.planes[0].ptr);
+
+                bindPlanarUniformsAndDraw(gl, p, 0, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, cm, fr, rot, mir, swizzle_rb, src_cs, pipeline, 1.0);
+            },
+            .rgba16f => {
+                var t0: u32 = 0;
+                gl.genTextures(1, &t0);
+                if (t0 == 0) return;
+                defer gl.deleteTextures(1, &t0);
+
+                gl.activeTexture(GlProcs.GL_TEXTURE0);
+                gl.bindTexture(GlProcs.GL_TEXTURE_2D, t0);
+                setupTex2DParams(gl, filter);
+                gl.pixelStorei(GlProcs.GL_UNPACK_ROW_LENGTH, if (cpu.strides[0] > w * 8 and cpu.strides[0] % 8 == 0) @intCast(cpu.strides[0] / 8) else 0);
+                gl.texImage2D(GlProcs.GL_TEXTURE_2D, 0, @intCast(GlProcs.GL_RGBA16F), @intCast(w), @intCast(h), 0, GlProcs.GL_RGBA, GlProcs.GL_HALF_FLOAT, cpu.planes[0].ptr);
+
+                bindPlanarUniformsAndDraw(gl, p, 0, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, cm, fr, rot, mir, 0, src_cs, pipeline, 1.0);
+            },
         }
-
-        var t0: u32 = 0;
-        gl.genTextures(1, &t0);
-        if (t0 == 0) return;
-        defer gl.deleteTextures(1, &t0);
-
-        gl.activeTexture(GlProcs.GL_TEXTURE0);
-        gl.bindTexture(GlProcs.GL_TEXTURE_2D, t0);
-        setupTex2DParams(gl, filter);
-        gl.pixelStorei(GlProcs.GL_UNPACK_ROW_LENGTH, if (cpu.strides[0] > w * 4) @intCast(cpu.strides[0] / 4) else 0);
-        const src_fmt: u32 = if (cpu.format == .bgra8 and gl.hasExtension("GL_EXT_texture_format_BGRA8888"))
-            GlProcs.GL_BGRA_EXT
-        else
-            GlProcs.GL_RGBA;
-        gl.texImage2D(GlProcs.GL_TEXTURE_2D, 0, @intCast(src_fmt), @intCast(w), @intCast(h), 0, src_fmt, GlProcs.GL_UNSIGNED_BYTE, cpu.planes[0].ptr);
-
-        bindPlanarUniformsAndDraw(gl, p, 0, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, cm, fr, rot, mir);
     }
 };
 
@@ -1423,6 +1889,47 @@ fn setupTex2DParams(gl: GlProcs, filter: i32) void {
     gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_MAG_FILTER, filter);
     gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_WRAP_S, GlProcs.GL_CLAMP_TO_EDGE);
     gl.texParameteri(GlProcs.GL_TEXTURE_2D, GlProcs.GL_TEXTURE_WRAP_T, GlProcs.GL_CLAMP_TO_EDGE);
+}
+
+fn bindOesUniformsAndDraw(
+    gl: GlProcs,
+    p: ProgramUniforms,
+    fw: f32,
+    fh: f32,
+    dst_x: f32,
+    dst_y: f32,
+    dst_w: f32,
+    dst_h: f32,
+    clip_x: f32,
+    clip_y: f32,
+    clip_w: f32,
+    clip_h: f32,
+    r_tl: f32,
+    r_tr: f32,
+    r_br: f32,
+    r_bl: f32,
+    rot: i32,
+    mir: i32,
+    src_cs: geom.ColorSpace,
+    pipeline: geom.ColorPipeline,
+) void {
+    gl.useProgram(p.prog);
+    gl.uniform2f(p.u_viewport, fw, fh);
+    gl.uniform4f(p.u_dst_rect, dst_x, dst_y, dst_w, dst_h);
+    gl.uniform4f(p.u_clip_rect, clip_x, clip_y, clip_w, clip_h);
+    gl.uniform4f(p.u_radii, r_tl, r_tr, r_br, r_bl);
+    gl.uniform1i(p.u_rotation, rot);
+    gl.uniform1i(p.u_mirror_x, mir);
+    if (p.u_src_primaries >= 0) gl.uniform1i(p.u_src_primaries, @intCast(@backingInt(src_cs.primaries)));
+    if (p.u_src_transfer >= 0) gl.uniform1i(p.u_src_transfer, @intCast(@backingInt(src_cs.transfer)));
+    if (p.u_dst_primaries >= 0) gl.uniform1i(p.u_dst_primaries, @intCast(@backingInt(pipeline.primaries)));
+    if (p.u_dst_transfer >= 0) gl.uniform1i(p.u_dst_transfer, @intCast(@backingInt(pipeline.transfer)));
+    if (gl.uniform1f) |u1f| {
+        if (p.u_sdr_white_nits >= 0) u1f(p.u_sdr_white_nits, pipeline.effectiveSdrWhiteNits());
+        if (p.u_max_headroom >= 0) u1f(p.u_max_headroom, pipeline.effectiveHeadroom());
+    }
+    gl.uniform1i(p.u_tex0, 0);
+    gl.drawArrays(GlProcs.GL_TRIANGLES, 0, 6);
 }
 
 fn bindPlanarUniformsAndDraw(
@@ -1447,6 +1954,10 @@ fn bindPlanarUniformsAndDraw(
     fr: i32,
     rot: i32,
     mir: i32,
+    swizzle_rb: i32,
+    src_cs: geom.ColorSpace,
+    pipeline: geom.ColorPipeline,
+    p010_scale: f32,
 ) void {
     gl.useProgram(p.prog);
     gl.uniform2f(p.u_viewport, fw, fh);
@@ -1458,8 +1969,19 @@ fn bindPlanarUniformsAndDraw(
     gl.uniform1i(p.u_full_range, fr);
     gl.uniform1i(p.u_rotation, rot);
     gl.uniform1i(p.u_mirror_x, mir);
+    if (p.u_swizzle_rb >= 0) gl.uniform1i(p.u_swizzle_rb, swizzle_rb);
+    if (p.u_src_primaries >= 0) gl.uniform1i(p.u_src_primaries, @intCast(@backingInt(src_cs.primaries)));
+    if (p.u_src_transfer >= 0) gl.uniform1i(p.u_src_transfer, @intCast(@backingInt(src_cs.transfer)));
+    if (p.u_dst_primaries >= 0) gl.uniform1i(p.u_dst_primaries, @intCast(@backingInt(pipeline.primaries)));
+    if (p.u_dst_transfer >= 0) gl.uniform1i(p.u_dst_transfer, @intCast(@backingInt(pipeline.transfer)));
+    if (p.u_backing_linear >= 0) gl.uniform1i(p.u_backing_linear, 0);
+    if (gl.uniform1f) |u1f| {
+        if (p.u_sdr_white_nits >= 0) u1f(p.u_sdr_white_nits, pipeline.effectiveSdrWhiteNits());
+        if (p.u_max_headroom >= 0) u1f(p.u_max_headroom, pipeline.effectiveHeadroom());
+        if (p.u_p010_scale >= 0) u1f(p.u_p010_scale, p010_scale);
+    }
     gl.uniform1i(p.u_tex0, 0);
-    if (p.u_tex1 >= 0) gl.uniform1i(p.u_tex1, if (mode == 1) 1 else 0);
+    if (p.u_tex1 >= 0) gl.uniform1i(p.u_tex1, if (mode == 1 or mode == 3) 1 else 0);
     gl.drawArrays(GlProcs.GL_TRIANGLES, 0, 6);
 }
 

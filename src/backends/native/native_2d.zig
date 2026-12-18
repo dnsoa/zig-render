@@ -10,6 +10,7 @@ const geom = @import("../../core/geom.zig");
 const canvas = @import("../../core/ir.zig");
 const ext = @import("../../core/external_texture.zig");
 const compositor = @import("../../core/compositor.zig");
+const color_mod = @import("../../core/color.zig");
 const nfont = @import("../../text/font.zig");
 
 // ---- ABI-Locked GPU Buffer & Command Structs --------------------------------
@@ -123,8 +124,18 @@ pub const TransientTexDesc = extern struct {
     width: u32 = 0,
     height: u32 = 0,
     stride: u32 = 0,
-    _pad: u32 = 0,
+    /// `0` = `RGBA8_UNORM` (4B/px), `1` = `RGBA16F` (8B/px, linear/extended in `pipeline.primaries`).
+    format: u32 = 0,
 };
+
+pub fn linearBackingMode(pipeline: geom.ColorPipeline) u32 {
+    if (!pipeline.useLinearBacking()) return 0;
+    return switch (pipeline.primaries) {
+        .bt709, .bt601 => 1,
+        .display_p3 => 2,
+        .bt2020 => 3,
+    };
+}
 
 comptime {
     std.debug.assert(@sizeOf(GpuVertex) == 48);
@@ -142,6 +153,7 @@ pub const GradientAtlas = struct {
     gpa: std.mem.Allocator,
     height: u32 = 0,
     row_count: u32 = 0,
+    is_float16: bool = false,
     pixels: []u8 = &.{},
 
     pub fn init(gpa: std.mem.Allocator) GradientAtlas {
@@ -151,6 +163,10 @@ pub const GradientAtlas = struct {
     pub fn deinit(self: *GradientAtlas) void {
         if (self.pixels.len > 0) self.gpa.free(self.pixels);
         self.* = .{ .gpa = self.gpa };
+    }
+
+    pub inline fn bytesPerPixel(self: *const GradientAtlas) usize {
+        return if (self.is_float16) 8 else 4;
     }
 
     pub fn resetForFrame(self: *GradientAtlas) void {
@@ -163,14 +179,35 @@ pub const GradientAtlas = struct {
         color_filter: ?geom.ColorFilter,
         out_grew_old_h: *?u32,
     ) !?f32 {
+        return self.addRampForPipeline(stops, .{}, color_filter, out_grew_old_h);
+    }
+
+    pub fn addRampForPipeline(
+        self: *GradientAtlas,
+        stops: []const geom.GradientStop,
+        pipeline: geom.ColorPipeline,
+        color_filter: ?geom.ColorFilter,
+        out_grew_old_h: *?u32,
+    ) !?f32 {
         out_grew_old_h.* = null;
         if (stops.len < 2) return null;
+
+        const want_f16 = pipeline.useLinearBacking();
+        if (self.is_float16 != want_f16) {
+            if (self.pixels.len > 0) self.gpa.free(self.pixels);
+            self.pixels = &.{};
+            self.height = 0;
+            self.row_count = 0;
+            self.is_float16 = want_f16;
+        }
+
         if (self.row_count >= MAX_GRAD_ROWS) return null;
 
+        const bpp = self.bytesPerPixel();
         if (self.row_count >= self.height) {
             const old_h = self.height;
             const new_h: u32 = if (old_h == 0) INITIAL_GRAD_ROWS else @min(MAX_GRAD_ROWS, old_h * 2);
-            const new_buf = try self.gpa.alloc(u8, @as(usize, GRAD_RAMP_WIDTH) * @as(usize, new_h) * 4);
+            const new_buf = try self.gpa.alloc(u8, @as(usize, GRAD_RAMP_WIDTH) * @as(usize, new_h) * bpp);
             @memset(new_buf, 0);
             if (self.pixels.len > 0) {
                 @memcpy(new_buf[0..self.pixels.len], self.pixels);
@@ -181,12 +218,22 @@ pub const GradientAtlas = struct {
             self.height = new_h;
         }
 
-        var local_stops: [32]geom.GradientStop = undefined;
+        const MappedStop = struct {
+            offset: f32,
+            rgb: [3]f32,
+            a: f32,
+        };
+        var local_stops: [32]MappedStop = undefined;
         const n = @min(stops.len, local_stops.len);
-        for (stops[0..n], 0..) |s, i| {
-            local_stops[i] = .{
+        for (stops[0..n], 0..) |s, idx| {
+            const rgb: [3]f32 = if (want_f16)
+                color_mod.mapColorToPipeline(.{ s.color.r, s.color.g, s.color.b }, geom.ColorSpace.srgb, pipeline, false)
+            else
+                .{ s.color.r, s.color.g, s.color.b };
+            local_stops[idx] = .{
                 .offset = std.math.clamp(s.offset, 0.0, 1.0),
-                .color = s.color,
+                .rgb = rgb,
+                .a = s.color.a,
             };
         }
         // Insertion sort keeps identical-offset stops in author order.
@@ -202,14 +249,18 @@ pub const GradientAtlas = struct {
 
         const row = self.row_count;
         self.row_count += 1;
-        const row_bytes = self.pixels[@as(usize, row) * @as(usize, GRAD_RAMP_WIDTH) * 4 ..][0 .. GRAD_RAMP_WIDTH * 4];
+        const row_len = @as(usize, GRAD_RAMP_WIDTH) * bpp;
+        const row_bytes = self.pixels[@as(usize, row) * row_len ..][0..row_len];
+        const headroom = pipeline.effectiveHeadroom();
 
         var x: u32 = 0;
         while (x < GRAD_RAMP_WIDTH) : (x += 1) {
             const t = @as(f32, @floatFromInt(x)) / @as(f32, @floatFromInt(GRAD_RAMP_WIDTH - 1));
-            var c = local_stops[n - 1].color;
+            var c_rgb = local_stops[n - 1].rgb;
+            var c_a = local_stops[n - 1].a;
             if (t <= local_stops[0].offset) {
-                c = local_stops[0].color;
+                c_rgb = local_stops[0].rgb;
+                c_a = local_stops[0].a;
             } else {
                 var k: usize = 0;
                 while (k + 1 < n) : (k += 1) {
@@ -218,31 +269,40 @@ pub const GradientAtlas = struct {
                     if (t <= s1.offset) {
                         const span = s1.offset - s0.offset;
                         const u = if (span > 1e-6) std.math.clamp((t - s0.offset) / span, 0.0, 1.0) else 0.0;
-                        c = .{
-                            .r = s0.color.r + (s1.color.r - s0.color.r) * u,
-                            .g = s0.color.g + (s1.color.g - s0.color.g) * u,
-                            .b = s0.color.b + (s1.color.b - s0.color.b) * u,
-                            .a = s0.color.a + (s1.color.a - s0.color.a) * u,
+                        c_rgb = .{
+                            s0.rgb[0] + (s1.rgb[0] - s0.rgb[0]) * u,
+                            s0.rgb[1] + (s1.rgb[1] - s0.rgb[1]) * u,
+                            s0.rgb[2] + (s1.rgb[2] - s0.rgb[2]) * u,
                         };
+                        c_a = s0.a + (s1.a - s0.a) * u;
                         break;
                     }
                 }
             }
-            const ca = std.math.clamp(c.a, 0.0, 1.0);
+            const ca = std.math.clamp(c_a, 0.0, 1.0);
+            const hi: f32 = if (want_f16) headroom else 1.0;
             var pm = [4]f32{
-                std.math.clamp(c.r, 0.0, 1.0) * ca,
-                std.math.clamp(c.g, 0.0, 1.0) * ca,
-                std.math.clamp(c.b, 0.0, 1.0) * ca,
+                std.math.clamp(c_rgb[0], 0.0, hi) * ca,
+                std.math.clamp(c_rgb[1], 0.0, hi) * ca,
+                std.math.clamp(c_rgb[2], 0.0, hi) * ca,
                 ca,
             };
             if (color_filter) |cf| {
-                pm = cf.evalPremul(pm);
+                pm = cf.evalPremulPipeline(pm, pipeline);
             }
-            const off = @as(usize, x) * 4;
-            row_bytes[off + 0] = @intFromFloat(@round(std.math.clamp(pm[0], 0.0, 1.0) * 255.0));
-            row_bytes[off + 1] = @intFromFloat(@round(std.math.clamp(pm[1], 0.0, 1.0) * 255.0));
-            row_bytes[off + 2] = @intFromFloat(@round(std.math.clamp(pm[2], 0.0, 1.0) * 255.0));
-            row_bytes[off + 3] = @intFromFloat(@round(std.math.clamp(pm[3], 0.0, 1.0) * 255.0));
+            if (want_f16) {
+                const off = @as(usize, x) * 8;
+                inline for (0..4) |ch| {
+                    const h16: u16 = @bitCast(@as(f16, @floatCast(pm[ch])));
+                    std.mem.writeInt(u16, row_bytes[off + ch * 2 ..][0..2], h16, .little);
+                }
+            } else {
+                const off = @as(usize, x) * 4;
+                row_bytes[off + 0] = @intFromFloat(@round(std.math.clamp(pm[0], 0.0, 1.0) * 255.0));
+                row_bytes[off + 1] = @intFromFloat(@round(std.math.clamp(pm[1], 0.0, 1.0) * 255.0));
+                row_bytes[off + 2] = @intFromFloat(@round(std.math.clamp(pm[2], 0.0, 1.0) * 255.0));
+                row_bytes[off + 3] = @intFromFloat(@round(std.math.clamp(pm[3], 0.0, 1.0) * 255.0));
+            }
         }
 
         return (@as(f32, @floatFromInt(row)) + 0.5) / @as(f32, @floatFromInt(self.height));
@@ -261,9 +321,16 @@ pub fn premulColor(c: geom.Color, extra_opacity: f32) [4]f32 {
     };
 }
 
-fn resolvePaintPremul(c: geom.Color, extra_opacity: f32, cf_opt: ?geom.ColorFilter) [4]f32 {
-    var pm = premulColor(c, 1.0);
-    if (cf_opt) |cf| pm = cf.evalPremul(pm);
+pub fn premulColorForPipeline(c: geom.Color, extra_opacity: f32, pipeline: geom.ColorPipeline) [4]f32 {
+    if (!pipeline.useLinearBacking()) return premulColor(c, extra_opacity);
+    const a = std.math.clamp(c.a * extra_opacity, 0.0, 1.0);
+    const lin = color_mod.mapColorToPipeline(.{ c.r, c.g, c.b }, geom.ColorSpace.srgb, pipeline, false);
+    return .{ lin[0] * a, lin[1] * a, lin[2] * a, a };
+}
+
+fn resolvePaintPremul(c: geom.Color, extra_opacity: f32, cf_opt: ?geom.ColorFilter, pipeline: geom.ColorPipeline) [4]f32 {
+    var pm = premulColorForPipeline(c, 1.0, pipeline);
+    if (cf_opt) |cf| pm = cf.evalPremulPipeline(pm, pipeline);
     const op = std.math.clamp(extra_opacity, 0.0, 1.0);
     return .{ pm[0] * op, pm[1] * op, pm[2] * op, pm[3] * op };
 }
@@ -272,7 +339,7 @@ fn isZeroPremul(pm: [4]f32) bool {
     return pm[0] <= 0.0005 and pm[1] <= 0.0005 and pm[2] <= 0.0005 and pm[3] <= 0.0005;
 }
 
-fn encodeColorFilterInPrim(prim: *GpuPrim, cf_opt: ?geom.ColorFilter) void {
+fn encodeColorFilterInPrim(prim: *GpuPrim, cf_opt: ?geom.ColorFilter, pipeline: geom.ColorPipeline) void {
     const cf = cf_opt orelse return;
     switch (cf) {
         .matrix => |m| {
@@ -285,7 +352,7 @@ fn encodeColorFilterInPrim(prim: *GpuPrim, cf_opt: ?geom.ColorFilter) void {
         },
         .blend => |bl| {
             prim.flags |= (2 << 2) | (@as(i32, @backingInt(bl.mode)) << 4);
-            prim.aux_rect = premulColor(bl.color, 1.0);
+            prim.aux_rect = premulColorForPipeline(bl.color, 1.0, pipeline);
         },
     }
 }
@@ -362,12 +429,27 @@ fn inflateRadii(rr: geom.CornerRadii, delta: f32) geom.CornerRadii {
 
 // ---- External Callbacks into Concrete GPU Backend ---------------------------
 
+pub const StagedExternalSlice = struct {
+    bytes: []const u8,
+    width: u32,
+    height: u32,
+    /// `0` = `RGBA8` (`4B/px`), `1` = `RGBA16F` (`8B/px` linear in `pipeline.primaries`).
+    format: u32 = 0,
+};
+
 pub const BackendHooks = struct {
     ctx: *anyopaque,
     /// Ensure a static `canvas.Texture` has an uploaded GPU handle (`Texture.Inner.native_tex`).
     ensureTexture: *const fn (ctx: *anyopaque, tex: canvas.Texture) ?*anyopaque,
     /// Stage an `.inline_dl` `ExternalFrame` into an engine-owned RGBA8 slice valid until end of frame.
     stageExternalRgba: *const fn (ctx: *anyopaque, frame: ext.ExternalFrame) ?[]const u8,
+    /// Optional sub-rectangle & wide-gamut/HDR pipeline-aware inline staging hook.
+    stageExternalSubRect: ?*const fn (
+        ctx: *anyopaque,
+        frame: ext.ExternalFrame,
+        sub: color_mod.SubRect,
+        pipeline: geom.ColorPipeline,
+    ) ?StagedExternalSlice = null,
 };
 
 // ---- Frame Command Compiler (`CompositePlan` + `DisplayList` -> GPU Buffers) -
@@ -478,6 +560,7 @@ pub const FrameCompiler = struct {
     open_clip_layer: ?OpenClipLayer = null,
     layer_depth: u32 = 0,
     active_target_bounds: [4]i32 = .{ 0, 0, 0, 0 },
+    color_pipeline: geom.ColorPipeline = .{},
 
     pub fn init(gpa: std.mem.Allocator) FrameCompiler {
         return .{ .gpa = gpa };
@@ -548,6 +631,7 @@ pub const FrameCompiler = struct {
         self.open_clip_layer = null;
         self.layer_depth = 0;
         self.active_target_bounds = root_scissor;
+        self.color_pipeline = plan.color_pipeline;
         try self.states.append(self.gpa, .{
             .ctm = root_ctm,
             .scissor = root_scissor,
@@ -617,7 +701,12 @@ pub const FrameCompiler = struct {
                         .inline_dl => {
                             if (ext_reg) |reg| {
                                 if (reg.acquireForPresent(es.cmd.stream, window_id, frame_seq)) |acq| {
-                                    try self.emitInlineExternalFrame(acq.frame, es.cmd, hooks);
+                                    try self.emitInlineExternalFrame(acq.frame, es.cmd, es.local_backdrop_rect, hooks);
+                                }
+                            }
+                            if (es.hasUnderlayQuads()) {
+                                for (es.localPunchRects()) |pr| {
+                                    try self.emitRRectFill(.{ .rect = pr }, geom.Color.rgba(0, 0, 0, 1), .dst_out);
                                 }
                             }
                         },
@@ -654,7 +743,7 @@ pub const FrameCompiler = struct {
             .flags = 1, // premultiplied offscreen layer
             .color0 = .{ 1, 1, 1, std.math.clamp(alpha, 0.0, 1.0) },
         };
-        encodeColorFilterInPrim(&prim, color_filter);
+        encodeColorFilterInPrim(&prim, color_filter, self.color_pipeline);
 
         const prim_idx: u32 = @intCast(self.prims.items.len);
         try self.prims.append(self.gpa, prim);
@@ -1504,7 +1593,7 @@ pub const FrameCompiler = struct {
                 .draw_external_texture => |ec| {
                     if (ext_reg) |reg| {
                         if (reg.acquireForPresent(ec.stream, window_id, frame_seq)) |acq| {
-                            try self.emitInlineExternalFrame(acq.frame, ec, hooks);
+                            try self.emitInlineExternalFrame(acq.frame, ec, null, hooks);
                         }
                     }
                 },
@@ -1664,7 +1753,7 @@ pub const FrameCompiler = struct {
         const cur = self.curState().*;
         if (cur.scissor[2] <= 0 or cur.scissor[3] <= 0) return;
         const eff_blend = BlendKind.fromBlendMode(cur.blend_mode);
-        const pm = resolvePaintPremul(color, cur.opacity, cur.color_filter);
+        const pm = resolvePaintPremul(color, cur.opacity, cur.color_filter, self.color_pipeline);
         if (isZeroPremul(pm) and eff_blend.isNoopOnZeroColor()) return;
 
         var scope = try self.beginDrawPasses(null, null);
@@ -1708,7 +1797,7 @@ pub const FrameCompiler = struct {
         const pm = if (override_blend == .dst_out)
             [4]f32{ 0, 0, 0, 1 }
         else
-            resolvePaintPremul(color, cur.opacity, cur.color_filter);
+            resolvePaintPremul(color, cur.opacity, cur.color_filter, self.color_pipeline);
         if (isZeroPremul(pm) and eff_blend.isNoopOnZeroColor()) return;
 
         const pxs = localPxScale(cur.ctm);
@@ -1744,7 +1833,7 @@ pub const FrameCompiler = struct {
         const cur = self.curState().*;
         if (!rr.rect.isValid() or width <= 0.01) return;
         const eff_blend = BlendKind.fromBlendMode(cur.blend_mode);
-        const pm = resolvePaintPremul(color, cur.opacity, cur.color_filter);
+        const pm = resolvePaintPremul(color, cur.opacity, cur.color_filter, self.color_pipeline);
         if (isZeroPremul(pm) and eff_blend.isNoopOnZeroColor()) return;
 
         const pxs = localPxScale(cur.ctm);
@@ -1803,7 +1892,7 @@ pub const FrameCompiler = struct {
         if (!rr.rect.isValid()) return;
         if (cur.opacity <= 0.001 and eff_blend.isNoopOnZeroColor()) return;
         var grew: ?u32 = null;
-        const v_coord = (try grad_atlas.addRamp(stops, cur.color_filter, &grew)) orelse return;
+        const v_coord = (try grad_atlas.addRampForPipeline(stops, self.color_pipeline, cur.color_filter, &grew)) orelse return;
         if (grew) |oh| self.rescaleGradPrimsOnGrow(oh, grad_atlas.height);
 
         const pxs = localPxScale(cur.ctm);
@@ -1849,7 +1938,7 @@ pub const FrameCompiler = struct {
         if (!rr.rect.isValid() or radius <= 0) return;
         if (cur.opacity <= 0.001 and eff_blend.isNoopOnZeroColor()) return;
         var grew: ?u32 = null;
-        const v_coord = (try grad_atlas.addRamp(stops, cur.color_filter, &grew)) orelse return;
+        const v_coord = (try grad_atlas.addRampForPipeline(stops, self.color_pipeline, cur.color_filter, &grew)) orelse return;
         if (grew) |oh| self.rescaleGradPrimsOnGrow(oh, grad_atlas.height);
 
         const pxs = localPxScale(cur.ctm);
@@ -1897,7 +1986,7 @@ pub const FrameCompiler = struct {
         if (!rr.rect.isValid() or @abs(span_deg) <= 1e-4) return;
         if (cur.opacity <= 0.001 and eff_blend.isNoopOnZeroColor()) return;
         var grew: ?u32 = null;
-        const v_coord = (try grad_atlas.addRamp(stops, cur.color_filter, &grew)) orelse return;
+        const v_coord = (try grad_atlas.addRampForPipeline(stops, self.color_pipeline, cur.color_filter, &grew)) orelse return;
         if (grew) |oh| self.rescaleGradPrimsOnGrow(oh, grad_atlas.height);
 
         const t_bias = start_deg / 360.0;
@@ -1936,7 +2025,7 @@ pub const FrameCompiler = struct {
         const cur = self.curState().*;
         if (!s.rect.isValid() or s.color.a <= 0.001) return;
         const eff_blend = BlendKind.fromBlendMode(cur.blend_mode);
-        const pm = resolvePaintPremul(s.color, cur.opacity, cur.color_filter);
+        const pm = resolvePaintPremul(s.color, cur.opacity, cur.color_filter, self.color_pipeline);
         if (isZeroPremul(pm) and eff_blend.isNoopOnZeroColor()) return;
 
         const pxs = localPxScale(cur.ctm);
@@ -2115,7 +2204,7 @@ pub const FrameCompiler = struct {
         var aux_v_count: u32 = 6;
 
         if (bf.tint.a > 0.001) {
-            const tint_pm = premulColor(bf.tint, op);
+            const tint_pm = premulColorForPipeline(bf.tint, op, self.color_pipeline);
             const tint_prim_idx: u32 = @intCast(self.prims.items.len);
             try self.prims.append(self.gpa, .{
                 .kind = @backingInt(PrimKind.rrect_fill),
@@ -2160,7 +2249,7 @@ pub const FrameCompiler = struct {
         const cur = self.curState().*;
         if (width <= 0.01) return;
         const eff_blend = BlendKind.fromBlendMode(cur.blend_mode);
-        const pm = resolvePaintPremul(color, cur.opacity, cur.color_filter);
+        const pm = resolvePaintPremul(color, cur.opacity, cur.color_filter, self.color_pipeline);
         if (isZeroPremul(pm) and eff_blend.isNoopOnZeroColor()) return;
 
         const pxs = localPxScale(cur.ctm);
@@ -2702,7 +2791,7 @@ pub const FrameCompiler = struct {
         const pi = path.inner orelse return;
         if (pi.ops.len < 2) return;
         const eff_blend = BlendKind.fromBlendMode(cur.blend_mode);
-        const pm = resolvePaintPremul(color, cur.opacity, cur.color_filter);
+        const pm = resolvePaintPremul(color, cur.opacity, cur.color_filter, self.color_pipeline);
         if (isZeroPremul(pm) and eff_blend.isNoopOnZeroColor()) return;
 
         var scope = try self.beginDrawPasses(pi.bounds.expand(2.0), null);
@@ -3081,7 +3170,7 @@ pub const FrameCompiler = struct {
         if (pi.ops.len < 2) return;
 
         const eff_blend = BlendKind.fromBlendMode(cur.blend_mode);
-        const pm = resolvePaintPremul(color, cur.opacity, cur.color_filter);
+        const pm = resolvePaintPremul(color, cur.opacity, cur.color_filter, self.color_pipeline);
         if (isZeroPremul(pm) and eff_blend.isNoopOnZeroColor()) return;
 
         const scale = cur.ctm.maxAxisScale();
@@ -3165,10 +3254,10 @@ pub const FrameCompiler = struct {
                 .kind = @backingInt(PrimKind.tex_rgba),
                 .clip_idx = st.clip_idx,
                 .px_scale = 1.0,
-                .flags = 0,
+                .flags = if (self.color_pipeline.useLinearBacking()) 128 else 0,
                 .color0 = .{ 1, 1, 1, std.math.clamp(cur.opacity, 0.0, 1.0) },
             };
-            encodeColorFilterInPrim(&prim, cur.color_filter);
+            encodeColorFilterInPrim(&prim, cur.color_filter, self.color_pipeline);
 
             const prim_idx: u32 = @intCast(self.prims.items.len);
             try self.prims.append(self.gpa, prim);
@@ -3184,6 +3273,7 @@ pub const FrameCompiler = struct {
         self: *FrameCompiler,
         frame: ext.ExternalFrame,
         cmd: canvas.ExternalTextureCommand,
+        sub_dst_opt: ?geom.Rect,
         hooks: BackendHooks,
     ) !void {
         const cur = self.curState().*;
@@ -3192,29 +3282,55 @@ pub const FrameCompiler = struct {
         if (frame.width == 0 or frame.height == 0) return;
         if (cur.opacity <= 0.001 and eff_blend.isNoopOnZeroColor()) return;
 
-        const rgba = hooks.stageExternalRgba(hooks.ctx, frame) orelse return;
-        const trans_idx: i32 = @intCast(self.transients.items.len);
-        try self.transients.append(self.gpa, .{
-            .rgba_ptr = rgba.ptr,
-            .width = frame.width,
-            .height = frame.height,
-            .stride = frame.width * 4,
-        });
+        const rot_q: u2 = switch (cmd.rotation) {
+            .r0 => 0,
+            .r90 => 1,
+            .r180 => 2,
+            .r270 => 3,
+        };
+        const crop = color_mod.computeCroppedExternalSubRect(
+            frame.width,
+            frame.height,
+            cmd.dst,
+            sub_dst_opt,
+            rot_q,
+            cmd.mirror_x,
+        ) orelse return;
 
-        const corners = [4][2]f32{ .{ 0, 0 }, .{ 1, 0 }, .{ 1, 1 }, .{ 0, 1 } };
-        var uvs: [4][2]f32 = undefined;
-        for (corners, 0..) |c, i| {
-            const ux = if (cmd.mirror_x) 1.0 - c[0] else c[0];
-            const uy = c[1];
-            uvs[i] = switch (cmd.rotation) {
-                .r0 => .{ ux, uy },
-                .r90 => .{ uy, 1.0 - ux },
-                .r180 => .{ 1.0 - ux, 1.0 - uy },
-                .r270 => .{ 1.0 - uy, ux },
+        const dst = crop.draw_dst;
+        if (cur.image_filter == null) {
+            const screen_bb = cur.ctm.mapRect(dst).expand(2.0);
+            const hit = intersectScissor(cur.scissor, rectToScissor(screen_bb, cur.scissor));
+            if (hit[2] <= 0 or hit[3] <= 0) return;
+        }
+
+        var trans_desc: TransientTexDesc = undefined;
+        var uvs = crop.full_uvs;
+        if (hooks.stageExternalSubRect) |stage_sub| {
+            const staged = stage_sub(hooks.ctx, frame, crop.sub, self.color_pipeline) orelse return;
+            const bpp: u32 = if (staged.format == 1) 8 else 4;
+            trans_desc = .{
+                .rgba_ptr = staged.bytes.ptr,
+                .width = staged.width,
+                .height = staged.height,
+                .stride = staged.width * bpp,
+                .format = staged.format,
+            };
+            uvs = crop.sub_uvs;
+        } else {
+            const rgba = hooks.stageExternalRgba(hooks.ctx, frame) orelse return;
+            trans_desc = .{
+                .rgba_ptr = rgba.ptr,
+                .width = frame.width,
+                .height = frame.height,
+                .stride = frame.width * 4,
+                .format = 0,
             };
         }
 
-        const dst = cmd.dst;
+        const trans_idx: i32 = @intCast(self.transients.items.len);
+        try self.transients.append(self.gpa, trans_desc);
+
         var scope = try self.beginDrawPasses(dst, null);
         while (try self.nextDrawPass(&scope)) |pass_blend| {
             const st = self.curState().*;
@@ -3227,10 +3343,10 @@ pub const FrameCompiler = struct {
                 .kind = @backingInt(PrimKind.tex_rgba),
                 .clip_idx = st.clip_idx,
                 .px_scale = 1.0,
-                .flags = 0,
+                .flags = if (trans_desc.format == 0 and self.color_pipeline.useLinearBacking()) 128 else 0,
                 .color0 = .{ 1, 1, 1, std.math.clamp(cur.opacity, 0.0, 1.0) },
             };
-            encodeColorFilterInPrim(&prim, cur.color_filter);
+            encodeColorFilterInPrim(&prim, cur.color_filter, self.color_pipeline);
 
             const prim_idx: u32 = @intCast(self.prims.items.len);
             try self.prims.append(self.gpa, prim);
@@ -3269,10 +3385,12 @@ pub const FrameCompiler = struct {
             .kind = @backingInt(PrimKind.glyph_mask),
             .clip_idx = clip_idx,
             .px_scale = 1.0,
-            .flags = (if (is_color) @as(i32, 1) else 0) | (if (is_transient) @as(i32, 2) else 0),
+            .flags = (if (is_color) @as(i32, 1) else 0) |
+                (if (is_transient) @as(i32, 2) else 0) |
+                (if (is_color and self.color_pipeline.useLinearBacking()) @as(i32, 128) else 0),
         };
         if (is_color) {
-            encodeColorFilterInPrim(&prim, color_filter);
+            encodeColorFilterInPrim(&prim, color_filter, self.color_pipeline);
         }
         try self.prims.append(self.gpa, prim);
         slot.* = idx;
@@ -3371,7 +3489,7 @@ pub const FrameCompiler = struct {
                         const vcol = if (entry.is_color)
                             [4]f32{ 1, 1, 1, std.math.clamp(g.color.a * st.opacity, 0.0, 1.0) }
                         else
-                            resolvePaintPremul(g.color, st.opacity, st.color_filter);
+                            resolvePaintPremul(g.color, st.opacity, st.color_filter, self.color_pipeline);
 
                         try self.emitQuadScreenVerts(p0, p1, p2, p3, .{ u_min, v_min }, .{ u_max, v_min }, .{ u_max, v_max }, .{ u_min, v_max }, vcol, prim_idx);
                     },
@@ -3421,7 +3539,7 @@ pub const FrameCompiler = struct {
                         const vcol = if (tg.is_color)
                             [4]f32{ 1, 1, 1, std.math.clamp(g.color.a * st.opacity, 0.0, 1.0) }
                         else
-                            resolvePaintPremul(g.color, st.opacity, st.color_filter);
+                            resolvePaintPremul(g.color, st.opacity, st.color_filter, self.color_pipeline);
 
                         const ov_first_v: u32 = @intCast(self.verts.items.len);
                         try self.emitQuadScreenVerts(p0, p1, p2, p3, .{ 0, 0 }, .{ 1, 0 }, .{ 1, 1 }, .{ 0, 1 }, vcol, prim_idx);

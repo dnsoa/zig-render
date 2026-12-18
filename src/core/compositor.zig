@@ -1,13 +1,17 @@
-//! Retained flat `LayerTree`, multi-rect `DamageTracker`, `CompositePlan`
-//! fast-path vs. optical-fallback classifier, and dirty-atlas `PartialPlan`.
+//! Retained flat `LayerTree`, adaptive multi-rect + 64px `TileGridMask` `DamageTracker`,
+//! `CompositePlan` fast-path vs. localized `BackdropFilter` hybrid classifier, and
+//! 2D shelf-packed dirty-atlas `PartialPlan`.
 //!
 //! Contains zero widget pointers and zero graphics-SDK types. Callers rebuild
 //! `LayerTree` from their coarse repaint boundaries in microseconds each frame;
-//! `DamageTracker` computes up to 4 localized dirty rectangles (including
-//! `ExternalTexture` `frame_gen` advances and `BackdropFilter` blur halos);
-//! `CompositePlan` automatically routes opaque unoccluded video streams through
-//! the 5-platform zero-copy `.present_underlay` path while falling back to
-//! `.inline_dl` only when an upper `BackdropFilter` or fractional opacity applies.
+//! `DamageTracker` tracks up to `MAX_DAMAGE_RECTS` (`16`) exact dirty rectangles
+//! with automatic 64px `TileGridMask` 2D bitmask coalescing for high-density
+//! scattered vector animations and per-backdrop localized blur-halo expansion;
+//! `CompositePlan` routes opaque unoccluded video streams through the 5-platform
+//! zero-copy `.present_underlay` path, and when a localized `BackdropFilter`
+//! overlaps part of an underlay-eligible video, preserves zero-copy underlay
+//! strips outside `backdrop_region` while restricting inline staging & partial-tile
+//! re-rasterization strictly to the frosted-glass region.
 
 const std = @import("std");
 const geom = @import("geom.zig");
@@ -17,7 +21,8 @@ const ext = @import("external_texture.zig");
 pub const LayerId = u64;
 pub const NO_NODE: u32 = std.math.maxInt(u32);
 pub const MAX_TREE_DEPTH: u32 = 128;
-pub const MAX_DAMAGE_RECTS: usize = 4;
+pub const MAX_DAMAGE_RECTS: usize = 16;
+pub const MAX_TRACKED_BACKDROPS: usize = 8;
 
 pub const TransformNode = struct {
     xf: geom.LayerTransform,
@@ -73,6 +78,7 @@ pub const LayerTreeStats = struct {
 pub const LayerTree = struct {
     nodes: std.ArrayListUnmanaged(LayerNode) = .empty,
     root: u32 = NO_NODE,
+    color_pipeline: geom.ColorPipeline = .{},
     stats: LayerTreeStats = .{},
 
     pub fn clear(self: *LayerTree) void {
@@ -84,6 +90,7 @@ pub const LayerTree = struct {
     pub fn deinit(self: *LayerTree, gpa: std.mem.Allocator) void {
         self.nodes.deinit(gpa);
         self.root = NO_NODE;
+        self.color_pipeline = .{};
         self.stats = .{};
     }
 
@@ -161,6 +168,112 @@ pub const LayerTree = struct {
     }
 };
 
+/// Stack-allocated `32 x 32` 64px-aligned 2D tile bitmask (`128` bytes, zero heap allocations)
+/// used to coalesce high-density scattered vector damage (`> MAX_DAMAGE_RECTS` items) without
+/// diagonal bounding-box explosion across clean interior screen regions.
+pub const TileGridMask = struct {
+    pub const GRID_DIM: usize = 32;
+    pub const MIN_CELL_SIZE: f32 = 64.0;
+
+    origin_x: f32 = 0,
+    origin_y: f32 = 0,
+    cell_w: f32 = MIN_CELL_SIZE,
+    cell_h: f32 = MIN_CELL_SIZE,
+    cols: u8 = 0,
+    row_count: u8 = 0,
+    rows: [GRID_DIM]u32 = @splat(0),
+
+    pub fn init(viewport: geom.Rect) TileGridMask {
+        if (!viewport.isValid()) return .{};
+        const raw_cw = @max(MIN_CELL_SIZE, @ceil(viewport.w / @as(f32, @floatFromInt(GRID_DIM))));
+        const raw_ch = @max(MIN_CELL_SIZE, @ceil(viewport.h / @as(f32, @floatFromInt(GRID_DIM))));
+        const cw = @ceil(raw_cw / MIN_CELL_SIZE) * MIN_CELL_SIZE;
+        const ch = @ceil(raw_ch / MIN_CELL_SIZE) * MIN_CELL_SIZE;
+        const cols_u32: u32 = @intFromFloat(@min(@as(f32, @floatFromInt(GRID_DIM)), @max(1.0, @ceil(viewport.w / cw))));
+        const rows_u32: u32 = @intFromFloat(@min(@as(f32, @floatFromInt(GRID_DIM)), @max(1.0, @ceil(viewport.h / ch))));
+        return .{
+            .origin_x = viewport.x,
+            .origin_y = viewport.y,
+            .cell_w = cw,
+            .cell_h = ch,
+            .cols = @intCast(cols_u32),
+            .row_count = @intCast(rows_u32),
+        };
+    }
+
+    pub fn mark(self: *TileGridMask, r: geom.Rect) void {
+        if (self.cols == 0 or self.row_count == 0 or !r.isValid()) return;
+        const rx0 = r.x - self.origin_x;
+        const ry0 = r.y - self.origin_y;
+        const rx1 = rx0 + r.w;
+        const ry1 = ry0 + r.h;
+        if (rx1 <= 0 or ry1 <= 0) return;
+
+        const max_c: i32 = @intCast(self.cols);
+        const max_r: i32 = @intCast(self.row_count);
+        const cx0 = clampFloatToI32(@floor(rx0 / self.cell_w), 0, max_c);
+        const cy0 = clampFloatToI32(@floor(ry0 / self.cell_h), 0, max_r);
+        const cx1 = clampFloatToI32(@ceil(rx1 / self.cell_w), 0, max_c);
+        const cy1 = clampFloatToI32(@ceil(ry1 / self.cell_h), 0, max_r);
+        if (cx1 <= cx0 or cy1 <= cy0) return;
+
+        const span: u6 = @intCast(cx1 - cx0);
+        const shift: u5 = @intCast(cx0);
+        const low_mask: u32 = if (span >= 32) std.math.maxInt(u32) else ((@as(u32, 1) << @intCast(span)) - 1);
+        const row_mask: u32 = low_mask << shift;
+
+        var y: usize = @intCast(cy0);
+        const y_end: usize = @intCast(cy1);
+        while (y < y_end) : (y += 1) {
+            self.rows[y] |= row_mask;
+        }
+    }
+
+    pub fn activeCellCount(self: *const TileGridMask) u32 {
+        var total: u32 = 0;
+        for (self.rows[0..self.row_count]) |bits| {
+            total += @popCount(bits);
+        }
+        return total;
+    }
+
+    /// Extract maximal 2D merged cell rectangles from the dirty bitmask, clamped to `viewport`.
+    pub fn extractDamageList(self: *const TileGridMask, viewport: geom.Rect) DamageList {
+        var out: DamageList = .{};
+        if (self.cols == 0 or self.row_count == 0 or !viewport.isValid()) return out;
+
+        var work = self.rows;
+        var y: usize = 0;
+        const r_end: usize = self.row_count;
+        while (y < r_end) : (y += 1) {
+            while (work[y] != 0) {
+                const x0: u5 = @intCast(@ctz(work[y]));
+                const shifted = work[y] >> x0;
+                const inv = ~shifted;
+                const run_w: u6 = if (inv == 0) (@as(u6, 32) - @as(u6, x0)) else @intCast(@ctz(inv));
+                const low_mask: u32 = if (run_w >= 32) std.math.maxInt(u32) else ((@as(u32, 1) << @intCast(run_w)) - 1);
+                const run_mask: u32 = low_mask << x0;
+
+                work[y] &= ~run_mask;
+                var y1: usize = y + 1;
+                while (y1 < r_end and (work[y1] & run_mask) == run_mask) : (y1 += 1) {
+                    work[y1] &= ~run_mask;
+                }
+
+                const cell_rect = geom.Rect{
+                    .x = self.origin_x + @as(f32, @floatFromInt(x0)) * self.cell_w,
+                    .y = self.origin_y + @as(f32, @floatFromInt(y)) * self.cell_h,
+                    .w = @as(f32, @floatFromInt(run_w)) * self.cell_w,
+                    .h = @as(f32, @floatFromInt(y1 - y)) * self.cell_h,
+                };
+                const clipped = geom.Rect.intersect(cell_rect, viewport);
+                if (clipped.isValid()) out.add(clipped);
+            }
+        }
+        return out;
+    }
+};
+
 /// Fixed-capacity multi-rect dirty region (zero heap allocations).
 pub const DamageList = struct {
     rects: [MAX_DAMAGE_RECTS]geom.Rect = @splat(geom.Rect.zero()),
@@ -201,18 +314,43 @@ pub const DamageList = struct {
             return;
         }
 
-        // Capacity full: merge the pair with minimal dead-space expansion.
-        var best_idx: usize = 0;
-        var best_waste: f32 = std.math.inf(f32);
+        // Capacity full: find the minimal dead-space merge among BOTH `(existing[i], r)`
+        // AND `(existing[i], existing[j])` so `r` can occupy a freed slot when two existing
+        // neighbors are much closer to each other than `r` is to any existing rect!
+        var best_with_new_idx: usize = 0;
+        var best_with_new_waste: f32 = std.math.inf(f32);
         for (self.rects[0..self.len], 0..) |existing, idx| {
             const u = geom.Rect.unionRect(existing, r);
             const waste = u.area() - (existing.area() + r.area());
-            if (waste < best_waste) {
-                best_waste = waste;
-                best_idx = idx;
+            if (waste < best_with_new_waste) {
+                best_with_new_waste = waste;
+                best_with_new_idx = idx;
             }
         }
-        self.rects[best_idx] = geom.Rect.unionRect(self.rects[best_idx], r);
+
+        var best_pair_i: usize = 0;
+        var best_pair_j: usize = 1;
+        var best_pair_waste: f32 = std.math.inf(f32);
+        var a: usize = 0;
+        while (a < self.len) : (a += 1) {
+            var b: usize = a + 1;
+            while (b < self.len) : (b += 1) {
+                const u = geom.Rect.unionRect(self.rects[a], self.rects[b]);
+                const waste = u.area() - (self.rects[a].area() + self.rects[b].area());
+                if (waste < best_pair_waste) {
+                    best_pair_waste = waste;
+                    best_pair_i = a;
+                    best_pair_j = b;
+                }
+            }
+        }
+
+        if (best_pair_waste < best_with_new_waste) {
+            self.rects[best_pair_i] = geom.Rect.unionRect(self.rects[best_pair_i], self.rects[best_pair_j]);
+            self.rects[best_pair_j] = r;
+        } else {
+            self.rects[best_with_new_idx] = geom.Rect.unionRect(self.rects[best_with_new_idx], r);
+        }
         self.collapseOverlaps();
     }
 
@@ -288,9 +426,9 @@ pub const LayerSnapshot = struct {
     clip_hash: u64,
 };
 
-const BackdropHalo = struct {
-    world_rect: geom.Rect,
-    halo: f32,
+pub const BackdropHalo = struct {
+    world_rect: geom.Rect = .{},
+    halo: f32 = 0,
 };
 
 pub const DamageResult = struct {
@@ -298,10 +436,29 @@ pub const DamageResult = struct {
     /// True when any UI layer (or external texture geometry/clip/opacity/topology) changed;
     /// false when ONLY existing external texture `frame_gen` values advanced.
     ui_dirty: bool = false,
-    /// Extra logical-space blur margin required for intersecting `BackdropFilter` layers.
+    /// Maximum logical-space blur margin required among intersecting `BackdropFilter` layers.
     backdrop_halo: f32 = 0,
-    /// True on first frame, viewport resize, or explicit `invalidate()`.
+    /// Active per-backdrop regions for localized per-tile halo expansion in `PartialPlan`.
+    active_backdrops: [MAX_TRACKED_BACKDROPS]BackdropHalo = @splat(.{}),
+    active_backdrop_len: u8 = 0,
+    /// Layer IDs of `ExternalTexture` nodes whose `frame_gen` advanced this frame (used by
+    /// `CompositePlan` to distinguish idle vs. advancing `.inline_dl` streams and narrow
+    /// localized `BackdropFilter`-over-video damage).
+    dirty_external_ids: [MAX_PRESENT_UNDERLAY_SLOTS]LayerId = @splat(0),
+    dirty_external_len: u8 = 0,
+    dirty_external_overflow: bool = false,
+    /// True when high-density scattered damage (`> MAX_DAMAGE_RECTS`) was coalesced via `TileGridMask`.
+    used_tile_grid: bool = false,
+    /// True on first frame, viewport resize, DPI/color-pipeline change, or explicit `invalidate()`.
     full_repaint: bool = false,
+
+    pub fn isExternalDirty(self: *const DamageResult, id: LayerId) bool {
+        if (self.full_repaint or self.dirty_external_overflow) return true;
+        for (self.dirty_external_ids[0..self.dirty_external_len]) |did| {
+            if (did == id) return true;
+        }
+        return false;
+    }
 };
 
 pub const DamageTracker = struct {
@@ -312,6 +469,7 @@ pub const DamageTracker = struct {
     backdrop_halos: std.ArrayListUnmanaged(BackdropHalo) = .empty,
     prev_viewport: geom.Rect = .{},
     prev_paint_scale: f32 = 0,
+    prev_color_pipeline: geom.ColorPipeline = .{},
     has_baseline: bool = false,
 
     pub fn deinit(self: *DamageTracker, gpa: std.mem.Allocator) void {
@@ -358,27 +516,60 @@ pub const DamageTracker = struct {
             @abs(self.prev_viewport.w - viewport.w) > 0.5 or
             @abs(self.prev_viewport.h - viewport.h) > 0.5;
         const dpi_changed = self.prev_paint_scale <= 0 or @abs(self.prev_paint_scale - scale) > 1e-3;
+        const pipeline_changed = !self.prev_color_pipeline.approxEq(tree.color_pipeline);
 
         var result: DamageResult = .{};
-        if (resized or dpi_changed) {
+        if (resized or dpi_changed or pipeline_changed) {
             result.damage = DamageList.fromSingle(viewport);
             result.ui_dirty = true;
             result.full_repaint = true;
         } else {
-            try self.diffSnapshots(gpa, &result);
+            var grid = TileGridMask.init(viewport);
+            var raw_dirty_events: u32 = 0;
+            try self.diffSnapshots(gpa, &result, &grid, &raw_dirty_events);
+
+            if (raw_dirty_events > MAX_DAMAGE_RECTS) {
+                const grid_dmg = grid.extractDamageList(viewport);
+                const exact_area: f32 = blk: {
+                    var s: f32 = 0;
+                    for (result.damage.slice()) |r| s += r.area();
+                    break :blk s;
+                };
+                const grid_area: f32 = blk: {
+                    var s: f32 = 0;
+                    for (grid_dmg.slice()) |r| s += r.area();
+                    break :blk s;
+                };
+                if (grid_dmg.hasAny() and grid_area < exact_area) {
+                    result.damage = grid_dmg;
+                    result.used_tile_grid = true;
+                }
+            }
+
             if (result.damage.hasAny()) {
+                // Localized per-backdrop halo expansion: only expand dirty regions into the
+                // intersecting portion of each touched `BackdropFilter` instead of inflating
+                // unrelated dirty rects across the entire window.
                 var max_halo: f32 = 0;
+                var extra_bf_damage: DamageList = .{};
                 for (self.backdrop_halos.items) |bh| {
+                    var touched = false;
                     for (result.damage.slice()) |dr| {
-                        if (geom.Rect.overlaps(dr.expand(bh.halo), bh.world_rect)) {
+                        const reach = dr.expand(bh.halo);
+                        const affected_bf = geom.Rect.intersect(reach, bh.world_rect);
+                        if (affected_bf.isValid()) {
+                            extra_bf_damage.add(affected_bf);
                             max_halo = @max(max_halo, bh.halo);
+                            touched = true;
                         }
                     }
+                    if (touched and result.active_backdrop_len < MAX_TRACKED_BACKDROPS) {
+                        result.active_backdrops[result.active_backdrop_len] = bh;
+                        result.active_backdrop_len += 1;
+                    }
                 }
-                if (max_halo > 0) {
-                    var expanded: DamageList = .{};
-                    for (result.damage.slice()) |dr| expanded.add(dr.expand(max_halo));
-                    result.damage = expanded;
+                if (extra_bf_damage.hasAny()) {
+                    result.damage.unionWith(extra_bf_damage);
                     result.backdrop_halo = max_halo;
                 }
                 result.damage.clampToViewport(viewport);
@@ -388,16 +579,43 @@ pub const DamageTracker = struct {
         std.mem.swap(std.ArrayListUnmanaged(LayerSnapshot), &self.prev_layers, &self.curr_layers);
         self.prev_viewport = viewport;
         self.prev_paint_scale = scale;
+        self.prev_color_pipeline = tree.color_pipeline;
         self.has_baseline = true;
         return result;
     }
 
-    fn diffSnapshots(self: *DamageTracker, gpa: std.mem.Allocator, out: *DamageResult) !void {
+    fn recordDirtyRect(out: *DamageResult, grid: *TileGridMask, counter: *u32, r: geom.Rect) void {
+        if (!r.isValid()) return;
+        out.damage.add(r);
+        grid.mark(r);
+        counter.* +|= 1;
+    }
+
+    fn recordDirtyExternalId(out: *DamageResult, id: LayerId) void {
+        for (out.dirty_external_ids[0..out.dirty_external_len]) |existing| {
+            if (existing == id) return;
+        }
+        if (out.dirty_external_len < MAX_PRESENT_UNDERLAY_SLOTS) {
+            out.dirty_external_ids[out.dirty_external_len] = id;
+            out.dirty_external_len += 1;
+        } else {
+            out.dirty_external_overflow = true;
+        }
+    }
+
+    fn diffSnapshots(
+        self: *DamageTracker,
+        gpa: std.mem.Allocator,
+        out: *DamageResult,
+        grid: *TileGridMask,
+        counter: *u32,
+    ) !void {
         const markOverlappingExternal = struct {
-            fn run(layers: []const LayerSnapshot, rect: geom.Rect, out_dmg: *DamageResult) void {
+            fn run(layers: []const LayerSnapshot, rect: geom.Rect, out_dmg: *DamageResult, g: *TileGridMask, cnt: *u32) void {
                 for (layers) |l| {
                     if (l.kind_tag == .external_texture and geom.Rect.overlaps(rect, l.world_rect)) {
-                        out_dmg.damage.add(l.world_rect);
+                        recordDirtyRect(out_dmg, g, cnt, l.world_rect);
+                        recordDirtyExternalId(out_dmg, l.id);
                     }
                 }
             }
@@ -425,8 +643,8 @@ pub const DamageTracker = struct {
                 const prev = self.prev_layers.items[p_i];
                 const reordered = p_i < prev_idx;
                 if (reordered) {
-                    out.damage.add(prev.world_rect);
-                    out.damage.add(curr.world_rect);
+                    recordDirtyRect(out, grid, counter, prev.world_rect);
+                    recordDirtyRect(out, grid, counter, curr.world_rect);
                     out.ui_dirty = true;
                 } else {
                     prev_idx = p_i;
@@ -440,28 +658,35 @@ pub const DamageTracker = struct {
                     prev.kind_tag != curr.kind_tag;
 
                 if (geom_changed) {
-                    out.damage.add(prev.world_rect);
-                    out.damage.add(curr.world_rect);
+                    recordDirtyRect(out, grid, counter, prev.world_rect);
+                    recordDirtyRect(out, grid, counter, curr.world_rect);
                     out.ui_dirty = true;
+                    if (curr.kind_tag == .external_texture) {
+                        recordDirtyExternalId(out, curr.id);
+                    }
                 } else if (prev.content_gen != curr.content_gen) {
-                    out.damage.add(curr.world_rect);
+                    recordDirtyRect(out, grid, counter, curr.world_rect);
                     if (curr.kind_tag != .external_texture) {
                         out.ui_dirty = true;
+                    } else {
+                        recordDirtyExternalId(out, curr.id);
                     }
                 }
 
                 if ((geom_changed or reordered) and (prev.kind_tag == .backdrop_filter or curr.kind_tag == .backdrop_filter)) {
-                    markOverlappingExternal(self.prev_layers.items, prev.world_rect.expand(prev.halo), out);
-                    markOverlappingExternal(self.curr_layers.items, curr.world_rect.expand(curr.halo), out);
+                    markOverlappingExternal(self.prev_layers.items, prev.world_rect.expand(prev.halo), out, grid, counter);
+                    markOverlappingExternal(self.curr_layers.items, curr.world_rect.expand(curr.halo), out, grid, counter);
                 }
             } else {
                 // Added layer.
-                out.damage.add(curr.world_rect);
+                recordDirtyRect(out, grid, counter, curr.world_rect);
                 out.ui_dirty = true;
-                if (curr.kind_tag == .backdrop_filter) {
+                if (curr.kind_tag == .external_texture) {
+                    recordDirtyExternalId(out, curr.id);
+                } else if (curr.kind_tag == .backdrop_filter) {
                     const halo_rect = curr.world_rect.expand(curr.halo);
-                    markOverlappingExternal(self.prev_layers.items, halo_rect, out);
-                    markOverlappingExternal(self.curr_layers.items, halo_rect, out);
+                    markOverlappingExternal(self.prev_layers.items, halo_rect, out, grid, counter);
+                    markOverlappingExternal(self.curr_layers.items, halo_rect, out, grid, counter);
                 }
             }
         }
@@ -469,12 +694,12 @@ pub const DamageTracker = struct {
         // Removed layers (O(N) lookup).
         for (self.prev_layers.items) |prev| {
             if (!self.curr_index_map.contains(prev.id)) {
-                out.damage.add(prev.world_rect);
+                recordDirtyRect(out, grid, counter, prev.world_rect);
                 out.ui_dirty = true;
                 if (prev.kind_tag == .backdrop_filter) {
                     const halo_rect = prev.world_rect.expand(prev.halo);
-                    markOverlappingExternal(self.prev_layers.items, halo_rect, out);
-                    markOverlappingExternal(self.curr_layers.items, halo_rect, out);
+                    markOverlappingExternal(self.prev_layers.items, halo_rect, out, grid, counter);
+                    markOverlappingExternal(self.curr_layers.items, halo_rect, out, grid, counter);
                 }
             }
         }
@@ -610,13 +835,17 @@ fn approxEqRect(a: geom.Rect, b: geom.Rect) bool {
 
 pub const ExternalCompositeMode = enum(u8) {
     /// 5-platform zero-copy fast path: UI punches an anti-aliased `DstOut` rounded hole
-    /// in the persistent 1x backing texture; `VideoPresentCompositor` composites `NV12`/`BGRA`
+    /// in the persistent 1x backing texture; `VideoPresentCompositor` composites `NV12`/`P010`/`BGRA`
     /// directly during final presentation.
     present_underlay,
-    /// Optical fallback when an upper `BackdropFilter` overlaps the video or `opacity < 1.0`:
-    /// `RasterThread` imports/blits the frame into an inline `Texture` for unified blurring/blending.
+    /// Optical path when an upper `BackdropFilter` overlaps the video or `opacity < 1.0`.
+    /// When `backdrop_region != null`, unblurred complement strips (`underlayClips()`) still
+    /// present zero-copy as GPU underlays while inline staging & partial-tile rasterization
+    /// are scoped strictly to `backdrop_region`.
     inline_dl,
 };
+
+pub const MAX_UNDERLAY_CLIPS: usize = 4;
 
 pub const PlannedExternalSlot = struct {
     layer_id: LayerId,
@@ -625,7 +854,130 @@ pub const PlannedExternalSlot = struct {
     clip_rrect: geom.RRect,
     opacity: f32,
     mode: ExternalCompositeMode,
+    /// World-space region requiring inline UI-backing video pixels when a localized upper
+    /// `BackdropFilter` overlaps part of an otherwise underlay-eligible video (`null` for
+    /// pure `.present_underlay` or full-rect `.inline_dl`).
+    backdrop_region: ?geom.Rect = null,
+    /// Local-space (`cmd.dst` coordinate frame) sub-rectangle matching `backdrop_region`.
+    local_backdrop_rect: ?geom.Rect = null,
+    /// World-space rounded clip sub-regions presented zero-copy by `VideoPresentCompositor`
+    /// (`1` entry for `.present_underlay`, `1..4` complement strips when `backdrop_region != null`,
+    /// `0` entries for full `.inline_dl`).
+    underlay_clips: [MAX_UNDERLAY_CLIPS]geom.RRect = @splat(.{}),
+    /// Local-space (`cmd.dst` coordinate frame) `DstOut` punch-hole rectangles matching `underlay_clips`.
+    local_punch_rects: [4]geom.Rect = @splat(.{}),
+    underlay_clip_count: u8 = 0,
+
+    pub inline fn underlayClips(self: *const PlannedExternalSlot) []const geom.RRect {
+        return self.underlay_clips[0..self.underlay_clip_count];
+    }
+
+    pub inline fn localPunchRects(self: *const PlannedExternalSlot) []const geom.Rect {
+        return self.local_punch_rects[0..self.underlay_clip_count];
+    }
+
+    pub inline fn hasUnderlayQuads(self: *const PlannedExternalSlot) bool {
+        return self.underlay_clip_count > 0;
+    }
 };
+
+fn splitRRectComplement(
+    base_rr: geom.RRect,
+    hole_world: geom.Rect,
+    paint_scale: f32,
+    out_strips: *[4]geom.RRect,
+) struct { region: geom.Rect, count: u8 } {
+    const c = base_rr.rect;
+    if (!c.isValid() or !hole_world.isValid()) return .{ .region = .{}, .count = 0 };
+
+    const scale = if (std.math.isFinite(paint_scale) and paint_scale > 0) paint_scale else 1.0;
+    const inv_s = 1.0 / scale;
+    const cx0 = c.x;
+    const cy0 = c.y;
+    const cx1 = c.x + c.w;
+    const cy1 = c.y + c.h;
+
+    var bx0 = @max(cx0, @floor(hole_world.x * scale) * inv_s);
+    var by0 = @max(cy0, @floor(hole_world.y * scale) * inv_s);
+    var bx1 = @min(cx1, @ceil((hole_world.x + hole_world.w) * scale) * inv_s);
+    var by1 = @min(cy1, @ceil((hole_world.y + hole_world.h) * scale) * inv_s);
+    if (bx1 <= bx0 or by1 <= by0) return .{ .region = .{}, .count = 0 };
+
+    // Snap split seams outside rounded corner arcs and avoid < 4px degenerate slivers.
+    const min_strip = 4.0 * inv_s;
+    const corner_pad = 2.0 * inv_s;
+    const tl = @max(0.0, base_rr.radii.top_left);
+    const tr = @max(0.0, base_rr.radii.top_right);
+    const br = @max(0.0, base_rr.radii.bottom_right);
+    const bl = @max(0.0, base_rr.radii.bottom_left);
+
+    const left_guard = @max(min_strip, @max(tl, bl) + corner_pad);
+    const right_guard = @max(min_strip, @max(tr, br) + corner_pad);
+    const top_guard = @max(min_strip, @max(tl, tr) + corner_pad);
+    const bot_guard = @max(min_strip, @max(bl, br) + corner_pad);
+
+    if (bx0 - cx0 < left_guard) bx0 = cx0;
+    if (cx1 - bx1 < right_guard) bx1 = cx1;
+    if (by0 - cy0 < top_guard) by0 = cy0;
+    if (cy1 - by1 < bot_guard) by1 = cy1;
+
+    const region = geom.Rect{ .x = bx0, .y = by0, .w = bx1 - bx0, .h = by1 - by0 };
+    if (region.area() >= c.area() * 0.75) {
+        return .{ .region = region, .count = 0 };
+    }
+
+    var n: u8 = 0;
+    if (by0 > cy0) {
+        out_strips[n] = .{
+            .rect = .{ .x = cx0, .y = cy0, .w = cx1 - cx0, .h = by0 - cy0 },
+            .radii = .{ .top_left = tl, .top_right = tr, .bottom_right = 0, .bottom_left = 0 },
+        };
+        n += 1;
+    }
+    if (by1 < cy1) {
+        out_strips[n] = .{
+            .rect = .{ .x = cx0, .y = by1, .w = cx1 - cx0, .h = cy1 - by1 },
+            .radii = .{ .top_left = 0, .top_right = 0, .bottom_right = br, .bottom_left = bl },
+        };
+        n += 1;
+    }
+    if (bx0 > cx0 and by1 > by0) {
+        out_strips[n] = .{
+            .rect = .{ .x = cx0, .y = by0, .w = bx0 - cx0, .h = by1 - by0 },
+            .radii = .{
+                .top_left = if (by0 == cy0) tl else 0,
+                .top_right = 0,
+                .bottom_right = 0,
+                .bottom_left = if (by1 == cy1) bl else 0,
+            },
+        };
+        n += 1;
+    }
+    if (bx1 < cx1 and by1 > by0) {
+        out_strips[n] = .{
+            .rect = .{ .x = bx1, .y = by0, .w = cx1 - bx1, .h = by1 - by0 },
+            .radii = .{
+                .top_left = 0,
+                .top_right = if (by0 == cy0) tr else 0,
+                .bottom_right = if (by1 == cy1) br else 0,
+                .bottom_left = 0,
+            },
+        };
+        n += 1;
+    }
+    return .{ .region = region, .count = n };
+}
+
+fn mapWorldRectToAxisAlignedLocal(world_sub: geom.Rect, mat: geom.Mat2D) geom.Rect {
+    const inv_a = if (@abs(mat.a) > 1e-6) 1.0 / mat.a else 1.0;
+    const inv_d = if (@abs(mat.d) > 1e-6) 1.0 / mat.d else 1.0;
+    return .{
+        .x = (world_sub.x - mat.tx) * inv_a,
+        .y = (world_sub.y - mat.ty) * inv_d,
+        .w = world_sub.w * inv_a,
+        .h = world_sub.h * inv_d,
+    };
+}
 
 pub const PlanPaintOp = union(enum) {
     save_offset: geom.Point,
@@ -644,21 +996,26 @@ pub const PlanPaintOp = union(enum) {
 pub const CompositePlan = struct {
     viewport: geom.Rect,
     paint_scale: f32 = 1.0,
+    color_pipeline: geom.ColorPipeline = .{},
     damage: DamageList = .{},
     ui_dirty: bool = true,
     full_repaint: bool = true,
     backdrop_halo_px: i32 = 0,
+    active_backdrops: [MAX_TRACKED_BACKDROPS]BackdropHalo = @splat(.{}),
+    active_backdrop_len: u8 = 0,
     external_slots: []PlannedExternalSlot = &.{},
     retained_dls: []canvas.DisplayList = &.{},
     paint_ops: []PlanPaintOp = &.{},
 
     const UpperBackdrop = struct {
         world_rect: geom.Rect,
+        sample_rect: geom.Rect,
         paint_order: u32,
     };
 
     const RawSlot = struct {
         slot: PlannedExternalSlot,
+        mat: geom.Mat2D,
         paint_order: u32,
         axis_aligned: bool,
     };
@@ -706,35 +1063,96 @@ pub const CompositePlan = struct {
         var final_slots = try gpa.alloc(PlannedExternalSlot, raw_slots.items.len);
         errdefer gpa.free(final_slots);
 
-        var any_inline = false;
-        var underlay_count: usize = 0;
+        var any_dirty_inline = false;
+        var has_localized_split = false;
+        var underlay_quad_count: usize = 0;
+
         for (raw_slots.items, 0..) |item, i| {
-            var mode: ExternalCompositeMode = if (item.slot.opacity >= 0.999 and item.axis_aligned)
-                .present_underlay
-            else
-                .inline_dl;
+            var s = item.slot;
+            const eligible_underlay = s.opacity >= 0.999 and item.axis_aligned;
+            var mode: ExternalCompositeMode = if (eligible_underlay) .present_underlay else .inline_dl;
+            var overlap_sample_union: geom.Rect = .{};
+
+            if (eligible_underlay) {
+                for (backdrops.items) |bf| {
+                    if (bf.paint_order > item.paint_order and geom.Rect.overlaps(bf.world_rect, s.world_rect)) {
+                        mode = .inline_dl;
+                        overlap_sample_union = geom.Rect.unionRect(overlap_sample_union, bf.sample_rect);
+                    }
+                }
+            }
 
             if (mode == .present_underlay) {
-                for (backdrops.items) |bf| {
-                    if (bf.paint_order > item.paint_order and geom.Rect.overlaps(bf.world_rect, item.slot.world_rect)) {
-                        mode = .inline_dl;
+                if (underlay_quad_count >= MAX_PRESENT_UNDERLAY_SLOTS) {
+                    mode = .inline_dl;
+                } else {
+                    s.underlay_clips[0] = s.clip_rrect;
+                    s.local_punch_rects[0] = s.cmd.dst;
+                    s.underlay_clip_count = 1;
+                    underlay_quad_count += 1;
+                }
+            } else if (eligible_underlay and overlap_sample_union.isValid()) {
+                // Attempt hybrid zero-copy underlay + localized `backdrop_region` split when
+                // `clip_rrect` either has zero radii or matches `world_rect` directly.
+                const visible_world = geom.Rect.intersect(s.world_rect, s.clip_rrect.rect);
+                const can_split_rrect = visible_world.isValid() and
+                    (s.clip_rrect.radii.isZero() or approxEqRect(s.clip_rrect.rect, s.world_rect));
+                if (can_split_rrect) {
+                    const base_rr = geom.RRect{
+                        .rect = visible_world,
+                        .radii = if (s.clip_rrect.radii.isZero()) .{} else s.clip_rrect.radii,
+                    };
+                    var strips: [4]geom.RRect = @splat(.{});
+                    const split = splitRRectComplement(base_rr, overlap_sample_union, paint_scale, &strips);
+                    if (split.count > 0 and underlay_quad_count + split.count <= MAX_PRESENT_UNDERLAY_SLOTS) {
+                        s.backdrop_region = split.region;
+                        s.local_backdrop_rect = geom.Rect.intersect(
+                            mapWorldRectToAxisAlignedLocal(split.region, item.mat),
+                            s.cmd.dst,
+                        );
+                        s.underlay_clip_count = split.count;
+                        var si: usize = 0;
+                        while (si < split.count) : (si += 1) {
+                            s.underlay_clips[si] = strips[si];
+                            s.local_punch_rects[si] = mapWorldRectToAxisAlignedLocal(strips[si].rect, item.mat);
+                        }
+                        underlay_quad_count += split.count;
+                        has_localized_split = true;
+                    }
+                }
+            }
 
+            if (mode == .inline_dl and dmg.isExternalDirty(s.layer_id)) {
+                any_dirty_inline = true;
+            }
+
+            s.mode = mode;
+            final_slots[i] = s;
+        }
+
+        // When ONLY external `frame_gen` values advanced (`!dmg.ui_dirty and !dmg.full_repaint`)
+        // and every dirty `.inline_dl` stream uses a localized `backdrop_region` split, narrow
+        // UI-backing damage strictly to the affected `backdrop_region`(s) so `PartialPlan.atlas`
+        // re-rasterizes only the frosted-glass patch instead of repainting the entire video rect!
+        var plan_damage = dmg.damage;
+        if (!dmg.ui_dirty and !dmg.full_repaint and any_dirty_inline and has_localized_split) {
+            var all_dirty_inline_localized = true;
+            var narrowed: DamageList = .{};
+            for (final_slots) |es| {
+                if (!dmg.isExternalDirty(es.layer_id)) continue;
+                if (es.mode == .inline_dl) {
+                    if (es.backdrop_region) |br| {
+                        narrowed.add(br);
+                    } else {
+                        all_dirty_inline_localized = false;
                         break;
                     }
                 }
             }
-            if (mode == .present_underlay) {
-                if (underlay_count >= MAX_PRESENT_UNDERLAY_SLOTS) {
-                    mode = .inline_dl;
-                } else {
-                    underlay_count += 1;
-                }
+            if (all_dirty_inline_localized and narrowed.hasAny()) {
+                narrowed.clampToViewport(viewport);
+                plan_damage = narrowed;
             }
-            if (mode == .inline_dl) any_inline = true;
-
-            var s = item.slot;
-            s.mode = mode;
-            final_slots[i] = s;
         }
 
         const owned_dls = try dls.toOwnedSlice(gpa);
@@ -750,11 +1168,14 @@ pub const CompositePlan = struct {
         return .{
             .viewport = viewport,
             .paint_scale = paint_scale,
-            .damage = dmg.damage,
-            // If an external stream fell back to inline DL, the UI layer itself must re-rasterize that tile.
-            .ui_dirty = dmg.ui_dirty or any_inline,
+            .color_pipeline = tree.color_pipeline,
+            .damage = plan_damage,
+            // Only mark UI dirty for `.inline_dl` when that inline stream actually changed this frame!
+            .ui_dirty = dmg.ui_dirty or any_dirty_inline,
             .full_repaint = dmg.full_repaint,
             .backdrop_halo_px = halo_px,
+            .active_backdrops = dmg.active_backdrops,
+            .active_backdrop_len = dmg.active_backdrop_len,
             .external_slots = final_slots,
             .retained_dls = owned_dls,
             .paint_ops = owned_ops,
@@ -772,6 +1193,13 @@ pub const CompositePlan = struct {
     /// True when the persistent 1x UI backing texture requires zero 2D re-rasterization this frame.
     pub fn canSkipUiRaster(self: *const CompositePlan) bool {
         return !self.ui_dirty and !self.full_repaint and self.external_slots.len > 0;
+    }
+
+    pub fn hasAnyUnderlayQuads(self: *const CompositePlan) bool {
+        for (self.external_slots) |es| {
+            if (es.hasUnderlayQuads()) return true;
+        }
+        return false;
     }
 
     fn walkChildren(
@@ -904,9 +1332,13 @@ pub const CompositePlan = struct {
                 if (!bf.filter.rect.isValid()) return .{};
                 const halo = clampBackdropHalo(bf.filter.blur_sigma, mat.maxAxisScale());
                 if (halo > 0) {
-                    const world = geom.Rect.intersect(mat.mapRect(bf.filter.rect), clip_rr.rect).expand(halo);
-                    if (world.isValid()) {
-                        try backdrops.append(gpa, .{ .world_rect = world, .paint_order = paint_order.* });
+                    const clipped_bf = geom.Rect.intersect(mat.mapRect(bf.filter.rect), clip_rr.rect);
+                    if (clipped_bf.isValid()) {
+                        try backdrops.append(gpa, .{
+                            .world_rect = clipped_bf.expand(halo),
+                            .sample_rect = clipped_bf.expand(halo + 6.0),
+                            .paint_order = paint_order.*,
+                        });
                     }
                 }
                 try ops.append(gpa, .{ .backdrop_filter = bf.filter });
@@ -936,6 +1368,7 @@ pub const CompositePlan = struct {
                 const axis_aligned = @abs(mat.b) <= 1e-4 and @abs(mat.c) <= 1e-4 and mat.a > 0 and mat.d > 0;
                 const slot_idx: u32 = @intCast(raw_slots.items.len);
                 try raw_slots.append(gpa, .{
+                    .mat = mat,
                     .paint_order = paint_order.*,
                     .axis_aligned = axis_aligned,
                     .slot = .{
@@ -954,7 +1387,7 @@ pub const CompositePlan = struct {
     }
 };
 
-// ---- Dirty-Rect Tile Atlas Planner (`PartialPresenter` Core) ----------------
+// ---- 2D Shelf-Packed Dirty-Rect Tile Atlas Planner (`PartialPresenter` Core) -
 
 pub const TileRects = struct {
     render_x: i32,
@@ -1002,15 +1435,13 @@ fn clampFloatToI32(v: f32, lo: i32, hi: i32) i32 {
     return @intFromFloat(v);
 }
 
-/// Pack `1..4` logical dirty rects into a single 64px-aligned physical tile-atlas
-/// render pass. Falls back to `.full` when copy area >= 35% of window area or
-/// packed atlas area >= 50% of window area.
-pub fn computePartialPlan(
+fn computePartialPlanImpl(
     phys_w: i32,
     phys_h: i32,
     paint_scale: f32,
     damage_rects: []const geom.Rect,
-    backdrop_halo_px: i32,
+    fallback_halo_px: i32,
+    backdrops: []const BackdropHalo,
 ) PartialPlan {
     if (phys_w < 64 or phys_h < 64) return .full;
     if (!std.math.isFinite(paint_scale) or paint_scale <= 0) return .full;
@@ -1018,13 +1449,13 @@ pub fn computePartialPlan(
 
     const aa_pad: f32 = 2.0;
     const gutter: i32 = 4;
-    const halo: i32 = @min(@max(0, backdrop_halo_px), 512);
+    const default_halo: i32 = @min(@max(0, fallback_halo_px), 512);
 
     var tiles: [MAX_DAMAGE_RECTS]TileRects = undefined;
     var count: usize = 0;
     var total_copy_area: i64 = 0;
-    var atlas_w: i32 = 0;
-    var cur_y: i32 = 0;
+    var total_render_area: i64 = 0;
+    var max_tile_w: i32 = 0;
 
     for (damage_rects) |d| {
         if (!d.isValid()) return .full;
@@ -1034,10 +1465,24 @@ pub fn computePartialPlan(
         const cy1 = clampFloatToI32(@ceil((d.y + d.h) * paint_scale) + aa_pad, 0, phys_h);
         if (cx1 <= cx0 or cy1 <= cy0) continue;
 
-        const rx0 = @max(0, cx0 - halo);
-        const ry0 = @max(0, cy0 - halo);
-        const rx1 = @min(phys_w, cx1 + halo);
-        const ry1 = @min(phys_h, cy1 + halo);
+        var tile_halo: i32 = default_halo;
+        if (backdrops.len > 0) {
+            var local_max: f32 = 0;
+            for (backdrops) |bh| {
+                if (geom.Rect.overlaps(d.expand(2.0), bh.world_rect)) {
+                    local_max = @max(local_max, bh.halo);
+                }
+            }
+            tile_halo = if (local_max > 0)
+                @intFromFloat(@min(@ceil(local_max * paint_scale), 512.0))
+            else
+                0;
+        }
+
+        const rx0 = @max(0, cx0 - tile_halo);
+        const ry0 = @max(0, cy0 - tile_halo);
+        const rx1 = @min(phys_w, cx1 + tile_halo);
+        const ry1 = @min(phys_h, cy1 + tile_halo);
         const rw = rx1 - rx0;
         const rh = ry1 - ry0;
 
@@ -1050,23 +1495,90 @@ pub fn computePartialPlan(
             .copy_y = cy0,
             .copy_w = cx1 - cx0,
             .copy_h = cy1 - cy0,
-            .atlas_x = 0,
-            .atlas_y = cur_y,
         };
         total_copy_area += @as(i64, cx1 - cx0) * @as(i64, cy1 - cy0);
-        atlas_w = @max(atlas_w, rw);
-        cur_y += rh + gutter;
+        total_render_area += @as(i64, rw + gutter) * @as(i64, rh + gutter);
+        max_tile_w = @max(max_tile_w, rw);
         count += 1;
     }
 
     if (count == 0) return .full;
-    const raw_h = cur_y - gutter;
-    const aligned_w = (atlas_w + 63) & ~@as(i32, 63);
-    const aligned_h = (raw_h + 63) & ~@as(i32, 63);
-
     const win_area: i64 = @as(i64, phys_w) * @as(i64, phys_h);
-    const atlas_area: i64 = @as(i64, aligned_w) * @as(i64, aligned_h);
     if (total_copy_area * 100 >= win_area * 35) return .full;
+
+    // 2D Best-Fit Decreasing-Height (BFDH) shelf packing into a 64px-aligned atlas.
+    var order: [MAX_DAMAGE_RECTS]u8 = undefined;
+    for (0..count) |idx| order[idx] = @intCast(idx);
+    var i: usize = 1;
+    while (i < count) : (i += 1) {
+        const key = order[i];
+        const kh = tiles[key].render_h;
+        const kw = tiles[key].render_w;
+        var j = i;
+        while (j > 0) : (j -= 1) {
+            const prev = order[j - 1];
+            const ph = tiles[prev].render_h;
+            const pw = tiles[prev].render_w;
+            if (ph > kh or (ph == kh and pw >= kw)) break;
+            order[j] = prev;
+        }
+        order[j] = key;
+    }
+
+    const ideal_w_f = @ceil(@sqrt(@as(f64, @floatFromInt(total_render_area)) * 1.25));
+    const ideal_w: i32 = @intFromFloat(@min(@as(f64, @floatFromInt(phys_w)), @max(64.0, ideal_w_f)));
+    const shelf_cap_w = @min(phys_w, @max(max_tile_w, (ideal_w + 63) & ~@as(i32, 63)));
+
+    const Shelf = struct {
+        y: i32,
+        h: i32,
+        cur_x: i32,
+    };
+    var shelves: [MAX_DAMAGE_RECTS]Shelf = undefined;
+    var shelf_count: usize = 0;
+    var used_w: i32 = 0;
+    var next_shelf_y: i32 = 0;
+
+    for (order[0..count]) |orig_idx| {
+        const t = &tiles[orig_idx];
+        var best_s: ?usize = null;
+        var best_rem: i32 = std.math.maxInt(i32);
+        for (shelves[0..shelf_count], 0..) |sh, si| {
+            const start_x = if (sh.cur_x == 0) 0 else sh.cur_x + gutter;
+            if (start_x + t.render_w <= shelf_cap_w and t.render_h <= sh.h) {
+                const rem = shelf_cap_w - (start_x + t.render_w);
+                if (rem < best_rem) {
+                    best_rem = rem;
+                    best_s = si;
+                }
+            }
+        }
+
+        if (best_s) |si| {
+            const start_x = if (shelves[si].cur_x == 0) 0 else shelves[si].cur_x + gutter;
+            t.atlas_x = start_x;
+            t.atlas_y = shelves[si].y;
+            shelves[si].cur_x = start_x + t.render_w;
+            used_w = @max(used_w, shelves[si].cur_x);
+        } else {
+            const sy = next_shelf_y;
+            t.atlas_x = 0;
+            t.atlas_y = sy;
+            shelves[shelf_count] = .{
+                .y = sy,
+                .h = t.render_h,
+                .cur_x = t.render_w,
+            };
+            shelf_count += 1;
+            used_w = @max(used_w, t.render_w);
+            next_shelf_y = sy + t.render_h + gutter;
+        }
+    }
+
+    const raw_h = next_shelf_y - gutter;
+    const aligned_w = (used_w + 63) & ~@as(i32, 63);
+    const aligned_h = (raw_h + 63) & ~@as(i32, 63);
+    const atlas_area: i64 = @as(i64, aligned_w) * @as(i64, aligned_h);
     if (atlas_area * 100 >= win_area * 50) return .full;
 
     var plan = AtlasPlan{
@@ -1076,6 +1588,36 @@ pub fn computePartialPlan(
     };
     @memcpy(plan.tiles[0..count], tiles[0..count]);
     return .{ .atlas = plan };
+}
+
+/// Pack `1..MAX_DAMAGE_RECTS` logical dirty rects into a single 64px-aligned 2D shelf-packed
+/// physical tile-atlas render pass. Falls back to `.full` when copy area >= 35% of window area
+/// or packed atlas area >= 50% of window area.
+pub fn computePartialPlan(
+    phys_w: i32,
+    phys_h: i32,
+    paint_scale: f32,
+    damage_rects: []const geom.Rect,
+    backdrop_halo_px: i32,
+) PartialPlan {
+    return computePartialPlanImpl(phys_w, phys_h, paint_scale, damage_rects, backdrop_halo_px, &.{});
+}
+
+/// Pack `plan.damage` with localized per-tile backdrop halo margins (only tiles overlapping an
+/// active `BackdropFilter` pay the `3*sigma` render context expansion).
+pub fn computePartialPlanForComposite(
+    phys_w: i32,
+    phys_h: i32,
+    plan: *const CompositePlan,
+) PartialPlan {
+    return computePartialPlanImpl(
+        phys_w,
+        phys_h,
+        plan.paint_scale,
+        plan.damage.slice(),
+        plan.backdrop_halo_px,
+        plan.active_backdrops[0..plan.active_backdrop_len],
+    );
 }
 
 test "DamageTracker & CompositePlan: pure ExternalTexture swap skips UI raster, BackdropFilter triggers inline fallback" {
@@ -1149,7 +1691,7 @@ test "DamageTracker & CompositePlan: pure ExternalTexture swap skips UI raster, 
         try std.testing.expect(plan.canSkipUiRaster());
     }
 
-    // Frame 3: frosted-glass BackdropFilter placed on top of video -> automatically switches to .inline_dl!
+    // Frame 3: frosted-glass BackdropFilter placed on top of video -> switches to .inline_dl with localized hybrid underlay strips!
     {
         tree.clear();
         const root = try tree.addRoot(gpa);
@@ -1168,11 +1710,58 @@ test "DamageTracker & CompositePlan: pure ExternalTexture swap skips UI raster, 
         var plan = try CompositePlan.build(gpa, &tree, dmg, viewport, 2.0);
         defer plan.deinit(gpa);
         try std.testing.expectEqual(ExternalCompositeMode.inline_dl, plan.external_slots[0].mode);
+        try std.testing.expect(plan.external_slots[0].backdrop_region != null);
+        try std.testing.expect(plan.external_slots[0].underlay_clip_count >= 1);
         try std.testing.expect(!plan.canSkipUiRaster());
+    }
+
+    // Frame 4: steady frosted-glass bar + video `frame_gen` advances (3 -> 4) -> narrows UI damage to `backdrop_region` (< 35% -> PartialPlan.atlas)!
+    {
+        tree.clear();
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = bg_dl, .local_bounds = viewport, .dl_gen = 1 });
+        const clip = try tree.addClipRRect(gpa, root, 2, .{ .rect = video_box, .radii = geom.CornerRadii.all(16) });
+        _ = try tree.addExternalTexture(gpa, clip, 3, .{
+            .cmd = .{ .stream = stream, .dst = video_box },
+            .frame_gen = 4,
+        });
+        _ = try tree.addBackdropFilter(gpa, root, 5, .{
+            .filter = .{ .rect = .{ .x = 200, .y = 360, .w = 300, .h = 60 }, .blur_sigma = 12.0 },
+            .dl_gen = 1,
+        });
+
+        const dmg = try tracker.compute(gpa, &tree, viewport);
+        var plan = try CompositePlan.build(gpa, &tree, dmg, viewport, 2.0);
+        defer plan.deinit(gpa);
+        try std.testing.expect(plan.ui_dirty);
+        try std.testing.expect(plan.damage.bounds().?.area() < video_box.area() * 0.5);
+        try std.testing.expect(computePartialPlanForComposite(2560, 1600, &plan) == .atlas);
+    }
+
+    // Frame 5: paused video + static frosted-glass bar (`frame_gen` & `dl_gen` unchanged) -> `ui_dirty = false`!
+    {
+        tree.clear();
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = bg_dl, .local_bounds = viewport, .dl_gen = 1 });
+        const clip = try tree.addClipRRect(gpa, root, 2, .{ .rect = video_box, .radii = geom.CornerRadii.all(16) });
+        _ = try tree.addExternalTexture(gpa, clip, 3, .{
+            .cmd = .{ .stream = stream, .dst = video_box },
+            .frame_gen = 4,
+        });
+        _ = try tree.addBackdropFilter(gpa, root, 5, .{
+            .filter = .{ .rect = .{ .x = 200, .y = 360, .w = 300, .h = 60 }, .blur_sigma = 12.0 },
+            .dl_gen = 1,
+        });
+
+        const dmg = try tracker.compute(gpa, &tree, viewport);
+        var plan = try CompositePlan.build(gpa, &tree, dmg, viewport, 2.0);
+        defer plan.deinit(gpa);
+        try std.testing.expect(!plan.ui_dirty);
+        try std.testing.expect(!plan.damage.hasAny());
     }
 }
 
-test "computePartialPlan packs localized dirty rects and falls back to full when >= 35%" {
+test "computePartialPlan packs up to 16 scattered dirty rects in 2D shelves and TileGridMask coalesces high-density bursts" {
     const rects = [_]geom.Rect{
         .{ .x = 20, .y = 20, .w = 60, .h = 40 },
         .{ .x = 900, .y = 600, .w = 80, .h = 50 },
@@ -1186,6 +1775,41 @@ test "computePartialPlan packs localized dirty rects and falls back to full when
             try std.testing.expectEqual(@as(i32, 0), a.atlas_h & 63);
         },
     }
+
+    // 12 scattered 32x32 indicators + 1 wide 800x28 header bar pack into compact 2D shelves instead of degrading to .full.
+    var multi: [13]geom.Rect = undefined;
+    multi[0] = .{ .x = 40, .y = 12, .w = 800, .h = 28 };
+    for (0..12) |k| {
+        const col: f32 = @floatFromInt(k % 4);
+        const row: f32 = @floatFromInt(k / 4);
+        multi[k + 1] = .{ .x = 80.0 + col * 300.0, .y = 120.0 + row * 220.0, .w = 32, .h = 32 };
+    }
+    const p_multi = computePartialPlan(1920, 1080, 1.0, &multi, 0);
+    switch (p_multi) {
+        .full => return error.ExpectedShelfPackedAtlas,
+        .atlas => |a| {
+            try std.testing.expectEqual(@as(u8, 13), a.count);
+            var saw_nonzero_x = false;
+            for (a.slice()) |t| {
+                if (t.atlas_x > 0) saw_nonzero_x = true;
+            }
+            try std.testing.expect(saw_nonzero_x);
+            try std.testing.expect(a.atlas_h <= 192);
+        },
+    }
+
+    // 40 scattered micro-animations along top & bottom rows coalesce via 64px TileGridMask without spanning the clean middle.
+    const vp = geom.Rect{ .x = 0, .y = 0, .w = 1920, .h = 1080 };
+    var grid = TileGridMask.init(vp);
+    for (0..20) |k| {
+        const fx: f32 = @as(f32, @floatFromInt(k)) * 90.0 + 10.0;
+        grid.mark(.{ .x = fx, .y = 10, .w = 12, .h = 12 });
+        grid.mark(.{ .x = fx, .y = 1040, .w = 12, .h = 12 });
+    }
+    const coalesced = grid.extractDamageList(vp);
+    try std.testing.expect(coalesced.hasAny());
+    try std.testing.expect(coalesced.len <= MAX_DAMAGE_RECTS);
+    try std.testing.expect(computePartialPlan(1920, 1080, 1.0, coalesced.slice(), 0) == .atlas);
 
     const huge = [_]geom.Rect{.{ .x = 0, .y = 0, .w = 1000, .h = 600 }};
     try std.testing.expect(computePartialPlan(1280, 800, 1.0, &huge, 0) == .full);
@@ -1356,7 +1980,7 @@ test "CompositePlan degrades external slots beyond MAX_PRESENT_UNDERLAY_SLOTS to
     try std.testing.expect(plan.ui_dirty);
 }
 
-test "P3: DamageTracker.computeWithScale forces full_repaint on DPI scale change and resize" {
+test "P3/P4: DamageTracker.computeWithScale forces full_repaint on DPI scale, resize, and ColorPipeline change" {
     const gpa = std.testing.allocator;
     const viewport = geom.Rect{ .x = 0, .y = 0, .w = 400, .h = 300 };
     var tree: LayerTree = .{};
@@ -1388,12 +2012,18 @@ test "P3: DamageTracker.computeWithScale forces full_repaint on DPI scale change
     try std.testing.expect(d3.full_repaint);
     try std.testing.expect(d3.ui_dirty);
 
-    // Frame 4 unchanged at 2.0x -> clean
+    // Frame 4 switches monitor color space to Display P3 HDR linear -> must force full_repaint
+    tree.color_pipeline = geom.ColorPipeline.display_p3_linear;
     const d4 = try tracker.computeWithScale(gpa, &tree, viewport, 2.0);
-    try std.testing.expect(!d4.full_repaint);
+    try std.testing.expect(d4.full_repaint);
+    try std.testing.expect(d4.ui_dirty);
 
-    // Frame 5 viewport resize at 2.0x -> must force full_repaint
-    const d5 = try tracker.computeWithScale(gpa, &tree, .{ .x = 0, .y = 0, .w = 480, .h = 300 }, 2.0);
-    try std.testing.expect(d5.full_repaint);
-    try std.testing.expect(d5.ui_dirty);
+    // Frame 5 unchanged on Display P3 -> clean
+    const d5 = try tracker.computeWithScale(gpa, &tree, viewport, 2.0);
+    try std.testing.expect(!d5.full_repaint);
+
+    // Frame 6 viewport resize -> must force full_repaint
+    const d6 = try tracker.computeWithScale(gpa, &tree, .{ .x = 0, .y = 0, .w = 480, .h = 300 }, 2.0);
+    try std.testing.expect(d6.full_repaint);
+    try std.testing.expect(d6.ui_dirty);
 }
