@@ -569,33 +569,27 @@ fn recordStyleFallbackIdx(bridge: *const TypoBridge, style_key: u64, ft_cache_id
 
 fn retainUniqueFtInst(list: *std.ArrayListUnmanaged(*ft.FtFaceInstance), gpa: std.mem.Allocator, inst: *ft.FtFaceInstance) !void {
     for (list.items) |existing| {
-        if (existing == inst) {
-            inst.release();
-            return;
-        }
+        if (existing == inst) return;
     }
+    _ = inst.retain();
     errdefer inst.release();
     try list.append(gpa, inst);
 }
 
 fn retainUniqueCt(list: *std.ArrayListUnmanaged(*anyopaque), gpa: std.mem.Allocator, ptr: *anyopaque) !void {
     for (list.items) |existing| {
-        if (existing == ptr) {
-            if (comptime types.is_apple_ct) types.zrCtReleaseRefFn(ptr);
-            return;
-        }
+        if (existing == ptr) return;
     }
+    if (comptime types.is_apple_ct) _ = CtExtern.CFRetain(ptr);
     errdefer if (comptime types.is_apple_ct) types.zrCtReleaseRefFn(ptr);
     try list.append(gpa, ptr);
 }
 
 fn retainUniqueDwFace(list: *std.ArrayListUnmanaged(*anyopaque), gpa: std.mem.Allocator, ptr: *anyopaque) !void {
     for (list.items) |existing| {
-        if (existing == ptr) {
-            if (comptime types.is_win_dwrite) win_dwrite.comRelease(ptr);
-            return;
-        }
+        if (existing == ptr) return;
     }
+    if (comptime types.is_win_dwrite) win_dwrite.comAddRef(ptr);
     errdefer if (comptime types.is_win_dwrite) win_dwrite.comRelease(ptr);
     try list.append(gpa, ptr);
 }
@@ -713,17 +707,41 @@ const CachedFallbackFont = struct {
     font: ResolvedClusterFont,
 };
 
+const FontRef = union(enum) {
+    primary,
+    fallback: u8,
+    overflow: u16,
+    none,
+};
+
+fn resolveFontRef(
+    ref: FontRef,
+    style_entry: *const StyleFontEntry,
+    overflow_fonts: []const ResolvedClusterFont,
+) ?*const ResolvedClusterFont {
+    return switch (ref) {
+        .primary => if (style_entry.primary) |*p| p else null,
+        .fallback => |idx| if (idx < style_entry.fb_len) &style_entry.fallbacks[idx].font else null,
+        .overflow => |idx| if (idx < overflow_fonts.len) &overflow_fonts[idx] else null,
+        .none => null,
+    };
+}
+
 pub const StyleFontEntry = struct {
     key: u64 = 0,
     primary: ?ResolvedClusterFont = null,
     fallbacks: [8]CachedFallbackFont = undefined,
     fb_len: usize = 0,
+    ascii_checked: u128 = 0,
+    ascii_covered: u128 = 0,
 
     pub fn deinit(self: *StyleFontEntry) void {
         if (self.primary) |*p| p.deinitOwned();
         self.primary = null;
         for (self.fallbacks[0..self.fb_len]) |*fb| fb.font.deinitOwned();
         self.fb_len = 0;
+        self.ascii_checked = 0;
+        self.ascii_covered = 0;
     }
 
     fn retainCopy(self: *const StyleFontEntry) StyleFontEntry {
@@ -731,6 +749,8 @@ pub const StyleFontEntry = struct {
             .key = self.key,
             .primary = if (self.primary) |*p| p.retainCopy() else null,
             .fb_len = self.fb_len,
+            .ascii_checked = self.ascii_checked,
+            .ascii_covered = self.ascii_covered,
         };
         for (0..self.fb_len) |i| {
             out.fallbacks[i] = .{
@@ -741,21 +761,23 @@ pub const StyleFontEntry = struct {
         return out;
     }
 
-    fn appendFallback(self: *StyleFontEntry, prefer_emoji: bool, rf: *const ResolvedClusterFont) void {
-        if (self.fb_len >= self.fallbacks.len) return;
-        for (self.fallbacks[0..self.fb_len]) |existing| {
+    fn appendFallback(self: *StyleFontEntry, prefer_emoji: bool, rf: *const ResolvedClusterFont) ?u8 {
+        for (self.fallbacks[0..self.fb_len], 0..) |existing, i| {
             if (existing.prefer_emoji == prefer_emoji and
                 existing.font.kind == rf.kind and
                 existing.font.font_hash == rf.font_hash)
             {
-                return;
+                return @intCast(i);
             }
         }
+        if (self.fb_len >= self.fallbacks.len) return null;
+        const idx: u8 = @intCast(self.fb_len);
         self.fallbacks[self.fb_len] = .{
             .prefer_emoji = prefer_emoji,
             .font = rf.retainCopy(),
         };
         self.fb_len += 1;
+        return idx;
     }
 };
 
@@ -782,12 +804,12 @@ fn syncStyleFontFallbackToBridge(bridge: *const TypoBridge, key: u64, prefer_emo
     bridge.mu.lock();
     defer bridge.mu.unlock();
     if (bridge.style_font_cache.getPtr(key)) |entry| {
-        entry.appendFallback(prefer_emoji, fb);
+        _ = entry.appendFallback(prefer_emoji, fb);
         return;
     }
     if (bridge.style_font_cache.count() >= 64) return;
     var entry: StyleFontEntry = .{ .key = key };
-    entry.appendFallback(prefer_emoji, fb);
+    _ = entry.appendFallback(prefer_emoji, fb);
     bridge.style_font_cache.put(bridge.gpa, key, entry) catch {
         entry.deinit();
     };
@@ -1036,17 +1058,36 @@ fn fillCtResolved(
     return res;
 }
 
+fn storeFallbackFont(
+    gpa: std.mem.Allocator,
+    style_cache: *StyleFontEntry,
+    overflow_fonts: *std.ArrayListUnmanaged(ResolvedClusterFont),
+    prefer_emoji: bool,
+    rf: ResolvedClusterFont,
+) !FontRef {
+    var owned = rf;
+    errdefer owned.deinitOwned();
+    if (style_cache.appendFallback(prefer_emoji, &owned)) |fb_idx| {
+        owned.deinitOwned();
+        return .{ .fallback = fb_idx };
+    }
+    try overflow_fonts.append(gpa, owned);
+    return .{ .overflow = @intCast(overflow_fonts.items.len - 1) };
+}
+
 fn resolveClusterFont(
+    gpa: std.mem.Allocator,
     bridge: *const TypoBridge,
     st: ir.TextStyle,
     para_locale: []const u8,
     mem_opt: ?MemoryFontRef,
     style_cache: *StyleFontEntry,
+    overflow_fonts: *std.ArrayListUnmanaged(ResolvedClusterFont),
     safe_size: f32,
     line_mult: f32,
     cluster_slice: []const u8,
     cf: ClusterFlags,
-) !ResolvedClusterFont {
+) !FontRef {
     const primary_ft_cache = &style_cache.primary;
     const oblique: f32 = if (st.style == .italic) 0.21 else 0.0;
     const eff_locale = if (st.locale.len > 0) st.locale else para_locale;
@@ -1065,24 +1106,32 @@ fn resolveClusterFont(
             }
         }
         if (primary_ft_cache.*) |*p| {
-            const has_g = cf.is_space or types.zrCtFontGetGlyphForCodepointFn(p.ct_ptr, cf.base_cp) != 0;
+            const has_g = if (cf.is_space)
+                true
+            else if (cf.base_cp < 128) blk: {
+                const bit: u128 = @as(u128, 1) << @intCast(cf.base_cp);
+                if ((style_cache.ascii_checked & bit) != 0) break :blk (style_cache.ascii_covered & bit) != 0;
+                const ok = types.zrCtFontGetGlyphForCodepointFn(p.ct_ptr, cf.base_cp) != 0;
+                style_cache.ascii_checked |= bit;
+                if (ok) style_cache.ascii_covered |= bit;
+                break :blk ok;
+            } else types.zrCtFontGetGlyphForCodepointFn(p.ct_ptr, cf.base_cp) != 0;
             if (has_g and (!cf.prefer_emoji or p.is_color)) {
-                return p.retainCopy();
+                return .primary;
             }
-            for (style_cache.fallbacks[0..style_cache.fb_len]) |*fb| {
+            for (style_cache.fallbacks[0..style_cache.fb_len], 0..) |*fb, fi| {
                 if (fb.prefer_emoji == cf.prefer_emoji and fb.font.kind == .ct) {
                     if (fb.font.ct_ptr) |fb_ct| {
                         if (ctFontCoversCluster(fb_ct, cluster_slice)) {
-                            return fb.font.retainCopy();
+                            return .{ .fallback = @intCast(fi) };
                         }
                     }
                 }
             }
             if (types.zrCtFontCreateFallbackForStringFn(p.ct_ptr, cluster_slice, eff_locale, cf.prefer_emoji)) |fb_ct| {
                 if (fillCtResolved(bridge, fb_ct, safe_size, line_mult, cf.prefer_emoji, null, st.style == .italic)) |r| {
-                    style_cache.appendFallback(cf.prefer_emoji, &r);
                     syncStyleFontFallbackToBridge(bridge, style_cache.key, cf.prefer_emoji, &r);
-                    return r;
+                    return try storeFallbackFont(gpa, style_cache, overflow_fonts, cf.prefer_emoji, r);
                 }
                 types.zrCtReleaseRefFn(fb_ct);
             }
@@ -1126,15 +1175,24 @@ fn resolveClusterFont(
             }
         }
         if (primary_ft_cache.*) |*p| {
-            const has_g = cf.is_space or win_dwrite.faceGlyphIndex(@ptrCast(@alignCast(p.dw_ptr.?)), cf.base_cp) != 0;
+            const has_g = if (cf.is_space)
+                true
+            else if (cf.base_cp < 128) blk: {
+                const bit: u128 = @as(u128, 1) << @intCast(cf.base_cp);
+                if ((style_cache.ascii_checked & bit) != 0) break :blk (style_cache.ascii_covered & bit) != 0;
+                const ok = win_dwrite.faceGlyphIndex(@ptrCast(@alignCast(p.dw_ptr.?)), cf.base_cp) != 0;
+                style_cache.ascii_checked |= bit;
+                if (ok) style_cache.ascii_covered |= bit;
+                break :blk ok;
+            } else win_dwrite.faceGlyphIndex(@ptrCast(@alignCast(p.dw_ptr.?)), cf.base_cp) != 0;
             if (has_g and (!cf.prefer_emoji or p.is_color)) {
-                return p.retainCopy();
+                return .primary;
             }
-            for (style_cache.fallbacks[0..style_cache.fb_len]) |*fb| {
+            for (style_cache.fallbacks[0..style_cache.fb_len], 0..) |*fb, fi| {
                 if (fb.prefer_emoji == cf.prefer_emoji and fb.font.kind == .dw) {
                     if (fb.font.dw_ptr) |fb_dw| {
                         if (dwFontCoversCluster(fb_dw, cluster_slice)) {
-                            return fb.font.retainCopy();
+                            return .{ .fallback = @intCast(fi) };
                         }
                     }
                 }
@@ -1154,9 +1212,8 @@ fn resolveClusterFont(
                         .line_height = m.line_height,
                         .dec = m.dec,
                     };
-                    style_cache.appendFallback(cf.prefer_emoji, &r);
                     syncStyleFontFallbackToBridge(bridge, style_cache.key, cf.prefer_emoji, &r);
-                    return r;
+                    return try storeFallbackFont(gpa, style_cache, overflow_fonts, cf.prefer_emoji, r);
                 }
                 win_dwrite.comRelease(fb_df);
             }
@@ -1213,22 +1270,27 @@ fn resolveClusterFont(
 
         if (primary_ft_cache.*) |p| {
             const inst = p.ft_inst.?;
-            const has_g = cf.is_space or inst.face.hasGlyph(cf.base_cp);
+            const has_g = if (cf.is_space)
+                true
+            else if (cf.base_cp < 128) blk: {
+                const bit: u128 = @as(u128, 1) << @intCast(cf.base_cp);
+                if ((style_cache.ascii_checked & bit) != 0) break :blk (style_cache.ascii_covered & bit) != 0;
+                const ok = inst.face.hasGlyph(cf.base_cp);
+                style_cache.ascii_checked |= bit;
+                if (ok) style_cache.ascii_covered |= bit;
+                break :blk ok;
+            } else inst.face.hasGlyph(cf.base_cp);
             if (has_g and (!cf.prefer_emoji or p.is_color)) {
-                return ResolvedClusterFont{
-                    .kind = .ft,
-                    .ft_inst = inst.retain(),
-                    .hb_face = if (p.hb_face) |hf| hb_c.hb_face_reference(hf) else null,
-                    .font_hash = p.font_hash,
-                    .is_color = p.is_color,
-                    .ascent = p.ascent,
-                    .descent = p.descent,
-                    .line_height = p.line_height,
-                    .dec = p.dec,
-                    .var_count = p.var_count,
-                    .variations = p.variations,
-                    .variations_applied = p.variations_applied,
-                };
+                return .primary;
+            }
+            for (style_cache.fallbacks[0..style_cache.fb_len], 0..) |*fb, fi| {
+                if (fb.prefer_emoji == cf.prefer_emoji and fb.font.kind == .ft) {
+                    if (fb.font.ft_inst) |fb_inst| {
+                        if (fb_inst.face.hasGlyph(cf.base_cp)) {
+                            return .{ .fallback = @intCast(fi) };
+                        }
+                    }
+                }
             }
             const fb_style_key = sys_fc.computeStyleFallbackKey(st.family, st.weight, st.style == .italic, eff_locale, cf.prefer_emoji);
             var fb_hit: ?CachedFallbackHit = tryStyleFallbackCache(bridge, fb_style_key, cf.base_cp, cf.prefer_emoji);
@@ -1271,7 +1333,7 @@ fn resolveClusterFont(
                         .variations_applied = hit.face.has_var and n_v > 0,
                     };
                     if (n_v > 0) @memcpy(res.variations[0..n_v], fb_inst.variations[0..n_v]);
-                    return res;
+                    return try storeFallbackFont(gpa, style_cache, overflow_fonts, cf.prefer_emoji, res);
                 } else |_| {
                     if (hit.hb_face) |hf| hb_c.hb_face_destroy(hf);
                 }
@@ -1279,16 +1341,7 @@ fn resolveClusterFont(
         }
     }
 
-    const asc = @ceil(safe_size * 0.82);
-    const desc = @ceil(safe_size * 0.20);
-    return .{
-        .kind = .fallback,
-        .font_hash = 0,
-        .ascent = asc,
-        .descent = desc,
-        .line_height = @ceil(@max(asc + desc, safe_size * line_mult)),
-        .dec = types.defaultDecorationMetrics(safe_size, asc),
-    };
+    return .none;
 }
 
 const HB_SCRIPT_COMMON: u32 = 0x5A797979; // 'Zyyy'
@@ -1301,6 +1354,10 @@ fn isNeutralScript(s: u32) bool {
 }
 
 fn detectClusterScript(cluster: []const u8) u32 {
+    if (cluster.len == 1 and cluster[0] < 0x80) {
+        const b = cluster[0];
+        return if ((b >= 'A' and b <= 'Z') or (b >= 'a' and b <= 'z')) HB_SCRIPT_LATIN else HB_SCRIPT_COMMON;
+    }
     if (comptime !types.use_harfbuzz) return HB_SCRIPT_LATIN;
     const ufuncs = hb_c.hb_unicode_funcs_get_default() orelse return HB_SCRIPT_COMMON;
     var off: usize = 0;
@@ -1319,7 +1376,7 @@ const ClusterSlot = struct {
     bidi_level: u8,
     script: u32 = HB_SCRIPT_COMMON,
     flags: ClusterFlags,
-    font: ResolvedClusterFont,
+    font_ref: FontRef = .none,
 };
 
 fn resolveSlotScripts(slots: []ClusterSlot) void {
@@ -1343,7 +1400,11 @@ fn resolveSlotScripts(slots: []ClusterSlot) void {
     }
 }
 
-fn buildFallbackAtom(st: ir.TextStyle, slot: ClusterSlot, safe_size: f32) types.ShapedAtom {
+fn buildFallbackAtom(st: ir.TextStyle, slot: *const ClusterSlot, safe_size: f32, line_mult: f32) types.ShapedAtom {
+    const asc = @ceil(safe_size * 0.82);
+    const desc = @ceil(safe_size * 0.20);
+    const lh = @ceil(@max(asc + desc, safe_size * line_mult));
+    const dec = types.defaultDecorationMetrics(safe_size, asc);
     const adv: f32 = if (slot.flags.first_cp == '\t')
         safe_size * 0.55 * 4.0
     else if (types.isCjkBreakable(slot.flags.first_cp))
@@ -1359,9 +1420,9 @@ fn buildFallbackAtom(st: ir.TextStyle, slot: ClusterSlot, safe_size: f32) types.
         .advance = adv,
         .x_offset = 0,
         .y_offset = 0,
-        .ascent = slot.font.ascent,
-        .descent = slot.font.descent,
-        .line_height = slot.font.line_height,
+        .ascent = asc,
+        .descent = desc,
+        .line_height = lh,
         .font_size = safe_size,
         .color = st.color,
         .text_align = st.text_align,
@@ -1375,16 +1436,16 @@ fn buildFallbackAtom(st: ir.TextStyle, slot: ClusterSlot, safe_size: f32) types.
         .decoration_style = st.decoration_style,
         .decoration_color = st.decoration_color orelse st.color,
         .decoration_thickness_mult = st.decoration_thickness_multiplier,
-        .underline_offset = slot.font.dec.underline_offset,
-        .underline_thickness = slot.font.dec.underline_thickness,
-        .strikeout_offset = slot.font.dec.strikeout_offset,
-        .strikeout_thickness = slot.font.dec.strikeout_thickness,
+        .underline_offset = dec.underline_offset,
+        .underline_thickness = dec.underline_thickness,
+        .strikeout_offset = dec.strikeout_offset,
+        .strikeout_thickness = dec.strikeout_thickness,
     };
 }
 
 fn makeGlyphSource(
     gpa: std.mem.Allocator,
-    font: *ResolvedClusterFont,
+    font: *const ResolvedClusterFont,
     ct_fonts: *std.ArrayListUnmanaged(*anyopaque),
     dw_faces: *std.ArrayListUnmanaged(*anyopaque),
     dw_blobs: *std.ArrayListUnmanaged(*win_dwrite.DwMemBlob),
@@ -1393,20 +1454,17 @@ fn makeGlyphSource(
     return switch (font.kind) {
         .ct => blk: {
             const p = font.ct_ptr.?;
-            font.ct_ptr = null;
             try retainUniqueCt(ct_fonts, gpa, p);
             break :blk .{ .ct_font = .{ .ptr = p, .font_hash = font.font_hash } };
         },
         .dw => blk: {
             const p = font.dw_ptr.?;
-            font.dw_ptr = null;
             try retainUniqueDwFace(dw_faces, gpa, p);
             if (font.dw_blob) |db| try retainUniqueDwBlob(dw_blobs, gpa, db);
             break :blk .{ .dw_face = .{ .ptr = p, .font_hash = font.font_hash } };
         },
         .ft => blk: {
             const fi = font.ft_inst.?;
-            font.ft_inst = null;
             try retainUniqueFtInst(ft_faces, gpa, fi);
             break :blk .{ .ft_face = .{ .ptr = @ptrCast(fi), .font_hash = font.font_hash } };
         },
@@ -1427,10 +1485,12 @@ fn shapeHbRunIntoAtoms(
     hb_font_cache: *HbFontCache,
     para_slice: []const u8,
     para_byte_base: u32,
-    slots: []ClusterSlot,
+    slots: []const ClusterSlot,
+    resolved_font: ?*const ResolvedClusterFont,
     st: ir.TextStyle,
     para_locale: []const u8,
     safe_size: f32,
+    line_mult: f32,
     force_eot: bool,
     ct_fonts: *std.ArrayListUnmanaged(*anyopaque),
     dw_faces: *std.ArrayListUnmanaged(*anyopaque),
@@ -1442,9 +1502,15 @@ fn shapeHbRunIntoAtoms(
     if (slots.len == 0) return;
 
     const first = &slots[0];
-    if (first.font.kind == .fallback or first.font.hb_face == null) {
-        for (slots) |sl| {
-            try atoms.append(gpa, buildFallbackAtom(st, sl, safe_size));
+    const r_font = resolved_font orelse {
+        for (slots) |*sl| {
+            try atoms.append(gpa, buildFallbackAtom(st, sl, safe_size, line_mult));
+        }
+        return;
+    };
+    if (r_font.kind == .fallback or r_font.hb_face == null) {
+        for (slots) |*sl| {
+            try atoms.append(gpa, buildFallbackAtom(st, sl, safe_size, line_mult));
         }
         return;
     }
@@ -1484,11 +1550,11 @@ fn shapeHbRunIntoAtoms(
 
     const scale_26_6: c_int = @max(@as(c_int, 64), @as(c_int, @intFromFloat(@round(safe_size * 64.0))));
     const hbf = try hb_font_cache.getOrCreate(
-        first.font.hb_face.?,
+        r_font.hb_face.?,
         safe_size,
         scale_26_6,
-        first.font.variations_applied,
-        first.font.variations[0..first.font.var_count],
+        r_font.variations_applied,
+        r_font.variations[0..r_font.var_count],
     );
     defer if (hbf.owned) hb_c.hb_font_destroy(hbf.font);
 
@@ -1512,7 +1578,7 @@ fn shapeHbRunIntoAtoms(
 
     const infos = infos_ptr.?[0..n_glyphs];
     const positions = pos_ptr.?[0..n_glyphs];
-    const retained_source = try makeGlyphSource(gpa, &first.font, ct_fonts, dw_faces, dw_blobs, ft_faces);
+    const retained_source = try makeGlyphSource(gpa, r_font, ct_fonts, dw_faces, dw_blobs, ft_faces);
 
     // Emit cluster groups in logical (ascending UTF-8 byte) order so UAX #14 line wrapping
     // stays monotone, while preserving HarfBuzz's intra-cluster glyph order.
@@ -1526,21 +1592,20 @@ fn shapeHbRunIntoAtoms(
             c_start_rel: u32,
             c_end_rel: u32,
             run_slots: []const ClusterSlot,
+            slot_hint: *usize,
             style: ir.TextStyle,
             sz: f32,
             src_tmpl: types.GlyphSource,
-            r_font: *const ResolvedClusterFont,
+            rf: *const ResolvedClusterFont,
             b_lvl: u8,
         ) !void {
             const c_start_abs = p_base + c_start_rel;
             const c_end_abs = p_base + c_end_rel;
-            var rep_slot = run_slots[0];
-            for (run_slots) |rs| {
-                if (rs.utf8_start <= c_start_abs and c_start_abs < rs.utf8_end) {
-                    rep_slot = rs;
-                    break;
-                }
-            }
+            var si = @min(slot_hint.*, run_slots.len - 1);
+            while (si > 0 and run_slots[si].utf8_start > c_start_abs) si -= 1;
+            while (si + 1 < run_slots.len and run_slots[si].utf8_end <= c_start_abs) si += 1;
+            slot_hint.* = si;
+            const rep_slot = &run_slots[si];
             for (slice_info, slice_pos, 0..) |gi, gp, idx| {
                 const gid: u16 = if (gi.codepoint <= std.math.maxInt(u16)) @intCast(gi.codepoint) else 0;
                 const adv_raw = @max(0.0, @as(f32, @floatFromInt(gp.x_advance)) / 64.0);
@@ -1548,15 +1613,15 @@ fn shapeHbRunIntoAtoms(
                 try dst.append(a_gpa, .{
                     .source = if (gid != 0 or rep_slot.flags.is_space) reuseGlyphSource(src_tmpl, rep_slot.flags.first_cp) else .{ .fallback_cp = rep_slot.flags.first_cp },
                     .glyph_id = gid,
-                    .is_color = r_font.is_color or rep_slot.flags.prefer_emoji,
+                    .is_color = rf.is_color or rep_slot.flags.prefer_emoji,
                     .utf8_start = c_start_abs,
                     .utf8_end = c_end_abs,
                     .advance = adv,
                     .x_offset = @as(f32, @floatFromInt(gp.x_offset)) / 64.0,
                     .y_offset = -@as(f32, @floatFromInt(gp.y_offset)) / 64.0,
-                    .ascent = r_font.ascent,
-                    .descent = r_font.descent,
-                    .line_height = r_font.line_height,
+                    .ascent = rf.ascent,
+                    .descent = rf.descent,
+                    .line_height = rf.line_height,
                     .font_size = sz,
                     .color = style.color,
                     .text_align = style.text_align,
@@ -1570,16 +1635,17 @@ fn shapeHbRunIntoAtoms(
                     .decoration_style = style.decoration_style,
                     .decoration_color = style.decoration_color orelse style.color,
                     .decoration_thickness_mult = style.decoration_thickness_multiplier,
-                    .underline_offset = r_font.dec.underline_offset,
-                    .underline_thickness = r_font.dec.underline_thickness,
-                    .strikeout_offset = r_font.dec.strikeout_offset,
-                    .strikeout_thickness = r_font.dec.strikeout_thickness,
+                    .underline_offset = rf.dec.underline_offset,
+                    .underline_thickness = rf.dec.underline_thickness,
+                    .strikeout_offset = rf.dec.strikeout_offset,
+                    .strikeout_thickness = rf.dec.strikeout_thickness,
                 });
             }
         }
     }.run;
 
     const item_end_rel: u32 = item_off + @as(u32, @intCast(item_len));
+    var slot_hint: usize = 0;
     if (!is_rtl) {
         var gi: usize = 0;
         while (gi < infos.len) {
@@ -1596,10 +1662,11 @@ fn shapeHbRunIntoAtoms(
                 c_start,
                 @max(c_start, c_end),
                 slots,
+                &slot_hint,
                 st,
                 safe_size,
                 retained_source,
-                &first.font,
+                r_font,
                 first.bidi_level,
             );
             gi = ge;
@@ -1621,10 +1688,11 @@ fn shapeHbRunIntoAtoms(
                 c_start,
                 @max(c_start, c_end),
                 slots,
+                &slot_hint,
                 st,
                 safe_size,
                 retained_source,
-                &first.font,
+                r_font,
                 first.bidi_level,
             );
             ge = gs;
@@ -1702,9 +1770,11 @@ fn buildHardParagraph(
     const p_levels: ?[]const u8 = if (sb_levels_ptr) |ptr| ptr[0..p_slice.len] else null;
 
     var run_slots: std.ArrayListUnmanaged(ClusterSlot) = .empty;
+    defer run_slots.deinit(gpa);
+    var overflow_fonts: std.ArrayListUnmanaged(ResolvedClusterFont) = .empty;
     defer {
-        for (run_slots.items) |*rs| rs.font.deinitOwned();
-        run_slots.deinit(gpa);
+        for (overflow_fonts.items) |*of| of.deinitOwned();
+        overflow_fonts.deinit(gpa);
     }
 
     var gc_idx: usize = 0;
@@ -1744,8 +1814,10 @@ fn buildHardParagraph(
                 const eff_locale = if (tx.style.locale.len > 0) tx.style.locale else para_locale;
                 const style_entry = style_font_cache.getOrCreate(bridge, tx.style, eff_locale, tx.mem_entry, safe_size, line_mult);
 
-                for (run_slots.items) |*rs| rs.font.deinitOwned();
+                for (overflow_fonts.items) |*of| of.deinitOwned();
+                overflow_fonts.clearRetainingCapacity();
                 run_slots.clearRetainingCapacity();
+                try run_slots.ensureTotalCapacity(gpa, tx.end - tx.start);
 
                 while (gc_idx > 0 and gclusters[gc_idx].start > tx.start) gc_idx -= 1;
                 while (gc_idx < gclusters.len and gclusters[gc_idx].end <= tx.start) gc_idx += 1;
@@ -1764,8 +1836,7 @@ fn buildHardParagraph(
                     const cf = inspectCluster(c_slice);
                     const rel = cursor - p_start;
                     const b_lvl = if (p_levels != null and rel < p_levels.?.len) p_levels.?[rel] else default_lvl;
-                    var rf = try resolveClusterFont(bridge, tx.style, para_locale, tx.mem_entry, style_entry, safe_size, line_mult, c_slice, cf);
-                    errdefer rf.deinitOwned();
+                    const fref = try resolveClusterFont(gpa, bridge, tx.style, para_locale, tx.mem_entry, style_entry, &overflow_fonts, safe_size, line_mult, c_slice, cf);
 
                     try run_slots.append(gpa, .{
                         .utf8_start = cursor,
@@ -1773,7 +1844,7 @@ fn buildHardParagraph(
                         .bidi_level = b_lvl,
                         .script = detectClusterScript(c_slice),
                         .flags = cf,
-                        .font = rf,
+                        .font_ref = fref,
                     });
                     cursor = c_end;
                 }
@@ -1782,14 +1853,18 @@ fn buildHardParagraph(
 
                 var r_i: usize = 0;
                 while (r_i < run_slots.items.len) {
-                    const head = run_slots.items[r_i];
+                    const head = &run_slots.items[r_i];
+                    const head_font = resolveFontRef(head.font_ref, style_entry, overflow_fonts.items);
                     var r_end = r_i + 1;
                     while (r_end < run_slots.items.len) : (r_end += 1) {
-                        const nxt = run_slots.items[r_end];
+                        const nxt = &run_slots.items[r_end];
                         if (nxt.bidi_level != head.bidi_level) break;
                         if (nxt.script != head.script) break;
-                        if (nxt.font.kind != head.font.kind) break;
-                        if (nxt.font.font_hash != head.font.font_hash) break;
+                        const nxt_font = resolveFontRef(nxt.font_ref, style_entry, overflow_fonts.items);
+                        if (head_font == null and nxt_font == null) continue;
+                        if (head_font == null or nxt_font == null) break;
+                        if (nxt_font.?.kind != head_font.?.kind) break;
+                        if (nxt_font.?.font_hash != head_font.?.font_hash) break;
                     }
                     try shapeHbRunIntoAtoms(
                         gpa,
@@ -1798,9 +1873,11 @@ fn buildHardParagraph(
                         p_slice,
                         p_start,
                         run_slots.items[r_i..r_end],
+                        head_font,
                         tx.style,
                         para_locale,
                         safe_size,
+                        line_mult,
                         false,
                         ct_fonts,
                         dw_faces,
@@ -2583,16 +2660,15 @@ test "resolveSlotScripts: UAX #24 Common/Inherited attachment and multi-script s
         .is_space = false,
         .has_cursive = false,
     };
-    const dummy_font = ResolvedClusterFont{ .kind = .fallback };
     const hb_deva = hbTag("Deva");
     const hb_arab = hbTag("Arab");
     var slots = [_]ClusterSlot{
-        .{ .utf8_start = 0, .utf8_end = 1, .bidi_level = 0, .script = HB_SCRIPT_COMMON, .flags = dummy_flags, .font = dummy_font },
-        .{ .utf8_start = 1, .utf8_end = 2, .bidi_level = 0, .script = HB_SCRIPT_LATIN, .flags = dummy_flags, .font = dummy_font },
-        .{ .utf8_start = 2, .utf8_end = 3, .bidi_level = 0, .script = HB_SCRIPT_COMMON, .flags = dummy_flags, .font = dummy_font },
-        .{ .utf8_start = 3, .utf8_end = 6, .bidi_level = 0, .script = hb_deva, .flags = dummy_flags, .font = dummy_font },
-        .{ .utf8_start = 6, .utf8_end = 9, .bidi_level = 0, .script = HB_SCRIPT_INHERITED, .flags = dummy_flags, .font = dummy_font },
-        .{ .utf8_start = 9, .utf8_end = 11, .bidi_level = 1, .script = hb_arab, .flags = dummy_flags, .font = dummy_font },
+        .{ .utf8_start = 0, .utf8_end = 1, .bidi_level = 0, .script = HB_SCRIPT_COMMON, .flags = dummy_flags, .font_ref = .none },
+        .{ .utf8_start = 1, .utf8_end = 2, .bidi_level = 0, .script = HB_SCRIPT_LATIN, .flags = dummy_flags, .font_ref = .none },
+        .{ .utf8_start = 2, .utf8_end = 3, .bidi_level = 0, .script = HB_SCRIPT_COMMON, .flags = dummy_flags, .font_ref = .none },
+        .{ .utf8_start = 3, .utf8_end = 6, .bidi_level = 0, .script = hb_deva, .flags = dummy_flags, .font_ref = .none },
+        .{ .utf8_start = 6, .utf8_end = 9, .bidi_level = 0, .script = HB_SCRIPT_INHERITED, .flags = dummy_flags, .font_ref = .none },
+        .{ .utf8_start = 9, .utf8_end = 11, .bidi_level = 1, .script = hb_arab, .flags = dummy_flags, .font_ref = .none },
     };
     resolveSlotScripts(&slots);
     try std.testing.expectEqual(HB_SCRIPT_LATIN, slots[0].script);

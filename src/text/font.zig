@@ -580,6 +580,7 @@ pub fn paragraphBuild(
 
     const gclusters = try unicode.computeClusters(gpa, full_text);
     defer gpa.free(gclusters);
+    try atoms.ensureTotalCapacity(gpa, gclusters.len);
 
     var max_font_size: f32 = 14.0;
     var default_align: ir.TextAlign = para_style.text_align orelse .left;
@@ -762,6 +763,8 @@ pub fn paragraphBuild(
     defer line_lefts_list.deinit(gpa);
     var glyphs_list: std.ArrayListUnmanaged(PositionedGlyph) = .empty;
     defer glyphs_list.deinit(gpa);
+    try clusters_list.ensureTotalCapacity(gpa, gclusters.len);
+    try glyphs_list.ensureTotalCapacity(gpa, atoms.items.len);
 
     var max_intrinsic: f32 = 0;
     var min_intrinsic: f32 = 0;
@@ -802,6 +805,8 @@ pub fn paragraphBuild(
     defer line_vis_atoms.deinit(gpa);
 
     // Line-break atoms into wrapped visual lines.
+    var gc_scan: usize = 0;
+    var line_gc_hint: usize = 0;
     var idx: usize = 0;
     while (idx < atoms.items.len) {
         const cur_li: u32 = @intCast(lines_list.items.len);
@@ -878,7 +883,7 @@ pub fn paragraphBuild(
                 }
             }
 
-            try layout.appendLineClustersFromAtoms(gpa, &clusters_list, gclusters, cur_li, ell_w, &.{}, &.{}, nl);
+            try layout.appendLineClustersFromAtomsWithHint(gpa, &clusters_list, gclusters, cur_li, ell_w, &.{}, &.{}, nl, &line_gc_hint);
             try lines_list.append(gpa, .{
                 .start_byte = b_pos,
                 .end_byte = b_pos,
@@ -918,7 +923,6 @@ pub fn paragraphBuild(
         var accum_w: f32 = 0;
         var last_break_idx: ?usize = null;
         var last_break_w: f32 = 0;
-        var gc_scan: usize = 0;
 
         while (line_atom_end < atoms.items.len and !atoms.items[line_atom_end].is_newline) {
             const at = atoms.items[line_atom_end];
@@ -1020,9 +1024,9 @@ pub fn paragraphBuild(
                 // Step back one full grapheme cluster so combining marks aren't split.
                 var step_gc_end: u32 = atoms.items[visible_end - 1].utf8_start;
                 if (gclusters.len > 0 and !atoms.items[visible_end - 1].is_placeholder) {
-                    var gi: usize = 0;
-                    while (gi + 1 < gclusters.len and gclusters[gi].end <= atoms.items[visible_end - 1].utf8_start) gi += 1;
-                    step_gc_end = gclusters[gi].start;
+                    while (gc_scan > 0 and gclusters[gc_scan].start > atoms.items[visible_end - 1].utf8_start) gc_scan -= 1;
+                    while (gc_scan + 1 < gclusters.len and gclusters[gc_scan].end <= atoms.items[visible_end - 1].utf8_start) gc_scan += 1;
+                    step_gc_end = gclusters[gc_scan].start;
                 }
                 while (visible_end > line_atom_start and
                     atoms.items[visible_end - 1].utf8_start >= step_gc_end)
@@ -1243,7 +1247,7 @@ pub fn paragraphBuild(
                 hb_atom,
             );
         } else {
-            try layout.appendLineClustersFromAtoms(
+            try layout.appendLineClustersFromAtomsWithHint(
                 gpa,
                 &clusters_list,
                 gclusters,
@@ -1252,6 +1256,7 @@ pub fn paragraphBuild(
                 vis_slice,
                 if (line_truncated) &.{} else atoms.items[visible_end..line_atom_end],
                 hb_atom,
+                &line_gc_hint,
             );
         }
 
@@ -2486,6 +2491,39 @@ test "Issue #46: weight/italic matching (HarfBuzz + pure-Zig), auto family, TTC 
             }
         }
         try std.testing.expect(saw_ok);
+    }
+}
+
+test "Issue #56: 2 KiB single-line ASCII JSON shaping and wrapping stays linear without leaks" {
+    const gpa = std.testing.allocator;
+    const Bound = ir.BoundBuilders(&canvas_hooks, true);
+    var fc = Bound.FontContext.init(gpa);
+    defer fc.deinit();
+
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(gpa);
+    const unit = "{\"id\":123456,\"name\":\"alpha-beta-gamma\",\"ok\":true},";
+    while (buf.items.len < 2048) {
+        try buf.appendSlice(gpa, unit);
+    }
+
+    const spans = [_]ir.SpanOp{
+        .{ .push = .{ .family = "monospace", .size = 13.0 } },
+        .{ .text = .{ .start = 0, .len = @intCast(buf.items.len) } },
+        .pop,
+    };
+
+    var para = try paragraphBuild(gpa, fc.native_typo.?, .{ .text_align = .left }, &spans, buf.items, 480.0);
+    defer para.release();
+
+    const m = para.metrics();
+    try std.testing.expect(m.line_count > 1);
+    const clusters = para.inner.?.clusters;
+    try std.testing.expect(clusters.len > 0);
+    var prev_start: u32 = 0;
+    for (clusters, 0..) |c, i| {
+        if (i > 0) try std.testing.expect(c.utf8_start >= prev_start);
+        prev_start = c.utf8_start;
     }
 }
 

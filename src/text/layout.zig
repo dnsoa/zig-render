@@ -257,8 +257,24 @@ pub fn appendLineClustersFromAtoms(
     trailing_ws_atoms: []const types.ShapedAtom,
     hard_break_atom: ?types.ShapedAtom,
 ) !void {
-    var pen_x = line_left;
     var gc_hint: usize = 0;
+    return appendLineClustersFromAtomsWithHint(gpa, out, gclusters, line_idx, line_left, visible_atoms, trailing_ws_atoms, hard_break_atom, &gc_hint);
+}
+
+/// Convert one wrapped line's shaped atoms into strictly `utf8_start`-ordered `ClusterRecord`s,
+/// reusing a caller-owned monotonic grapheme cursor across consecutive wrapped lines.
+pub fn appendLineClustersFromAtomsWithHint(
+    gpa: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(ir.ClusterRecord),
+    gclusters: []const unicode.GraphemeCluster,
+    line_idx: u32,
+    line_left: f32,
+    visible_atoms: []const types.ShapedAtom,
+    trailing_ws_atoms: []const types.ShapedAtom,
+    hard_break_atom: ?types.ShapedAtom,
+    gc_hint: *usize,
+) !void {
+    var pen_x = line_left;
 
     var ai: usize = 0;
     while (ai < visible_atoms.len) {
@@ -269,7 +285,7 @@ pub fn appendLineClustersFromAtoms(
             continue;
         }
         const atom_x = pen_x;
-        const first_gc = findClusterForByte(gclusters, &gc_hint, first.utf8_start);
+        const first_gc = findClusterForByte(gclusters, gc_hint, first.utf8_start);
 
         if (first_gc) |gc_start_idx| {
             // Check if a single shaped glyph covers multiple grapheme clusters (ligature).
@@ -361,7 +377,7 @@ pub fn appendLineClustersFromAtoms(
     var tw_i: usize = 0;
     while (tw_i < trailing_ws_atoms.len) {
         const tw = trailing_ws_atoms[tw_i];
-        const gc_idx = findClusterForByte(gclusters, &gc_hint, tw.utf8_start);
+        const gc_idx = findClusterForByte(gclusters, gc_hint, tw.utf8_start);
         if (gc_idx) |gi| {
             const gc = gclusters[gi];
             while (tw_i < trailing_ws_atoms.len and trailing_ws_atoms[tw_i].utf8_start < gc.end) {
