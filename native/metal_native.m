@@ -2169,16 +2169,40 @@ _Static_assert(sizeof(ZrCtShapedGlyph) == 40, "ZrCtShapedGlyph must be 40 bytes"
 _Static_assert(sizeof(ZrCtGlyphBitmapInfo) == 24, "ZrCtGlyphBitmapInfo must be 24 bytes");
 _Static_assert(sizeof(ZrCtVariationAxis) == 8, "ZrCtVariationAxis must be 8 bytes");
 
-void* zrCtRegisterFontBytes(const uint8_t* bytes, size_t len) {
+// Uses CFDataCreate (C-heap copy) because Apple's libFontParser caches CGDataProviderRef
+// process-wide past CFRelease(cgFont), so retaining Zig-owned backing pointers or caller
+// release_ctx here would trip scoped Zig allocators and cause cross-test UAF.
+void* zrCtRegisterFontBytesFace(const uint8_t* bytes, size_t len, uint32_t face_index) {
   if (bytes == NULL || len == 0) return NULL;
   CFDataRef data = CFDataCreate(kCFAllocatorDefault, bytes, (CFIndex)len);
   if (data == NULL) return NULL;
-  CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
+  if (face_index == 0) {
+    CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
+    CFRelease(data);
+    if (provider == NULL) return NULL;
+    CGFontRef cgFont = CGFontCreateWithDataProvider(provider);
+    CGDataProviderRelease(provider);
+    return (void*)cgFont;
+  }
+  CFArrayRef descs = CTFontManagerCreateFontDescriptorsFromData(data);
   CFRelease(data);
-  if (provider == NULL) return NULL;
-  CGFontRef cgFont = CGFontCreateWithDataProvider(provider);
-  CGDataProviderRelease(provider);
+  if (descs == NULL) return NULL;
+  CFIndex count = CFArrayGetCount(descs);
+  if ((CFIndex)face_index >= count) {
+    CFRelease(descs);
+    return NULL;
+  }
+  CTFontDescriptorRef desc = (CTFontDescriptorRef)CFArrayGetValueAtIndex(descs, (CFIndex)face_index);
+  CTFontRef ctFont = CTFontCreateWithFontDescriptor(desc, 0.0, NULL);
+  CFRelease(descs);
+  if (ctFont == NULL) return NULL;
+  CGFontRef cgFont = CTFontCopyGraphicsFont(ctFont, NULL);
+  CFRelease(ctFont);
   return (void*)cgFont;
+}
+
+void* zrCtRegisterFontBytes(const uint8_t* bytes, size_t len) {
+  return zrCtRegisterFontBytesFace(bytes, len, 0);
 }
 
 void zrCtReleaseRef(void* cf_ref) {

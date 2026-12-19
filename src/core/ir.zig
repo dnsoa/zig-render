@@ -21,10 +21,39 @@ pub const NativeHitTestFn = *const fn (
     local_x: f32,
 ) usize;
 
+pub const FontBufferReleaseFn = *const fn (ctx: ?*anyopaque, bytes: []const u8) void;
+
+pub const MemoryFontOptions = struct {
+    /// Family name alias under which the face(s) are registered.
+    /// When `null` or empty, the family name is extracted from the SFNT `name` table.
+    family_alias: ?[]const u8 = null,
+    /// Optional explicit font weight override (defaults to SFNT `OS/2`/`head` metadata).
+    weight: ?FontWeight = null,
+    /// Optional explicit font style override (defaults to SFNT `OS/2`/`head` metadata).
+    style: ?FontStyle = null,
+    /// Optional face index inside a TrueType Collection (`.ttc`). Ignored when `register_all_faces` is true.
+    face_index: ?u32 = null,
+    /// When true, registers every face `0..face_count` inside a `.ttc` collection sharing one buffer ref.
+    register_all_faces: bool = false,
+};
+
 pub const CanvasHooks = struct {
     typo_create: ?*const fn (gpa: std.mem.Allocator) ?*anyopaque = null,
     typo_release: ?NativeReleaseFn = null,
     typo_register_font: ?*const fn (raw_typo: ?*anyopaque, font_bytes: []const u8, family_alias: []const u8) anyerror!void = null,
+    /// Extended font registration supporting zero-copy external buffers, auto family-name extraction,
+    /// explicit weight/style overrides, and `.ttc` face indexing.
+    /// Ownership contract (matching `Engine.createTextureRgbaOwned`): if `on_release` is non-null,
+    /// the hook takes ownership of `font_bytes` and MUST invoke `on_release(release_ctx, font_bytes)`
+    /// exactly once — either immediately before returning an error, or when the last reference drops.
+    typo_register_font_ex: ?*const fn (
+        raw_typo: ?*anyopaque,
+        font_bytes: []const u8,
+        on_release: ?FontBufferReleaseFn,
+        release_ctx: ?*anyopaque,
+        opts: MemoryFontOptions,
+        resolved_family_buf: *[256]u8,
+    ) anyerror![]const u8 = null,
     paragraph_build: ?*const fn (
         gpa: std.mem.Allocator,
         raw_typo: *anyopaque,
@@ -1695,8 +1724,14 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
 
         pub const FontContext = struct {
             const Self = @This();
+            const OwnedRelease = struct {
+                on_release: FontBufferReleaseFn,
+                ctx: ?*anyopaque,
+                bytes: []const u8,
+            };
             gpa: std.mem.Allocator,
             registered_families: std.ArrayListUnmanaged([]u8) = .empty,
+            owned_releases: std.ArrayListUnmanaged(OwnedRelease) = .empty,
             native_typo: ?*anyopaque = null,
             hooks: *const CanvasHooks = default_hooks,
             lazy_typo_create: bool = false,
@@ -1722,6 +1757,11 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                     if (self.hooks.typo_release) |relFn| relFn(raw);
                     self.native_typo = null;
                 }
+                for (self.owned_releases.items) |r| {
+                    r.on_release(r.ctx, r.bytes);
+                }
+                self.owned_releases.deinit(self.gpa);
+                self.owned_releases = .empty;
                 for (self.registered_families.items) |name| {
                     self.gpa.free(name);
                 }
@@ -1731,15 +1771,57 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
 
             pub fn registerMemoryFont(self: *Self, font_bytes: []const u8, family_alias: []const u8) !void {
                 if (font_bytes.len == 0 or family_alias.len == 0) return error.InvalidFontData;
+                try self.registerMemoryFontEx(font_bytes, .{ .family_alias = family_alias });
+            }
+
+            pub fn registerMemoryFontEx(self: *Self, font_bytes: []const u8, opts: MemoryFontOptions) !void {
+                try self.registerMemoryFontOwned(font_bytes, null, null, opts);
+            }
+
+            /// Registers a caller-owned font buffer without copying into backend storage when supported.
+            /// Ownership contract (matching `Engine.createTextureRgbaOwned`): if `on_release` is non-null,
+            /// it is ALWAYS invoked exactly once — either before returning an error, or once the engine
+            /// and all derived `Paragraph` instances release their last reference to `font_bytes`.
+            pub fn registerMemoryFontOwned(
+                self: *Self,
+                font_bytes: []const u8,
+                on_release: ?FontBufferReleaseFn,
+                release_ctx: ?*anyopaque,
+                opts: MemoryFontOptions,
+            ) !void {
+                var release_transferred = false;
+                errdefer if (!release_transferred) {
+                    if (on_release) |cb| cb(release_ctx, font_bytes);
+                };
+
+                if (font_bytes.len == 0) return error.InvalidFontData;
                 if (self.native_typo == null and self.lazy_typo_create) {
                     if (self.hooks.typo_create) |createFn| {
                         self.native_typo = createFn(self.gpa) orelse return error.OutOfMemory;
                     }
                 }
-                if (self.hooks.typo_register_font) |regFn| {
-                    try regFn(self.native_typo, font_bytes, family_alias);
+
+                var resolved_buf: [256]u8 = undefined;
+                var resolved_family: []const u8 = opts.family_alias orelse "";
+                if (self.hooks.typo_register_font_ex) |regExFn| {
+                    release_transferred = true; // hook guarantees calling on_release on error or final drop
+                    resolved_family = try regExFn(self.native_typo, font_bytes, on_release, release_ctx, opts, &resolved_buf);
+                } else {
+                    if (self.hooks.typo_register_font) |regFn| {
+                        if (resolved_family.len == 0) return error.InvalidFontData;
+                        try regFn(self.native_typo, font_bytes, resolved_family);
+                    }
+                    if (on_release) |cb| {
+                        try self.owned_releases.append(self.gpa, .{
+                            .on_release = cb,
+                            .ctx = release_ctx,
+                            .bytes = font_bytes,
+                        });
+                        release_transferred = true;
+                    }
                 }
-                const owned = try self.gpa.dupe(u8, family_alias);
+
+                const owned = try self.gpa.dupe(u8, resolved_family);
                 errdefer self.gpa.free(owned);
                 try self.registered_families.append(self.gpa, owned);
             }

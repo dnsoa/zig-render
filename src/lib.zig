@@ -71,6 +71,8 @@ pub const BackdropFilter = geom.BackdropFilter;
 
 pub const FontWeight = canvas.FontWeight;
 pub const FontStyle = canvas.FontStyle;
+pub const FontBufferReleaseFn = ir.FontBufferReleaseFn;
+pub const MemoryFontOptions = ir.MemoryFontOptions;
 pub const TextDirection = canvas.TextDirection;
 pub const TextAlign = canvas.TextAlign;
 pub const TextDecorationLines = canvas.TextDecorationLines;

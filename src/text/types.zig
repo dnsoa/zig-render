@@ -125,6 +125,7 @@ comptime {
 }
 
 extern fn zrCtRegisterFontBytes(bytes: [*]const u8, len: usize) ?*anyopaque;
+extern fn zrCtRegisterFontBytesFace(bytes: [*]const u8, len: usize, face_index: u32) ?*anyopaque;
 extern fn zrCtReleaseRef(cf_ref: ?*anyopaque) void;
 extern fn zrCtCreateFont(
     family_utf8: [*:0]const u8,
@@ -181,6 +182,9 @@ extern fn zrCtRasterizeGlyph(
 
 pub fn zrCtRegisterFontBytesFn(bytes: [*]const u8, len: usize) ?*anyopaque {
     return zrCtRegisterFontBytes(bytes, len);
+}
+pub fn zrCtRegisterFontBytesFaceFn(bytes: [*]const u8, len: usize, face_index: u32) ?*anyopaque {
+    return zrCtRegisterFontBytesFace(bytes, len, face_index);
 }
 pub fn zrCtReleaseRefFn(cf_ref: ?*anyopaque) void {
     zrCtReleaseRef(cf_ref);

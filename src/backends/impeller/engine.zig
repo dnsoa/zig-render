@@ -16,6 +16,7 @@ const scheduler = @import("../../core/scheduler.zig");
 const gles_comp = @import("../gles_compositor.zig");
 const color_conv = @import("../../core/color.zig");
 const metal_ffi = @import("../../util/metal_ffi.zig");
+const ttf = @import("../../text/ttf.zig");
 
 const is_apple_metal = builtin.target.os.tag == .macos or builtin.target.os.tag == .ios;
 
@@ -137,6 +138,7 @@ pub const canvas_hooks: canvas.CanvasHooks = .{
     .typo_create = hookTypoCreate,
     .typo_release = typoRelease,
     .typo_register_font = typoRegisterFont,
+    .typo_register_font_ex = typoRegisterFontEx,
     .paragraph_build = paragraphBuild,
     .path_create = pathCreate,
     .path_release = pathRelease,
@@ -183,6 +185,84 @@ pub fn typoRegisterFont(raw_typo: ?*anyopaque, font_bytes: []const u8, family_al
         free(blob_raw);
         return error.InvalidFontData;
     }
+}
+
+const ImpFontReleaseBox = struct {
+    on_release: canvas.FontBufferReleaseFn,
+    ctx: ?*anyopaque,
+    bytes: []const u8,
+};
+
+fn impFontReleaseTrampoline(user_data: ?*anyopaque) callconv(.c) void {
+    const raw = user_data orelse return;
+    const box: *ImpFontReleaseBox = @ptrCast(@alignCast(raw));
+    const cb = box.on_release;
+    const ctx = box.ctx;
+    const bytes = box.bytes;
+    free(raw);
+    cb(ctx, bytes);
+}
+
+pub fn typoRegisterFontEx(
+    raw_typo: ?*anyopaque,
+    font_bytes: []const u8,
+    on_release: ?canvas.FontBufferReleaseFn,
+    release_ctx: ?*anyopaque,
+    opts: canvas.MemoryFontOptions,
+    resolved_family_buf: *[256]u8,
+) ![]const u8 {
+    var released = false;
+    errdefer if (!released) {
+        if (on_release) |cb| cb(release_ctx, font_bytes);
+    };
+
+    const typo: imp.ImpellerTypographyContext = @ptrCast(raw_typo orelse return error.TypographyUnavailable);
+    if (font_bytes.len == 0) return error.InvalidFontData;
+
+    const alias_override: ?[]const u8 = if (opts.family_alias) |a| (if (a.len > 0) a else null) else null;
+    const fam: []const u8 = if (alias_override) |a| a else blk: {
+        const meta = try ttf.TtfFont.parseFaceMeta(font_bytes, opts.face_index orelse 0);
+        if (meta.family().len == 0) return error.InvalidFontData;
+        const n = @min(meta.family().len, resolved_family_buf.len);
+        @memcpy(resolved_family_buf[0..n], meta.family()[0..n]);
+        break :blk resolved_family_buf[0..n];
+    };
+    const out_len = @min(fam.len, resolved_family_buf.len);
+    if (alias_override != null) {
+        @memcpy(resolved_family_buf[0..out_len], fam[0..out_len]);
+    }
+
+    var alias_stack: [256]u8 = undefined;
+    var alias_heap: ?[:0]u8 = null;
+    defer if (alias_heap) |h| std.heap.page_allocator.free(h);
+    const alias_z: [*:0]const u8 = if (fam.len + 1 <= alias_stack.len) blk: {
+        @memcpy(alias_stack[0..fam.len], fam);
+        alias_stack[fam.len] = 0;
+        break :blk alias_stack[0..fam.len :0].ptr;
+    } else blk: {
+        const duped = try std.heap.page_allocator.dupeSentinel(u8, fam, 0);
+        alias_heap = duped;
+        break :blk duped.ptr;
+    };
+
+    if (on_release) |cb| {
+        const box_raw = malloc(@sizeOf(ImpFontReleaseBox)) orelse return error.OutOfMemory;
+        const box: *ImpFontReleaseBox = @ptrCast(@alignCast(box_raw));
+        box.* = .{ .on_release = cb, .ctx = release_ctx, .bytes = font_bytes };
+        const mapping = imp.ImpellerMapping{
+            .data = font_bytes.ptr,
+            .length = font_bytes.len,
+            .on_release = impFontReleaseTrampoline,
+        };
+        if (!imp.ImpellerTypographyContextRegisterFont(typo, &mapping, box_raw, alias_z)) {
+            free(box_raw);
+            return error.InvalidFontData;
+        }
+        released = true;
+    } else {
+        try typoRegisterFont(raw_typo, font_bytes, fam);
+    }
+    return resolved_family_buf[0..out_len];
 }
 
 fn utf16ToUtf8Byte(utf8_text: []const u8, target_cu: usize) usize {

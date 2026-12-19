@@ -6,7 +6,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const ir = @import("../core/ir.zig");
 const types = @import("types.zig");
-const Win32Fs = @import("ttf.zig").Win32Fs;
+const ttf = @import("ttf.zig");
+const Win32Fs = ttf.Win32Fs;
 
 const is_win_dwrite = types.is_win_dwrite;
 const win_cc = types.win_cc;
@@ -162,14 +163,24 @@ pub const win_dwrite = struct {
         gpa: std.mem.Allocator,
         refs: std.atomic.Value(u32) = .init(1),
         stable_id: u64,
-        bytes: []u8,
+        backing: *ttf.SharedFontBytes,
+        bytes: []const u8,
+
+        pub fn createFromShared(gpa: std.mem.Allocator, backing: *ttf.SharedFontBytes) !*DwMemBlob {
+            const node = try gpa.create(DwMemBlob);
+            node.* = .{
+                .gpa = gpa,
+                .stable_id = types.nextStableFontId(),
+                .backing = backing.retain(),
+                .bytes = backing.bytes,
+            };
+            return node;
+        }
 
         pub fn create(gpa: std.mem.Allocator, font_bytes: []const u8) !*DwMemBlob {
-            const copy = try gpa.dupe(u8, font_bytes);
-            errdefer gpa.free(copy);
-            const node = try gpa.create(DwMemBlob);
-            node.* = .{ .gpa = gpa, .stable_id = types.nextStableFontId(), .bytes = copy };
-            return node;
+            const backing = try ttf.SharedFontBytes.createCopy(gpa, font_bytes);
+            defer backing.release();
+            return createFromShared(gpa, backing);
         }
 
         pub fn retain(self: *DwMemBlob) *DwMemBlob {
@@ -180,8 +191,9 @@ pub const win_dwrite = struct {
         pub fn release(self: *DwMemBlob) void {
             if (self.refs.fetchSub(1, .acq_rel) == 1) {
                 const gpa = self.gpa;
-                gpa.free(self.bytes);
+                const backing = self.backing;
                 gpa.destroy(self);
+                backing.release();
             }
         }
     };
@@ -354,7 +366,7 @@ pub const win_dwrite = struct {
         }
     }
 
-    pub fn createMemoryFontFace(blob: *DwMemBlob) ?*anyopaque {
+    pub fn createMemoryFontFace(blob: *DwMemBlob, face_index: u32) ?*anyopaque {
         if (!ensureReady() or !g_loader_registered) return null;
         const fac = g_factory orelse return null;
 
@@ -369,12 +381,12 @@ pub const win_dwrite = struct {
         var file_type: u32 = 0;
         var face_type: u32 = 0;
         var num_faces: u32 = 0;
-        if (analyze(font_file.?, &supported, &file_type, &face_type, &num_faces) < 0 or supported == 0 or num_faces == 0) return null;
+        if (analyze(font_file.?, &supported, &file_type, &face_type, &num_faces) < 0 or supported == 0 or face_index >= num_faces) return null;
 
         const create_face: *const fn (*ComObj, u32, u32, *const *ComObj, u32, u32, *?*ComObj) callconv(win_cc) i32 = @ptrCast(@alignCast(fac.vtbl[9]));
         const ff_ptr = font_file.?;
         var face: ?*ComObj = null;
-        if (create_face(fac, face_type, 1, &ff_ptr, 0, DWRITE_FONT_SIMULATIONS_NONE, &face) < 0 or face == null) return null;
+        if (create_face(fac, face_type, 1, &ff_ptr, face_index, DWRITE_FONT_SIMULATIONS_NONE, &face) < 0 or face == null) return null;
         return @ptrCast(face.?);
     }
 

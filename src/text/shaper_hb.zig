@@ -128,6 +128,9 @@ const hb_c = if (types.use_harfbuzz) struct {
 pub const MemoryFontRef = struct {
     stable_id: u64,
     alias: []const u8,
+    weight: ir.FontWeight = .w400,
+    style: ir.FontStyle = .normal,
+    face_index: u32 = 0,
     shared_ttf: ?*ttf.SharedFontBlob,
     apple_cgfont: ?*anyopaque,
     dw_blob: ?*win_dwrite.DwMemBlob,
@@ -135,6 +138,41 @@ pub const MemoryFontRef = struct {
     ft_face: ?*ft.FtFace,
     hb_face: ?*anyopaque,
 };
+
+/// CSS Fonts Level 4 §5.2 matching score (lower is better; 0 is an exact match).
+/// Style mismatch incurs a large penalty so matching slope always wins over weight distance.
+pub fn matchMemoryFontScore(
+    entry_weight: ir.FontWeight,
+    entry_style: ir.FontStyle,
+    req_weight: ir.FontWeight,
+    req_style: ir.FontStyle,
+) u32 {
+    const style_penalty: u32 = if (entry_style == req_style) 0 else 10_000;
+    const ew: i32 = @intCast(@backingInt(entry_weight));
+    const rw: i32 = @intCast(@backingInt(req_weight));
+    if (ew == rw) return style_penalty;
+
+    const w_score: u32 = if (rw == 400) blk: {
+        // 400 prefers 500, then weights < 400 descending, then weights > 500 ascending.
+        if (ew == 500) break :blk 50;
+        if (ew < 400) break :blk @intCast(100 + (400 - ew));
+        break :blk @intCast(1000 + (ew - 500));
+    } else if (rw == 500) blk: {
+        // 500 prefers 400, then weights < 400 descending, then weights > 500 ascending.
+        if (ew == 400) break :blk 50;
+        if (ew < 400) break :blk @intCast(100 + (400 - ew));
+        break :blk @intCast(1000 + (ew - 500));
+    } else if (rw < 400) blk: {
+        // < 400 prefers <= req descending, then > req ascending.
+        if (ew < rw) break :blk @intCast(100 + (rw - ew));
+        break :blk @intCast(1000 + (ew - rw));
+    } else blk: {
+        // > 500 prefers >= req ascending, then < req descending.
+        if (ew > rw) break :blk @intCast(100 + (ew - rw));
+        break :blk @intCast(1000 + (rw - ew));
+    };
+    return style_penalty + w_score;
+}
 
 pub const SysFtCacheEntry = struct {
     path: []u8,
@@ -173,6 +211,31 @@ pub fn releaseHbFace(face: ?*anyopaque) void {
     if (comptime types.use_harfbuzz) {
         if (face) |f| hb_c.hb_face_destroy(f);
     }
+}
+
+fn sharedBytesHbDestroy(user_data: ?*anyopaque) callconv(.c) void {
+    if (user_data) |p| {
+        const backing: *ttf.SharedFontBytes = @ptrCast(@alignCast(p));
+        backing.release();
+    }
+}
+
+pub fn createHbFaceFromSharedBytes(backing: *ttf.SharedFontBytes, face_index: u32) ?*anyopaque {
+    if (comptime !types.use_harfbuzz) return null;
+    if (backing.bytes.len == 0) return null;
+    const retained = backing.retain();
+    const blob = hb_c.hb_blob_create(
+        retained.bytes.ptr,
+        @intCast(retained.bytes.len),
+        HB_MEMORY_MODE_READONLY,
+        retained,
+        sharedBytesHbDestroy,
+    ) orelse {
+        retained.release();
+        return null;
+    };
+    defer hb_c.hb_blob_destroy(blob);
+    return hb_c.hb_face_create(blob, face_index);
 }
 
 pub fn createHbFaceFromBytes(bytes: []const u8, face_index: u32) ?*anyopaque {
@@ -350,7 +413,7 @@ fn resolveCachedFtFace(bridge: *const TypoBridge, path: []const u8, face_index: 
     bridge.mu.unlock();
 
     const loaded = ft.FtFace.createFromPath(bridge.gpa, bridge.ft_lib, path, face_index);
-    const hb = if (loaded) |ff| createHbFaceFromBytes(ff.owned_bytes, ff.face_index) else null;
+    const hb = if (loaded) |ff| createHbFaceFromSharedBytes(ff.backing, ff.face_index) else null;
 
     bridge.mu.lock();
     defer bridge.mu.unlock();
@@ -1791,17 +1854,25 @@ pub fn shapeParagraph(
     var have_para_start = false;
 
     const findMem = struct {
-        fn get(b: *const TypoBridge, fam: []const u8) ?MemoryFontRef {
+        fn get(b: *const TypoBridge, fam: []const u8, req_weight: ir.FontWeight, req_style: ir.FontStyle) ?MemoryFontRef {
             b.mu.lock();
             defer b.mu.unlock();
+            var best: ?MemoryFontRef = null;
+            var best_score: u32 = std.math.maxInt(u32);
             var i = b.mem_fonts.items.len;
             while (i > 0) {
                 i -= 1;
-                if (std.ascii.eqlIgnoreCase(b.mem_fonts.items[i].alias, fam)) {
-                    return b.mem_fonts.items[i];
+                const item = b.mem_fonts.items[i];
+                if (std.ascii.eqlIgnoreCase(item.alias, fam)) {
+                    const score = matchMemoryFontScore(item.weight, item.style, req_weight, req_style);
+                    if (score < best_score) {
+                        best_score = score;
+                        best = item;
+                        if (score == 0) return best;
+                    }
                 }
             }
-            return null;
+            return best;
         }
     }.get;
 
@@ -1843,7 +1914,7 @@ pub fn shapeParagraph(
 
                 const safe_size = @max(1.0, st.size);
                 const line_mult = @max(1.0, st.line_height_multiplier);
-                const mem_ref = findMem(bridge, st.family);
+                const mem_ref = findMem(bridge, st.family, st.weight, st.style);
                 var seg_s: u32 = sl.start;
                 var c: u32 = sl.start;
                 while (c <= end_b) {
