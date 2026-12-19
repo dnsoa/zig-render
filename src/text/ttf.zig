@@ -4,6 +4,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const geom = @import("../core/geom.zig");
+const ir = @import("../core/ir.zig");
 
 pub const is_posix_fs = builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi;
 pub const use_win_sys_ttf_fallback = builtin.target.os.tag == .windows;
@@ -94,6 +95,214 @@ pub const TtfFont = struct {
             return true;
         }
         return false;
+    }
+
+    pub const FontFaceMeta = struct {
+        weight: ir.FontWeight = .w400,
+        style: ir.FontStyle = .normal,
+        family_buf: [256]u8 = undefined,
+        family_len: usize = 0,
+
+        pub fn family(self: *const FontFaceMeta) []const u8 {
+            return self.family_buf[0..self.family_len];
+        }
+    };
+
+    pub fn faceCount(data: []const u8) u32 {
+        if (data.len < 12) return 0;
+        const top_tag = readU32(data, 0) orelse return 0;
+        if (top_tag == 0x74746366) { // 'ttcf'
+            if (data.len < 16) return 0;
+            const n = readU32(data, 8) orelse return 0;
+            if (n == 0 or @as(u64, 12) + @as(u64, n) * 4 > data.len) return 0;
+            return n;
+        }
+        if (top_tag == 0x00010000 or top_tag == 0x74727565 or top_tag == 0x4F54544F) {
+            return 1;
+        }
+        return 0;
+    }
+
+    fn nearestFontWeight(raw: u16) ir.FontWeight {
+        if (raw <= 150) return .w100;
+        if (raw <= 250) return .w200;
+        if (raw <= 350) return .w300;
+        if (raw <= 450) return .w400;
+        if (raw <= 550) return .w500;
+        if (raw <= 650) return .w600;
+        if (raw <= 750) return .w700;
+        if (raw <= 850) return .w800;
+        return .w900;
+    }
+
+    fn decodeUtf16BeToUtf8(src: []const u8, dst: []u8) usize {
+        var i: usize = 0;
+        var out_len: usize = 0;
+        while (i + 1 < src.len) {
+            const cu1 = std.mem.readInt(u16, src[i..][0..2], .big);
+            i += 2;
+            var cp: u21 = cu1;
+            if (cu1 >= 0xD800 and cu1 <= 0xDBFF and i + 1 < src.len) {
+                const cu2 = std.mem.readInt(u16, src[i..][0..2], .big);
+                if (cu2 >= 0xDC00 and cu2 <= 0xDFFF) {
+                    i += 2;
+                    cp = 0x10000 + ((@as(u21, cu1 - 0xD800) << 10) | @as(u21, cu2 - 0xDC00));
+                } else {
+                    cp = 0xFFFD;
+                }
+            } else if (cu1 >= 0xD800 and cu1 <= 0xDFFF) {
+                cp = 0xFFFD;
+            }
+            var enc: [4]u8 = undefined;
+            const n = std.unicode.utf8Encode(cp, &enc) catch continue;
+            if (out_len + n > dst.len) break;
+            @memcpy(dst[out_len .. out_len + n], enc[0..n]);
+            out_len += n;
+        }
+        return out_len;
+    }
+
+    fn copyMacRomanToUtf8(src: []const u8, dst: []u8) usize {
+        var out_len: usize = 0;
+        for (src) |b| {
+            const cp: u21 = if (b < 0x80) b else 0xFFFD;
+            var enc: [4]u8 = undefined;
+            const n = std.unicode.utf8Encode(cp, &enc) catch continue;
+            if (out_len + n > dst.len) break;
+            @memcpy(dst[out_len .. out_len + n], enc[0..n]);
+            out_len += n;
+        }
+        return out_len;
+    }
+
+    /// Parses SFNT metadata (`OS/2` weight/italic with `head.macStyle` fallback, and
+    /// `name` table family preferring Name ID 16 over Name ID 1) for TrueType, OpenType CFF,
+    /// and TrueType Collection (`.ttc`) faces.
+    pub fn parseFaceMeta(data: []const u8, face_idx: u32) !FontFaceMeta {
+        if (data.len < 12) return error.InvalidFontData;
+        var dir_off: usize = 0;
+        const top_tag = readU32(data, 0) orelse return error.InvalidFontData;
+        if (top_tag == 0x74746366) { // 'ttcf'
+            if (data.len < 16) return error.InvalidFontData;
+            const num_fonts = readU32(data, 8) orelse return error.InvalidFontData;
+            if (face_idx >= num_fonts) return error.InvalidFontData;
+            const off_pos = 12 + @as(usize, face_idx) * 4;
+            dir_off = readU32(data, off_pos) orelse return error.InvalidFontData;
+            if (dir_off > data.len - 12) return error.InvalidFontData;
+        } else if (face_idx != 0) {
+            return error.InvalidFontData;
+        }
+
+        const sfnt_ver = readU32(data, dir_off) orelse return error.InvalidFontData;
+        if (sfnt_ver != 0x00010000 and sfnt_ver != 0x74727565 and sfnt_ver != 0x4F54544F) {
+            return error.InvalidFontData;
+        }
+        const num_tables = readU16(data, dir_off + 4) orelse return error.InvalidFontData;
+        if (@as(u64, dir_off) + 12 + @as(u64, num_tables) * 16 > data.len) return error.InvalidFontData;
+
+        var meta: FontFaceMeta = .{};
+        var has_os2_weight = false;
+        var has_os2_style = false;
+        var head_mac_style: u16 = 0;
+        var name_off: ?u32 = null;
+        var name_len: u32 = 0;
+
+        var ti: usize = 0;
+        while (ti < num_tables) : (ti += 1) {
+            const rec = dir_off + 12 + ti * 16;
+            const tag = data[rec .. rec + 4];
+            const off = readU32(data, rec + 8) orelse return error.InvalidFontData;
+            const len = readU32(data, rec + 12) orelse return error.InvalidFontData;
+            if (@as(u64, off) + @as(u64, len) > data.len) return error.InvalidFontData;
+
+            if (std.mem.eql(u8, tag, "OS/2")) {
+                if (len >= 6) {
+                    const us_weight = readU16(data, off + 4) orelse 0;
+                    if (us_weight >= 1 and us_weight <= 1000) {
+                        meta.weight = nearestFontWeight(us_weight);
+                        has_os2_weight = true;
+                    }
+                }
+                if (len >= 64) {
+                    const fs_sel = readU16(data, off + 62) orelse 0;
+                    const is_italic = (fs_sel & 0x0001) != 0 or (fs_sel & 0x0200) != 0; // ITALIC | OBLIQUE
+                    meta.style = if (is_italic) .italic else .normal;
+                    has_os2_style = true;
+                }
+            } else if (std.mem.eql(u8, tag, "head")) {
+                if (len >= 46) {
+                    head_mac_style = readU16(data, off + 44) orelse 0;
+                }
+            } else if (std.mem.eql(u8, tag, "name")) {
+                name_off = off;
+                name_len = len;
+            }
+        }
+
+        if (!has_os2_weight and (head_mac_style & 0x0001) != 0) {
+            meta.weight = .w700;
+        }
+        if (!has_os2_style and (head_mac_style & 0x0002) != 0) {
+            meta.style = .italic;
+        }
+
+        if (name_off) |no| {
+            if (name_len >= 6) {
+                const count = readU16(data, no + 2) orelse 0;
+                const str_storage = readU16(data, no + 4) orelse 0;
+                if (@as(u64, str_storage) <= name_len and @as(u64, 6) + @as(u64, count) * 12 <= name_len) {
+                    var best_rank: u32 = 0;
+                    var best_off: usize = 0;
+                    var best_len: usize = 0;
+                    var best_utf16 = false;
+                    var ni: usize = 0;
+                    while (ni < count) : (ni += 1) {
+                        const nr = no + 6 + ni * 12;
+                        const pid = readU16(data, nr) orelse continue;
+                        const eid = readU16(data, nr + 2) orelse continue;
+                        const lid = readU16(data, nr + 4) orelse continue;
+                        const nid = readU16(data, nr + 6) orelse continue;
+                        const slen = readU16(data, nr + 8) orelse continue;
+                        const soff = readU16(data, nr + 10) orelse continue;
+                        if (nid != 16 and nid != 1) continue;
+                        if (slen == 0) continue;
+                        if (@as(u64, str_storage) + @as(u64, soff) + @as(u64, slen) > name_len) continue;
+
+                        const is_win_uni = (pid == 3 and (eid == 1 or eid == 10));
+                        const is_uni = (pid == 0);
+                        const is_mac = (pid == 1 and eid == 0);
+                        if (!is_win_uni and !is_uni and !is_mac) continue;
+
+                        // Rank: Name ID 16 (Typographic Family) > Name ID 1 (Font Family);
+                        // Platform: Win Unicode EN-US > Win Unicode any > Unicode > Mac Roman.
+                        const nid_score: u32 = if (nid == 16) 100 else 50;
+                        const plat_score: u32 = if (is_win_uni and lid == 0x0409)
+                            40
+                        else if (is_win_uni)
+                            30
+                        else if (is_uni)
+                            20
+                        else
+                            10;
+                        const rank = nid_score + plat_score;
+                        if (rank > best_rank) {
+                            best_rank = rank;
+                            best_off = @as(usize, no) + str_storage + soff;
+                            best_len = slen;
+                            best_utf16 = is_win_uni or is_uni;
+                        }
+                    }
+                    if (best_rank > 0) {
+                        const raw_slice = data[best_off .. best_off + best_len];
+                        meta.family_len = if (best_utf16)
+                            decodeUtf16BeToUtf8(raw_slice, meta.family_buf[0..255])
+                        else
+                            copyMacRomanToUtf8(raw_slice, meta.family_buf[0..255]);
+                    }
+                }
+            }
+        }
+        return meta;
     }
 
     pub fn parse(data: []const u8) !TtfFont {
@@ -836,20 +1045,119 @@ pub fn rasterizeFallbackCodepoint(
 
 // ---- Typography Context & Paragraph Layout ----------------------------------
 
+/// Thread-safe ref-counted backing buffer for memory fonts, supporting both
+/// allocator-owned copies and zero-copy caller-owned buffers (e.g. `mmap` `.ttc`).
+pub const SharedFontBytes = struct {
+    pub const Ownership = union(enum) {
+        gpa_owned: struct {
+            gpa: std.mem.Allocator,
+            slice: []u8,
+        },
+        external: struct {
+            gpa: std.mem.Allocator,
+            on_release: ?ir.FontBufferReleaseFn,
+            ctx: ?*anyopaque,
+        },
+    };
+
+    refs: std.atomic.Value(u32) = .init(1),
+    bytes: []const u8,
+    ownership: Ownership,
+
+    pub fn createOwnedGpa(gpa: std.mem.Allocator, owned_bytes: []u8) !*SharedFontBytes {
+        const node = try gpa.create(SharedFontBytes);
+        node.* = .{
+            .bytes = owned_bytes,
+            .ownership = .{ .gpa_owned = .{ .gpa = gpa, .slice = owned_bytes } },
+        };
+        return node;
+    }
+
+    pub fn createCopy(gpa: std.mem.Allocator, src: []const u8) !*SharedFontBytes {
+        const copy = try gpa.dupe(u8, src);
+        errdefer gpa.free(copy);
+        return createOwnedGpa(gpa, copy);
+    }
+
+    /// Takes ownership of `bytes`: if allocating the ref-count node fails with OOM,
+    /// `on_release(ctx, bytes)` is invoked immediately before returning the error.
+    pub fn createExternal(
+        gpa: std.mem.Allocator,
+        bytes: []const u8,
+        on_release: ?ir.FontBufferReleaseFn,
+        ctx: ?*anyopaque,
+    ) !*SharedFontBytes {
+        const node = gpa.create(SharedFontBytes) catch |err| {
+            if (on_release) |cb| cb(ctx, bytes);
+            return err;
+        };
+        node.* = .{
+            .bytes = bytes,
+            .ownership = .{ .external = .{ .gpa = gpa, .on_release = on_release, .ctx = ctx } },
+        };
+        return node;
+    }
+
+    pub fn retain(self: *SharedFontBytes) *SharedFontBytes {
+        _ = self.refs.fetchAdd(1, .monotonic);
+        return self;
+    }
+
+    pub fn release(self: *SharedFontBytes) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            switch (self.ownership) {
+                .gpa_owned => |o| {
+                    const gpa = o.gpa;
+                    const slice = o.slice;
+                    gpa.destroy(self);
+                    gpa.free(slice);
+                },
+                .external => |e| {
+                    const gpa = e.gpa;
+                    const cb = e.on_release;
+                    const ctx = e.ctx;
+                    const bytes = self.bytes;
+                    gpa.destroy(self);
+                    if (cb) |f| f(ctx, bytes);
+                },
+            }
+        }
+    }
+};
+
 pub const SharedFontBlob = struct {
     gpa: std.mem.Allocator,
     refs: std.atomic.Value(u32) = .init(1),
-    bytes: []u8,
+    backing: *SharedFontBytes,
+    bytes: []const u8,
     ttf: TtfFont,
 
+    /// On error, does NOT take ownership of `owned_bytes` (caller must free it).
     pub fn createOwned(gpa: std.mem.Allocator, owned_bytes: []u8) !*SharedFontBlob {
         const parsed = try TtfFont.parse(owned_bytes);
         const node = try gpa.create(SharedFontBlob);
+        errdefer gpa.destroy(node);
+        const backing = try SharedFontBytes.createOwnedGpa(gpa, owned_bytes);
         var tf = parsed;
-        tf.data = owned_bytes;
+        tf.data = backing.bytes;
         node.* = .{
             .gpa = gpa,
-            .bytes = owned_bytes,
+            .backing = backing,
+            .bytes = backing.bytes,
+            .ttf = tf,
+        };
+        return node;
+    }
+
+    pub fn createFromSharedBytes(gpa: std.mem.Allocator, backing: *SharedFontBytes, face_index: u32) !*SharedFontBlob {
+        const parsed = try TtfFont.parseFace(backing.bytes, face_index);
+        const node = try gpa.create(SharedFontBlob);
+        var tf = parsed;
+        tf.data = backing.bytes;
+        node.* = .{
+            .gpa = gpa,
+            .backing = backing.retain(),
+            .bytes = backing.bytes,
             .ttf = tf,
         };
         return node;
@@ -863,8 +1171,9 @@ pub const SharedFontBlob = struct {
     pub fn release(self: *SharedFontBlob) void {
         if (self.refs.fetchSub(1, .acq_rel) == 1) {
             const gpa = self.gpa;
-            gpa.free(self.bytes);
+            const backing = self.backing;
             gpa.destroy(self);
+            backing.release();
         }
     }
 };
@@ -1342,4 +1651,281 @@ test "TtfFont parses post underline and OS/2 strikeout metrics with fallback" {
     try std.testing.expectApproxEqAbs(@as(f32, 2.6), dm.underline_offset, 1e-4);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), dm.strikeout_thickness, 1e-4);
     try std.testing.expectApproxEqAbs(@as(f32, 6.0), dm.strikeout_offset, 1e-4);
+}
+
+pub const TestTtfMetaOpts = struct {
+    family: []const u8 = "",
+    typo_family: []const u8 = "",
+    weight: u16 = 400,
+    italic: bool = false,
+    advance_w: u16 = 640,
+    mac_roman_only: bool = false,
+    use_head_mac_style_only: bool = false,
+};
+
+fn buildNameTable(gpa: std.mem.Allocator, opts: TestTtfMetaOpts) ![]u8 {
+    var recs: std.ArrayListUnmanaged(u8) = .empty;
+    defer recs.deinit(gpa);
+    var strs: std.ArrayListUnmanaged(u8) = .empty;
+    defer strs.deinit(gpa);
+
+    const addRec = struct {
+        fn run(
+            r: *std.ArrayListUnmanaged(u8),
+            s: *std.ArrayListUnmanaged(u8),
+            a: std.mem.Allocator,
+            pid: u16,
+            eid: u16,
+            lid: u16,
+            nid: u16,
+            text: []const u8,
+            utf16: bool,
+        ) !void {
+            const soff: u16 = @intCast(s.items.len);
+            if (utf16) {
+                for (text) |b| {
+                    var tmp: [2]u8 = undefined;
+                    std.mem.writeInt(u16, &tmp, b, .big);
+                    try s.appendSlice(a, &tmp);
+                }
+            } else {
+                try s.appendSlice(a, text);
+            }
+            const slen: u16 = @intCast(s.items.len - soff);
+            const vals = [_]u16{ pid, eid, lid, nid, slen, soff };
+            for (vals) |v| {
+                var tmp: [2]u8 = undefined;
+                std.mem.writeInt(u16, &tmp, v, .big);
+                try r.appendSlice(a, &tmp);
+            }
+        }
+    }.run;
+
+    var count: u16 = 0;
+    if (opts.family.len > 0) {
+        if (opts.mac_roman_only) {
+            try addRec(&recs, &strs, gpa, 1, 0, 0, 1, opts.family, false);
+        } else {
+            try addRec(&recs, &strs, gpa, 3, 1, 0x0409, 1, opts.family, true);
+        }
+        count += 1;
+    }
+    if (opts.typo_family.len > 0) {
+        try addRec(&recs, &strs, gpa, 3, 1, 0x0409, 16, opts.typo_family, true);
+        count += 1;
+    }
+
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(gpa);
+    const hdr = [_]u16{ 0, count, @intCast(6 + recs.items.len) };
+    for (hdr) |v| {
+        var tmp: [2]u8 = undefined;
+        std.mem.writeInt(u16, &tmp, v, .big);
+        try out.appendSlice(gpa, &tmp);
+    }
+    try out.appendSlice(gpa, recs.items);
+    try out.appendSlice(gpa, strs.items);
+    return out.toOwnedSlice(gpa);
+}
+
+/// Builds a valid SFNT TrueType test font with controllable `advance_w`, `weight`,
+/// `italic`, and `name` records (`OS/2` + `name` or `head.macStyle`-only fallback).
+pub fn buildTestTtfWithMeta(gpa: std.mem.Allocator, opts: TestTtfMetaOpts) ![]u8 {
+    const base_ttf = try buildMinimalTestTtf(gpa);
+    defer gpa.free(base_ttf);
+
+    const orig_n = std.mem.readInt(u16, base_ttf[4..6], .big);
+    const TableSlice = struct { tag: [4]u8, bytes: []const u8 };
+    var tables: std.ArrayListUnmanaged(TableSlice) = .empty;
+    defer tables.deinit(gpa);
+
+    var hmtx_copy: ?[]u8 = null;
+    defer if (hmtx_copy) |h| gpa.free(h);
+    var head_copy: ?[]u8 = null;
+    defer if (head_copy) |h| gpa.free(h);
+
+    var ti: usize = 0;
+    while (ti < orig_n) : (ti += 1) {
+        const rec = 12 + ti * 16;
+        var tag: [4]u8 = undefined;
+        @memcpy(&tag, base_ttf[rec .. rec + 4]);
+        const off = std.mem.readInt(u32, base_ttf[rec + 8 ..][0..4], .big);
+        const len = std.mem.readInt(u32, base_ttf[rec + 12 ..][0..4], .big);
+        var bytes = base_ttf[off .. off + len];
+        if (std.mem.eql(u8, &tag, "hmtx")) {
+            const hc = try gpa.dupe(u8, bytes);
+            hmtx_copy = hc;
+            // Glyph 1 ('A') advance width at offset 4.
+            if (hc.len >= 6) std.mem.writeInt(u16, hc[4..6], opts.advance_w, .big);
+            bytes = hc;
+        } else if (std.mem.eql(u8, &tag, "head") and opts.use_head_mac_style_only) {
+            const hc = try gpa.dupe(u8, bytes);
+            head_copy = hc;
+            var mac: u16 = 0;
+            if (opts.weight >= 600) mac |= 0x0001;
+            if (opts.italic) mac |= 0x0002;
+            if (hc.len >= 46) std.mem.writeInt(u16, hc[44..46], mac, .big);
+            bytes = hc;
+        }
+        try tables.append(gpa, .{ .tag = tag, .bytes = bytes });
+    }
+
+    var os2_buf: [68]u8 = @splat(0);
+    if (!opts.use_head_mac_style_only) {
+        std.mem.writeInt(u16, os2_buf[0..2], 2, .big); // version 2
+        std.mem.writeInt(u16, os2_buf[4..6], opts.weight, .big);
+        std.mem.writeInt(u16, os2_buf[6..8], 5, .big); // medium width
+        const fs_sel: u16 = if (opts.italic) 0x0001 else if (opts.weight >= 600) 0x0020 else 0x0040;
+        std.mem.writeInt(u16, os2_buf[62..64], fs_sel, .big);
+        try tables.append(gpa, .{ .tag = "OS/2".*, .bytes = &os2_buf });
+    }
+
+    var name_bytes: ?[]u8 = null;
+    defer if (name_bytes) |nb| gpa.free(nb);
+    if (opts.family.len > 0 or opts.typo_family.len > 0) {
+        const nb = try buildNameTable(gpa, opts);
+        name_bytes = nb;
+        try tables.append(gpa, .{ .tag = "name".*, .bytes = nb });
+    }
+
+    std.sort.insertion(TableSlice, tables.items, {}, struct {
+        fn less(_: void, a: TableSlice, b: TableSlice) bool {
+            return std.mem.order(u8, &a.tag, &b.tag) == .lt;
+        }
+    }.less);
+
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(gpa);
+    const putU16 = struct {
+        fn run(b: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, v: u16) !void {
+            var tmp: [2]u8 = undefined;
+            std.mem.writeInt(u16, &tmp, v, .big);
+            try b.appendSlice(a, &tmp);
+        }
+    }.run;
+    const putU32 = struct {
+        fn run(b: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, v: u32) !void {
+            var tmp: [4]u8 = undefined;
+            std.mem.writeInt(u32, &tmp, v, .big);
+            try b.appendSlice(a, &tmp);
+        }
+    }.run;
+
+    try putU32(&out, gpa, 0x00010000);
+    try putU16(&out, gpa, @intCast(tables.items.len));
+    try putU16(&out, gpa, 64);
+    try putU16(&out, gpa, 2);
+    try putU16(&out, gpa, 48);
+
+    var running_off: u32 = 12 + @as(u32, @intCast(tables.items.len)) * 16;
+    for (tables.items) |t| {
+        try out.appendSlice(gpa, &t.tag);
+        try putU32(&out, gpa, 0);
+        try putU32(&out, gpa, running_off);
+        try putU32(&out, gpa, @intCast(t.bytes.len));
+        running_off += @intCast((t.bytes.len + 3) & ~@as(usize, 3));
+    }
+    for (tables.items) |t| {
+        try out.appendSlice(gpa, t.bytes);
+        while ((out.items.len & 3) != 0) try out.append(gpa, 0);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+/// Packs two standalone TTF binaries into a valid 2-face TrueType Collection (`'ttcf'`).
+pub fn buildTestTtc2Faces(gpa: std.mem.Allocator, face0: []const u8, face1: []const u8) ![]u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(gpa);
+    const putU32 = struct {
+        fn run(b: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, v: u32) !void {
+            var tmp: [4]u8 = undefined;
+            std.mem.writeInt(u32, &tmp, v, .big);
+            try b.appendSlice(a, &tmp);
+        }
+    }.run;
+
+    const n0 = std.mem.readInt(u16, face0[4..6], .big);
+    const n1 = std.mem.readInt(u16, face1[4..6], .big);
+    const dir0_off: u32 = 20; // 12B ttcf header + 2 * 4B offsets
+    const dir1_off: u32 = dir0_off + 12 + @as(u32, n0) * 16;
+    const data0_off: u32 = dir1_off + 12 + @as(u32, n1) * 16;
+    const f0_payload = face0[12 + @as(usize, n0) * 16 ..];
+    const f1_payload = face1[12 + @as(usize, n1) * 16 ..];
+    const data1_off: u32 = data0_off + @as(u32, @intCast(f0_payload.len));
+
+    try out.appendSlice(gpa, "ttcf");
+    try putU32(&out, gpa, 0x00010000);
+    try putU32(&out, gpa, 2);
+    try putU32(&out, gpa, dir0_off);
+    try putU32(&out, gpa, dir1_off);
+
+    // Directory 0 with rebased table offsets
+    try out.appendSlice(gpa, face0[0..12]);
+    const base0: u32 = 12 + @as(u32, n0) * 16;
+    for (0..n0) |i| {
+        const rec = 12 + i * 16;
+        try out.appendSlice(gpa, face0[rec .. rec + 16]);
+        const dst = out.items[out.items.len - 16 ..];
+        const old_off = std.mem.readInt(u32, dst[8..12], .big);
+        std.mem.writeInt(u32, dst[8..12], data0_off + (old_off - base0), .big);
+    }
+    // Directory 1 with rebased table offsets
+    try out.appendSlice(gpa, face1[0..12]);
+    const base1: u32 = 12 + @as(u32, n1) * 16;
+    for (0..n1) |i| {
+        const rec = 12 + i * 16;
+        try out.appendSlice(gpa, face1[rec .. rec + 16]);
+        const dst = out.items[out.items.len - 16 ..];
+        const old_off = std.mem.readInt(u32, dst[8..12], .big);
+        std.mem.writeInt(u32, dst[8..12], data1_off + (old_off - base1), .big);
+    }
+    try out.appendSlice(gpa, f0_payload);
+    try out.appendSlice(gpa, f1_payload);
+    return out.toOwnedSlice(gpa);
+}
+
+test "Issue #46: parseFaceMeta extracts OS/2 weight/italic, head.macStyle fallback, name ID 16 > ID 1, Mac Roman & TTC faces" {
+    const gpa = std.testing.allocator;
+
+    const f_typo = try buildTestTtfWithMeta(gpa, .{
+        .family = "LegacyFam",
+        .typo_family = "TypoFam",
+        .weight = 700,
+        .italic = true,
+        .advance_w = 800,
+    });
+    defer gpa.free(f_typo);
+    try std.testing.expectEqual(@as(u32, 1), TtfFont.faceCount(f_typo));
+    const m1 = try TtfFont.parseFaceMeta(f_typo, 0);
+    try std.testing.expectEqualStrings("TypoFam", m1.family());
+    try std.testing.expectEqual(ir.FontWeight.w700, m1.weight);
+    try std.testing.expectEqual(ir.FontStyle.italic, m1.style);
+
+    const f_mac = try buildTestTtfWithMeta(gpa, .{
+        .family = "MacFam",
+        .weight = 700,
+        .italic = true,
+        .mac_roman_only = true,
+        .use_head_mac_style_only = true,
+    });
+    defer gpa.free(f_mac);
+    const m2 = try TtfFont.parseFaceMeta(f_mac, 0);
+    try std.testing.expectEqualStrings("MacFam", m2.family());
+    try std.testing.expectEqual(ir.FontWeight.w700, m2.weight);
+    try std.testing.expectEqual(ir.FontStyle.italic, m2.style);
+
+    const f0 = try buildTestTtfWithMeta(gpa, .{ .family = "TtcZero", .weight = 400, .advance_w = 500 });
+    defer gpa.free(f0);
+    const f1 = try buildTestTtfWithMeta(gpa, .{ .family = "TtcOne", .weight = 700, .advance_w = 800 });
+    defer gpa.free(f1);
+    const ttc = try buildTestTtc2Faces(gpa, f0, f1);
+    defer gpa.free(ttc);
+    try std.testing.expectEqual(@as(u32, 2), TtfFont.faceCount(ttc));
+    const mt0 = try TtfFont.parseFaceMeta(ttc, 0);
+    const mt1 = try TtfFont.parseFaceMeta(ttc, 1);
+    try std.testing.expectEqualStrings("TtcZero", mt0.family());
+    try std.testing.expectEqual(ir.FontWeight.w400, mt0.weight);
+    try std.testing.expectEqualStrings("TtcOne", mt1.family());
+    try std.testing.expectEqual(ir.FontWeight.w700, mt1.weight);
+    try std.testing.expectError(error.InvalidFontData, TtfFont.parseFaceMeta(ttc, 2));
 }

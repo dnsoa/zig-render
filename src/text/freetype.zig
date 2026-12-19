@@ -274,11 +274,45 @@ pub const FtFace = struct {
     mu: types.AtomicSpinLock = .{},
     lib: *FtLibrary,
     raw: ?*FT_FaceRec = null,
-    owned_bytes: []u8,
+    backing: *ttf.SharedFontBytes,
     stable_id: u64,
     face_index: u32,
     has_color: bool,
     has_var: bool,
+
+    pub fn createFromSharedBytes(
+        gpa: std.mem.Allocator,
+        lib: *FtLibrary,
+        backing: *ttf.SharedFontBytes,
+        face_index: u32,
+    ) !*FtFace {
+        if (comptime !types.use_freetype) return error.FreeTypeUnavailable;
+        const bytes = backing.bytes;
+        if (bytes.len < 12 or !ttf.TtfFont.looksLikeSfntHeader(bytes[0..@min(bytes.len, 64)])) {
+            return error.InvalidFontData;
+        }
+        const lib_h = try lib.ensure();
+
+        var raw_face: ?*FT_FaceRec = null;
+        if (ft_c.FT_New_Memory_Face(lib_h, bytes.ptr, @intCast(bytes.len), @intCast(face_index), &raw_face) != 0 or raw_face == null) {
+            return error.InvalidFontData;
+        }
+        errdefer _ = ft_c.FT_Done_Face(raw_face);
+
+        const node = try gpa.create(FtFace);
+        const flags = raw_face.?.face_flags;
+        node.* = .{
+            .gpa = gpa,
+            .lib = lib.retain(),
+            .raw = raw_face,
+            .backing = backing.retain(),
+            .stable_id = types.nextStableFontId(),
+            .face_index = face_index,
+            .has_color = (flags & FT_FACE_FLAG_COLOR) != 0,
+            .has_var = (flags & FT_FACE_FLAG_MULTIPLE_MASTERS) != 0,
+        };
+        return node;
+    }
 
     pub fn createFromBytes(
         gpa: std.mem.Allocator,
@@ -290,29 +324,9 @@ pub const FtFace = struct {
         if (bytes.len < 12 or !ttf.TtfFont.looksLikeSfntHeader(bytes[0..@min(bytes.len, 64)])) {
             return error.InvalidFontData;
         }
-        const lib_h = try lib.ensure();
-        const copy = try gpa.dupe(u8, bytes);
-        errdefer gpa.free(copy);
-
-        var raw_face: ?*FT_FaceRec = null;
-        if (ft_c.FT_New_Memory_Face(lib_h, copy.ptr, @intCast(copy.len), @intCast(face_index), &raw_face) != 0 or raw_face == null) {
-            return error.InvalidFontData;
-        }
-        errdefer _ = ft_c.FT_Done_Face(raw_face);
-
-        const node = try gpa.create(FtFace);
-        const flags = raw_face.?.face_flags;
-        node.* = .{
-            .gpa = gpa,
-            .lib = lib.retain(),
-            .raw = raw_face,
-            .owned_bytes = copy,
-            .stable_id = types.nextStableFontId(),
-            .face_index = face_index,
-            .has_color = (flags & FT_FACE_FLAG_COLOR) != 0,
-            .has_var = (flags & FT_FACE_FLAG_MULTIPLE_MASTERS) != 0,
-        };
-        return node;
+        const backing = try ttf.SharedFontBytes.createCopy(gpa, bytes);
+        defer backing.release();
+        return createFromSharedBytes(gpa, lib, backing, face_index);
     }
 
     pub fn createFromPath(
@@ -361,8 +375,12 @@ pub const FtFace = struct {
             buf.deinit(gpa);
             return null;
         };
-        defer gpa.free(owned);
-        return createFromBytes(gpa, lib, owned, face_index) catch null;
+        const backing = ttf.SharedFontBytes.createOwnedGpa(gpa, owned) catch {
+            gpa.free(owned);
+            return null;
+        };
+        defer backing.release();
+        return createFromSharedBytes(gpa, lib, backing, face_index) catch null;
     }
 
     pub fn retain(self: *FtFace) *FtFace {
@@ -376,9 +394,10 @@ pub const FtFace = struct {
                 if (self.raw) |r| _ = ft_c.FT_Done_Face(r);
             }
             const lib = self.lib;
+            const backing = self.backing;
             const gpa = self.gpa;
-            gpa.free(self.owned_bytes);
             gpa.destroy(self);
+            backing.release();
             lib.release();
         }
     }

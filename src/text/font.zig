@@ -81,13 +81,31 @@ fn hookTypoRelease(raw: ?*anyopaque) void {
 fn hookTypoRegisterFont(raw_typo: ?*anyopaque, font_bytes: []const u8, family_alias: []const u8) anyerror!void {
     const p = raw_typo orelse return error.TypoContextUnavailable;
     const ctx: *TypoContext = @ptrCast(@alignCast(p));
-    try ctx.registerFont(font_bytes, family_alias);
+    var resolved_buf: [256]u8 = undefined;
+    _ = try ctx.registerFontEx(font_bytes, null, null, .{ .family_alias = family_alias }, &resolved_buf);
+}
+
+fn hookTypoRegisterFontEx(
+    raw_typo: ?*anyopaque,
+    font_bytes: []const u8,
+    on_release: ?ir.FontBufferReleaseFn,
+    release_ctx: ?*anyopaque,
+    opts: ir.MemoryFontOptions,
+    resolved_family_buf: *[256]u8,
+) anyerror![]const u8 {
+    const p = raw_typo orelse {
+        if (on_release) |cb| cb(release_ctx, font_bytes);
+        return error.TypoContextUnavailable;
+    };
+    const ctx: *TypoContext = @ptrCast(@alignCast(p));
+    return ctx.registerFontEx(font_bytes, on_release, release_ctx, opts, resolved_family_buf);
 }
 
 pub const canvas_hooks: ir.CanvasHooks = .{
     .typo_create = hookTypoCreate,
     .typo_release = hookTypoRelease,
     .typo_register_font = hookTypoRegisterFont,
+    .typo_register_font_ex = hookTypoRegisterFontEx,
     .paragraph_build = paragraphBuild,
     .paragraph_build_headless = layout.paragraphBuildHeadless,
 };
@@ -95,8 +113,11 @@ pub const canvas_hooks: ir.CanvasHooks = .{
 pub const MemoryFontEntry = struct {
     stable_id: u64,
     alias: []u8,
+    weight: ir.FontWeight = .w400,
+    style: ir.FontStyle = .normal,
+    face_index: u32 = 0,
+    backing: ?*ttf.SharedFontBytes = null,
     shared_ttf: ?*SharedFontBlob = null,
-    cg_owned_bytes: ?[]u8 = null,
     apple_cgfont: ?*anyopaque = null,
     dw_blob: ?*win_dwrite.DwMemBlob = null,
     dw_face: ?*anyopaque = null,
@@ -176,21 +197,25 @@ pub const TypoContext = struct {
         return ctx;
     }
 
+    fn deinitEntry(gpa: std.mem.Allocator, entry: MemoryFontEntry) void {
+        shaper_hb.releaseHbFace(entry.hb_face);
+        if (entry.ft_face) |ff| ff.release();
+        if (comptime is_apple_ct) {
+            if (entry.apple_cgfont) |cg| types.zrCtReleaseRefFn(cg);
+        }
+        if (comptime is_win_dwrite) {
+            if (entry.dw_face) |df| win_dwrite.comRelease(df);
+            if (entry.dw_blob) |db| db.release();
+        }
+        if (entry.shared_ttf) |st| st.release();
+        if (entry.backing) |b| b.release();
+        gpa.free(entry.alias);
+    }
+
     pub fn destroy(self: *TypoContext) void {
         const gpa = self.gpa;
         for (self.fonts.items) |entry| {
-            shaper_hb.releaseHbFace(entry.hb_face);
-            if (entry.ft_face) |ff| ff.release();
-            if (comptime is_apple_ct) {
-                if (entry.apple_cgfont) |cg| types.zrCtReleaseRefFn(cg);
-            }
-            if (comptime is_win_dwrite) {
-                if (entry.dw_face) |df| win_dwrite.comRelease(df);
-                if (entry.dw_blob) |db| db.release();
-            }
-            if (entry.shared_ttf) |st| st.release();
-            if (entry.cg_owned_bytes) |cb| gpa.free(cb);
-            gpa.free(entry.alias);
+            deinitEntry(gpa, entry);
         }
         self.fonts.deinit(gpa);
         self.hb_mem_fonts.deinit(gpa);
@@ -224,106 +249,190 @@ pub const TypoContext = struct {
     }
 
     pub fn registerFont(self: *TypoContext, font_bytes: []const u8, family_alias: []const u8) !void {
-        const owned_bytes = try self.gpa.dupe(u8, font_bytes);
-        var bytes_moved_to_shared = false;
-        errdefer if (!bytes_moved_to_shared) self.gpa.free(owned_bytes);
-
-        var shared_ttf: ?*SharedFontBlob = null;
-        if (SharedFontBlob.createOwned(self.gpa, owned_bytes)) |sb| {
-            shared_ttf = sb;
-            bytes_moved_to_shared = true;
-        } else |_| {}
-        errdefer if (shared_ttf) |sb| sb.release();
-
-        var ft_face: ?*ft.FtFace = null;
-        var hb_face: ?*anyopaque = null;
-        if (comptime types.use_freetype) {
-            if (ft.FtFace.createFromBytes(self.gpa, self.ft_lib, font_bytes, 0)) |ff| {
-                ft_face = ff;
-                if (comptime types.use_harfbuzz) {
-                    hb_face = shaper_hb.createHbFaceFromBytes(ff.owned_bytes, 0);
-                }
-            } else |_| {}
-        }
-        errdefer shaper_hb.releaseHbFace(hb_face);
-        errdefer if (ft_face) |ff| ff.release();
-
-        var cg_font: ?*anyopaque = null;
-        if (comptime is_apple_ct) {
-            const src_slice = if (shared_ttf) |sb| sb.bytes else owned_bytes;
-            cg_font = types.zrCtRegisterFontBytesFn(src_slice.ptr, src_slice.len);
-        }
-        errdefer if (comptime is_apple_ct) if (cg_font) |cg| types.zrCtReleaseRefFn(cg);
-
-        var dw_blob: ?*win_dwrite.DwMemBlob = null;
-        var dw_face: ?*anyopaque = null;
-        if (comptime is_win_dwrite) {
-            if (win_dwrite.DwMemBlob.create(self.gpa, font_bytes)) |db| {
-                if (win_dwrite.createMemoryFontFace(db)) |df| {
-                    dw_blob = db;
-                    dw_face = df;
-                } else {
-                    db.release();
-                }
-            } else |_| {}
-        }
-        errdefer if (comptime is_win_dwrite) {
-            if (dw_face) |df| win_dwrite.comRelease(df);
-            if (dw_blob) |db| db.release();
-        };
-
-        if (shared_ttf == null and cg_font == null and dw_face == null and ft_face == null) {
-            return error.InvalidFontData;
-        }
-
-        const owned_alias = try self.gpa.dupe(u8, family_alias);
-        errdefer self.gpa.free(owned_alias);
-
-        if (!bytes_moved_to_shared and cg_font == null) {
-            self.gpa.free(owned_bytes);
-            bytes_moved_to_shared = true;
-        }
-
-        const stable_id = types.nextStableFontId();
-        self.mu.lock();
-        defer self.mu.unlock();
-        try self.fonts.append(self.gpa, .{
-            .stable_id = stable_id,
-            .alias = owned_alias,
-            .shared_ttf = shared_ttf,
-            .cg_owned_bytes = if (bytes_moved_to_shared) null else owned_bytes,
-            .apple_cgfont = cg_font,
-            .dw_blob = dw_blob,
-            .dw_face = dw_face,
-            .ft_face = ft_face,
-            .hb_face = hb_face,
-        });
-        self.hb_mem_fonts.append(self.gpa, .{
-            .stable_id = stable_id,
-            .alias = owned_alias,
-            .shared_ttf = shared_ttf,
-            .apple_cgfont = cg_font,
-            .dw_blob = dw_blob,
-            .dw_face = dw_face,
-            .ft_face = ft_face,
-            .hb_face = hb_face,
-        }) catch |err| {
-            _ = self.fonts.pop();
-            return err;
-        };
+        var resolved_buf: [256]u8 = undefined;
+        _ = try self.registerFontEx(font_bytes, null, null, .{ .family_alias = family_alias }, &resolved_buf);
     }
 
-    pub fn findAlias(self: *TypoContext, family: []const u8) ?*const MemoryFontEntry {
+    /// Extended registration supporting zero-copy caller-owned buffers, automatic `name`-table
+    /// family extraction, `OS/2`/`head` weight/style metadata (with optional overrides), and `.ttc`
+    /// face indexing or full-collection registration sharing a single `SharedFontBytes` ref.
+    /// Ownership contract: when `on_release` is non-null, it is ALWAYS invoked exactly once —
+    /// either before returning an error or after all derived references drop.
+    pub fn registerFontEx(
+        self: *TypoContext,
+        font_bytes: []const u8,
+        on_release: ?ir.FontBufferReleaseFn,
+        release_ctx: ?*anyopaque,
+        opts: ir.MemoryFontOptions,
+        resolved_family_buf: *[256]u8,
+    ) ![]const u8 {
+        if (font_bytes.len == 0) {
+            if (on_release) |cb| cb(release_ctx, font_bytes);
+            return error.InvalidFontData;
+        }
+        const backing: *ttf.SharedFontBytes = if (on_release != null)
+            try ttf.SharedFontBytes.createExternal(self.gpa, font_bytes, on_release, release_ctx)
+        else
+            try ttf.SharedFontBytes.createCopy(self.gpa, font_bytes);
+        defer backing.release();
+
+        const total_faces = ttf.TtfFont.faceCount(backing.bytes);
+        if (total_faces == 0) return error.InvalidFontData;
+        const start_fi: u32 = if (opts.register_all_faces) 0 else (opts.face_index orelse 0);
+        const end_fi: u32 = if (opts.register_all_faces) total_faces else (start_fi + 1);
+        if (start_fi >= total_faces or end_fi > total_faces) return error.InvalidFontData;
+
+        const alias_override: ?[]const u8 = if (opts.family_alias) |a| (if (a.len > 0) a else null) else null;
+
+        self.mu.lock();
+        const initial_len = self.fonts.items.len;
+        self.mu.unlock();
+        errdefer {
+            self.mu.lock();
+            while (self.fonts.items.len > initial_len) {
+                const popped = self.fonts.pop().?;
+                if (self.hb_mem_fonts.items.len > initial_len) {
+                    _ = self.hb_mem_fonts.pop();
+                }
+                deinitEntry(self.gpa, popped);
+            }
+            self.mu.unlock();
+        }
+
+        var first_resolved_len: usize = 0;
+        var fi: u32 = start_fi;
+        while (fi < end_fi) : (fi += 1) {
+            const meta = try ttf.TtfFont.parseFaceMeta(backing.bytes, fi);
+            const fam = alias_override orelse meta.family();
+            if (fam.len == 0) return error.InvalidFontData;
+            const weight = opts.weight orelse meta.weight;
+            const style = opts.style orelse meta.style;
+
+            var shared_ttf: ?*SharedFontBlob = null;
+            if (SharedFontBlob.createFromSharedBytes(self.gpa, backing, fi)) |sb| {
+                shared_ttf = sb;
+            } else |_| {}
+            errdefer if (shared_ttf) |sb| sb.release();
+
+            var ft_face: ?*ft.FtFace = null;
+            var hb_face: ?*anyopaque = null;
+            if (comptime types.use_freetype) {
+                if (ft.FtFace.createFromSharedBytes(self.gpa, self.ft_lib, backing, fi)) |ff| {
+                    ft_face = ff;
+                    if (comptime types.use_harfbuzz) {
+                        hb_face = shaper_hb.createHbFaceFromSharedBytes(backing, fi);
+                    }
+                } else |_| {}
+            }
+            errdefer shaper_hb.releaseHbFace(hb_face);
+            errdefer if (ft_face) |ff| ff.release();
+
+            var cg_font: ?*anyopaque = null;
+            if (comptime is_apple_ct) {
+                cg_font = types.zrCtRegisterFontBytesFaceFn(backing.bytes.ptr, backing.bytes.len, fi);
+            }
+            errdefer if (comptime is_apple_ct) if (cg_font) |cg| types.zrCtReleaseRefFn(cg);
+
+            var dw_blob: ?*win_dwrite.DwMemBlob = null;
+            var dw_face: ?*anyopaque = null;
+            if (comptime is_win_dwrite) {
+                if (win_dwrite.DwMemBlob.createFromShared(self.gpa, backing)) |db| {
+                    if (win_dwrite.createMemoryFontFace(db, fi)) |df| {
+                        dw_blob = db;
+                        dw_face = df;
+                    } else {
+                        db.release();
+                    }
+                } else |_| {}
+            }
+            errdefer if (comptime is_win_dwrite) {
+                if (dw_face) |df| win_dwrite.comRelease(df);
+                if (dw_blob) |db| db.release();
+            };
+
+            if (shared_ttf == null and cg_font == null and dw_face == null and ft_face == null) {
+                return error.InvalidFontData;
+            }
+
+            const owned_alias = try self.gpa.dupe(u8, fam);
+            errdefer self.gpa.free(owned_alias);
+
+            const stable_id = types.nextStableFontId();
+            const entry_backing = backing.retain();
+            var committed = false;
+            errdefer if (!committed) entry_backing.release();
+
+            self.mu.lock();
+            self.fonts.append(self.gpa, .{
+                .stable_id = stable_id,
+                .alias = owned_alias,
+                .weight = weight,
+                .style = style,
+                .face_index = fi,
+                .backing = entry_backing,
+                .shared_ttf = shared_ttf,
+                .apple_cgfont = cg_font,
+                .dw_blob = dw_blob,
+                .dw_face = dw_face,
+                .ft_face = ft_face,
+                .hb_face = hb_face,
+            }) catch |err| {
+                self.mu.unlock();
+                return err;
+            };
+            self.hb_mem_fonts.append(self.gpa, .{
+                .stable_id = stable_id,
+                .alias = owned_alias,
+                .weight = weight,
+                .style = style,
+                .face_index = fi,
+                .shared_ttf = shared_ttf,
+                .apple_cgfont = cg_font,
+                .dw_blob = dw_blob,
+                .dw_face = dw_face,
+                .ft_face = ft_face,
+                .hb_face = hb_face,
+            }) catch |err| {
+                _ = self.fonts.pop();
+                self.mu.unlock();
+                return err;
+            };
+            committed = true;
+            self.mu.unlock();
+
+            if (fi == start_fi) {
+                const n = @min(fam.len, resolved_family_buf.len);
+                @memcpy(resolved_family_buf[0..n], fam[0..n]);
+                first_resolved_len = n;
+            }
+        }
+        return resolved_family_buf[0..first_resolved_len];
+    }
+
+    pub fn findAlias(
+        self: *TypoContext,
+        family: []const u8,
+        req_weight: ir.FontWeight,
+        req_style: ir.FontStyle,
+    ) ?*const MemoryFontEntry {
         self.mu.lock();
         defer self.mu.unlock();
+        var best: ?*const MemoryFontEntry = null;
+        var best_score: u32 = std.math.maxInt(u32);
         var i = self.fonts.items.len;
         while (i > 0) {
             i -= 1;
-            if (std.ascii.eqlIgnoreCase(self.fonts.items[i].alias, family)) {
-                return &self.fonts.items[i];
+            const entry = &self.fonts.items[i];
+            if (std.ascii.eqlIgnoreCase(entry.alias, family)) {
+                const score = shaper_hb.matchMemoryFontScore(entry.weight, entry.style, req_weight, req_style);
+                if (score < best_score) {
+                    best_score = score;
+                    best = entry;
+                    if (score == 0) return best;
+                }
             }
         }
-        return null;
+        return best;
     }
 
     fn resolvePrimarySystemFont(self: *TypoContext, family: []const u8) ?*SharedFontBlob {
@@ -733,7 +842,7 @@ pub fn paragraphBuild(
                         try shapeLineSegment(
                             gpa,
                             typo,
-                            typo.findAlias(ell_st.family),
+                            typo.findAlias(ell_st.family, ell_st.weight, ell_st.style),
                             ell_st,
                             @max(1.0, ell_st.size),
                             @max(1.0, ell_st.line_height_multiplier),
@@ -889,7 +998,7 @@ pub fn paragraphBuild(
                     try shapeLineSegment(
                         gpa,
                         typo,
-                        typo.findAlias(ell_st.family),
+                        typo.findAlias(ell_st.family, ell_st.weight, ell_st.style),
                         ell_st,
                         @max(1.0, ell_st.size),
                         @max(1.0, ell_st.line_height_multiplier),
@@ -1316,7 +1425,7 @@ fn shapeSpanIntoAtoms(
 ) !void {
     const safe_size = @max(1.0, st.size);
     const line_mult = @max(1.0, st.line_height_multiplier);
-    const mem_entry = typo.findAlias(st.family);
+    const mem_entry = typo.findAlias(st.family, st.weight, st.style);
 
     // Split by '\n' / '\r\n' first so shaping never crosses explicit hard line breaks.
     var seg_start: usize = span_start;
@@ -2228,6 +2337,156 @@ test "R1-H1: BiDi visual reordering preserves ClusterRecord utf8_start ordering 
 
     const hit_heb2 = para.hitTestPoint(.{ .x = pi.clusters[3].visual_x + pi.clusters[3].advance * 0.25, .y = 4.0 });
     try std.testing.expect(hit_heb2.byte_offset == 4 or hit_heb2.byte_offset == 6);
+}
+
+test "Issue #46: weight/italic matching (HarfBuzz + pure-Zig), auto family, TTC faces, zero-copy release balance & OOM sweep" {
+    const gpa = std.testing.allocator;
+
+    const reg_bytes = try ttf.buildTestTtfWithMeta(gpa, .{
+        .family = "MatchFam",
+        .weight = 400,
+        .italic = false,
+        .advance_w = 500,
+    });
+    defer gpa.free(reg_bytes);
+    const bold_bytes = try ttf.buildTestTtfWithMeta(gpa, .{
+        .family = "MatchFam",
+        .typo_family = "MatchTypo",
+        .weight = 700,
+        .italic = false,
+        .advance_w = 800,
+    });
+    defer gpa.free(bold_bytes);
+    const italic_bytes = try ttf.buildTestTtfWithMeta(gpa, .{
+        .family = "MatchFam",
+        .weight = 400,
+        .italic = true,
+        .advance_w = 650,
+    });
+    defer gpa.free(italic_bytes);
+
+    // 1. Same family alias: Regular registered first, then Bold, then Italic.
+    {
+        const ctx = TypoContext.create(gpa).?;
+        defer ctx.destroy();
+        var buf: [256]u8 = undefined;
+        _ = try ctx.registerFontEx(reg_bytes, null, null, .{ .family_alias = "SameFam" }, &buf);
+        _ = try ctx.registerFontEx(bold_bytes, null, null, .{ .family_alias = "SameFam" }, &buf);
+        _ = try ctx.registerFontEx(italic_bytes, null, null, .{ .family_alias = "SameFam" }, &buf);
+
+        // Pure-Zig findAlias selects exact weight/style & CSS Level 4 fallbacks.
+        try std.testing.expectEqual(ir.FontWeight.w400, ctx.findAlias("SameFam", .w400, .normal).?.weight);
+        try std.testing.expectEqual(ir.FontStyle.normal, ctx.findAlias("SameFam", .w400, .normal).?.style);
+        try std.testing.expectEqual(ir.FontWeight.w700, ctx.findAlias("SameFam", .w700, .normal).?.weight);
+        try std.testing.expectEqual(ir.FontStyle.italic, ctx.findAlias("SameFam", .w400, .italic).?.style);
+        // CSS Fonts Level 4: w600 (>500) prefers >=600 ascending -> w700; w300 (<400) prefers >300 -> w400.
+        try std.testing.expectEqual(ir.FontWeight.w700, ctx.findAlias("SameFam", .w600, .normal).?.weight);
+        try std.testing.expectEqual(ir.FontWeight.w400, ctx.findAlias("SameFam", .w300, .normal).?.weight);
+
+        // Verify Paragraph widths via paragraphBuild (exercises HarfBuzz on Linux/macOS or pure-Zig fallback).
+        const measure = struct {
+            fn width(a: std.mem.Allocator, c: *TypoContext, w: ir.FontWeight, s: ir.FontStyle) !f32 {
+                const txt = "AAAA";
+                const spans = [_]ir.SpanOp{
+                    .{ .push = .{ .family = "SameFam", .size = 20.0, .weight = w, .style = s } },
+                    .{ .text = .{ .start = 0, .len = @intCast(txt.len) } },
+                    .pop,
+                };
+                var p = try paragraphBuild(a, c, .{}, &spans, txt, 500.0);
+                defer p.release();
+                return p.lines()[0].width;
+            }
+        }.width;
+
+        const w_reg = try measure(gpa, ctx, .w400, .normal);
+        const w_bold = try measure(gpa, ctx, .w700, .normal);
+        const w_ital = try measure(gpa, ctx, .w400, .italic);
+        const w_600 = try measure(gpa, ctx, .w600, .normal);
+        const w_300 = try measure(gpa, ctx, .w300, .normal);
+        try std.testing.expect(w_reg < w_ital);
+        try std.testing.expect(w_ital < w_bold);
+        try std.testing.expectApproxEqAbs(w_bold, w_600, 0.5);
+        try std.testing.expectApproxEqAbs(w_reg, w_300, 0.5);
+    }
+
+    // 2. Auto family extraction (family_alias = null and "") + TTC face_index & register_all_faces.
+    {
+        const ttc = try ttf.buildTestTtc2Faces(gpa, reg_bytes, bold_bytes);
+        defer gpa.free(ttc);
+
+        const ctx = TypoContext.create(gpa).?;
+        defer ctx.destroy();
+        var buf: [256]u8 = undefined;
+        const auto_name = try ctx.registerFontEx(bold_bytes, null, null, .{ .family_alias = null }, &buf);
+        try std.testing.expectEqualStrings("MatchTypo", auto_name);
+        const auto_empty = try ctx.registerFontEx(reg_bytes, null, null, .{ .family_alias = "" }, &buf);
+        try std.testing.expectEqualStrings("MatchFam", auto_empty);
+
+        // Single TTC face_index = 1
+        const ttc_one = try ctx.registerFontEx(ttc, null, null, .{
+            .family_alias = "TtcPickOne",
+            .face_index = 1,
+        }, &buf);
+        try std.testing.expectEqualStrings("TtcPickOne", ttc_one);
+        try std.testing.expectEqual(@as(u32, 1), ctx.findAlias("TtcPickOne", .w400, .normal).?.face_index);
+        try std.testing.expectEqual(ir.FontWeight.w700, ctx.findAlias("TtcPickOne", .w400, .normal).?.weight);
+
+        // register_all_faces = true registers both face 0 (w400) and face 1 (w700) under shared alias.
+        _ = try ctx.registerFontEx(ttc, null, null, .{
+            .family_alias = "TtcBoth",
+            .register_all_faces = true,
+        }, &buf);
+        try std.testing.expectEqual(@as(u32, 0), ctx.findAlias("TtcBoth", .w400, .normal).?.face_index);
+        try std.testing.expectEqual(@as(u32, 1), ctx.findAlias("TtcBoth", .w700, .normal).?.face_index);
+    }
+
+    // 3. Zero-copy release callback balance (Paragraph outliving FontContext) & OOM sweep.
+    {
+        const RelState = struct {
+            count: std.atomic.Value(u32) = .init(0),
+            fn cb(raw: ?*anyopaque, _: []const u8) void {
+                const st: *@This() = @ptrCast(@alignCast(raw.?));
+                _ = st.count.fetchAdd(1, .acq_rel);
+            }
+        };
+        const Bound = ir.BoundBuilders(&canvas_hooks, true);
+
+        var rel: RelState = .{};
+        var fc = Bound.FontContext.init(gpa);
+        try fc.registerMemoryFontOwned(reg_bytes, RelState.cb, &rel, .{ .family_alias = "OwnedFam" });
+        try std.testing.expectEqual(@as(u32, 0), rel.count.load(.acquire));
+
+        const txt = "AA";
+        const spans = [_]ir.SpanOp{
+            .{ .push = .{ .family = "OwnedFam", .size = 18.0 } },
+            .{ .text = .{ .start = 0, .len = @intCast(txt.len) } },
+            .pop,
+        };
+        var para = try paragraphBuild(gpa, fc.native_typo.?, .{}, &spans, txt, 400.0);
+        fc.deinit();
+        // Paragraph still holds references on native backends or drops once released.
+        para.release();
+        try std.testing.expectEqual(@as(u32, 1), rel.count.load(.acquire));
+
+        // FailingAllocator OOM sweep: 0 leaks and on_release called exactly once on every attempt.
+        var fail_idx: usize = 0;
+        var saw_ok = false;
+        while (fail_idx < 64) : (fail_idx += 1) {
+            var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
+            var r2: RelState = .{};
+            var fc2 = Bound.FontContext.init(fa.allocator());
+            if (fc2.registerMemoryFontOwned(bold_bytes, RelState.cb, &r2, .{ .family_alias = null })) |_| {
+                fc2.deinit();
+                try std.testing.expectEqual(@as(u32, 1), r2.count.load(.acquire));
+                saw_ok = true;
+                break;
+            } else |_| {
+                fc2.deinit();
+                try std.testing.expectEqual(@as(u32, 1), r2.count.load(.acquire));
+            }
+        }
+        try std.testing.expect(saw_ok);
+    }
 }
 
 test {
