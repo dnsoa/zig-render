@@ -62,12 +62,14 @@ pub const PlatformBuffer = union(enum) {
     iosurface: struct {
         surface: *anyopaque,
         format: BufferFormat,
+        buffer_key: u64 = 0,
     },
     /// Windows DXGI NT shared `ID3D11Texture2D` handle (with optional `IDXGIKeyedMutex`).
     dxgi_shared: struct {
         handle: *anyopaque,
         keyed_mutex: bool = false,
         format: BufferFormat,
+        buffer_key: u64 = 0,
     },
     /// Linux DRM/DMABUF multi-plane descriptor with format modifier.
     dmabuf: struct {
@@ -76,11 +78,13 @@ pub const PlatformBuffer = union(enum) {
         planes: [4]DmabufPlane = @splat(.{}),
         plane_count: u8,
         format: BufferFormat,
+        buffer_key: u64 = 0,
     },
     /// Android NDK `AHardwareBuffer*`.
     ahardware_buffer: struct {
         buffer: *anyopaque,
         format: BufferFormat,
+        buffer_key: u64 = 0,
     },
 };
 
@@ -96,6 +100,11 @@ pub const ImportCaps = packed struct(u8) {
     _pad: u1 = 0,
 
     pub const headless: ImportCaps = .{};
+};
+
+pub const ImportInfo = struct {
+    caps: ImportCaps = .{},
+    adapter_luid: ?[8]u8 = null,
 };
 
 pub const ReleaseFn = *const fn (ctx: ?*anyopaque) callconv(.c) void;
@@ -130,6 +139,8 @@ pub const ExternalTextureRegistry = struct {
     mu: std.Io.Mutex = .init,
     slots: std.ArrayListUnmanaged(Slot) = .empty,
     free_list: std.ArrayListUnmanaged(u32) = .empty,
+    debug_active_producers: if (std.debug.runtime_safety) std.atomic.Value(u32) else void =
+        if (std.debug.runtime_safety) .init(0) else {},
 
     const RetiringFrame = struct {
         frame: ExternalFrame,
@@ -140,10 +151,14 @@ pub const ExternalTextureRegistry = struct {
     const Slot = struct {
         generation: u32 = 1,
         alive: bool = false,
+        zombie: bool = false,
         frame_gen: u64 = 0,
         staged: ?ExternalFrame = null,
         active: ?ExternalFrame = null,
         active_gen: u64 = 0,
+        active_seq: u64 = 0,
+        active_single_window: u32 = 0,
+        active_multi_window: bool = false,
         retiring: [MAX_RETIRING_PER_SLOT]RetiringFrame = undefined,
         retiring_len: u8 = 0,
     };
@@ -152,7 +167,23 @@ pub const ExternalTextureRegistry = struct {
         return .{ .gpa = gpa, .io = io };
     }
 
+    pub fn debugAcquireProducer(self: *ExternalTextureRegistry) void {
+        if (comptime std.debug.runtime_safety) {
+            _ = self.debug_active_producers.fetchAdd(1, .acq_rel);
+        }
+    }
+
+    pub fn debugReleaseProducer(self: *ExternalTextureRegistry) void {
+        if (comptime std.debug.runtime_safety) {
+            const prev = self.debug_active_producers.fetchSub(1, .acq_rel);
+            std.debug.assert(prev > 0);
+        }
+    }
+
     pub fn deinit(self: *ExternalTextureRegistry) void {
+        if (comptime std.debug.runtime_safety) {
+            std.debug.assert(self.debug_active_producers.load(.acquire) == 0);
+        }
         var to_release: std.ArrayListUnmanaged(ExternalFrame) = .empty;
         defer to_release.deinit(self.gpa);
 
@@ -171,6 +202,7 @@ pub const ExternalTextureRegistry = struct {
             }
             s.retiring_len = 0;
             s.alive = false;
+            s.zombie = false;
         }
         self.slots.deinit(self.gpa);
         self.slots = .empty;
@@ -188,12 +220,21 @@ pub const ExternalTextureRegistry = struct {
         if (self.free_list.pop()) |idx| {
             var s = &self.slots.items[idx];
             s.alive = true;
+            s.zombie = false;
             s.frame_gen = 0;
+            s.staged = null;
+            s.active = null;
+            s.active_gen = 0;
+            s.active_seq = 0;
+            s.active_single_window = 0;
+            s.active_multi_window = false;
             s.retiring_len = 0;
             return ExternalStreamId.pack(idx, s.generation);
         }
 
         const idx: u32 = @intCast(self.slots.items.len);
+        // Pre-reserve free_list so slot recycling in unregister/onFramePresented never allocates.
+        try self.free_list.ensureTotalCapacity(self.gpa, self.slots.items.len + 1);
         try self.slots.append(self.gpa, .{
             .generation = 1,
             .alive = true,
@@ -201,8 +242,14 @@ pub const ExternalTextureRegistry = struct {
         return ExternalStreamId.pack(idx, 1);
     }
 
+    pub fn isStreamAlive(self: *ExternalTextureRegistry, id: ExternalStreamId) bool {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return self.resolveConstLocked(id) != null;
+    }
+
     pub fn unregister(self: *ExternalTextureRegistry, id: ExternalStreamId) void {
-        var release_buf: [2 + MAX_RETIRING_PER_SLOT]ExternalFrame = undefined;
+        var release_buf: [2]ExternalFrame = undefined;
         var release_len: usize = 0;
 
         {
@@ -215,20 +262,15 @@ pub const ExternalTextureRegistry = struct {
                 release_len += 1;
                 s.staged = null;
             }
-            if (s.active) |f| {
-                release_buf[release_len] = f;
-                release_len += 1;
-                s.active = null;
-            }
-            for (s.retiring[0..s.retiring_len]) |r| {
-                release_buf[release_len] = r.frame;
-                release_len += 1;
-            }
-            s.retiring_len = 0;
             s.alive = false;
             s.generation = if (s.generation == std.math.maxInt(u32)) 1 else s.generation + 1;
-            const unpacked = id.unpack().?;
-            self.free_list.append(self.gpa, unpacked.index) catch {};
+            if (s.active == null and s.retiring_len == 0) {
+                s.zombie = false;
+                const unpacked = id.unpack().?;
+                self.free_list.appendAssumeCapacity(unpacked.index);
+            } else {
+                s.zombie = true;
+            }
         }
 
         for (release_buf[0..release_len]) |f| f.invokeRelease();
@@ -314,6 +356,15 @@ pub const ExternalTextureRegistry = struct {
                 }
                 s.active = next;
                 s.active_gen = s.frame_gen;
+                s.active_seq = present_seq;
+                s.active_single_window = window_id;
+                s.active_multi_window = false;
+            } else if (s.active != null) {
+                s.active_seq = @max(s.active_seq, present_seq);
+                if (!s.active_multi_window and s.active_single_window != window_id) {
+                    s.active_multi_window = true;
+                    s.active_single_window = 0;
+                }
             }
             if (s.active) |act| {
                 out = .{ .frame = act, .frame_gen = s.active_gen };
@@ -322,6 +373,21 @@ pub const ExternalTextureRegistry = struct {
 
         if (forced_evict) |f| f.invokeRelease();
         return out;
+    }
+
+    fn pushReleaseFrame(
+        gpa: std.mem.Allocator,
+        sbuf: *[16]ExternalFrame,
+        slen: *usize,
+        ext_list: *std.ArrayListUnmanaged(ExternalFrame),
+        f: ExternalFrame,
+    ) void {
+        if (slen.* < sbuf.len) {
+            sbuf[slen.*] = f;
+            slen.* += 1;
+        } else {
+            ext_list.append(gpa, f) catch f.invokeRelease();
+        }
     }
 
     /// Called when the GPU finishes presenting frame `completed_seq` on `window_id`
@@ -337,24 +403,38 @@ pub const ExternalTextureRegistry = struct {
             self.mu.lockUncancelable(self.io);
             defer self.mu.unlock(self.io);
 
-            for (self.slots.items) |*s| {
+            for (self.slots.items, 0..) |*s, idx| {
                 var write_idx: usize = 0;
                 var read_idx: usize = 0;
                 while (read_idx < s.retiring_len) : (read_idx += 1) {
                     const r = s.retiring[read_idx];
                     if (r.window_id == window_id and completed_seq >= r.retire_after_seq) {
-                        if (stack_len < stack_buf.len) {
-                            stack_buf[stack_len] = r.frame;
-                            stack_len += 1;
-                        } else {
-                            extra.append(self.gpa, r.frame) catch r.frame.invokeRelease();
-                        }
+                        pushReleaseFrame(self.gpa, &stack_buf, &stack_len, &extra, r.frame);
                     } else {
                         s.retiring[write_idx] = r;
                         write_idx += 1;
                     }
                 }
                 s.retiring_len = @intCast(write_idx);
+
+                if (s.zombie) {
+                    if (s.active) |act| {
+                        // Host frame_seq is globally monotonic across windows, so any presented
+                        // seq >= active_seq proves no queued GPU command still samples `act`.
+                        if (completed_seq >= s.active_seq) {
+                            pushReleaseFrame(self.gpa, &stack_buf, &stack_len, &extra, act);
+                            s.active = null;
+                            s.active_gen = 0;
+                            s.active_seq = 0;
+                            s.active_single_window = 0;
+                            s.active_multi_window = false;
+                        }
+                    }
+                    if (s.active == null and s.retiring_len == 0) {
+                        s.zombie = false;
+                        self.free_list.appendAssumeCapacity(@intCast(idx));
+                    }
+                }
             }
         }
 
@@ -374,24 +454,36 @@ pub const ExternalTextureRegistry = struct {
             self.mu.lockUncancelable(self.io);
             defer self.mu.unlock(self.io);
 
-            for (self.slots.items) |*s| {
+            for (self.slots.items, 0..) |*s, idx| {
                 var write_idx: usize = 0;
                 var read_idx: usize = 0;
                 while (read_idx < s.retiring_len) : (read_idx += 1) {
                     const r = s.retiring[read_idx];
                     if (r.window_id == window_id) {
-                        if (stack_len < stack_buf.len) {
-                            stack_buf[stack_len] = r.frame;
-                            stack_len += 1;
-                        } else {
-                            extra.append(self.gpa, r.frame) catch r.frame.invokeRelease();
-                        }
+                        pushReleaseFrame(self.gpa, &stack_buf, &stack_len, &extra, r.frame);
                     } else {
                         s.retiring[write_idx] = r;
                         write_idx += 1;
                     }
                 }
                 s.retiring_len = @intCast(write_idx);
+
+                if (s.zombie) {
+                    if (s.active) |act| {
+                        if (!s.active_multi_window and s.active_single_window == window_id) {
+                            pushReleaseFrame(self.gpa, &stack_buf, &stack_len, &extra, act);
+                            s.active = null;
+                            s.active_gen = 0;
+                            s.active_seq = 0;
+                            s.active_single_window = 0;
+                            s.active_multi_window = false;
+                        }
+                    }
+                    if (s.active == null and s.retiring_len == 0) {
+                        s.zombie = false;
+                        self.free_list.appendAssumeCapacity(@intCast(idx));
+                    }
+                }
             }
         }
 
@@ -409,44 +501,44 @@ pub const ExternalTextureRegistry = struct {
         var extra: std.ArrayListUnmanaged(ExternalFrame) = .empty;
         defer extra.deinit(self.gpa);
 
-        const pushFrame = struct {
-            fn run(
-                gpa: std.mem.Allocator,
-                sbuf: *[16]ExternalFrame,
-                slen: *usize,
-                ext_list: *std.ArrayListUnmanaged(ExternalFrame),
-                f: ExternalFrame,
-            ) void {
-                if (slen.* < sbuf.len) {
-                    sbuf[slen.*] = f;
-                    slen.* += 1;
-                } else {
-                    ext_list.append(gpa, f) catch f.invokeRelease();
-                }
-            }
-        }.run;
-
         {
             self.mu.lockUncancelable(self.io);
             defer self.mu.unlock(self.io);
 
-            for (self.slots.items) |*s| {
+            for (self.slots.items, 0..) |*s, idx| {
                 for (s.retiring[0..s.retiring_len]) |r| {
-                    pushFrame(self.gpa, &stack_buf, &stack_len, &extra, r.frame);
+                    pushReleaseFrame(self.gpa, &stack_buf, &stack_len, &extra, r.frame);
                 }
                 s.retiring_len = 0;
+
+                if (s.zombie) {
+                    if (s.active) |act| {
+                        pushReleaseFrame(self.gpa, &stack_buf, &stack_len, &extra, act);
+                        s.active = null;
+                        s.active_gen = 0;
+                        s.active_seq = 0;
+                        s.active_single_window = 0;
+                        s.active_multi_window = false;
+                    }
+                    s.zombie = false;
+                    self.free_list.appendAssumeCapacity(@intCast(idx));
+                    continue;
+                }
 
                 if (drop_active_gpu_handles) {
                     if (s.active) |act| {
                         if (act.buffer != .cpu) {
-                            pushFrame(self.gpa, &stack_buf, &stack_len, &extra, act);
+                            pushReleaseFrame(self.gpa, &stack_buf, &stack_len, &extra, act);
                             s.active = null;
                             s.active_gen = 0;
+                            s.active_seq = 0;
+                            s.active_single_window = 0;
+                            s.active_multi_window = false;
                         }
                     }
                     if (s.staged) |stg| {
                         if (stg.buffer != .cpu) {
-                            pushFrame(self.gpa, &stack_buf, &stack_len, &extra, stg);
+                            pushReleaseFrame(self.gpa, &stack_buf, &stack_len, &extra, stg);
                             s.staged = null;
                         }
                     }
@@ -561,11 +653,16 @@ test "ExternalTextureRegistry latest-wins eviction, ABA generation safety, and m
     reg.onFramePresented(1, 12);
     try std.testing.expectEqual(@as(u32, (1 << 0) | (1 << 1) | (1 << 2)), probe.released_mask);
 
-    // Unregister releases active D and invalidates stale id1 via generation bump (ABA-safe).
+    // Unregister keeps active D in zombie state until seq 12 finishes presenting, and
+    // invalidates stale id1 immediately via generation bump (ABA-safe).
     reg.unregister(id1);
+    try std.testing.expect(!reg.isStreamAlive(id1));
+    try std.testing.expectEqual(@as(u32, (1 << 0) | (1 << 1) | (1 << 2)), probe.released_mask);
+    reg.onFramePresented(1, 12);
     try std.testing.expectEqual(@as(u32, (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3)), probe.released_mask);
     const id2 = try reg.register();
     try std.testing.expect(id1 != id2);
+    try std.testing.expectEqual(id1.unpack().?.index, id2.unpack().?.index);
 
     probe.released_mask = 0;
     try std.testing.expect(!reg.publish(id1, mkFrame(&dummy_px, &probe.tag_a)));
@@ -655,4 +752,401 @@ test "P3: ExternalTextureRegistry releaseWindowInFlight and resetAllInFlight rel
     // resetAllInFlight(true) drops window 2 retiring (tags[1]) and GPU active (tags[4]), keeping CPU active (tags[2]).
     reg.resetAllInFlight(true);
     try std.testing.expectEqual(@as(u32, (1 << 0) | (1 << 1) | (1 << 3) | (1 << 4)), probe.released_mask);
+}
+
+test "ExternalTextureRegistry zombie active retirement by frame_seq and ABA slot recycling" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const Probe = struct {
+        released_mask: u32 = 0,
+        tags: [3]Entry = undefined,
+
+        const Self = @This();
+        const Entry = struct {
+            parent: *Self,
+            bit: u32,
+        };
+
+        fn onRelease(raw: ?*anyopaque) callconv(.c) void {
+            const e: *Entry = @ptrCast(@alignCast(raw.?));
+            e.parent.released_mask |= e.bit;
+        }
+    };
+
+    var probe: Probe = .{};
+    for (&probe.tags, 0..) |*t, i| {
+        t.* = .{ .parent = &probe, .bit = @as(u32, 1) << @intCast(i) };
+    }
+
+    var reg = ExternalTextureRegistry.init(gpa, io);
+    defer reg.deinit();
+
+    const id1 = try reg.register();
+    try std.testing.expect(reg.isStreamAlive(id1));
+
+    const dummy_px = [_]u8{ 0, 0, 0, 255 };
+    const mkCpu = struct {
+        fn make(px: []const u8, entry: *Probe.Entry) ExternalFrame {
+            return .{
+                .width = 1,
+                .height = 1,
+                .buffer = .{ .cpu = .{
+                    .planes = .{ px, &.{} },
+                    .strides = .{ 4, 0 },
+                    .format = .rgba8,
+                } },
+                .release = Probe.onRelease,
+                .release_ctx = entry,
+            };
+        }
+    }.make;
+
+    try std.testing.expect(reg.publish(id1, mkCpu(&dummy_px, &probe.tags[0])));
+    _ = reg.acquireForPresent(id1, 1, 5).?;
+    // Stage a newer unconsumed frame to verify unregister drops staged immediately but retains active.
+    try std.testing.expect(reg.publish(id1, mkCpu(&dummy_px, &probe.tags[1])));
+
+    reg.unregister(id1);
+    try std.testing.expect(!reg.isStreamAlive(id1));
+    try std.testing.expectEqual(@as(u32, 1 << 1), probe.released_mask);
+
+    // Completing seq 4 must not release active (acquired at seq 5).
+    reg.onFramePresented(1, 4);
+    try std.testing.expectEqual(@as(u32, 1 << 1), probe.released_mask);
+
+    // While zombie, a new register must allocate a distinct slot rather than clobbering slot 0.
+    const id_other = try reg.register();
+    try std.testing.expect(id_other.unpack().?.index != id1.unpack().?.index);
+    reg.unregister(id_other);
+
+    // Completing seq 5 retires zombie active and returns slot 0 to free_list.
+    reg.onFramePresented(1, 5);
+    try std.testing.expectEqual(@as(u32, (1 << 0) | (1 << 1)), probe.released_mask);
+
+    // Next register picks up the freed slot (slot 1 or slot 0 depending on LIFO); drain free_list to verify slot 0 reuse.
+    const id_r1 = try reg.register();
+    const id_r2 = try reg.register();
+    const reused_slot0 = if (id_r1.unpack().?.index == id1.unpack().?.index) id_r1 else id_r2;
+    try std.testing.expectEqual(id1.unpack().?.index, reused_slot0.unpack().?.index);
+    try std.testing.expectEqual(id1.unpack().?.generation + 1, reused_slot0.unpack().?.generation);
+
+    try std.testing.expect(!reg.isStreamAlive(id1));
+    try std.testing.expect(!reg.publish(id1, mkCpu(&dummy_px, &probe.tags[2])));
+    try std.testing.expectEqual(@as(u32, (1 << 0) | (1 << 1) | (1 << 2)), probe.released_mask);
+}
+
+test "ExternalTextureRegistry full 4-slot retiring plus active survives unregister without overflow eviction" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const Probe = struct {
+        released_mask: u32 = 0,
+        tags: [6]Entry = undefined,
+
+        const Self = @This();
+        const Entry = struct {
+            parent: *Self,
+            bit: u32,
+        };
+
+        fn onRelease(raw: ?*anyopaque) callconv(.c) void {
+            const e: *Entry = @ptrCast(@alignCast(raw.?));
+            e.parent.released_mask |= e.bit;
+        }
+    };
+
+    var probe: Probe = .{};
+    for (&probe.tags, 0..) |*t, i| {
+        t.* = .{ .parent = &probe, .bit = @as(u32, 1) << @intCast(i) };
+    }
+
+    var reg = ExternalTextureRegistry.init(gpa, io);
+    defer reg.deinit();
+
+    const id = try reg.register();
+    const dummy_px = [_]u8{ 0, 0, 0, 255 };
+    const mkCpu = struct {
+        fn make(px: []const u8, entry: *Probe.Entry) ExternalFrame {
+            return .{
+                .width = 1,
+                .height = 1,
+                .buffer = .{ .cpu = .{
+                    .planes = .{ px, &.{} },
+                    .strides = .{ 4, 0 },
+                    .format = .rgba8,
+                } },
+                .release = Probe.onRelease,
+                .release_ctx = entry,
+            };
+        }
+    }.make;
+
+    // Fill 4 retiring entries (tags 0..3) and keep tags[4] as active.
+    var i: u64 = 0;
+    while (i < 5) : (i += 1) {
+        try std.testing.expect(reg.publish(id, mkCpu(&dummy_px, &probe.tags[i])));
+        _ = reg.acquireForPresent(id, 1, i + 1).?;
+    }
+    try std.testing.expectEqual(@as(u32, 0), probe.released_mask);
+
+    // Stage tags[5]; unregister releases only tags[5] and leaves all 5 in-flight frames pinned.
+    try std.testing.expect(reg.publish(id, mkCpu(&dummy_px, &probe.tags[5])));
+    reg.unregister(id);
+    try std.testing.expectEqual(@as(u32, 1 << 5), probe.released_mask);
+
+    reg.onFramePresented(1, 2);
+    try std.testing.expectEqual(@as(u32, (1 << 5) | (1 << 0)), probe.released_mask);
+
+    reg.onFramePresented(1, 3);
+    try std.testing.expectEqual(@as(u32, (1 << 5) | (1 << 0) | (1 << 1)), probe.released_mask);
+
+    reg.onFramePresented(1, 4);
+    try std.testing.expectEqual(@as(u32, (1 << 5) | (1 << 0) | (1 << 1) | (1 << 2)), probe.released_mask);
+
+    // Completing seq 5 retires both retiring[3] (retire_after_seq=5) and active tags[4] (active_seq=5).
+    reg.onFramePresented(1, 5);
+    try std.testing.expectEqual(@as(u32, 0b111111), probe.released_mask);
+
+    const id_reused = try reg.register();
+    try std.testing.expectEqual(id.unpack().?.index, id_reused.unpack().?.index);
+    try std.testing.expectEqual(id.unpack().?.generation + 1, id_reused.unpack().?.generation);
+}
+
+test "ExternalTextureRegistry multi-window shared zombie retirement and single-window close reclamation" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const Probe = struct {
+        released_mask: u32 = 0,
+        tags: [2]Entry = undefined,
+
+        const Self = @This();
+        const Entry = struct {
+            parent: *Self,
+            bit: u32,
+        };
+
+        fn onRelease(raw: ?*anyopaque) callconv(.c) void {
+            const e: *Entry = @ptrCast(@alignCast(raw.?));
+            e.parent.released_mask |= e.bit;
+        }
+    };
+
+    var probe: Probe = .{};
+    probe.tags[0] = .{ .parent = &probe, .bit = 1 << 0 };
+    probe.tags[1] = .{ .parent = &probe, .bit = 1 << 1 };
+
+    var reg = ExternalTextureRegistry.init(gpa, io);
+    defer reg.deinit();
+
+    const dummy_px = [_]u8{ 0, 0, 0, 255 };
+
+    // Case 1: dual-window shared stream (seq 10 on win 1, seq 11 on win 2).
+    const id_shared = try reg.register();
+    try std.testing.expect(reg.publish(id_shared, .{
+        .width = 1,
+        .height = 1,
+        .buffer = .{ .cpu = .{ .planes = .{ &dummy_px, &.{} }, .strides = .{ 4, 0 }, .format = .rgba8 } },
+        .release = Probe.onRelease,
+        .release_ctx = &probe.tags[0],
+    }));
+    _ = reg.acquireForPresent(id_shared, 1, 10).?;
+    _ = reg.acquireForPresent(id_shared, 2, 11).?;
+    reg.unregister(id_shared);
+
+    // Closing window 1 must not release active because window 2 still sampled it.
+    reg.releaseWindowInFlight(1);
+    try std.testing.expectEqual(@as(u32, 0), probe.released_mask);
+
+    // seq 10 < active_seq 11 -> still pinned.
+    reg.onFramePresented(1, 10);
+    try std.testing.expectEqual(@as(u32, 0), probe.released_mask);
+
+    // seq 11 >= active_seq 11 -> released and slot returned to free_list.
+    reg.onFramePresented(2, 11);
+    try std.testing.expectEqual(@as(u32, 1 << 0), probe.released_mask);
+
+    // Case 2: single-window exclusive stream -> releaseWindowInFlight reclaims immediately.
+    const id_single = try reg.register();
+    try std.testing.expectEqual(id_shared.unpack().?.index, id_single.unpack().?.index);
+    try std.testing.expect(reg.publish(id_single, .{
+        .width = 1,
+        .height = 1,
+        .buffer = .{ .cpu = .{ .planes = .{ &dummy_px, &.{} }, .strides = .{ 4, 0 }, .format = .rgba8 } },
+        .release = Probe.onRelease,
+        .release_ctx = &probe.tags[1],
+    }));
+    _ = reg.acquireForPresent(id_single, 7, 20).?;
+    reg.unregister(id_single);
+
+    reg.releaseWindowInFlight(8);
+    try std.testing.expectEqual(@as(u32, 1 << 0), probe.released_mask);
+
+    reg.releaseWindowInFlight(7);
+    try std.testing.expectEqual(@as(u32, (1 << 0) | (1 << 1)), probe.released_mask);
+
+    const id_reused = try reg.register();
+    try std.testing.expectEqual(id_single.unpack().?.index, id_reused.unpack().?.index);
+    try std.testing.expectEqual(id_single.unpack().?.generation + 1, id_reused.unpack().?.generation);
+}
+
+test "ExternalTextureRegistry concurrent producer/consumer unregister stress test" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const FrameTracker = struct {
+        const magic_expected: u64 = 0xCAFE_BABE_1234_5678;
+
+        const Ctx = struct {
+            magic: u64 = magic_expected,
+            released: *std.atomic.Value(u64),
+            gpa: std.mem.Allocator,
+        };
+
+        fn onRelease(raw: ?*anyopaque) callconv(.c) void {
+            const ctx: *Ctx = @ptrCast(@alignCast(raw.?));
+            std.debug.assert(ctx.magic == magic_expected);
+            ctx.magic = 0;
+            _ = ctx.released.fetchAdd(1, .acq_rel);
+            ctx.gpa.destroy(ctx);
+        }
+    };
+
+    const Shared = struct {
+        reg: *ExternalTextureRegistry,
+        current_id: std.atomic.Value(u64),
+        stop: std.atomic.Value(bool) = .init(false),
+        published: std.atomic.Value(u64) = .init(0),
+        released: std.atomic.Value(u64) = .init(0),
+        gpa: std.mem.Allocator,
+    };
+
+    const Producer = struct {
+        fn run(shared: *Shared) void {
+            shared.reg.debugAcquireProducer();
+            defer shared.reg.debugReleaseProducer();
+            const dummy_px = [_]u8{ 0, 0, 0, 255 };
+            var i: usize = 0;
+            while (!shared.stop.load(.acquire) and i < 400) : (i += 1) {
+                const raw_id = shared.current_id.load(.acquire);
+                const id: ExternalStreamId = @fromBackingInt(raw_id);
+                const ctx = shared.gpa.create(FrameTracker.Ctx) catch continue;
+                ctx.* = .{
+                    .released = &shared.released,
+                    .gpa = shared.gpa,
+                };
+                _ = shared.published.fetchAdd(1, .acq_rel);
+                _ = shared.reg.publish(id, .{
+                    .width = 1,
+                    .height = 1,
+                    .buffer = .{ .cpu = .{
+                        .planes = .{ &dummy_px, &.{} },
+                        .strides = .{ 4, 0 },
+                        .format = .rgba8,
+                    } },
+                    .release = FrameTracker.onRelease,
+                    .release_ctx = ctx,
+                });
+            }
+        }
+    };
+
+    var reg = ExternalTextureRegistry.init(gpa, io);
+    defer reg.deinit();
+
+    const init_id = try reg.register();
+    var shared = Shared{
+        .reg = &reg,
+        .current_id = .init(@backingInt(init_id)),
+        .gpa = gpa,
+    };
+
+    var t1 = try std.Thread.spawn(.{}, Producer.run, .{&shared});
+    var t2 = try std.Thread.spawn(.{}, Producer.run, .{&shared});
+
+    var seq: u64 = 1;
+    while (seq <= 200) : (seq += 1) {
+        const cur: ExternalStreamId = @fromBackingInt(shared.current_id.load(.acquire));
+        _ = reg.acquireForPresent(cur, 1, seq);
+        if (seq > 2) reg.onFramePresented(1, seq - 2);
+        if (seq % 17 == 0) {
+            reg.unregister(cur);
+            const next_id = try reg.register();
+            shared.current_id.store(@backingInt(next_id), .release);
+        }
+    }
+    shared.stop.store(true, .release);
+
+    t1.join();
+    t2.join();
+
+    const final_id: ExternalStreamId = @fromBackingInt(shared.current_id.load(.acquire));
+    reg.unregister(final_id);
+    reg.onFramePresented(1, seq + 10);
+
+    try std.testing.expectEqual(shared.published.load(.acquire), shared.released.load(.acquire));
+}
+
+test "ExternalTextureRegistry OOM allocation failure zero-leak and ImportInfo/buffer_key defaults" {
+    const io = std.testing.io;
+
+    const OomCtx = struct {
+        fn run(gpa: std.mem.Allocator, test_io: std.Io) !void {
+            var reg = ExternalTextureRegistry.init(gpa, test_io);
+            defer reg.deinit();
+            const id = try reg.register();
+            reg.unregister(id);
+            const id2 = try reg.register();
+            reg.unregister(id2);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, OomCtx.run, .{io});
+
+    const info: ImportInfo = .{};
+    try std.testing.expectEqual(ImportCaps.headless, info.caps);
+    try std.testing.expectEqual(@as(?[8]u8, null), info.adapter_luid);
+
+    const pb_iso: PlatformBuffer = .{ .iosurface = .{ .surface = @ptrFromInt(1), .format = .nv12 } };
+    try std.testing.expectEqual(@as(u64, 0), pb_iso.iosurface.buffer_key);
+    const pb_dxgi: PlatformBuffer = .{ .dxgi_shared = .{ .handle = @ptrFromInt(1), .format = .bgra8 } };
+    try std.testing.expectEqual(@as(u64, 0), pb_dxgi.dxgi_shared.buffer_key);
+    const pb_dma: PlatformBuffer = .{ .dmabuf = .{ .fourcc = 0, .modifier = 0, .plane_count = 1, .format = .nv12 } };
+    try std.testing.expectEqual(@as(u64, 0), pb_dma.dmabuf.buffer_key);
+    const pb_ahb: PlatformBuffer = .{ .ahardware_buffer = .{ .buffer = @ptrFromInt(1), .format = .rgba8 } };
+    try std.testing.expectEqual(@as(u64, 0), pb_ahb.ahardware_buffer.buffer_key);
+}
+
+test "ExternalTextureRegistry unregister pins active when acquireForPresent used present_seq 0" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const Probe = struct {
+        released: bool = false,
+        fn onRelease(raw: ?*anyopaque) callconv(.c) void {
+            const p: *@This() = @ptrCast(@alignCast(raw.?));
+            p.released = true;
+        }
+    };
+
+    var probe: Probe = .{};
+    var reg = ExternalTextureRegistry.init(gpa, io);
+    defer reg.deinit();
+
+    const id = try reg.register();
+    const dummy_px = [_]u8{ 0, 0, 0, 255 };
+    try std.testing.expect(reg.publish(id, .{
+        .width = 1,
+        .height = 1,
+        .buffer = .{ .cpu = .{ .planes = .{ &dummy_px, &.{} }, .strides = .{ 4, 0 }, .format = .rgba8 } },
+        .release = Probe.onRelease,
+        .release_ctx = &probe,
+    }));
+    _ = reg.acquireForPresent(id, 1, 0).?;
+
+    reg.unregister(id);
+    try std.testing.expect(!probe.released);
+
+    reg.onFramePresented(1, 0);
+    try std.testing.expect(probe.released);
 }
