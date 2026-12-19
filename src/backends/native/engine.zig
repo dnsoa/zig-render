@@ -132,11 +132,16 @@ extern fn zrMetalNative2DRenderWithPipeline(
     clip_count: u32,
     cmds: ?[*]const n2d.GpuCmdC,
     cmd_count: u32,
-    glyph_rgba: ?[*]const u8,
+    glyph_alpha: ?[*]const u8,
     glyph_w: u32,
     glyph_h: u32,
     glyph_dirty_y0: u32,
     glyph_dirty_y1: u32,
+    glyph_color_rgba: ?[*]const u8,
+    glyph_color_w: u32,
+    glyph_color_h: u32,
+    glyph_color_dirty_y0: u32,
+    glyph_color_dirty_y1: u32,
     grad_rgba: ?[*]const u8,
     grad_w: u32,
     grad_h: u32,
@@ -1612,6 +1617,7 @@ pub const Engine = struct {
             if (pool) |p| metal_ffi.zrMetalPoolPop(p);
         };
         defer self.clearStagedBlobsLocked();
+        defer self.compiler.endFrame();
 
         var backing_valid = try self.prepareBackingLocked(slot, target, phys_w, phys_h, plan.color_pipeline);
         const scale_changed = slot.last_paint_scale > 0 and @abs(slot.last_paint_scale - plan.paint_scale) > 1e-3;
@@ -1954,6 +1960,11 @@ pub const Engine = struct {
     ) bool {
         const g_dirty_y0 = if (self.glyph_atlas.hasDirty()) self.glyph_atlas.dirty_y0 else 0;
         const g_dirty_y1 = if (self.glyph_atlas.hasDirty()) self.glyph_atlas.dirty_y1 else 0;
+        const gc_pixels = self.glyph_atlas.colorPixels();
+        const gc_w = self.glyph_atlas.colorWidth();
+        const gc_h = self.glyph_atlas.colorHeight();
+        const gc_dirty_y0 = if (self.glyph_atlas.hasColorDirty()) self.glyph_atlas.colorDirtyY0() else 0;
+        const gc_dirty_y1 = if (self.glyph_atlas.hasColorDirty()) self.glyph_atlas.colorDirtyY1() else 0;
         const grad_pixels: []const u8 = if (self.grad_atlas.row_count > 0) self.grad_atlas.pixels else &.{};
         const pipe = plan.color_pipeline;
 
@@ -2003,6 +2014,11 @@ pub const Engine = struct {
                     self.glyph_atlas.height,
                     g_dirty_y0,
                     g_dirty_y1,
+                    if (gc_pixels.len > 0) gc_pixels.ptr else null,
+                    gc_w,
+                    gc_h,
+                    gc_dirty_y0,
+                    gc_dirty_y1,
                     if (grad_pixels.len > 0) grad_pixels.ptr else null,
                     n2d.GRAD_RAMP_WIDTH,
                     self.grad_atlas.height,
@@ -2041,6 +2057,11 @@ pub const Engine = struct {
                     self.glyph_atlas.height,
                     g_dirty_y0,
                     g_dirty_y1,
+                    gc_pixels,
+                    gc_w,
+                    gc_h,
+                    gc_dirty_y0,
+                    gc_dirty_y1,
                     grad_pixels,
                     n2d.GRAD_RAMP_WIDTH,
                     self.grad_atlas.height,
@@ -2098,6 +2119,11 @@ pub const Engine = struct {
                     self.glyph_atlas.height,
                     g_dirty_y0,
                     g_dirty_y1,
+                    gc_pixels,
+                    gc_w,
+                    gc_h,
+                    gc_dirty_y0,
+                    gc_dirty_y1,
                     grad_pixels,
                     n2d.GRAD_RAMP_WIDTH,
                     self.grad_atlas.height,
@@ -2147,6 +2173,11 @@ pub const Engine = struct {
                     self.glyph_atlas.height,
                     g_dirty_y0,
                     g_dirty_y1,
+                    gc_pixels,
+                    gc_w,
+                    gc_h,
+                    gc_dirty_y0,
+                    gc_dirty_y1,
                     grad_pixels,
                     n2d.GRAD_RAMP_WIDTH,
                     self.grad_atlas.height,
@@ -2196,6 +2227,9 @@ pub const Engine = struct {
                     self.glyph_atlas.pixels,
                     self.glyph_atlas.width,
                     self.glyph_atlas.height,
+                    gc_pixels,
+                    gc_w,
+                    gc_h,
                     grad_pixels,
                     n2d.GRAD_RAMP_WIDTH,
                     self.grad_atlas.height,

@@ -1123,8 +1123,8 @@ pub const kD3d112dHlsl: []const u8 =
     \\    }
     \\  } else if (prim.kind == 8) {
     \\    float4 s = g_tex0.SampleLevel(g_samp0, inp.uv, 0.0);
-    \\    geom_cov = s.a;
     \\    if ((prim.flags & 1) != 0) {
+    \\      geom_cov = s.a;
     \\      float4 s_col = s;
     \\      if ((prim.flags & 128) != 0 && linear_mode > 0) {
     \\        float a = saturate(s.a);
@@ -1134,7 +1134,9 @@ pub const kD3d112dHlsl: []const u8 =
     \\      float4 c = zrApplyColorFilter(s_col, prim.flags, prim.rect, prim.radii, prim.p0, prim.p1, prim.aux_rect, linear_mode);
     \\      out_col = c * inp.color.a;
     \\    } else {
-    \\      out_col = inp.color * s.a;
+    \\      float alpha = ((prim.flags & 2) != 0) ? s.a : s.r;
+    \\      geom_cov = alpha;
+    \\      out_col = inp.color * alpha;
     \\    }
     \\  } else if (prim.kind == 9) {
     \\    float cov = saturate(0.5 - zrRRectSdf(inp.uv, prim.rect, prim.radii) / sc);
@@ -1626,8 +1628,6 @@ pub const RenderTex = struct {
     w: i32 = 0,
     h: i32 = 0,
     fmt: u32 = DXGI_FORMAT_R8G8B8A8_UNORM,
-    unused_frames: u8 = 0,
-    shrink_streak: u8 = 0,
 
     pub fn destroy(self: *RenderTex) void {
         comRelease(self.srv);
@@ -1667,30 +1667,9 @@ pub const RenderTex = struct {
     }
 
     fn noteFrameUsage(self: *RenderTex, used_w: i32, used_h: i32) void {
-        if (self.tex == null) {
-            self.unused_frames = 0;
-            self.shrink_streak = 0;
-            return;
-        }
-        if (used_w > 0 and used_h > 0) {
-            self.unused_frames = 0;
-            const cur_area = @as(i64, self.w) * @as(i64, self.h);
-            const want_w: i64 = @intCast(std.mem.alignForward(u32, @intCast(used_w), 64));
-            const want_h: i64 = @intCast(std.mem.alignForward(u32, @intCast(used_h), 64));
-            if (cur_area > want_w * want_h * 4 and cur_area > 256 * 256) {
-                self.shrink_streak +|= 1;
-                if (self.shrink_streak >= SHRINK_STREAK_LIMIT) {
-                    self.destroy();
-                }
-            } else {
-                self.shrink_streak = 0;
-            }
-        } else {
-            self.shrink_streak = 0;
-            self.unused_frames +|= 1;
-            if (self.unused_frames >= SHRINK_STREAK_LIMIT) {
-                self.destroy();
-            }
+        if (self.tex == null) return;
+        if (used_w <= 0 or used_h <= 0 or @as(i64, self.w) * @as(i64, self.h) > WARM_RT_MAX_PIXELS) {
+            self.destroy();
         }
     }
 
@@ -1990,7 +1969,7 @@ pub fn computeD3d11CopyBox(tile: compositor.TileRects, tile_w: i32, tile_h: i32,
 // ---- Native Direct3D 11 2D & Zero-Copy Video Renderer -----------------------
 
 const MAX_LAYER_STACK: usize = 8;
-const SHRINK_STREAK_LIMIT: u8 = 64;
+const WARM_RT_MAX_PIXELS: i64 = 512 * 512;
 
 fn roundBufCap(comptime T: type, need: usize, min_elems: usize) usize {
     const elem_sz = @sizeOf(T);
@@ -2047,20 +2026,22 @@ pub const NativeD3d112D = struct {
 
     vb: ?*ComObj = null,
     vb_cap_verts: usize = 0,
-    vb_shrink_streak: u8 = 0,
     prim_buf: ?*ComObj = null,
     prim_srv: ?*ComObj = null,
     prim_cap: usize = 0,
-    prim_shrink_streak: u8 = 0,
     clip_buf: ?*ComObj = null,
     clip_srv: ?*ComObj = null,
     clip_cap: usize = 0,
-    clip_shrink_streak: u8 = 0,
 
     glyph_tex: ?*ComObj = null,
     glyph_srv: ?*ComObj = null,
     glyph_w: u32 = 0,
     glyph_h: u32 = 0,
+
+    glyph_color_tex: ?*ComObj = null,
+    glyph_color_srv: ?*ComObj = null,
+    glyph_color_w: u32 = 0,
+    glyph_color_h: u32 = 0,
 
     grad_tex: ?*ComObj = null,
     grad_srv: ?*ComObj = null,
@@ -2197,6 +2178,8 @@ pub const NativeD3d112D = struct {
 
         comRelease(self.grad_srv);
         comRelease(self.grad_tex);
+        comRelease(self.glyph_color_srv);
+        comRelease(self.glyph_color_tex);
         comRelease(self.glyph_srv);
         comRelease(self.glyph_tex);
 
@@ -2482,17 +2465,8 @@ pub const NativeD3d112D = struct {
         const dev = self.dev orelse return false;
         const ctx = self.ctx orelse return false;
         const need = @max(verts.len, 6);
-        var should_realloc = (self.vb == null or self.vb_cap_verts < need);
-        if (!should_realloc) {
-            if (self.vb_cap_verts * @sizeOf(n2d.GpuVertex) > 65536 and self.vb_cap_verts > @max(need *| 4, 256)) {
-                self.vb_shrink_streak +|= 1;
-                if (self.vb_shrink_streak >= SHRINK_STREAK_LIMIT) {
-                    should_realloc = true;
-                }
-            } else {
-                self.vb_shrink_streak = 0;
-            }
-        }
+        const should_realloc = (self.vb == null or self.vb_cap_verts < need or
+            (self.vb_cap_verts * @sizeOf(n2d.GpuVertex) > 128 * 1024 and self.vb_cap_verts > @max(need *| 4, 256)));
         if (should_realloc) {
             const cap = roundBufCap(n2d.GpuVertex, need, 256);
             const desc = D3D11_BUFFER_DESC{
@@ -2503,13 +2477,11 @@ pub const NativeD3d112D = struct {
             };
             const nb = devCreateBuffer(dev, &desc, null) orelse {
                 if (self.vb == null or self.vb_cap_verts < need) return false;
-                self.vb_shrink_streak = 0;
                 return true;
             };
             comRelease(self.vb);
             self.vb = nb;
             self.vb_cap_verts = cap;
-            self.vb_shrink_streak = 0;
         }
         if (verts.len > 0) {
             const mapped = ctxMap(ctx, self.vb.?, D3D11_MAP_WRITE_DISCARD) orelse return false;
@@ -2527,21 +2499,11 @@ pub const NativeD3d112D = struct {
         buf_slot: *?*ComObj,
         srv_slot: *?*ComObj,
         cap_slot: *usize,
-        streak_slot: *u8,
         items: []const T,
     ) bool {
         const need = @max(items.len, 1);
-        var should_realloc = (buf_slot.* == null or srv_slot.* == null or cap_slot.* < need);
-        if (!should_realloc) {
-            if (cap_slot.* * @sizeOf(T) > 65536 and cap_slot.* > @max(need *| 4, 64)) {
-                streak_slot.* +|= 1;
-                if (streak_slot.* >= SHRINK_STREAK_LIMIT) {
-                    should_realloc = true;
-                }
-            } else {
-                streak_slot.* = 0;
-            }
-        }
+        const should_realloc = (buf_slot.* == null or srv_slot.* == null or cap_slot.* < need or
+            (cap_slot.* * @sizeOf(T) > 64 * 1024 and cap_slot.* > @max(need *| 4, 64)));
         if (should_realloc) {
             const cap = roundBufCap(T, need, 64);
             const bdesc = D3D11_BUFFER_DESC{
@@ -2554,7 +2516,6 @@ pub const NativeD3d112D = struct {
             };
             const b = devCreateBuffer(dev, &bdesc, null) orelse {
                 if (buf_slot.* == null or srv_slot.* == null or cap_slot.* < need) return false;
-                streak_slot.* = 0;
                 return true;
             };
             const sdesc = D3D11_SHADER_RESOURCE_VIEW_DESC{
@@ -2566,7 +2527,6 @@ pub const NativeD3d112D = struct {
             const s = devCreateSrv(dev, b, &sdesc) orelse {
                 comRelease(b);
                 if (buf_slot.* == null or srv_slot.* == null or cap_slot.* < need) return false;
-                streak_slot.* = 0;
                 return true;
             };
             comRelease(srv_slot.*);
@@ -2574,7 +2534,6 @@ pub const NativeD3d112D = struct {
             buf_slot.* = b;
             srv_slot.* = s;
             cap_slot.* = cap;
-            streak_slot.* = 0;
         }
         const mapped = ctxMap(ctx, buf_slot.*.?, D3D11_MAP_WRITE_DISCARD) orelse return false;
         if (items.len > 0) {
@@ -2588,43 +2547,49 @@ pub const NativeD3d112D = struct {
         return true;
     }
 
-    fn syncGlyphAtlas(
-        self: *NativeD3d112D,
+    fn syncAtlasTex2D(
+        dev: *ComObj,
+        ctx: *ComObj,
+        tex_slot: *?*ComObj,
+        srv_slot: *?*ComObj,
+        w_slot: *u32,
+        h_slot: *u32,
         pixels: []const u8,
         w: u32,
         h: u32,
         dirty_y0: u32,
         dirty_y1: u32,
+        dxgi_fmt: u32,
+        bpp: u32,
     ) void {
         if (pixels.len == 0 or w == 0 or h == 0) return;
-        const dev = self.dev orelse return;
-        const ctx = self.ctx orelse return;
+        if (pixels.len < @as(usize, w) * @as(usize, h) * bpp) return;
 
-        if (self.glyph_tex == null or self.glyph_w != w or self.glyph_h != h) {
-            comRelease(self.glyph_srv);
-            comRelease(self.glyph_tex);
-            self.glyph_srv = null;
-            self.glyph_tex = null;
+        if (tex_slot.* == null or w_slot.* != w or h_slot.* != h) {
+            comRelease(srv_slot.*);
+            comRelease(tex_slot.*);
+            srv_slot.* = null;
+            tex_slot.* = null;
 
             const desc = D3D11_TEXTURE2D_DESC{
                 .Width = w,
                 .Height = h,
-                .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
+                .Format = dxgi_fmt,
                 .BindFlags = D3D11_BIND_SHADER_RESOURCE,
             };
             const init_data = D3D11_SUBRESOURCE_DATA{
                 .pSysMem = pixels.ptr,
-                .SysMemPitch = w * 4,
+                .SysMemPitch = w * bpp,
             };
             const tex = devCreateTexture2D(dev, &desc, &init_data) orelse return;
             const srv = devCreateSrv(dev, tex, null) orelse {
                 comRelease(tex);
                 return;
             };
-            self.glyph_tex = tex;
-            self.glyph_srv = srv;
-            self.glyph_w = w;
-            self.glyph_h = h;
+            tex_slot.* = tex;
+            srv_slot.* = srv;
+            w_slot.* = w;
+            h_slot.* = h;
             return;
         }
 
@@ -2636,9 +2601,35 @@ pub const NativeD3d112D = struct {
                 .right = w,
                 .bottom = y1,
             };
-            const row_off = @as(usize, dirty_y0) * @as(usize, w) * 4;
-            ctxUpdateSubresource(ctx, self.glyph_tex.?, &box, pixels[row_off..].ptr, w * 4);
+            const row_off = @as(usize, dirty_y0) * @as(usize, w) * bpp;
+            ctxUpdateSubresource(ctx, tex_slot.*.?, &box, pixels[row_off..].ptr, w * bpp);
         }
+    }
+
+    fn syncGlyphAtlas(
+        self: *NativeD3d112D,
+        pixels: []const u8,
+        w: u32,
+        h: u32,
+        dirty_y0: u32,
+        dirty_y1: u32,
+    ) void {
+        const dev = self.dev orelse return;
+        const ctx = self.ctx orelse return;
+        syncAtlasTex2D(dev, ctx, &self.glyph_tex, &self.glyph_srv, &self.glyph_w, &self.glyph_h, pixels, w, h, dirty_y0, dirty_y1, DXGI_FORMAT_R8_UNORM, 1);
+    }
+
+    fn syncGlyphColorAtlas(
+        self: *NativeD3d112D,
+        pixels: []const u8,
+        w: u32,
+        h: u32,
+        dirty_y0: u32,
+        dirty_y1: u32,
+    ) void {
+        const dev = self.dev orelse return;
+        const ctx = self.ctx orelse return;
+        syncAtlasTex2D(dev, ctx, &self.glyph_color_tex, &self.glyph_color_srv, &self.glyph_color_w, &self.glyph_color_h, pixels, w, h, dirty_y0, dirty_y1, DXGI_FORMAT_R8G8B8A8_UNORM, 4);
     }
 
     fn syncGradAtlas(
@@ -2774,7 +2765,7 @@ pub const NativeD3d112D = struct {
         prims: []const n2d.GpuPrim,
         clips: []const n2d.GpuClip,
         cmds: []const n2d.GpuCmdC,
-        glyph_rgba: []const u8,
+        glyph_alpha: []const u8,
         glyph_w: u32,
         glyph_h: u32,
         glyph_dirty_y0: u32,
@@ -2798,11 +2789,16 @@ pub const NativeD3d112D = struct {
             prims,
             clips,
             cmds,
-            glyph_rgba,
+            glyph_alpha,
             glyph_w,
             glyph_h,
             glyph_dirty_y0,
             glyph_dirty_y1,
+            &.{},
+            0,
+            0,
+            0,
+            0,
             grad_rgba,
             grad_w,
             grad_h,
@@ -2826,11 +2822,16 @@ pub const NativeD3d112D = struct {
         prims: []const n2d.GpuPrim,
         clips: []const n2d.GpuClip,
         cmds: []const n2d.GpuCmdC,
-        glyph_rgba: []const u8,
+        glyph_alpha: []const u8,
         glyph_w: u32,
         glyph_h: u32,
         glyph_dirty_y0: u32,
         glyph_dirty_y1: u32,
+        glyph_color_rgba: []const u8,
+        glyph_color_w: u32,
+        glyph_color_h: u32,
+        glyph_color_dirty_y0: u32,
+        glyph_color_dirty_y1: u32,
         grad_rgba: []const u8,
         grad_w: u32,
         grad_h: u32,
@@ -2865,13 +2866,14 @@ pub const NativeD3d112D = struct {
         const guard = D3d11StateGuard.capture(ctx);
         defer guard.restore(ctx);
 
-        self.syncGlyphAtlas(glyph_rgba, glyph_w, glyph_h, glyph_dirty_y0, glyph_dirty_y1);
+        self.syncGlyphAtlas(glyph_alpha, glyph_w, glyph_h, glyph_dirty_y0, glyph_dirty_y1);
+        self.syncGlyphColorAtlas(glyph_color_rgba, glyph_color_w, glyph_color_h, glyph_color_dirty_y0, glyph_color_dirty_y1);
         const grad_is_f16 = want_f16 and grad_rgba.len >= @as(usize, grad_w) * @as(usize, grad_h) * 8;
         self.syncGradAtlas(grad_rgba, grad_w, grad_h, grad_used_rows, grad_is_f16);
 
         if (!self.uploadVertexBuffer(verts)) return false;
-        if (!uploadStructuredBuf(dev, ctx, n2d.GpuPrim, &self.prim_buf, &self.prim_srv, &self.prim_cap, &self.prim_shrink_streak, prims)) return false;
-        if (!uploadStructuredBuf(dev, ctx, n2d.GpuClip, &self.clip_buf, &self.clip_srv, &self.clip_cap, &self.clip_shrink_streak, clips)) return false;
+        if (!uploadStructuredBuf(dev, ctx, n2d.GpuPrim, &self.prim_buf, &self.prim_srv, &self.prim_cap, prims)) return false;
+        if (!uploadStructuredBuf(dev, ctx, n2d.GpuClip, &self.clip_buf, &self.clip_srv, &self.clip_cap, clips)) return false;
 
         var transient_srvs: std.ArrayListUnmanaged(?*ComObj) = .empty;
         defer {
@@ -2987,6 +2989,7 @@ pub const NativeD3d112D = struct {
                     const srv0: ?*ComObj = switch (tex_kind) {
                         .none => null,
                         .glyph_atlas => self.glyph_srv,
+                        .glyph_color_atlas => self.glyph_color_srv,
                         .grad_atlas => self.grad_srv,
                         .external_gpu => if (cmd.gpu_tex) |p| @ptrCast(@alignCast(p)) else null,
                         .transient => if (cmd.transient_idx >= 0 and @as(usize, @intCast(cmd.transient_idx)) < transient_srvs.items.len)

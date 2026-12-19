@@ -885,7 +885,9 @@ pub const VkOwnedTex = struct {
     }
 };
 
-const SHRINK_STREAK_LIMIT: u8 = 64;
+const VK_WARM_RT_MAX_PIXELS: i64 = 512 * 512;
+const VK_WARM_HOST_BYTES: usize = 128 * 1024;
+const VK_WARM_STAGING_BYTES: usize = 256 * 1024;
 
 fn roundVkBufCap(need: usize) usize {
     if (need <= 65536) {
@@ -902,7 +904,6 @@ const HostBuffer = struct {
     mapped: ?[*]u8 = null,
     cap_bytes: usize = 0,
     coherent: bool = true,
-    shrink_streak: u8 = 0,
 
     fn destroy(self: *HostBuffer, dev: VkDevice, fns: *const DeviceFns) void {
         if (self.mapped != null and self.mem != 0) fns.unmapMemory(dev, self.mem);
@@ -921,8 +922,6 @@ pub const VkRenderTex = struct {
     h: i32 = 0,
     format: u32 = VK_FORMAT_R8G8B8A8_UNORM,
     layout: u32 = VK_IMAGE_LAYOUT_UNDEFINED,
-    unused_frames: u8 = 0,
-    shrink_streak: u8 = 0,
 
     pub fn destroy(self: *VkRenderTex, dev_opt: ?VkDevice, fns_opt: ?*const DeviceFns) void {
         if (dev_opt != null and fns_opt != null) {
@@ -1594,9 +1593,9 @@ pub const NativeVulkan2D = struct {
     prim_ssbo: HostBuffer = .{},
     clip_ssbo: HostBuffer = .{},
     upload_staging: HostBuffer = .{},
-    upload_staging_unused: u8 = 0,
 
     glyph_tex: VkOwnedTex = .{},
+    glyph_color_tex: VkOwnedTex = .{},
     grad_tex: VkOwnedTex = .{},
 
     layer_pool: [MAX_LAYER_STACK]VkRenderTex = @splat(.{}),
@@ -1989,6 +1988,7 @@ pub const NativeVulkan2D = struct {
             self.sub_stage_rt.destroy(dev, &self.dfns);
 
             self.glyph_tex.destroy(dev, &self.dfns);
+            self.glyph_color_tex.destroy(dev, &self.dfns);
             self.grad_tex.destroy(dev, &self.dfns);
             self.dummy_tex.destroy(dev, &self.dfns);
 
@@ -2107,12 +2107,9 @@ pub const NativeVulkan2D = struct {
         const dev = self.dev orelse return false;
         const need = @max(min_bytes, 64);
         if (hb.buf != 0 and hb.mapped != null and hb.cap_bytes >= need) {
-            if (hb.cap_bytes > 65536 and hb.cap_bytes > need *| 4) {
-                hb.shrink_streak +|= 1;
-                if (hb.shrink_streak < SHRINK_STREAK_LIMIT) return true;
+            if (hb.cap_bytes > VK_WARM_HOST_BYTES and hb.cap_bytes > need *| 4) {
                 self.waitAllFramesIdle();
             } else {
-                hb.shrink_streak = 0;
                 return true;
             }
         } else if (hb.buf != 0) {
@@ -2399,6 +2396,12 @@ pub const NativeVulkan2D = struct {
         const view_ci = VkImageViewCreateInfo{
             .image = out.image,
             .format = format,
+            // Map R8_UNORM monochrome glyph atlas onto `.a` (1, 1, 1, R) so the
+            // shared SPIR-V fragment shader reads coverage from `s.a` without recompilation.
+            .components = if (format == VK_FORMAT_R8_UNORM)
+                .{ .r = 2, .g = 2, .b = 2, .a = 3 }
+            else
+                .{},
         };
         if (self.dfns.createImageView(dev, &view_ci, null, &out.view) != VK_SUCCESS or out.view == 0) {
             out.destroy(dev, &self.dfns);
@@ -2723,11 +2726,8 @@ pub const NativeVulkan2D = struct {
                 const cur_area = @as(i64, rt.w) * @as(i64, rt.h);
                 const want_area = @as(i64, want_w) * @as(i64, want_h);
                 if (cur_area > want_area * 4 and cur_area > 256 * 256) {
-                    rt.shrink_streak +|= 1;
-                    if (rt.shrink_streak < SHRINK_STREAK_LIMIT) return true;
                     shrinking = true;
                 } else {
-                    rt.shrink_streak = 0;
                     return true;
                 }
             }
@@ -2788,18 +2788,6 @@ pub const NativeVulkan2D = struct {
         return true;
     }
 
-    fn syncAtlasTex(
-        self: *NativeVulkan2D,
-        tex: *VkOwnedTex,
-        pixels: []const u8,
-        w: u32,
-        h: u32,
-        y0: u32,
-        y1: u32,
-    ) void {
-        self.syncAtlasTexFormat(tex, pixels, w, h, y0, y1, false);
-    }
-
     fn syncAtlasTexFormat(
         self: *NativeVulkan2D,
         tex: *VkOwnedTex,
@@ -2808,14 +2796,13 @@ pub const NativeVulkan2D = struct {
         h: u32,
         y0: u32,
         y1: u32,
-        is_f16: bool,
+        fmt: u32,
+        bpp: usize,
     ) void {
-        if (pixels.len == 0 or w == 0 or h == 0) return;
+        if (pixels.len == 0 or w == 0 or h == 0 or bpp == 0) return;
         const dev = self.dev orelse return;
         const queue = self.queue orelse return;
         const cb = self.aux_cb orelse return;
-        const fmt: u32 = if (is_f16) VK_FORMAT_R16G16B16A16_SFLOAT else VK_FORMAT_R8G8B8A8_UNORM;
-        const bpp: usize = if (is_f16) 8 else 4;
 
         const resized = (tex.view == 0 or tex.w != w or tex.h != h or tex.format != fmt);
         if (resized) {
@@ -2876,6 +2863,11 @@ pub const NativeVulkan2D = struct {
         glyph_h: u32,
         glyph_dirty_y0: u32,
         glyph_dirty_y1: u32,
+        glyph_color_rgba: []const u8,
+        glyph_color_w: u32,
+        glyph_color_h: u32,
+        glyph_color_dirty_y0: u32,
+        glyph_color_dirty_y1: u32,
         grad_rgba: []const u8,
         grad_w: u32,
         grad_h: u32,
@@ -2900,6 +2892,11 @@ pub const NativeVulkan2D = struct {
             glyph_h,
             glyph_dirty_y0,
             glyph_dirty_y1,
+            glyph_color_rgba,
+            glyph_color_w,
+            glyph_color_h,
+            glyph_color_dirty_y0,
+            glyph_color_dirty_y1,
             grad_rgba,
             grad_w,
             grad_h,
@@ -2929,6 +2926,11 @@ pub const NativeVulkan2D = struct {
         glyph_h: u32,
         glyph_dirty_y0: u32,
         glyph_dirty_y1: u32,
+        glyph_color_rgba: []const u8,
+        glyph_color_w: u32,
+        glyph_color_h: u32,
+        glyph_color_dirty_y0: u32,
+        glyph_color_dirty_y1: u32,
         grad_rgba: []const u8,
         grad_w: u32,
         grad_h: u32,
@@ -2966,32 +2968,21 @@ pub const NativeVulkan2D = struct {
 
         if (!self.ensureRenderTexFormat(&backing.backing, phys_w, phys_h, false, rt_fmt, rp_clear)) return false;
         if (is_tile) {
-            backing.tile.unused_frames = 0;
             if (!self.ensureRenderTexFormat(&backing.tile, tile_w, tile_h, true, rt_fmt, rp_clear)) return false;
         } else if (backing.tile.fb != 0) {
-            backing.tile.unused_frames +|= 1;
-            if (backing.tile.unused_frames >= SHRINK_STREAK_LIMIT) {
-                self.waitAllFramesIdle();
-                backing.tile.destroy(dev, &self.dfns);
-            }
-        }
-        if (self.upload_staging.buf != 0 and self.upload_staging.cap_bytes > 262144 and
-            glyph_dirty_y1 <= glyph_dirty_y0 and grad_used_rows == 0)
-        {
-            self.upload_staging_unused +|= 1;
-            if (self.upload_staging_unused >= SHRINK_STREAK_LIMIT) {
-                self.waitAllFramesIdle();
-                self.upload_staging.destroy(dev, &self.dfns);
-                self.upload_staging_unused = 0;
-            }
-        } else {
-            self.upload_staging_unused = 0;
+            self.waitAllFramesIdle();
+            backing.tile.destroy(dev, &self.dfns);
         }
         backing.is_f16 = req_f16;
 
-        self.syncAtlasTexFormat(&self.glyph_tex, glyph_rgba, glyph_w, glyph_h, glyph_dirty_y0, glyph_dirty_y1, false);
+        self.syncAtlasTexFormat(&self.glyph_tex, glyph_rgba, glyph_w, glyph_h, glyph_dirty_y0, glyph_dirty_y1, VK_FORMAT_R8_UNORM, 1);
+        if (glyph_color_rgba.len > 0 and glyph_color_w > 0 and glyph_color_h > 0) {
+            self.syncAtlasTexFormat(&self.glyph_color_tex, glyph_color_rgba, glyph_color_w, glyph_color_h, glyph_color_dirty_y0, glyph_color_dirty_y1, VK_FORMAT_R8G8B8A8_UNORM, 4);
+        }
         if (grad_used_rows > 0 and grad_rgba.len > 0) {
-            self.syncAtlasTexFormat(&self.grad_tex, grad_rgba, grad_w, grad_h, 0, grad_used_rows, grad_is_f16);
+            const grad_fmt: u32 = if (grad_is_f16) VK_FORMAT_R16G16B16A16_SFLOAT else VK_FORMAT_R8G8B8A8_UNORM;
+            const grad_bpp: usize = if (grad_is_f16) 8 else 4;
+            self.syncAtlasTexFormat(&self.grad_tex, grad_rgba, grad_w, grad_h, 0, grad_used_rows, grad_fmt, grad_bpp);
         }
 
         if (verts.len > 0) {
@@ -3071,20 +3062,13 @@ pub const NativeVulkan2D = struct {
             }
             for (0..MAX_LAYER_STACK) |li| {
                 if (max_layer_w[li] > 0 and max_layer_h[li] > 0) {
-                    self.layer_pool[li].unused_frames = 0;
                     if (!self.ensureRenderTexFormat(&self.layer_pool[li], max_layer_w[li], max_layer_h[li], true, rt_fmt, rp_clear)) return false;
                 } else if (self.layer_pool[li].fb != 0) {
-                    self.layer_pool[li].shrink_streak = 0;
-                    self.layer_pool[li].unused_frames +|= 1;
-                    if (self.layer_pool[li].unused_frames >= SHRINK_STREAK_LIMIT) {
-                        self.waitAllFramesIdle();
-                        self.layer_pool[li].destroy(dev, &self.dfns);
-                    }
+                    self.waitAllFramesIdle();
+                    self.layer_pool[li].destroy(dev, &self.dfns);
                 }
             }
             if (max_blur_w > 0 and max_blur_h > 0) {
-                self.blur_ping.unused_frames = 0;
-                self.blur_pong.unused_frames = 0;
                 if (!self.ensureRenderTexFormat(&self.blur_ping, max_blur_w, max_blur_h, true, rt_fmt, rp_clear) or
                     !self.ensureRenderTexFormat(&self.blur_pong, max_blur_w, max_blur_h, true, rt_fmt, rp_clear))
                 {
@@ -3092,20 +3076,12 @@ pub const NativeVulkan2D = struct {
                 }
             } else {
                 if (self.blur_ping.fb != 0) {
-                    self.blur_ping.shrink_streak = 0;
-                    self.blur_ping.unused_frames +|= 1;
-                    if (self.blur_ping.unused_frames >= SHRINK_STREAK_LIMIT) {
-                        self.waitAllFramesIdle();
-                        self.blur_ping.destroy(dev, &self.dfns);
-                    }
+                    self.waitAllFramesIdle();
+                    self.blur_ping.destroy(dev, &self.dfns);
                 }
                 if (self.blur_pong.fb != 0) {
-                    self.blur_pong.shrink_streak = 0;
-                    self.blur_pong.unused_frames +|= 1;
-                    if (self.blur_pong.unused_frames >= SHRINK_STREAK_LIMIT) {
-                        self.waitAllFramesIdle();
-                        self.blur_pong.destroy(dev, &self.dfns);
-                    }
+                    self.waitAllFramesIdle();
+                    self.blur_pong.destroy(dev, &self.dfns);
                 }
             }
         }
@@ -3305,6 +3281,7 @@ pub const NativeVulkan2D = struct {
                     const tex_view: u64 = switch (tk) {
                         .none => self.dummy_tex.view,
                         .glyph_atlas => self.glyph_tex.view,
+                        .glyph_color_atlas => self.glyph_color_tex.view,
                         .grad_atlas => self.grad_tex.view,
                         .external_gpu => if (cmd.gpu_tex) |p| @as(*const u64, @ptrCast(@alignCast(p))).* else 0,
                         .transient => if (cmd.transient_idx >= 0 and @as(usize, @intCast(cmd.transient_idx)) < trans_texs.items.len)
@@ -3904,9 +3881,45 @@ pub const NativeVulkan2D = struct {
         _ = self.dfns.resetFences(dev, 1, @ptrCast(&self.main_fence));
         const submit = VkSubmitInfo{ .pCommandBuffers = &cb };
         if (self.dfns.queueSubmit(queue, 1, @ptrCast(&submit), self.main_fence) != VK_SUCCESS) return false;
-        if (trans_texs.items.len > 0) {
-            // Transient textures are destroyed by `defer` on return; wait only when present.
+        // Release oversized transient buffers/targets immediately after GPU completion
+        // (matching Impeller's frame-scoped transient resource lifecycle, even at 0 FPS).
+        var need_post_reclaim = trans_texs.items.len > 0 or
+            (self.vb.cap_bytes > VK_WARM_HOST_BYTES) or
+            (self.prim_ssbo.cap_bytes > VK_WARM_HOST_BYTES) or
+            (self.clip_ssbo.cap_bytes > VK_WARM_HOST_BYTES) or
+            (backing.tile.fb != 0 and @as(i64, backing.tile.w) * @as(i64, backing.tile.h) > VK_WARM_RT_MAX_PIXELS) or
+            (self.blur_ping.fb != 0 and @as(i64, self.blur_ping.w) * @as(i64, self.blur_ping.h) > VK_WARM_RT_MAX_PIXELS) or
+            (self.blur_pong.fb != 0 and @as(i64, self.blur_pong.w) * @as(i64, self.blur_pong.h) > VK_WARM_RT_MAX_PIXELS);
+        if (!need_post_reclaim) {
+            for (&self.layer_pool) |*lp| {
+                if (lp.fb != 0 and @as(i64, lp.w) * @as(i64, lp.h) > VK_WARM_RT_MAX_PIXELS) {
+                    need_post_reclaim = true;
+                    break;
+                }
+            }
+        }
+        if (self.upload_staging.buf != 0 and self.upload_staging.cap_bytes > VK_WARM_STAGING_BYTES) {
+            self.upload_staging.destroy(dev, &self.dfns);
+        }
+        if (need_post_reclaim) {
             if (self.dfns.waitForFences(dev, 1, @ptrCast(&self.main_fence), VK_TRUE, ~@as(u64, 0)) != VK_SUCCESS) return false;
+            if (self.vb.cap_bytes > VK_WARM_HOST_BYTES) self.vb.destroy(dev, &self.dfns);
+            if (self.prim_ssbo.cap_bytes > VK_WARM_HOST_BYTES) self.prim_ssbo.destroy(dev, &self.dfns);
+            if (self.clip_ssbo.cap_bytes > VK_WARM_HOST_BYTES) self.clip_ssbo.destroy(dev, &self.dfns);
+            if (backing.tile.fb != 0 and @as(i64, backing.tile.w) * @as(i64, backing.tile.h) > VK_WARM_RT_MAX_PIXELS) {
+                backing.tile.destroy(dev, &self.dfns);
+            }
+            for (&self.layer_pool) |*lp| {
+                if (lp.fb != 0 and @as(i64, lp.w) * @as(i64, lp.h) > VK_WARM_RT_MAX_PIXELS) {
+                    lp.destroy(dev, &self.dfns);
+                }
+            }
+            if (self.blur_ping.fb != 0 and @as(i64, self.blur_ping.w) * @as(i64, self.blur_ping.h) > VK_WARM_RT_MAX_PIXELS) {
+                self.blur_ping.destroy(dev, &self.dfns);
+            }
+            if (self.blur_pong.fb != 0 and @as(i64, self.blur_pong.w) * @as(i64, self.blur_pong.h) > VK_WARM_RT_MAX_PIXELS) {
+                self.blur_pong.destroy(dev, &self.dfns);
+            }
         } else {
             self.main_in_flight = true;
         }

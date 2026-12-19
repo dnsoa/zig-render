@@ -415,7 +415,6 @@ static BOOL zrIsFlutterDrawableProtocol(Protocol* proto) {
     _tileTexture = nil;
     _tileWidth = 0;
     _tileHeight = 0;
-    _tileShrinkStreak = 0;
   }
   if (_fullWidth != w || _fullHeight != h) {
     _linearCompTexture = nil;
@@ -450,22 +449,17 @@ static BOOL zrIsFlutterDrawableProtocol(Protocol* proto) {
   if (dev == nil || w <= 0 || h <= 0) return NO;
   int wantW = (w + 63) & ~63;
   int wantH = (h + 63) & ~63;
+  int64_t wantArea = (int64_t)wantW * (int64_t)wantH;
   if (_tileTexture != nil && _device == dev && _tileTexture.pixelFormat == fmt &&
-      _tileWidth >= wantW && _tileHeight >= wantH) {
-    int64_t curArea = (int64_t)_tileWidth * (int64_t)_tileHeight;
-    int64_t wantArea = (int64_t)wantW * (int64_t)wantH;
-    if (curArea > wantArea * 4 && curArea > 512LL * 512LL) {
-      _tileShrinkStreak += 1;
-      if (_tileShrinkStreak < 64) return YES;
-    } else {
-      _tileShrinkStreak = 0;
-      return YES;
-    }
+      _tileWidth >= wantW && _tileHeight >= wantH &&
+      (int64_t)_tileWidth * (int64_t)_tileHeight <= 512LL * 512LL) {
+    return YES;
   }
   int allocW = wantW;
   int allocH = wantH;
-  if (_tileTexture != nil && _device == dev && _tileTexture.pixelFormat == fmt &&
-      _tileShrinkStreak < 64) {
+  if (wantArea <= 512LL * 512LL &&
+      _tileTexture != nil && _device == dev && _tileTexture.pixelFormat == fmt &&
+      (int64_t)_tileWidth * (int64_t)_tileHeight <= 512LL * 512LL) {
     if (_tileWidth > allocW) allocW = _tileWidth;
     if (_tileHeight > allocH) allocH = _tileHeight;
   }
@@ -481,8 +475,6 @@ static BOOL zrIsFlutterDrawableProtocol(Protocol* proto) {
   _tileTexture = tex;
   _tileWidth = allocW;
   _tileHeight = allocH;
-  _tileShrinkStreak = 0;
-  _tileUnusedFrames = 0;
   return YES;
 }
 
@@ -955,9 +947,19 @@ static BOOL zrBindQuadTextures(id<MTLDevice> dev,
         }
         [blit endEncoding];
       }
+      if ((int64_t)tile.width * (int64_t)tile.height > 512LL * 512LL) {
+        _backing.tileTexture = nil;
+        _backing.tileWidth = 0;
+        _backing.tileHeight = 0;
+      }
     }
   } else {
     _backing.backingValid = YES;
+    if (_backing.tileTexture != nil) {
+      _backing.tileTexture = nil;
+      _backing.tileWidth = 0;
+      _backing.tileHeight = 0;
+    }
   }
 
   if (dstTex != nil && _backing.backingValid) {
@@ -1173,7 +1175,6 @@ void zrMetalBackingInvalidate(void* backing_ptr, int keep_w, int keep_h) {
       b.fullHeight = 0;
       b.tileWidth = 0;
       b.tileHeight = 0;
-      b.tileShrinkStreak = 0;
     }
   }
 }

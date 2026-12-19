@@ -41,6 +41,7 @@ pub const TexKind = enum(i32) {
     grad_atlas = 2,
     external_gpu = 3,
     transient = 4,
+    glyph_color_atlas = 5,
 };
 
 pub const BlendKind = enum(i32) {
@@ -620,34 +621,17 @@ pub const FrameCompiler = struct {
     active_target_bounds: [4]i32 = .{ 0, 0, 0, 0 },
     color_pipeline: geom.ColorPipeline = .{},
 
-    verts_shrink_streak: u8 = 0,
-    prims_shrink_streak: u8 = 0,
-    clips_shrink_streak: u8 = 0,
-    cmds_shrink_streak: u8 = 0,
-    scratch_shrink_streak: u8 = 0,
+    pub const WARM_VERTS_CAP: usize = 2048;
+    pub const WARM_PRIMS_CAP: usize = 512;
+    pub const WARM_CLIPS_CAP: usize = 128;
+    pub const WARM_CMDS_CAP: usize = 256;
+    pub const WARM_SCRATCH_CAP: usize = 2048;
 
-    const SHRINK_STREAK_LIMIT: u8 = 64;
-
-    fn maybeShrinkArrayList(
-        comptime T: type,
-        gpa: std.mem.Allocator,
-        list: *std.ArrayListUnmanaged(T),
-        used: usize,
-        min_cap: usize,
-        streak: *u8,
-    ) void {
-        const floor = @max(used *| 4, min_cap);
-        if (list.capacity > min_cap and list.capacity > floor) {
-            streak.* +|= 1;
-            if (streak.* >= SHRINK_STREAK_LIMIT) {
-                list.clearAndFree(gpa);
-                if (used > 0) {
-                    list.ensureTotalCapacity(gpa, @max(used *| 2, min_cap)) catch {};
-                }
-                streak.* = 0;
-            }
+    fn trimListToWarmCap(comptime T: type, gpa: std.mem.Allocator, list: *std.ArrayListUnmanaged(T), warm_cap: usize) void {
+        if (list.capacity > warm_cap) {
+            list.clearAndFree(gpa);
         } else {
-            streak.* = 0;
+            list.clearRetainingCapacity();
         }
     }
 
@@ -659,7 +643,7 @@ pub const FrameCompiler = struct {
 
     const PathTessCache = struct {
         const MAX_ENTRIES: usize = 64;
-        const MAX_TOTAL_VERTS: usize = 524_288;
+        const MAX_TOTAL_VERTS: usize = 131_072;
 
         const Entry = struct {
             verts: []PathMeshVert,
@@ -774,10 +758,6 @@ pub const FrameCompiler = struct {
 
     pub fn reset(self: *FrameCompiler) void {
         self.path_tess_cache.frame_seq +%= 1;
-        const used_verts = self.verts.items.len;
-        const used_prims = self.prims.items.len;
-        const used_clips = self.clips.items.len;
-        const used_cmds = self.cmds.items.len;
         for (self.owned_transient_bufs.items) |buf| self.gpa.free(buf);
         self.owned_transient_bufs.clearRetainingCapacity();
         self.verts.clearRetainingCapacity();
@@ -789,35 +769,29 @@ pub const FrameCompiler = struct {
         self.clip_path_stack.clearRetainingCapacity();
         self.open_clip_layer = null;
         self.layer_depth = 0;
+    }
 
-        maybeShrinkArrayList(GpuVertex, self.gpa, &self.verts, used_verts, 1024, &self.verts_shrink_streak);
-        maybeShrinkArrayList(GpuPrim, self.gpa, &self.prims, used_prims, 256, &self.prims_shrink_streak);
-        maybeShrinkArrayList(GpuClip, self.gpa, &self.clips, used_clips, 64, &self.clips_shrink_streak);
-        maybeShrinkArrayList(GpuCmdC, self.gpa, &self.cmds, used_cmds, 128, &self.cmds_shrink_streak);
-
-        const has_big_scratch =
-            self.contour_pts.capacity > 4096 or
-            self.path_edges.capacity > 4096 or
-            self.aet_edges.capacity > 4096 or
-            self.slab_ys.capacity > 4096 or
-            self.active_edges.capacity > 4096 or
-            self.stroke_local_pts.capacity > 4096 or
-            self.stroke_clean_pts.capacity > 4096;
-        if (has_big_scratch) {
-            self.scratch_shrink_streak +|= 1;
-            if (self.scratch_shrink_streak >= SHRINK_STREAK_LIMIT) {
-                if (self.contour_pts.capacity > 4096) self.contour_pts.clearAndFree(self.gpa);
-                if (self.path_edges.capacity > 4096) self.path_edges.clearAndFree(self.gpa);
-                if (self.aet_edges.capacity > 4096) self.aet_edges.clearAndFree(self.gpa);
-                if (self.slab_ys.capacity > 4096) self.slab_ys.clearAndFree(self.gpa);
-                if (self.active_edges.capacity > 4096) self.active_edges.clearAndFree(self.gpa);
-                if (self.stroke_local_pts.capacity > 4096) self.stroke_local_pts.clearAndFree(self.gpa);
-                if (self.stroke_clean_pts.capacity > 4096) self.stroke_clean_pts.clearAndFree(self.gpa);
-                self.scratch_shrink_streak = 0;
-            }
-        } else {
-            self.scratch_shrink_streak = 0;
-        }
+    /// Release oversized per-frame staging and tessellation scratch buffers immediately
+    /// after frame submission so spike frames do not pin multi-MB CPU memory at 0 FPS.
+    pub fn endFrame(self: *FrameCompiler) void {
+        for (self.owned_transient_bufs.items) |buf| self.gpa.free(buf);
+        self.owned_transient_bufs.clearRetainingCapacity();
+        trimListToWarmCap(GpuVertex, self.gpa, &self.verts, WARM_VERTS_CAP);
+        trimListToWarmCap(GpuPrim, self.gpa, &self.prims, WARM_PRIMS_CAP);
+        trimListToWarmCap(GpuClip, self.gpa, &self.clips, WARM_CLIPS_CAP);
+        trimListToWarmCap(GpuCmdC, self.gpa, &self.cmds, WARM_CMDS_CAP);
+        trimListToWarmCap(TransientTexDesc, self.gpa, &self.transients, 64);
+        trimListToWarmCap(geom.Point, self.gpa, &self.contour_pts, WARM_SCRATCH_CAP);
+        trimListToWarmCap(ContourSpan, self.gpa, &self.contours, 256);
+        trimListToWarmCap(DirectedEdge, self.gpa, &self.path_edges, WARM_SCRATCH_CAP);
+        trimListToWarmCap(DirectedEdge, self.gpa, &self.aet_edges, WARM_SCRATCH_CAP);
+        trimListToWarmCap(f32, self.gpa, &self.slab_ys, WARM_SCRATCH_CAP);
+        trimListToWarmCap(ActiveSpanEdge, self.gpa, &self.active_edges, WARM_SCRATCH_CAP);
+        trimListToWarmCap(canvas.PathOp, self.gpa, &self.stroke_dash_ops, WARM_SCRATCH_CAP);
+        trimListToWarmCap(geom.Point, self.gpa, &self.stroke_local_pts, WARM_SCRATCH_CAP);
+        trimListToWarmCap(canvas.FlattenedSubpath, self.gpa, &self.stroke_local_subs, 256);
+        trimListToWarmCap(geom.Point, self.gpa, &self.stroke_clean_pts, WARM_SCRATCH_CAP);
+        trimListToWarmCap(canvas.PathOp, self.gpa, &self.deco_ops, WARM_SCRATCH_CAP);
     }
 
     fn curState(self: *FrameCompiler) *State {
@@ -4174,13 +4148,16 @@ pub const FrameCompiler = struct {
         }
     }
 
-    fn rescaleGlyphVertsOnGrow(self: *FrameCompiler, old_h: u32, new_h: u32) void {
+    fn rescaleGlyphVertsOnGrow(self: *FrameCompiler, old_h: u32, new_h: u32, is_color: bool) void {
         if (old_h == 0 or new_h == 0 or old_h == new_h) return;
         const ratio = @as(f32, @floatFromInt(old_h)) / @as(f32, @floatFromInt(new_h));
         for (self.verts.items) |*v| {
             if (v.prim_idx < self.prims.items.len) {
                 const prim = self.prims.items[v.prim_idx];
-                if (prim.kind == @backingInt(PrimKind.glyph_mask) and (prim.flags & 2) == 0) {
+                if (prim.kind == @backingInt(PrimKind.glyph_mask) and
+                    (prim.flags & 2) == 0 and
+                    ((prim.flags & 1) != 0) == is_color)
+                {
                     v.uv[1] *= ratio;
                 }
             }
@@ -4399,6 +4376,7 @@ pub const FrameCompiler = struct {
             var trans_mono_prim_opt: ?u32 = null;
             var trans_color_prim_opt: ?u32 = null;
             var batch_first_v: u32 = @intCast(self.verts.items.len);
+            var batch_tex_kind: TexKind = .glyph_atlas;
 
             const sc_x0: f32 = @floatFromInt(st.scissor[0]);
             const sc_y0: f32 = @floatFromInt(st.scissor[1]);
@@ -4408,12 +4386,21 @@ pub const FrameCompiler = struct {
             for (np.glyphs) |g| {
                 var grew_old_h: ?u32 = null;
                 const resolved = glyph_atlas.resolveGlyphOrTransient(g, raster_sc, &grew_old_h) catch continue;
-                if (grew_old_h) |oh| self.rescaleGlyphVertsOnGrow(oh, glyph_atlas.height);
+                if (grew_old_h) |oh| {
+                    const grown_is_color = switch (resolved) {
+                        .atlas => |e| e.is_color,
+                        else => g.is_color,
+                    };
+                    const new_h = if (grown_is_color) glyph_atlas.color.height else glyph_atlas.height;
+                    self.rescaleGlyphVertsOnGrow(oh, new_h, grown_is_color);
+                }
 
                 switch (resolved) {
                     .empty => continue,
                     .atlas => |entry| {
-                        if (!entry.has_ink or entry.px_w == 0 or entry.px_h == 0 or glyph_atlas.height == 0) continue;
+                        const plane_w = if (entry.is_color) nfont.COLOR_ATLAS_WIDTH else nfont.ATLAS_WIDTH;
+                        const plane_h = if (entry.is_color) glyph_atlas.color.height else glyph_atlas.height;
+                        if (!entry.has_ink or entry.px_w == 0 or entry.px_h == 0 or plane_h == 0) continue;
 
                         const gx = origin.x + g.x + @as(f32, @floatFromInt(entry.bearing_x)) * inv_sc;
                         const gy = origin.y + g.baseline_y + @as(f32, @floatFromInt(entry.bearing_y)) * inv_sc;
@@ -4447,6 +4434,16 @@ pub const FrameCompiler = struct {
                         const g_max_y = @max(@max(p0.y, p1.y), @max(p2.y, p3.y));
                         if (g_max_x <= sc_x0 or g_min_x >= sc_x1 or g_max_y <= sc_y0 or g_min_y >= sc_y1) continue;
 
+                        const want_tex: TexKind = if (entry.is_color) .glyph_color_atlas else .glyph_atlas;
+                        if (want_tex != batch_tex_kind) {
+                            const cur_v: u32 = @intCast(self.verts.items.len);
+                            if (cur_v > batch_first_v) {
+                                try self.appendBatchVerts(pass_blend, batch_tex_kind, null, 0, glyph_sampling, st.scissor, batch_first_v, cur_v - batch_first_v);
+                                batch_first_v = cur_v;
+                            }
+                            batch_tex_kind = want_tex;
+                        }
+
                         const prim_idx = try self.ensureGlyphPrim(
                             if (entry.is_color) &color_prim_opt else &mono_prim_opt,
                             st.clip_idx,
@@ -4455,8 +4452,8 @@ pub const FrameCompiler = struct {
                             st.color_filter,
                         );
 
-                        const inv_aw = 1.0 / @as(f32, @floatFromInt(nfont.ATLAS_WIDTH));
-                        const inv_ah = 1.0 / @as(f32, @floatFromInt(glyph_atlas.height));
+                        const inv_aw = 1.0 / @as(f32, @floatFromInt(plane_w));
+                        const inv_ah = 1.0 / @as(f32, @floatFromInt(plane_h));
                         const u_min = @as(f32, @floatFromInt(entry.px_x)) * inv_aw;
                         const v_min = @as(f32, @floatFromInt(entry.px_y)) * inv_ah;
                         const u_max = @as(f32, @floatFromInt(@as(u32, entry.px_x) + @as(u32, entry.px_w))) * inv_aw;
@@ -4480,7 +4477,7 @@ pub const FrameCompiler = struct {
 
                         const cur_v: u32 = @intCast(self.verts.items.len);
                         if (cur_v > batch_first_v) {
-                            try self.appendBatchVerts(pass_blend, .glyph_atlas, null, 0, glyph_sampling, st.scissor, batch_first_v, cur_v - batch_first_v);
+                            try self.appendBatchVerts(pass_blend, batch_tex_kind, null, 0, glyph_sampling, st.scissor, batch_first_v, cur_v - batch_first_v);
                         }
 
                         try self.owned_transient_bufs.append(self.gpa, tg.rgba);
@@ -4543,7 +4540,7 @@ pub const FrameCompiler = struct {
 
             const emitted: u32 = @as(u32, @intCast(self.verts.items.len)) - batch_first_v;
             if (emitted > 0) {
-                try self.appendBatchVerts(pass_blend, .glyph_atlas, null, 0, glyph_sampling, st.scissor, batch_first_v, emitted);
+                try self.appendBatchVerts(pass_blend, batch_tex_kind, null, 0, glyph_sampling, st.scissor, batch_first_v, emitted);
             }
 
             for (np.decorations) |d| {
@@ -4973,30 +4970,23 @@ test "FrameCompiler snaps 1:1 axis-aligned glyphs to integer pixels with nearest
     try std.testing.expect(saw_rot_batch);
 }
 
-test "FrameCompiler reclaims oversized CPU buffer capacities after 64 small frames" {
+test "FrameCompiler reclaims oversized CPU buffer capacities immediately on endFrame" {
     const gpa = std.testing.allocator;
     var fc = FrameCompiler.init(gpa);
     defer fc.deinit();
 
-    // Simulate a peak frame.
+    // Steady-state capacity below warm cap is retained across endFrame.
+    try fc.verts.ensureTotalCapacity(gpa, 512);
+    const warm_cap = fc.verts.capacity;
+    fc.endFrame();
+    try std.testing.expectEqual(warm_cap, fc.verts.capacity);
+
+    // Oversized spike capacities are reclaimed immediately on endFrame (0-FPS idle safe).
     try fc.verts.ensureTotalCapacity(gpa, 32768);
     try fc.prims.ensureTotalCapacity(gpa, 4096);
     try fc.contour_pts.ensureTotalCapacity(gpa, 8192);
-    const peak_verts_cap = fc.verts.capacity;
-    const peak_prims_cap = fc.prims.capacity;
-    const peak_scratch_cap = fc.contour_pts.capacity;
-
-    var i: usize = 0;
-    while (i < 63) : (i += 1) {
-        fc.reset();
-    }
-    try std.testing.expectEqual(peak_verts_cap, fc.verts.capacity);
-    try std.testing.expectEqual(peak_prims_cap, fc.prims.capacity);
-    try std.testing.expectEqual(peak_scratch_cap, fc.contour_pts.capacity);
-
-    // 64th reset triggers shrink.
-    fc.reset();
-    try std.testing.expect(fc.verts.capacity < peak_verts_cap);
-    try std.testing.expect(fc.prims.capacity < peak_prims_cap);
+    fc.endFrame();
+    try std.testing.expectEqual(@as(usize, 0), fc.verts.capacity);
+    try std.testing.expectEqual(@as(usize, 0), fc.prims.capacity);
     try std.testing.expectEqual(@as(usize, 0), fc.contour_pts.capacity);
 }
