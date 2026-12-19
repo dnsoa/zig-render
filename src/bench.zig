@@ -32,6 +32,8 @@ fn benchDamageAndPlan(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer) !
     defer tree.deinit(gpa);
     var tracker: zr.DamageTracker = .{};
     defer tracker.deinit(gpa);
+    var plan: zr.CompositePlan = .{};
+    defer plan.deinit(gpa);
 
     const iters: usize = 2000;
     const t0 = nowNs(io);
@@ -53,8 +55,7 @@ fn benchDamageAndPlan(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer) !
             });
         }
         const dmg = try tracker.computeWithScale(gpa, &tree, viewport, 2.0);
-        var plan = try zr.CompositePlan.build(gpa, &tree, dmg, viewport, 2.0);
-        plan.deinit(gpa);
+        try plan.buildInto(gpa, &tree, dmg, viewport, 2.0);
     }
     const elapsed = nowNs(io) - t0;
     try printStat(out, "damage_and_plan_100layers", iters, elapsed, "100 layers, 1 dirty");

@@ -614,16 +614,111 @@ pub const FrameCompiler = struct {
     stroke_clean_pts: std.ArrayListUnmanaged(geom.Point) = .empty,
     deco_ops: std.ArrayListUnmanaged(canvas.PathOp) = .empty,
 
+    path_tess_cache: PathTessCache = .{},
     open_clip_layer: ?OpenClipLayer = null,
     layer_depth: u32 = 0,
     active_target_bounds: [4]i32 = .{ 0, 0, 0, 0 },
     color_pipeline: geom.ColorPipeline = .{},
+
+    const PathMeshVert = struct {
+        x: f32,
+        y: f32,
+        cov: f32,
+    };
+
+    const PathTessCache = struct {
+        const MAX_ENTRIES: usize = 64;
+        const MAX_TOTAL_VERTS: usize = 524_288;
+
+        const Entry = struct {
+            verts: []PathMeshVert,
+            origin_tx: f32,
+            origin_ty: f32,
+            bb: geom.Rect,
+            last_used_frame: u64,
+        };
+
+        entries: std.AutoHashMapUnmanaged(u64, Entry) = .empty,
+        total_verts: usize = 0,
+        frame_seq: u64 = 0,
+
+        fn deinit(self: *PathTessCache, gpa: std.mem.Allocator) void {
+            var it = self.entries.valueIterator();
+            while (it.next()) |e| gpa.free(e.verts);
+            self.entries.deinit(gpa);
+            self.entries = .empty;
+            self.total_verts = 0;
+        }
+
+        fn evictOneLru(self: *PathTessCache, gpa: std.mem.Allocator) bool {
+            var oldest_key: ?u64 = null;
+            var oldest_frame: u64 = std.math.maxInt(u64);
+            var it = self.entries.iterator();
+            while (it.next()) |kv| {
+                if (kv.value_ptr.last_used_frame <= oldest_frame) {
+                    oldest_frame = kv.value_ptr.last_used_frame;
+                    oldest_key = kv.key_ptr.*;
+                }
+            }
+            if (oldest_key) |k| {
+                if (self.entries.fetchRemove(k)) |removed| {
+                    self.total_verts -= removed.value.verts.len;
+                    gpa.free(removed.value.verts);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        fn get(self: *PathTessCache, key: u64) ?*Entry {
+            if (self.entries.getPtr(key)) |e| {
+                e.last_used_frame = self.frame_seq;
+                return e;
+            }
+            return null;
+        }
+
+        fn put(
+            self: *PathTessCache,
+            gpa: std.mem.Allocator,
+            key: u64,
+            gpu_verts: []const GpuVertex,
+            origin_tx: f32,
+            origin_ty: f32,
+            bb: geom.Rect,
+        ) void {
+            if (gpu_verts.len == 0 or gpu_verts.len > MAX_TOTAL_VERTS) return;
+            if (self.entries.fetchRemove(key)) |old| {
+                self.total_verts -= old.value.verts.len;
+                gpa.free(old.value.verts);
+            }
+            while (self.entries.count() >= MAX_ENTRIES or self.total_verts + gpu_verts.len > MAX_TOTAL_VERTS) {
+                if (!self.evictOneLru(gpa)) break;
+            }
+            const mesh = gpa.alloc(PathMeshVert, gpu_verts.len) catch return;
+            for (gpu_verts, 0..) |v, i| {
+                mesh[i] = .{ .x = v.pos[0], .y = v.pos[1], .cov = v.color[3] };
+            }
+            self.entries.put(gpa, key, .{
+                .verts = mesh,
+                .origin_tx = origin_tx,
+                .origin_ty = origin_ty,
+                .bb = bb,
+                .last_used_frame = self.frame_seq,
+            }) catch {
+                gpa.free(mesh);
+                return;
+            };
+            self.total_verts += mesh.len;
+        }
+    };
 
     pub fn init(gpa: std.mem.Allocator) FrameCompiler {
         return .{ .gpa = gpa };
     }
 
     pub fn deinit(self: *FrameCompiler) void {
+        self.path_tess_cache.deinit(self.gpa);
         for (self.owned_transient_bufs.items) |buf| self.gpa.free(buf);
         self.owned_transient_bufs.deinit(self.gpa);
         self.verts.deinit(self.gpa);
@@ -647,6 +742,7 @@ pub const FrameCompiler = struct {
     }
 
     pub fn reset(self: *FrameCompiler) void {
+        self.path_tess_cache.frame_seq +%= 1;
         for (self.owned_transient_bufs.items) |buf| self.gpa.free(buf);
         self.owned_transient_bufs.clearRetainingCapacity();
         self.verts.clearRetainingCapacity();
@@ -1630,7 +1726,13 @@ pub const FrameCompiler = struct {
                     try self.states.append(self.gpa, next);
                 },
                 .save_layer => |sl| {
-                    try self.pushSaveLayerState(sl.bounds, sl.opts);
+                    const cf: ?geom.ColorFilter = if (sl.color_filter_idx) |idx| inner.aux.color_filters[idx] else null;
+                    try self.pushSaveLayerState(sl.bounds, .{
+                        .opacity = sl.opacity,
+                        .blend_mode = sl.blend_mode,
+                        .color_filter = cf,
+                        .image_filter = sl.image_filter,
+                    });
                 },
                 .restore => {
                     if (self.states.items.len > save_floor) {
@@ -1661,8 +1763,8 @@ pub const FrameCompiler = struct {
                 .set_blend_mode => |bm| {
                     self.curState().blend_mode = bm;
                 },
-                .set_color_filter => |cf| {
-                    self.curState().color_filter = cf;
+                .set_color_filter => |cf_idx| {
+                    self.curState().color_filter = if (cf_idx) |idx| inner.aux.color_filters[idx] else null;
                 },
                 .set_image_filter => |imf| {
                     self.curState().image_filter = imf;
@@ -1676,7 +1778,8 @@ pub const FrameCompiler = struct {
                 .fill_rrect => |frr| {
                     try self.emitRRectFill(frr.rrect, frr.color, null);
                 },
-                .fill_rrect_diff => |frd| {
+                .fill_rrect_diff => |diff_idx| {
+                    const frd = inner.aux.rrect_diffs[diff_idx];
                     try self.emitFillRoundedRectDifference(frd.outer, frd.inner, frd.color);
                 },
                 .clear_rrect => |rr| {
@@ -1703,11 +1806,11 @@ pub const FrameCompiler = struct {
                         try self.emitSweepGradient(sg.rrect, sg.center, sg.start_deg, sg.end_deg, inner.grad_stops[sg.stops_off..end_idx], grad_atlas);
                     }
                 },
-                .box_shadow => |bs| {
-                    try self.emitBoxShadow(bs);
+                .box_shadow => |bs_idx| {
+                    try self.emitBoxShadow(inner.aux.box_shadows[bs_idx]);
                 },
-                .backdrop_filter => |bf| {
-                    try self.emitBackdropFilter(bf);
+                .backdrop_filter => |bf_idx| {
+                    try self.emitBackdropFilter(inner.aux.backdrop_filters[bf_idx]);
                 },
                 .draw_line => |ln| {
                     try self.emitLine(ln.p0, ln.p1, ln.color, ln.width);
@@ -1715,13 +1818,15 @@ pub const FrameCompiler = struct {
                 .fill_path => |fp| {
                     try self.emitFillPath(fp.path, fp.color);
                 },
-                .fill_path_gradient => |fg| {
+                .fill_path_gradient => |fg_idx| {
+                    const fg = inner.aux.fill_path_grads[fg_idx];
                     const end_idx = @min(@as(usize, fg.stops_off) + @as(usize, fg.stops_len), inner.grad_stops.len);
                     if (end_idx > fg.stops_off + 1) {
                         try self.emitFillPathGradient(fg.path, fg.grad, inner.grad_stops[fg.stops_off..end_idx], grad_atlas);
                     }
                 },
-                .stroke_path => |sp| {
+                .stroke_path => |sp_idx| {
+                    const sp = inner.aux.stroke_paths[sp_idx];
                     const dash_end = @min(@as(usize, sp.dash_off) + @as(usize, sp.dash_len), inner.dash_intervals.len);
                     const dash_slice: []const f32 = if (sp.dash_len >= 2 and dash_end >= @as(usize, sp.dash_off) + 2)
                         inner.dash_intervals[sp.dash_off..dash_end]
@@ -1738,7 +1843,8 @@ pub const FrameCompiler = struct {
                         sp.dash_offset,
                     );
                 },
-                .stroke_path_gradient => |sg| {
+                .stroke_path_gradient => |sg_idx| {
+                    const sg = inner.aux.stroke_path_grads[sg_idx];
                     const end_idx = @min(@as(usize, sg.stops_off) + @as(usize, sg.stops_len), inner.grad_stops.len);
                     if (end_idx > sg.stops_off + 1) {
                         const dash_end = @min(@as(usize, sg.dash_off) + @as(usize, sg.dash_len), inner.dash_intervals.len);
@@ -1761,7 +1867,7 @@ pub const FrameCompiler = struct {
                     }
                 },
                 .draw_texture => |dt| {
-                    try self.emitDrawTexture(dt.tex, dt.src, dt.dst, dt.tex_w, dt.tex_h, dt.sampling, hooks);
+                    try self.emitDrawTexture(dt.tex, dt.src, dt.dst, dt.tex.w, dt.tex.h, dt.sampling, hooks);
                 },
                 .draw_paragraph => |dp| {
                     try self.emitDrawParagraph(dp.para, dp.origin, glyph_atlas);
@@ -3118,6 +3224,85 @@ pub const FrameCompiler = struct {
         }
     }
 
+    fn hashPathFillKey(content_hash: u64, ctm: geom.Mat2D) u64 {
+        var h = std.hash.Wyhash.init(0x5A52_5046);
+        const lin = [4]u32{ @bitCast(ctm.a), @bitCast(ctm.b), @bitCast(ctm.c), @bitCast(ctm.d) };
+        h.update(std.mem.asBytes(&content_hash));
+        h.update(std.mem.asBytes(&lin));
+        return h.final();
+    }
+
+    fn hashPathStrokeKey(
+        content_hash: u64,
+        ctm: geom.Mat2D,
+        width: f32,
+        cap: geom.StrokeCap,
+        join: geom.StrokeJoin,
+        miter_limit: f32,
+        dash_slice: []const f32,
+        dash_offset: f32,
+    ) u64 {
+        var h = std.hash.Wyhash.init(0x5A52_5053);
+        const lin = [4]u32{ @bitCast(ctm.a), @bitCast(ctm.b), @bitCast(ctm.c), @bitCast(ctm.d) };
+        h.update(std.mem.asBytes(&content_hash));
+        h.update(std.mem.asBytes(&lin));
+        const params = [3]u32{ @bitCast(width), @bitCast(miter_limit), @bitCast(dash_offset) };
+        h.update(std.mem.asBytes(&params));
+        h.update(&.{ @backingInt(cap), @backingInt(join) });
+        const dash_len: u32 = @intCast(dash_slice.len);
+        h.update(std.mem.asBytes(&dash_len));
+        for (dash_slice) |d| {
+            const db: u32 = @bitCast(d);
+            h.update(std.mem.asBytes(&db));
+        }
+        return h.final();
+    }
+
+    fn emitCachedPathMesh(
+        self: *FrameCompiler,
+        entry: *const PathTessCache.Entry,
+        ctm: geom.Mat2D,
+        pm: [4]f32,
+        scissor: [4]i32,
+        clip_idx: i32,
+        blend: BlendKind,
+    ) !void {
+        const dx = ctm.tx - entry.origin_tx;
+        const dy = ctm.ty - entry.origin_ty;
+        const bb = geom.Rect{
+            .x = entry.bb.x + dx,
+            .y = entry.bb.y + dy,
+            .w = entry.bb.w,
+            .h = entry.bb.h,
+        };
+        const vis = intersectScissor(scissor, rectToScissor(bb.expand(2.0), scissor));
+        if (vis[2] <= 0 or vis[3] <= 0) return;
+
+        const prim_idx: u32 = @intCast(self.prims.items.len);
+        try self.prims.append(self.gpa, .{
+            .kind = @backingInt(PrimKind.solid_tri),
+            .clip_idx = clip_idx,
+            .px_scale = 1.0,
+            .flags = 1,
+            .color0 = pm,
+        });
+        const first_v: u32 = @intCast(self.verts.items.len);
+        try self.verts.ensureUnusedCapacity(self.gpa, entry.verts.len);
+        for (entry.verts) |mv| {
+            const rgb: f32 = if (mv.cov == 0.0) 0.0 else 1.0;
+            self.verts.appendAssumeCapacity(.{
+                .pos = .{ mv.x + dx, mv.y + dy },
+                .uv = .{ 0, 0 },
+                .color = .{ rgb, rgb, rgb, mv.cov },
+                .prim_idx = prim_idx,
+            });
+        }
+        const emitted: u32 = @intCast(entry.verts.len);
+        if (emitted > 0) {
+            try self.appendBatchVerts(blend, .none, null, 0, .linear, scissor, first_v, emitted);
+        }
+    }
+
     fn emitFillPath(self: *FrameCompiler, path: canvas.Path, color: geom.Color) !void {
         const cur = self.curState().*;
         if (cur.scissor[2] <= 0 or cur.scissor[3] <= 0) return;
@@ -3131,8 +3316,24 @@ pub const FrameCompiler = struct {
         var scope = try self.beginDrawPasses(base_b.expand(2.0), null);
         while (try self.nextDrawPass(&scope)) |pass_blend| {
             const st = self.curState().*;
+            const cache_key = if (pi.content_hash != 0) hashPathFillKey(pi.content_hash, st.ctm) else 0;
+            if (cache_key != 0) {
+                if (self.path_tess_cache.get(cache_key)) |cached| {
+                    try self.emitCachedPathMesh(cached, st.ctm, pm, st.scissor, st.clip_idx, pass_blend);
+                    continue;
+                }
+            }
             const bb = try self.flattenPathToScreenContours(pi.ops, st.ctm);
+            const v_before = self.verts.items.len;
             try self.emitCurrentContoursBatch(bb, pm, st.scissor, st.clip_idx, pass_blend);
+            const v_after = self.verts.items.len;
+            if (cache_key != 0 and v_after > v_before) {
+                const sc_y0: f32 = @floatFromInt(st.scissor[1]);
+                const sc_y1: f32 = @floatFromInt(st.scissor[1] + st.scissor[3]);
+                if (bb.y >= sc_y0 - 0.5 and bb.y + bb.h <= sc_y1 + 0.5) {
+                    self.path_tess_cache.put(self.gpa, cache_key, self.verts.items[v_before..v_after], st.ctm.tx, st.ctm.ty, bb);
+                }
+            }
         }
     }
 
@@ -3682,6 +3883,16 @@ pub const FrameCompiler = struct {
         var scope = try self.beginDrawPasses(raw_b, null);
         while (try self.nextDrawPass(&scope)) |pass_blend| {
             const st = self.curState().*;
+            const cache_key = if (pi.content_hash != 0)
+                hashPathStrokeKey(pi.content_hash, st.ctm, width, cap, join, miter_limit, dash_slice, dash_offset)
+            else
+                0;
+            if (cache_key != 0) {
+                if (self.path_tess_cache.get(cache_key)) |cached| {
+                    try self.emitCachedPathMesh(cached, st.ctm, pm, st.scissor, st.clip_idx, pass_blend);
+                    continue;
+                }
+            }
             const bb = try self.buildStrokeOutlineScreenContours(
                 pi.ops,
                 st.ctm,
@@ -3692,7 +3903,16 @@ pub const FrameCompiler = struct {
                 dash_slice,
                 dash_offset,
             );
+            const v_before = self.verts.items.len;
             try self.emitCurrentContoursBatch(bb, pm, st.scissor, st.clip_idx, pass_blend);
+            const v_after = self.verts.items.len;
+            if (cache_key != 0 and v_after > v_before) {
+                const sc_y0: f32 = @floatFromInt(st.scissor[1]);
+                const sc_y1: f32 = @floatFromInt(st.scissor[1] + st.scissor[3]);
+                if (bb.y >= sc_y0 - 0.5 and bb.y + bb.h <= sc_y1 + 0.5) {
+                    self.path_tess_cache.put(self.gpa, cache_key, self.verts.items[v_before..v_after], st.ctm.tx, st.ctm.ty, bb);
+                }
+            }
         }
     }
 
@@ -4364,4 +4584,109 @@ test "R1-M1: emitFillPath handles >256 active crossing edges in a single scanban
         if (v.color[3] > 0.99) max_opaque_x = @max(max_opaque_x, v.pos[0]);
     }
     try std.testing.expect(max_opaque_x > 839.0);
+}
+
+test "PathTessCache: reuses fill/stroke tessellation across frames with translation shift and OOM safety" {
+    const gpa = std.testing.allocator;
+
+    var fc = FrameCompiler.init(gpa);
+    defer fc.deinit();
+    var glyph_atlas = nfont.GlyphAtlas.init(gpa);
+    defer glyph_atlas.deinit();
+    var grad_atlas = GradientAtlas.init(gpa);
+    defer grad_atlas.deinit();
+
+    const DummyHooks = struct {
+        fn ensureTex(_: *anyopaque, _: canvas.Texture) ?*anyopaque {
+            return null;
+        }
+        fn stageExt(_: *anyopaque, _: ext.ExternalFrame) ?[]const u8 {
+            return null;
+        }
+    };
+    var dummy_ctx: u8 = 0;
+    const hooks = BackendHooks{
+        .ctx = &dummy_ctx,
+        .ensureTexture = DummyHooks.ensureTex,
+        .stageExternalRgba = DummyHooks.stageExt,
+    };
+
+    const vp = geom.Rect{ .x = 0, .y = 0, .w = 400, .h = 300 };
+    var pb = canvas.PathBuilder.init(gpa);
+    defer pb.deinit();
+    try pb.moveTo(.{ .x = 20, .y = 20 });
+    try pb.lineTo(.{ .x = 90, .y = 30 });
+    try pb.lineTo(.{ .x = 70, .y = 80 });
+    try pb.close();
+    var path = try pb.build();
+    defer path.release();
+
+    var rec1 = canvas.Recorder.init(gpa, vp);
+    defer rec1.deinit();
+    try rec1.fillPath(path, geom.Color.hex(0x3B82F6));
+    try rec1.strokePathStyled(path, geom.Color.hex(0xF8FAFC), .{ .width = 3.0, .dash = &.{ 8, 4 } });
+    var dl1 = try rec1.finish();
+    defer dl1.release();
+
+    var tree: compositor.LayerTree = .{};
+    defer tree.deinit(gpa);
+    var tracker: compositor.DamageTracker = .{};
+    defer tracker.deinit(gpa);
+    var plan: compositor.CompositePlan = .{};
+    defer plan.deinit(gpa);
+
+    const tile = compositor.TileRects{
+        .render_x = 0,
+        .render_y = 0,
+        .render_w = 400,
+        .render_h = 300,
+        .copy_x = 0,
+        .copy_y = 0,
+        .copy_w = 400,
+        .copy_h = 300,
+    };
+
+    // Frame 1: populate PathTessCache (1 fill + 1 dashed stroke = 2 entries)
+    const root1 = try tree.addRoot(gpa);
+    _ = try tree.addDisplayList(gpa, root1, 1, .{ .dl = dl1, .local_bounds = vp, .dl_gen = 1 });
+    const d1 = try tracker.compute(gpa, &tree, vp);
+    try plan.buildInto(gpa, &tree, d1, vp, 1.0);
+    fc.reset();
+    try fc.compileTile(&plan, tile, 1, 1, null, &glyph_atlas, &grad_atlas, hooks);
+    try std.testing.expectEqual(@as(usize, 2), fc.path_tess_cache.entries.count());
+    const verts_f1 = fc.verts.items.len;
+    try std.testing.expect(verts_f1 > 0);
+    const first_pos_f1 = fc.verts.items[0].pos;
+
+    // Frame 2: translate by (+25, +15) -> must hit the same 2 cache entries & shift vertices exactly!
+    var rec2 = canvas.Recorder.init(gpa, vp);
+    defer rec2.deinit();
+    try rec2.save();
+    try rec2.translate(25, 15);
+    try rec2.fillPath(path, geom.Color.hex(0x10B981));
+    try rec2.strokePathStyled(path, geom.Color.hex(0xF59E0B), .{ .width = 3.0, .dash = &.{ 8, 4 } });
+    try rec2.restore();
+    var dl2 = try rec2.finish();
+    defer dl2.release();
+
+    tree.clear();
+    const root2 = try tree.addRoot(gpa);
+    _ = try tree.addDisplayList(gpa, root2, 1, .{ .dl = dl2, .local_bounds = vp, .dl_gen = 2 });
+    const d2 = try tracker.compute(gpa, &tree, vp);
+    try plan.buildInto(gpa, &tree, d2, vp, 1.0);
+    fc.reset();
+    try fc.compileTile(&plan, tile, 1, 2, null, &glyph_atlas, &grad_atlas, hooks);
+    try std.testing.expectEqual(@as(usize, 2), fc.path_tess_cache.entries.count());
+    try std.testing.expectEqual(verts_f1, fc.verts.items.len);
+    try std.testing.expectApproxEqAbs(first_pos_f1[0] + 25.0, fc.verts.items[0].pos[0], 1e-4);
+    try std.testing.expectApproxEqAbs(first_pos_f1[1] + 15.0, fc.verts.items[0].pos[1], 1e-4);
+
+    // OOM safety on PathTessCache.put (zero leak when alloc or map put fails)
+    var oom_cache: FrameCompiler.PathTessCache = .{};
+    defer oom_cache.deinit(gpa);
+    var fail_idx: usize = 0;
+    while (fail_idx < 4) : (fail_idx += 1) {
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
+        oom_cache.put(failing.allocator(), 0xABCD + fail_idx, fc.verts.items[0..@min(fc.verts.items.len, 12)], 0, 0, vp);
+    }
 }
