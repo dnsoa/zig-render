@@ -174,12 +174,21 @@ pub fn matchMemoryFontScore(
     return style_penalty + w_score;
 }
 
+pub const SYS_FT_CACHE_MAX_ENTRIES: usize = 32;
+
 pub const SysFtCacheEntry = struct {
     path: []u8,
     face_index: u32,
     face: ?*ft.FtFace,
     hb_face: ?*anyopaque,
+    last_used: u64 = 0,
 };
+
+pub fn deinitSysFtCacheEntry(gpa: std.mem.Allocator, entry: SysFtCacheEntry) void {
+    releaseHbFace(entry.hb_face);
+    if (entry.face) |ff| ff.release();
+    gpa.free(entry.path);
+}
 
 pub const HbFaceCacheEntry = struct {
     key: u64,
@@ -393,32 +402,79 @@ fn getOrCreateDwHbFace(bridge: *const TypoBridge, dw_face: *anyopaque, key_hash:
     return hb_c.hb_face_reference(hb_face);
 }
 
-fn resolveCachedFtFace(bridge: *const TypoBridge, path: []const u8, face_index: u32) ?struct {
+fn nextSysFtLruStamp(entries: []const SysFtCacheEntry) u64 {
+    var max_stamp: u64 = 0;
+    for (entries) |entry| {
+        if (entry.last_used > max_stamp) max_stamp = entry.last_used;
+    }
+    return max_stamp +| 1;
+}
+
+fn pruneStyleFallbackIdxLocked(bridge: *const TypoBridge, victim_idx: usize) void {
+    var it = bridge.sys_style_fb_cache.valueIterator();
+    while (it.next()) |bucket| {
+        var write: usize = 0;
+        for (bucket.indices[0..bucket.len]) |slot_idx| {
+            if (slot_idx == victim_idx) continue;
+            bucket.indices[write] = slot_idx;
+            write += 1;
+        }
+        bucket.len = write;
+    }
+}
+
+const CachedFtFaceHit = struct {
     idx: usize,
     face: *ft.FtFace,
     hb_face: ?*anyopaque,
-} {
+};
+
+fn resolveCachedFtFace(bridge: *const TypoBridge, path: []const u8, face_index: u32) ?CachedFtFaceHit {
+    return resolveCachedFtFaceWithCap(bridge, path, face_index, SYS_FT_CACHE_MAX_ENTRIES);
+}
+
+fn resolveCachedFtFaceWithCap(
+    bridge: *const TypoBridge,
+    path: []const u8,
+    face_index: u32,
+    max_entries: usize,
+) ?CachedFtFaceHit {
     if (comptime !types.use_freetype) return null;
+
+    var shared_backing: ?*ttf.SharedFontBytes = null;
+    defer if (shared_backing) |b| b.release();
+
     bridge.mu.lock();
-    for (bridge.sys_ft_cache.items, 0..) |entry, idx| {
-        if (entry.face_index == face_index and std.mem.eql(u8, entry.path, path)) {
-            const f = entry.face;
-            const hb = entry.hb_face;
-            const out_f = if (f) |ff| ff.retain() else null;
-            const out_hb = if (hb) |hf| hb_c.hb_face_reference(hf) else null;
-            bridge.mu.unlock();
-            return if (out_f) |ff| .{ .idx = idx, .face = ff, .hb_face = out_hb } else null;
+    for (bridge.sys_ft_cache.items, 0..) |*entry, idx| {
+        if (std.mem.eql(u8, entry.path, path)) {
+            if (entry.face_index == face_index) {
+                entry.last_used = nextSysFtLruStamp(bridge.sys_ft_cache.items);
+                const out_f = if (entry.face) |ff| ff.retain() else null;
+                const out_hb = if (entry.hb_face) |hf| hb_c.hb_face_reference(hf) else null;
+                bridge.mu.unlock();
+                return if (out_f) |ff| .{ .idx = idx, .face = ff, .hb_face = out_hb } else null;
+            }
+            if (shared_backing == null) {
+                if (entry.face) |ff| shared_backing = ff.backing.retain();
+            }
         }
     }
     bridge.mu.unlock();
 
-    const loaded = ft.FtFace.createFromPath(bridge.gpa, bridge.ft_lib, path, face_index);
+    const loaded = if (shared_backing) |b|
+        ft.FtFace.createFromSharedBytes(bridge.gpa, bridge.ft_lib, b, face_index) catch null
+    else
+        ft.FtFace.createFromPath(bridge.gpa, bridge.ft_lib, path, face_index);
     const hb = if (loaded) |ff| createHbFaceFromSharedBytes(ff.backing, ff.face_index) else null;
+
+    var evicted: ?SysFtCacheEntry = null;
+    defer if (evicted) |old| deinitSysFtCacheEntry(bridge.gpa, old);
 
     bridge.mu.lock();
     defer bridge.mu.unlock();
-    for (bridge.sys_ft_cache.items, 0..) |entry, idx| {
+    for (bridge.sys_ft_cache.items, 0..) |*entry, idx| {
         if (entry.face_index == face_index and std.mem.eql(u8, entry.path, path)) {
+            entry.last_used = nextSysFtLruStamp(bridge.sys_ft_cache.items);
             if (loaded) |ff| ff.release();
             if (hb) |hf| hb_c.hb_face_destroy(hf);
             const f = entry.face orelse return null;
@@ -435,22 +491,42 @@ fn resolveCachedFtFace(bridge: *const TypoBridge, path: []const u8, face_index: 
         if (hb) |hf| hb_c.hb_face_destroy(hf);
         return null;
     };
-    const new_idx = bridge.sys_ft_cache.items.len;
-    bridge.sys_ft_cache.append(bridge.gpa, .{
+    const stamp = nextSysFtLruStamp(bridge.sys_ft_cache.items);
+    const new_entry: SysFtCacheEntry = .{
         .path = owned_path,
         .face_index = face_index,
         .face = loaded,
         .hb_face = hb,
-    }) catch {
-        bridge.gpa.free(owned_path);
-        if (loaded) |ff| ff.release();
-        if (hb) |hf| hb_c.hb_face_destroy(hf);
-        return null;
+        .last_used = stamp,
     };
+
+    var slot_idx: usize = undefined;
+    if (max_entries > 0 and bridge.sys_ft_cache.items.len >= max_entries) {
+        var victim_idx: usize = 0;
+        var min_used = bridge.sys_ft_cache.items[0].last_used;
+        for (bridge.sys_ft_cache.items[1..], 1..) |entry, i| {
+            if (entry.last_used < min_used) {
+                min_used = entry.last_used;
+                victim_idx = i;
+            }
+        }
+        pruneStyleFallbackIdxLocked(bridge, victim_idx);
+        evicted = bridge.sys_ft_cache.items[victim_idx];
+        bridge.sys_ft_cache.items[victim_idx] = new_entry;
+        slot_idx = victim_idx;
+    } else {
+        slot_idx = bridge.sys_ft_cache.items.len;
+        bridge.sys_ft_cache.append(bridge.gpa, new_entry) catch {
+            bridge.gpa.free(owned_path);
+            if (loaded) |ff| ff.release();
+            if (hb) |hf| hb_c.hb_face_destroy(hf);
+            return null;
+        };
+    }
 
     const ff = loaded orelse return null;
     return .{
-        .idx = new_idx,
+        .idx = slot_idx,
         .face = ff.retain(),
         .hb_face = if (hb) |hf| hb_c.hb_face_reference(hf) else null,
     };
@@ -514,6 +590,7 @@ fn tryStyleFallbackCache(
 ) ?CachedFallbackHit {
     if (comptime !types.use_freetype) return null;
     var snap: [16]CachedFallbackHit = undefined;
+    var snap_idx: [16]usize = undefined;
     var snap_len: usize = 0;
 
     bridge.mu.lock();
@@ -527,6 +604,7 @@ fn tryStyleFallbackCache(
                     .face = ff.retain(),
                     .hb_face = if (entry.hb_face) |hf| hb_c.hb_face_reference(hf) else null,
                 };
+                snap_idx[snap_len] = cache_idx;
                 snap_len += 1;
                 if (snap_len == snap.len) break;
             }
@@ -541,6 +619,16 @@ fn tryStyleFallbackCache(
             winner_idx = i;
             break;
         }
+    }
+    if (winner_idx) |wi| {
+        const win_cache_idx = snap_idx[wi];
+        bridge.mu.lock();
+        if (win_cache_idx < bridge.sys_ft_cache.items.len and
+            bridge.sys_ft_cache.items[win_cache_idx].face == snap[wi].face)
+        {
+            bridge.sys_ft_cache.items[win_cache_idx].last_used = nextSysFtLruStamp(bridge.sys_ft_cache.items);
+        }
+        bridge.mu.unlock();
     }
     for (snap[0..snap_len], 0..) |cand, i| {
         if (winner_idx != null and winner_idx.? == i) continue;
@@ -2690,9 +2778,7 @@ test "R1-H1: sys_match_cache hits/negative-misses and StyleFallbackBucket dedupl
     var sys_ft_cache: std.ArrayListUnmanaged(SysFtCacheEntry) = .empty;
     defer {
         for (sys_ft_cache.items) |se| {
-            releaseHbFace(se.hb_face);
-            if (se.face) |ff| ff.release();
-            gpa.free(se.path);
+            deinitSysFtCacheEntry(gpa, se);
         }
         sys_ft_cache.deinit(gpa);
     }
@@ -2831,6 +2917,228 @@ test "shaper_hb: syncStyleFont*ToBridge OOM releases retained font without leak"
     if (comptime types.is_apple_ct) {
         if (rf.ct_ptr) |p| {
             try std.testing.expectEqual(rc_before, CtRetainCount.CFGetRetainCount(p));
+        }
+    }
+}
+
+test "Issue #70: resolveCachedFtFace shares backing across multi-face .ttc and enforces LRU eviction" {
+    if (comptime !types.use_freetype or !ttf.is_posix_fs) return;
+    const gpa = std.testing.allocator;
+
+    const f0 = try ttf.buildTestTtfWithMeta(gpa, .{ .family = "TtcA", .weight = 400, .advance_w = 500 });
+    defer gpa.free(f0);
+    const f1 = try ttf.buildTestTtfWithMeta(gpa, .{ .family = "TtcB", .weight = 700, .advance_w = 600 });
+    defer gpa.free(f1);
+    const ttc = try ttf.buildTestTtc2Faces(gpa, f0, f1);
+    defer gpa.free(ttc);
+    const ttf_a = try ttf.buildTestTtfWithMeta(gpa, .{ .family = "SoloA", .weight = 400, .advance_w = 550 });
+    defer gpa.free(ttf_a);
+    const ttf_b = try ttf.buildTestTtfWithMeta(gpa, .{ .family = "SoloB", .weight = 400, .advance_w = 580 });
+    defer gpa.free(ttf_b);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "shared.ttc", .data = ttc });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "solo_a.ttf", .data = ttf_a });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "solo_b.ttf", .data = ttf_b });
+
+    const ttc_path = try gpa.print(".zig-cache/tmp/{s}/shared.ttc", .{&tmp.sub_path});
+    defer gpa.free(ttc_path);
+    const ttf_a_path = try gpa.print(".zig-cache/tmp/{s}/solo_a.ttf", .{&tmp.sub_path});
+    defer gpa.free(ttf_a_path);
+    const ttf_b_path = try gpa.print(".zig-cache/tmp/{s}/solo_b.ttf", .{&tmp.sub_path});
+    defer gpa.free(ttf_b_path);
+
+    var mu: types.AtomicSpinLock = .{};
+    const ft_lib = try ft.FtLibrary.create(gpa);
+    defer ft_lib.release();
+    var mem_fonts: std.ArrayListUnmanaged(MemoryFontRef) = .empty;
+    defer mem_fonts.deinit(gpa);
+    var sys_ft_cache: std.ArrayListUnmanaged(SysFtCacheEntry) = .empty;
+    defer {
+        for (sys_ft_cache.items) |se| deinitSysFtCacheEntry(gpa, se);
+        sys_ft_cache.deinit(gpa);
+    }
+    var hb_face_cache: std.ArrayListUnmanaged(HbFaceCacheEntry) = .empty;
+    defer {
+        for (hb_face_cache.items) |he| releaseHbFace(he.hb_face);
+        hb_face_cache.deinit(gpa);
+    }
+    var sys_match_cache: std.AutoHashMapUnmanaged(u64, ?sys_fc.MatchedFontPath) = .empty;
+    defer sys_match_cache.deinit(gpa);
+    var sys_style_fb_cache: std.AutoHashMapUnmanaged(u64, StyleFallbackBucket) = .empty;
+    defer sys_style_fb_cache.deinit(gpa);
+    var style_font_cache: std.AutoHashMapUnmanaged(u64, StyleFontEntry) = .empty;
+    defer style_font_cache.deinit(gpa);
+
+    const bridge: TypoBridge = .{
+        .gpa = gpa,
+        .mu = &mu,
+        .ft_lib = ft_lib,
+        .mem_fonts = &mem_fonts,
+        .sys_ft_cache = &sys_ft_cache,
+        .hb_face_cache = &hb_face_cache,
+        .sys_match_cache = &sys_match_cache,
+        .sys_style_fb_cache = &sys_style_fb_cache,
+        .style_font_cache = &style_font_cache,
+    };
+
+    const r0 = resolveCachedFtFaceWithCap(&bridge, ttc_path, 0, 3) orelse return error.UnexpectedNull;
+    defer {
+        r0.face.release();
+        releaseHbFace(r0.hb_face);
+    }
+    const r1 = resolveCachedFtFaceWithCap(&bridge, ttc_path, 1, 3) orelse return error.UnexpectedNull;
+    defer {
+        r1.face.release();
+        releaseHbFace(r1.hb_face);
+    }
+    try std.testing.expectEqual(@as(usize, 2), sys_ft_cache.items.len);
+    try std.testing.expectEqual(r0.face.backing, r1.face.backing);
+    try std.testing.expect(r0.face.backing.refs.load(.acquire) >= 4);
+
+    const ra = resolveCachedFtFaceWithCap(&bridge, ttf_a_path, 0, 3) orelse return error.UnexpectedNull;
+    defer {
+        ra.face.release();
+        releaseHbFace(ra.hb_face);
+    }
+    try std.testing.expectEqual(@as(usize, 3), sys_ft_cache.items.len);
+
+    const style_key: u64 = 0xDEAD_BEEF;
+    recordStyleFallbackIdx(&bridge, style_key, r0.idx);
+    recordStyleFallbackIdx(&bridge, style_key, r1.idx);
+
+    const fb_hit = tryStyleFallbackCache(&bridge, style_key, 'A', false) orelse return error.UnexpectedNull;
+    defer {
+        fb_hit.face.release();
+        releaseHbFace(fb_hit.hb_face);
+    }
+    try std.testing.expectEqual(r0.face, fb_hit.face);
+    try std.testing.expect(sys_ft_cache.items[r0.idx].last_used > sys_ft_cache.items[r1.idx].last_used);
+
+    const rb = resolveCachedFtFaceWithCap(&bridge, ttf_b_path, 0, 3) orelse return error.UnexpectedNull;
+    defer {
+        rb.face.release();
+        releaseHbFace(rb.hb_face);
+    }
+    try std.testing.expectEqual(@as(usize, 3), sys_ft_cache.items.len);
+    try std.testing.expectEqual(r1.idx, rb.idx);
+    try std.testing.expectEqualStrings(ttf_b_path, sys_ft_cache.items[r1.idx].path);
+    try std.testing.expectEqualStrings(ttc_path, sys_ft_cache.items[r0.idx].path);
+    try std.testing.expectEqualStrings(ttf_a_path, sys_ft_cache.items[ra.idx].path);
+
+    const bucket = sys_style_fb_cache.get(style_key).?;
+    try std.testing.expectEqual(@as(usize, 1), bucket.len);
+    try std.testing.expectEqual(r0.idx, bucket.indices[0]);
+}
+
+test "Issue #70: resolveCachedFtFace OOM releases loaded face and hb_face without leak" {
+    if (comptime !types.use_freetype or !ttf.is_posix_fs) return;
+    const base_gpa = std.testing.allocator;
+
+    const f0 = try ttf.buildTestTtfWithMeta(base_gpa, .{ .family = "OomA", .weight = 400, .advance_w = 500 });
+    defer base_gpa.free(f0);
+    const f1 = try ttf.buildTestTtfWithMeta(base_gpa, .{ .family = "OomB", .weight = 700, .advance_w = 600 });
+    defer base_gpa.free(f1);
+    const ttc = try ttf.buildTestTtc2Faces(base_gpa, f0, f1);
+    defer base_gpa.free(ttc);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "oom.ttc", .data = ttc });
+    const ttc_path = try base_gpa.print(".zig-cache/tmp/{s}/oom.ttc", .{&tmp.sub_path});
+    defer base_gpa.free(ttc_path);
+
+    // Cold load path under OOM.
+    for (0..8) |fail_idx| {
+        var failing = std.testing.FailingAllocator.init(base_gpa, .{ .fail_index = fail_idx });
+        var mu: types.AtomicSpinLock = .{};
+        const ft_lib = try ft.FtLibrary.create(base_gpa);
+        defer ft_lib.release();
+        var mem_fonts: std.ArrayListUnmanaged(MemoryFontRef) = .empty;
+        defer mem_fonts.deinit(base_gpa);
+        var sys_ft_cache: std.ArrayListUnmanaged(SysFtCacheEntry) = .empty;
+        defer {
+            for (sys_ft_cache.items) |se| deinitSysFtCacheEntry(failing.allocator(), se);
+            sys_ft_cache.deinit(failing.allocator());
+        }
+        var hb_face_cache: std.ArrayListUnmanaged(HbFaceCacheEntry) = .empty;
+        defer hb_face_cache.deinit(base_gpa);
+        var sys_match_cache: std.AutoHashMapUnmanaged(u64, ?sys_fc.MatchedFontPath) = .empty;
+        defer sys_match_cache.deinit(base_gpa);
+        var sys_style_fb_cache: std.AutoHashMapUnmanaged(u64, StyleFallbackBucket) = .empty;
+        defer sys_style_fb_cache.deinit(base_gpa);
+        var style_font_cache: std.AutoHashMapUnmanaged(u64, StyleFontEntry) = .empty;
+        defer style_font_cache.deinit(base_gpa);
+
+        const bridge: TypoBridge = .{
+            .gpa = failing.allocator(),
+            .mu = &mu,
+            .ft_lib = ft_lib,
+            .mem_fonts = &mem_fonts,
+            .sys_ft_cache = &sys_ft_cache,
+            .hb_face_cache = &hb_face_cache,
+            .sys_match_cache = &sys_match_cache,
+            .sys_style_fb_cache = &sys_style_fb_cache,
+            .style_font_cache = &style_font_cache,
+        };
+        if (resolveCachedFtFaceWithCap(&bridge, ttc_path, 0, SYS_FT_CACHE_MAX_ENTRIES)) |res| {
+            res.face.release();
+            releaseHbFace(res.hb_face);
+        }
+    }
+
+    // Same-path .ttc share path under OOM.
+    for (0..8) |fail_idx| {
+        var mu: types.AtomicSpinLock = .{};
+        const ft_lib = try ft.FtLibrary.create(base_gpa);
+        defer ft_lib.release();
+        var mem_fonts: std.ArrayListUnmanaged(MemoryFontRef) = .empty;
+        defer mem_fonts.deinit(base_gpa);
+        var sys_ft_cache: std.ArrayListUnmanaged(SysFtCacheEntry) = .empty;
+        defer {
+            for (sys_ft_cache.items) |se| deinitSysFtCacheEntry(base_gpa, se);
+            sys_ft_cache.deinit(base_gpa);
+        }
+        var hb_face_cache: std.ArrayListUnmanaged(HbFaceCacheEntry) = .empty;
+        defer hb_face_cache.deinit(base_gpa);
+        var sys_match_cache: std.AutoHashMapUnmanaged(u64, ?sys_fc.MatchedFontPath) = .empty;
+        defer sys_match_cache.deinit(base_gpa);
+        var sys_style_fb_cache: std.AutoHashMapUnmanaged(u64, StyleFallbackBucket) = .empty;
+        defer sys_style_fb_cache.deinit(base_gpa);
+        var style_font_cache: std.AutoHashMapUnmanaged(u64, StyleFontEntry) = .empty;
+        defer style_font_cache.deinit(base_gpa);
+
+        const seed_bridge: TypoBridge = .{
+            .gpa = base_gpa,
+            .mu = &mu,
+            .ft_lib = ft_lib,
+            .mem_fonts = &mem_fonts,
+            .sys_ft_cache = &sys_ft_cache,
+            .hb_face_cache = &hb_face_cache,
+            .sys_match_cache = &sys_match_cache,
+            .sys_style_fb_cache = &sys_style_fb_cache,
+            .style_font_cache = &style_font_cache,
+        };
+        const r0 = resolveCachedFtFaceWithCap(&seed_bridge, ttc_path, 0, SYS_FT_CACHE_MAX_ENTRIES) orelse return error.UnexpectedNull;
+        r0.face.release();
+        releaseHbFace(r0.hb_face);
+
+        var failing = std.testing.FailingAllocator.init(base_gpa, .{ .fail_index = fail_idx });
+        const oom_bridge: TypoBridge = .{
+            .gpa = failing.allocator(),
+            .mu = &mu,
+            .ft_lib = ft_lib,
+            .mem_fonts = &mem_fonts,
+            .sys_ft_cache = &sys_ft_cache,
+            .hb_face_cache = &hb_face_cache,
+            .sys_match_cache = &sys_match_cache,
+            .sys_style_fb_cache = &sys_style_fb_cache,
+            .style_font_cache = &style_font_cache,
+        };
+        if (resolveCachedFtFaceWithCap(&oom_bridge, ttc_path, 1, SYS_FT_CACHE_MAX_ENTRIES)) |res| {
+            res.face.release();
+            releaseHbFace(res.hb_face);
         }
     }
 }

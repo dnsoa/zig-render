@@ -221,9 +221,7 @@ pub const TypoContext = struct {
         self.fonts.deinit(gpa);
         self.hb_mem_fonts.deinit(gpa);
         for (self.sys_ft_cache.items) |se| {
-            shaper_hb.releaseHbFace(se.hb_face);
-            if (se.face) |ff| ff.release();
-            gpa.free(se.path);
+            shaper_hb.deinitSysFtCacheEntry(gpa, se);
         }
         self.sys_ft_cache.deinit(gpa);
         for (self.hb_face_cache.items) |he| {
