@@ -706,10 +706,13 @@ fn syncStyleFontPrimaryToBridge(bridge: *const TypoBridge, key: u64, primary: *c
         return;
     }
     if (bridge.style_font_cache.count() >= 64) return;
-    bridge.style_font_cache.put(bridge.gpa, key, .{
+    var entry: StyleFontEntry = .{
         .key = key,
         .primary = primary.retainCopy(),
-    }) catch {};
+    };
+    bridge.style_font_cache.put(bridge.gpa, key, entry) catch {
+        entry.deinit();
+    };
 }
 
 fn syncStyleFontFallbackToBridge(bridge: *const TypoBridge, key: u64, prefer_emoji: bool, fb: *const ResolvedClusterFont) void {
@@ -2605,4 +2608,82 @@ test "R1-H1: sys_match_cache hits/negative-misses and StyleFallbackBucket dedupl
     try std.testing.expectEqual(@as(usize, 2), bucket.len);
     try std.testing.expectEqual(@as(usize, 3), bucket.indices[0]);
     try std.testing.expectEqual(@as(usize, 7), bucket.indices[1]);
+}
+
+test "shaper_hb: syncStyleFont*ToBridge OOM releases retained font without leak" {
+    const base_gpa = std.testing.allocator;
+    var failing = std.testing.FailingAllocator.init(base_gpa, .{ .fail_index = 0 });
+    var mu: types.AtomicSpinLock = .{};
+    var ft_lib: ft.FtLibrary = .{};
+    defer ft_lib.deinit();
+    var mem_fonts: std.ArrayListUnmanaged(MemoryFontRef) = .empty;
+    defer mem_fonts.deinit(base_gpa);
+    var sys_ft_cache: std.ArrayListUnmanaged(SysFtCacheEntry) = .empty;
+    defer sys_ft_cache.deinit(base_gpa);
+    var hb_face_cache: std.ArrayListUnmanaged(HbFaceCacheEntry) = .empty;
+    defer {
+        for (hb_face_cache.items) |he| releaseHbFace(he.hb_face);
+        hb_face_cache.deinit(base_gpa);
+    }
+    var sys_match_cache: std.AutoHashMapUnmanaged(u64, ?sys_fc.MatchedFontPath) = .empty;
+    defer sys_match_cache.deinit(base_gpa);
+    var sys_style_fb_cache: std.AutoHashMapUnmanaged(u64, StyleFallbackBucket) = .empty;
+    defer sys_style_fb_cache.deinit(base_gpa);
+    var style_font_cache: std.AutoHashMapUnmanaged(u64, StyleFontEntry) = .empty;
+    defer {
+        var sf_it = style_font_cache.valueIterator();
+        while (sf_it.next()) |e| e.deinit();
+        style_font_cache.deinit(failing.allocator());
+    }
+
+    const bridge = TypoBridge{
+        .gpa = failing.allocator(),
+        .mu = &mu,
+        .ft_lib = &ft_lib,
+        .mem_fonts = &mem_fonts,
+        .sys_ft_cache = &sys_ft_cache,
+        .hb_face_cache = &hb_face_cache,
+        .sys_match_cache = &sys_match_cache,
+        .sys_style_fb_cache = &sys_style_fb_cache,
+        .style_font_cache = &style_font_cache,
+    };
+
+    var rf: ResolvedClusterFont = .{ .kind = .fallback, .font_hash = 0x1234 };
+    defer rf.deinitOwned();
+    if (comptime types.is_apple_ct and types.use_harfbuzz) {
+        if (buildCtPrimaryFont(.{ .size = 14 }, null, 14)) |pct| {
+            const init_bridge = TypoBridge{
+                .gpa = base_gpa,
+                .mu = &mu,
+                .ft_lib = &ft_lib,
+                .mem_fonts = &mem_fonts,
+                .sys_ft_cache = &sys_ft_cache,
+                .hb_face_cache = &hb_face_cache,
+                .sys_match_cache = &sys_match_cache,
+                .sys_style_fb_cache = &sys_style_fb_cache,
+                .style_font_cache = &style_font_cache,
+            };
+            if (fillCtResolved(&init_bridge, pct, 14, 1.2, false, null, false)) |resolved| {
+                rf = resolved;
+            } else {
+                types.zrCtReleaseRefFn(pct);
+            }
+        }
+    }
+
+    const CtRetainCount = if (types.is_apple_ct) struct {
+        extern fn CFGetRetainCount(cf: ?*const anyopaque) isize;
+    } else struct {};
+    const rc_before: isize = if (comptime types.is_apple_ct) (if (rf.ct_ptr) |p| CtRetainCount.CFGetRetainCount(p) else 0) else 0;
+
+    syncStyleFontPrimaryToBridge(&bridge, 0xCAFE, &rf);
+    syncStyleFontFallbackToBridge(&bridge, 0xBEEF, false, &rf);
+    try std.testing.expectEqual(@as(usize, 0), style_font_cache.count());
+    try std.testing.expect(failing.has_induced_failure);
+
+    if (comptime types.is_apple_ct) {
+        if (rf.ct_ptr) |p| {
+            try std.testing.expectEqual(rc_before, CtRetainCount.CFGetRetainCount(p));
+        }
+    }
 }
