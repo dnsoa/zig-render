@@ -98,6 +98,8 @@ pub const SwRenderBuf = struct {
     w: i32 = 0,
     h: i32 = 0,
     is_f16: bool = false,
+    unused_frames: u8 = 0,
+    shrink_streak: u8 = 0,
 
     pub inline fn bpp(self: *const SwRenderBuf) usize {
         return if (self.is_f16) 8 else 4;
@@ -138,6 +140,8 @@ pub const SwRenderBuf = struct {
         return self.ensureGrowOnlyFormat(gpa, w, h, false);
     }
 
+    const SHRINK_STREAK_LIMIT: u8 = 64;
+
     pub fn ensureGrowOnlyFormat(self: *SwRenderBuf, gpa: std.mem.Allocator, w: i32, h: i32, want_f16: bool) bool {
         if (w <= 0 or h <= 0) return false;
         const px_bytes: usize = if (want_f16) 8 else 4;
@@ -147,11 +151,47 @@ pub const SwRenderBuf = struct {
             const next = gpa.alloc(u8, need) catch return false;
             if (self.buf.len > 0) gpa.free(self.buf);
             self.buf = next;
+            self.shrink_streak = 0;
         }
         self.w = w;
         self.h = h;
         self.is_f16 = want_f16;
         return true;
+    }
+
+    fn noteFrameUsage(self: *SwRenderBuf, gpa: std.mem.Allocator, used_w: i32, used_h: i32, want_f16: bool) void {
+        if (self.buf.len == 0) {
+            self.unused_frames = 0;
+            self.shrink_streak = 0;
+            return;
+        }
+        if (used_w > 0 and used_h > 0) {
+            self.unused_frames = 0;
+            const px_bytes: usize = if (want_f16) 8 else 4;
+            const want_bytes = (@as(usize, @intCast(used_w)) * @as(usize, @intCast(used_h))) *| px_bytes;
+            if (self.buf.len > want_bytes *| 4 and self.buf.len > 256 * 256 * 4) {
+                self.shrink_streak +|= 1;
+                if (self.shrink_streak >= SHRINK_STREAK_LIMIT) {
+                    const target = @max(want_bytes, 64 * 64 * px_bytes);
+                    if (gpa.alloc(u8, target)) |smaller| {
+                        gpa.free(self.buf);
+                        self.buf = smaller;
+                        self.w = used_w;
+                        self.h = used_h;
+                        self.is_f16 = want_f16;
+                    } else |_| {}
+                    self.shrink_streak = 0;
+                }
+            } else {
+                self.shrink_streak = 0;
+            }
+        } else {
+            self.shrink_streak = 0;
+            self.unused_frames +|= 1;
+            if (self.unused_frames >= SHRINK_STREAK_LIMIT) {
+                self.destroy(gpa);
+            }
+        }
     }
 
     pub fn clearZero(self: *SwRenderBuf) void {
@@ -163,6 +203,7 @@ pub const SwWindowBacking = struct {
     backing: SwRenderBuf = .{},
     tile: SwRenderBuf = .{},
     valid: bool = false,
+    tile_unused_frames: u8 = 0,
     tile_shrink_streak: u8 = 0,
 
     pub fn destroyAll(self: *SwWindowBacking, gpa: std.mem.Allocator) void {
@@ -219,6 +260,7 @@ pub const SwWindowBacking = struct {
         }
         if (!self.tile.ensureExactFormat(gpa, alloc_w, alloc_h, want_f16)) return false;
         self.tile_shrink_streak = 0;
+        self.tile_unused_frames = 0;
         return true;
     }
 };
@@ -1077,6 +1119,10 @@ pub const NativeSoftware2D = struct {
         var depth: usize = 0;
         const root_rt: *SwRenderBuf = if (is_tile) &backing.tile else &backing.backing;
         root_rt.clearZero();
+        var frame_max_layer_w: [MAX_LAYER_STACK]i32 = @splat(0);
+        var frame_max_layer_h: [MAX_LAYER_STACK]i32 = @splat(0);
+        var frame_max_blur_w: i32 = 0;
+        var frame_max_blur_h: i32 = 0;
         stack[0] = .{
             .rt = root_rt,
             .logic_w = if (is_tile) tile_w else phys_w,
@@ -1133,6 +1179,8 @@ pub const NativeSoftware2D = struct {
                     if (depth >= MAX_LAYER_STACK) continue;
                     const lw = @max(1, cmd.rect_px[2]);
                     const lh = @max(1, cmd.rect_px[3]);
+                    frame_max_layer_w[depth] = @max(frame_max_layer_w[depth], lw);
+                    frame_max_layer_h[depth] = @max(frame_max_layer_h[depth], lh);
                     const pool_rt = &self.layer_pool[depth];
                     if (!pool_rt.ensureGrowOnlyFormat(gpa, lw, lh, use_f16)) continue;
                     pool_rt.clearZero();
@@ -1154,6 +1202,10 @@ pub const NativeSoftware2D = struct {
                         var comp_rt: *const SwRenderBuf = child.rt;
                         const sig_x = if (std.math.isNan(cmd.params[0])) @as(f32, 0.0) else std.math.clamp(cmd.params[0], 0.0, 16.0);
                         const sig_y = if (std.math.isNan(cmd.params[1])) @as(f32, 0.0) else std.math.clamp(cmd.params[1], 0.0, 16.0);
+                        if ((sig_x > 0.05 or sig_y > 0.05) and child.logic_w > 0 and child.logic_h > 0) {
+                            frame_max_blur_w = @max(frame_max_blur_w, child.logic_w);
+                            frame_max_blur_h = @max(frame_max_blur_h, child.logic_h);
+                        }
                         if ((sig_x > 0.05 or sig_y > 0.05) and child.logic_w > 0 and child.logic_h > 0 and
                             self.blur_ping.ensureGrowOnlyFormat(gpa, child.logic_w, child.logic_h, use_f16) and
                             self.blur_pong.ensureGrowOnlyFormat(gpa, child.logic_w, child.logic_h, use_f16))
@@ -1218,6 +1270,8 @@ pub const NativeSoftware2D = struct {
                     const sw = cmd.rect_px[2];
                     const sh = cmd.rect_px[3];
                     if (sw <= 0 or sh <= 0 or cur.rt.w <= 0 or cur.rt.h <= 0) continue;
+                    frame_max_blur_w = @max(frame_max_blur_w, sw);
+                    frame_max_blur_h = @max(frame_max_blur_h, sh);
                     if (!self.blur_ping.ensureGrowOnlyFormat(gpa, sw, sh, use_f16) or
                         !self.blur_pong.ensureGrowOnlyFormat(gpa, sw, sh, use_f16))
                     {
@@ -1277,6 +1331,22 @@ pub const NativeSoftware2D = struct {
                 }
             }
         }
+
+        if (is_tile) {
+            backing.tile_unused_frames = 0;
+        } else if (backing.tile.buf.len > 0) {
+            backing.tile_unused_frames +|= 1;
+            if (backing.tile_unused_frames >= SwRenderBuf.SHRINK_STREAK_LIMIT) {
+                backing.tile.destroy(gpa);
+                backing.tile_shrink_streak = 0;
+                backing.tile_unused_frames = 0;
+            }
+        }
+        for (0..MAX_LAYER_STACK) |li| {
+            self.layer_pool[li].noteFrameUsage(gpa, frame_max_layer_w[li], frame_max_layer_h[li], use_f16);
+        }
+        self.blur_ping.noteFrameUsage(gpa, frame_max_blur_w, frame_max_blur_h, use_f16);
+        self.blur_pong.noteFrameUsage(gpa, frame_max_blur_w, frame_max_blur_h, use_f16);
 
         backing.valid = true;
         return true;
@@ -3260,4 +3330,32 @@ test "Golden Pixel Suite (Pure CPU SIMD): full 2D vector, gradients, outer/inset
         try expectRgbaNear(fresh_out.pixelAt(150, 215), .{ 255, 140, 0, 255 }, 3);
         try expectRgbaNear(fresh_out.pixelAt(80, 112), .{ 0, 255, 128, 255 }, 4);
     }
+}
+
+test "SwRenderBuf shrinks oversized allocations and frees idle buffers after 64 frames" {
+    const gpa = std.testing.allocator;
+    var buf: SwRenderBuf = .{};
+    defer buf.destroy(gpa);
+
+    try std.testing.expect(buf.ensureGrowOnlyFormat(gpa, 512, 512, false));
+    const peak_len = buf.buf.len;
+    try std.testing.expectEqual(@as(usize, 512 * 512 * 4), peak_len);
+
+    // 63 small frames should not shrink yet.
+    var i: usize = 0;
+    while (i < 63) : (i += 1) {
+        buf.noteFrameUsage(gpa, 64, 64, false);
+    }
+    try std.testing.expectEqual(peak_len, buf.buf.len);
+
+    // 64th small frame shrinks.
+    buf.noteFrameUsage(gpa, 64, 64, false);
+    try std.testing.expect(buf.buf.len < peak_len);
+
+    // 64 unused frames release completely.
+    i = 0;
+    while (i < 64) : (i += 1) {
+        buf.noteFrameUsage(gpa, 0, 0, false);
+    }
+    try std.testing.expectEqual(@as(usize, 0), buf.buf.len);
 }

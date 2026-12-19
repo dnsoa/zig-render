@@ -620,6 +620,37 @@ pub const FrameCompiler = struct {
     active_target_bounds: [4]i32 = .{ 0, 0, 0, 0 },
     color_pipeline: geom.ColorPipeline = .{},
 
+    verts_shrink_streak: u8 = 0,
+    prims_shrink_streak: u8 = 0,
+    clips_shrink_streak: u8 = 0,
+    cmds_shrink_streak: u8 = 0,
+    scratch_shrink_streak: u8 = 0,
+
+    const SHRINK_STREAK_LIMIT: u8 = 64;
+
+    fn maybeShrinkArrayList(
+        comptime T: type,
+        gpa: std.mem.Allocator,
+        list: *std.ArrayListUnmanaged(T),
+        used: usize,
+        min_cap: usize,
+        streak: *u8,
+    ) void {
+        const floor = @max(used *| 4, min_cap);
+        if (list.capacity > min_cap and list.capacity > floor) {
+            streak.* +|= 1;
+            if (streak.* >= SHRINK_STREAK_LIMIT) {
+                list.clearAndFree(gpa);
+                if (used > 0) {
+                    list.ensureTotalCapacity(gpa, @max(used *| 2, min_cap)) catch {};
+                }
+                streak.* = 0;
+            }
+        } else {
+            streak.* = 0;
+        }
+    }
+
     const PathMeshVert = struct {
         x: f32,
         y: f32,
@@ -743,6 +774,10 @@ pub const FrameCompiler = struct {
 
     pub fn reset(self: *FrameCompiler) void {
         self.path_tess_cache.frame_seq +%= 1;
+        const used_verts = self.verts.items.len;
+        const used_prims = self.prims.items.len;
+        const used_clips = self.clips.items.len;
+        const used_cmds = self.cmds.items.len;
         for (self.owned_transient_bufs.items) |buf| self.gpa.free(buf);
         self.owned_transient_bufs.clearRetainingCapacity();
         self.verts.clearRetainingCapacity();
@@ -754,6 +789,35 @@ pub const FrameCompiler = struct {
         self.clip_path_stack.clearRetainingCapacity();
         self.open_clip_layer = null;
         self.layer_depth = 0;
+
+        maybeShrinkArrayList(GpuVertex, self.gpa, &self.verts, used_verts, 1024, &self.verts_shrink_streak);
+        maybeShrinkArrayList(GpuPrim, self.gpa, &self.prims, used_prims, 256, &self.prims_shrink_streak);
+        maybeShrinkArrayList(GpuClip, self.gpa, &self.clips, used_clips, 64, &self.clips_shrink_streak);
+        maybeShrinkArrayList(GpuCmdC, self.gpa, &self.cmds, used_cmds, 128, &self.cmds_shrink_streak);
+
+        const has_big_scratch =
+            self.contour_pts.capacity > 4096 or
+            self.path_edges.capacity > 4096 or
+            self.aet_edges.capacity > 4096 or
+            self.slab_ys.capacity > 4096 or
+            self.active_edges.capacity > 4096 or
+            self.stroke_local_pts.capacity > 4096 or
+            self.stroke_clean_pts.capacity > 4096;
+        if (has_big_scratch) {
+            self.scratch_shrink_streak +|= 1;
+            if (self.scratch_shrink_streak >= SHRINK_STREAK_LIMIT) {
+                if (self.contour_pts.capacity > 4096) self.contour_pts.clearAndFree(self.gpa);
+                if (self.path_edges.capacity > 4096) self.path_edges.clearAndFree(self.gpa);
+                if (self.aet_edges.capacity > 4096) self.aet_edges.clearAndFree(self.gpa);
+                if (self.slab_ys.capacity > 4096) self.slab_ys.clearAndFree(self.gpa);
+                if (self.active_edges.capacity > 4096) self.active_edges.clearAndFree(self.gpa);
+                if (self.stroke_local_pts.capacity > 4096) self.stroke_local_pts.clearAndFree(self.gpa);
+                if (self.stroke_clean_pts.capacity > 4096) self.stroke_clean_pts.clearAndFree(self.gpa);
+                self.scratch_shrink_streak = 0;
+            }
+        } else {
+            self.scratch_shrink_streak = 0;
+        }
     }
 
     fn curState(self: *FrameCompiler) *State {
@@ -4907,4 +4971,32 @@ test "FrameCompiler snaps 1:1 axis-aligned glyphs to integer pixels with nearest
         }
     }
     try std.testing.expect(saw_rot_batch);
+}
+
+test "FrameCompiler reclaims oversized CPU buffer capacities after 64 small frames" {
+    const gpa = std.testing.allocator;
+    var fc = FrameCompiler.init(gpa);
+    defer fc.deinit();
+
+    // Simulate a peak frame.
+    try fc.verts.ensureTotalCapacity(gpa, 32768);
+    try fc.prims.ensureTotalCapacity(gpa, 4096);
+    try fc.contour_pts.ensureTotalCapacity(gpa, 8192);
+    const peak_verts_cap = fc.verts.capacity;
+    const peak_prims_cap = fc.prims.capacity;
+    const peak_scratch_cap = fc.contour_pts.capacity;
+
+    var i: usize = 0;
+    while (i < 63) : (i += 1) {
+        fc.reset();
+    }
+    try std.testing.expectEqual(peak_verts_cap, fc.verts.capacity);
+    try std.testing.expectEqual(peak_prims_cap, fc.prims.capacity);
+    try std.testing.expectEqual(peak_scratch_cap, fc.contour_pts.capacity);
+
+    // 64th reset triggers shrink.
+    fc.reset();
+    try std.testing.expect(fc.verts.capacity < peak_verts_cap);
+    try std.testing.expect(fc.prims.capacity < peak_prims_cap);
+    try std.testing.expectEqual(@as(usize, 0), fc.contour_pts.capacity);
 }

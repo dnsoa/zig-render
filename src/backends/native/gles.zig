@@ -758,6 +758,7 @@ pub const NativeGlBacking = struct {
     tile_is_f16: bool = false,
     tile_req_f16: bool = false,
     tile_shrink_streak: u8 = 0,
+    tile_unused_frames: u8 = 0,
 
     pub fn destroyBacking(self: *NativeGlBacking, gl_opt: ?GlProcs) void {
         if (gl_opt) |gl| {
@@ -785,6 +786,7 @@ pub const NativeGlBacking = struct {
         self.tile_is_f16 = false;
         self.tile_req_f16 = false;
         self.tile_shrink_streak = 0;
+        self.tile_unused_frames = 0;
     }
 
     pub fn destroyAll(self: *NativeGlBacking, gl_opt: ?GlProcs) void {
@@ -899,6 +901,8 @@ const ProgBlend = struct {
     u_dst_tex: i32 = -1,
 };
 
+const SHRINK_STREAK_LIMIT: u8 = 64;
+
 const PooledTarget = struct {
     fbo: u32 = 0,
     tex: u32 = 0,
@@ -906,6 +910,8 @@ const PooledTarget = struct {
     h: i32 = 0,
     is_f16: bool = false,
     req_f16: bool = false,
+    unused_frames: u8 = 0,
+    shrink_streak: u8 = 0,
 
     fn destroy(self: *PooledTarget, gl_opt: ?GlProcs) void {
         if (gl_opt) |gl| {
@@ -935,6 +941,34 @@ const PooledTarget = struct {
         self.is_f16 = rt.is_f16;
         self.req_f16 = want_f16;
         return true;
+    }
+
+    fn noteFrameUsage(self: *PooledTarget, gl: GlProcs, used_w: i32, used_h: i32) void {
+        if (self.fbo == 0) {
+            self.unused_frames = 0;
+            self.shrink_streak = 0;
+            return;
+        }
+        if (used_w > 0 and used_h > 0) {
+            self.unused_frames = 0;
+            const cur_area = @as(i64, self.w) * @as(i64, self.h);
+            const want_w: i64 = (used_w + 63) & ~@as(i32, 63);
+            const want_h: i64 = (used_h + 63) & ~@as(i32, 63);
+            if (cur_area > want_w * want_h * 4 and cur_area > 256 * 256) {
+                self.shrink_streak +|= 1;
+                if (self.shrink_streak >= SHRINK_STREAK_LIMIT) {
+                    self.destroy(gl);
+                }
+            } else {
+                self.shrink_streak = 0;
+            }
+        } else {
+            self.shrink_streak = 0;
+            self.unused_frames +|= 1;
+            if (self.unused_frames >= SHRINK_STREAK_LIMIT) {
+                self.destroy(gl);
+            }
+        }
     }
 };
 
@@ -1054,8 +1088,10 @@ pub const NativeGles2D = struct {
     grad_is_f16: bool = false,
     prim_tex: u32 = 0,
     prim_tex_rows: u32 = 0,
+    prim_shrink_streak: u8 = 0,
     clip_tex: u32 = 0,
     clip_tex_rows: u32 = 0,
+    clip_shrink_streak: u8 = 0,
     layer_pool: [MAX_LAYER_STACK]PooledTarget = @splat(.{}),
     blur_ping: PooledTarget = .{},
     blur_pong: PooledTarget = .{},
@@ -1365,6 +1401,7 @@ pub const NativeGles2D = struct {
         tex_unit: u32,
         io_tex: *u32,
         io_rows: *u32,
+        io_shrink_streak: *u8,
         items_per_row: usize,
         texels_per_item: usize,
         raw_bytes: []const u8,
@@ -1376,12 +1413,25 @@ pub const NativeGles2D = struct {
         gl.pixelStorei(GlProcs.GL_UNPACK_ALIGNMENT, 4);
         gl.pixelStorei(GlProcs.GL_UNPACK_ROW_LENGTH, 0);
 
-        if (io_tex.* == 0 or io_rows.* < needed_rows) {
+        var should_realloc = (io_tex.* == 0 or io_rows.* < needed_rows);
+        if (!should_realloc) {
+            if (io_rows.* > 16 and io_rows.* > needed_rows *| 4) {
+                io_shrink_streak.* +|= 1;
+                if (io_shrink_streak.* >= SHRINK_STREAK_LIMIT) {
+                    should_realloc = true;
+                }
+            } else {
+                io_shrink_streak.* = 0;
+            }
+        }
+
+        if (should_realloc) {
             if (io_tex.* == 0) gl.genTextures(1, io_tex);
             if (io_tex.* == 0) return false;
-            var cap: u32 = @max(@as(u32, 4), io_rows.*);
+            var cap: u32 = 4;
             while (cap < needed_rows) cap *= 2;
             io_rows.* = cap;
+            io_shrink_streak.* = 0;
 
             gl.bindTexture(GlProcs.GL_TEXTURE_2D, io_tex.*);
             // GLES 3.0 §3.8.13: integer textures require GL_NEAREST filters for completeness.
@@ -1662,7 +1712,7 @@ pub const NativeGles2D = struct {
 
         const dummy_prim = [1]n2d.GpuPrim{.{ .kind = 0, .clip_idx = -1, .px_scale = 1.0 }};
         const prim_slice = if (prims.len > 0) prims else &dummy_prim;
-        if (!uploadUintDataTex(gl, GlProcs.GL_TEXTURE1, &self.prim_tex, &self.prim_tex_rows, PRIMS_PER_ROW, 8, std.mem.sliceAsBytes(prim_slice), prim_slice.len)) {
+        if (!uploadUintDataTex(gl, GlProcs.GL_TEXTURE1, &self.prim_tex, &self.prim_tex_rows, &self.prim_shrink_streak, PRIMS_PER_ROW, 8, std.mem.sliceAsBytes(prim_slice), prim_slice.len)) {
             return false;
         }
 
@@ -1675,7 +1725,7 @@ pub const NativeGles2D = struct {
             .parent_idx = -1,
         }};
         const clip_slice = if (clips.len > 0) clips else &dummy_clip;
-        if (!uploadUintDataTex(gl, GlProcs.GL_TEXTURE2, &self.clip_tex, &self.clip_tex_rows, CLIPS_PER_ROW, 4, std.mem.sliceAsBytes(clip_slice), clip_slice.len)) {
+        if (!uploadUintDataTex(gl, GlProcs.GL_TEXTURE2, &self.clip_tex, &self.clip_tex_rows, &self.clip_shrink_streak, CLIPS_PER_ROW, 4, std.mem.sliceAsBytes(clip_slice), clip_slice.len)) {
             return false;
         }
 
@@ -1714,6 +1764,10 @@ pub const NativeGles2D = struct {
         stack[0] = root_entry;
         var sp: usize = 0;
         var skipped_layers: usize = 0;
+        var frame_max_layer_w: [MAX_LAYER_STACK]i32 = @splat(0);
+        var frame_max_layer_h: [MAX_LAYER_STACK]i32 = @splat(0);
+        var frame_max_blur_w: i32 = 0;
+        var frame_max_blur_h: i32 = 0;
 
         gl.colorMask(1, 1, 1, 1);
         gl.disable(GlProcs.GL_DEPTH_TEST);
@@ -1777,6 +1831,10 @@ pub const NativeGles2D = struct {
                     }
                     const lw = cmd.rect_px[2];
                     const lh = cmd.rect_px[3];
+                    if (lw > 0 and lh > 0) {
+                        frame_max_layer_w[sp] = @max(frame_max_layer_w[sp], lw);
+                        frame_max_layer_h[sp] = @max(frame_max_layer_h[sp], lh);
+                    }
                     if (lw <= 0 or lh <= 0 or !self.layer_pool[sp].ensure(gl, lw, lh, active_f16)) {
                         skipped_layers += 1;
                         continue;
@@ -1815,6 +1873,10 @@ pub const NativeGles2D = struct {
                     var comp_tex_h = child.tex_h;
                     const sig_x = if (std.math.isNan(cmd.params[0])) @as(f32, 0.0) else std.math.clamp(cmd.params[0], 0.0, 16.0);
                     const sig_y = if (std.math.isNan(cmd.params[1])) @as(f32, 0.0) else std.math.clamp(cmd.params[1], 0.0, 16.0);
+                    if ((sig_x > 0.05 or sig_y > 0.05) and child.logic_w > 0 and child.logic_h > 0) {
+                        frame_max_blur_w = @max(frame_max_blur_w, child.logic_w);
+                        frame_max_blur_h = @max(frame_max_blur_h, child.logic_h);
+                    }
                     if ((sig_x > 0.05 or sig_y > 0.05) and child.logic_w > 0 and child.logic_h > 0 and
                         self.blur_ping.ensure(gl, child.logic_w, child.logic_h, active_f16) and
                         self.blur_pong.ensure(gl, child.logic_w, child.logic_h, active_f16))
@@ -1871,6 +1933,12 @@ pub const NativeGles2D = struct {
 
                     const pop_bkind: n2d.BlendKind = @fromBackingInt(cmd.blend);
                     const is_prog_blend = (pop_bkind == .overlay or pop_bkind == .darken or pop_bkind == .lighten or pop_bkind == .difference);
+                    if (is_prog_blend and cmd.aux_prim_vert_count >= 6 and verts.len > 0 and
+                        child.logic_w > 0 and child.logic_h > 0)
+                    {
+                        frame_max_blur_w = @max(frame_max_blur_w, child.logic_w);
+                        frame_max_blur_h = @max(frame_max_blur_h, child.logic_h);
+                    }
                     if (is_prog_blend and cmd.aux_prim_vert_count >= 6 and verts.len > 0 and
                         child.logic_w > 0 and child.logic_h > 0 and
                         self.blur_ping.ensure(gl, child.logic_w, child.logic_h, active_f16) and
@@ -2000,6 +2068,8 @@ pub const NativeGles2D = struct {
                     const sw = cmd.rect_px[2];
                     const sh = cmd.rect_px[3];
                     if (sw <= 0 or sh <= 0) continue;
+                    frame_max_blur_w = @max(frame_max_blur_w, sw);
+                    frame_max_blur_h = @max(frame_max_blur_h, sh);
                     if (!self.blur_ping.ensure(gl, sw, sh, active_f16) or !self.blur_pong.ensure(gl, sw, sh, active_f16)) continue;
 
                     const sigma = if (std.math.isNan(cmd.params[1])) @as(f32, 0.0) else std.math.clamp(cmd.params[1], 0.0, 16.0);
@@ -2098,7 +2168,26 @@ pub const NativeGles2D = struct {
             }
         } else {
             backing.valid = true;
+            if (backing.tile_fbo != 0 or backing.tile_tex != 0) {
+                backing.tile_unused_frames +|= 1;
+                if (backing.tile_unused_frames >= SHRINK_STREAK_LIMIT) {
+                    if (backing.tile_fbo != 0) gl.deleteFramebuffers(1, &backing.tile_fbo);
+                    if (backing.tile_tex != 0) gl.deleteTextures(1, &backing.tile_tex);
+                    backing.tile_fbo = 0;
+                    backing.tile_tex = 0;
+                    backing.tile_w = 0;
+                    backing.tile_h = 0;
+                    backing.tile_shrink_streak = 0;
+                    backing.tile_unused_frames = 0;
+                }
+            }
         }
+        if (is_tile) backing.tile_unused_frames = 0;
+        for (0..MAX_LAYER_STACK) |li| {
+            self.layer_pool[li].noteFrameUsage(gl, frame_max_layer_w[li], frame_max_layer_h[li]);
+        }
+        self.blur_ping.noteFrameUsage(gl, frame_max_blur_w, frame_max_blur_h);
+        self.blur_pong.noteFrameUsage(gl, frame_max_blur_w, frame_max_blur_h);
 
         if (self.checkDeviceHealth(gl, .{}) != null) {
             backing.valid = false;

@@ -1626,6 +1626,8 @@ pub const RenderTex = struct {
     w: i32 = 0,
     h: i32 = 0,
     fmt: u32 = DXGI_FORMAT_R8G8B8A8_UNORM,
+    unused_frames: u8 = 0,
+    shrink_streak: u8 = 0,
 
     pub fn destroy(self: *RenderTex) void {
         comRelease(self.srv);
@@ -1651,13 +1653,45 @@ pub const RenderTex = struct {
 
     pub fn ensureGrowOnlyFormat(self: *RenderTex, dev: *ComObj, min_w: i32, min_h: i32, fmt: u32) bool {
         if (min_w <= 0 or min_h <= 0) return false;
-        if (self.tex != null and self.rtv != null and self.srv != null and self.fmt == fmt and self.w >= min_w and self.h >= min_h) return true;
+        const want_w: i32 = @intCast(std.mem.alignForward(u32, @intCast(min_w), 64));
+        const want_h: i32 = @intCast(std.mem.alignForward(u32, @intCast(min_h), 64));
+        if (self.tex != null and self.rtv != null and self.srv != null and self.fmt == fmt and self.w >= want_w and self.h >= want_h) {
+            return true;
+        }
         const prev_w: i32 = if (self.fmt == fmt) self.w else 0;
         const prev_h: i32 = if (self.fmt == fmt) self.h else 0;
-        const nw = @max(prev_w, @as(i32, @intCast(std.mem.alignForward(u32, @intCast(min_w), 64))));
-        const nh = @max(prev_h, @as(i32, @intCast(std.mem.alignForward(u32, @intCast(min_h), 64))));
+        const nw = @max(prev_w, want_w);
+        const nh = @max(prev_h, want_h);
         self.destroy();
         return self.alloc(dev, nw, nh, fmt);
+    }
+
+    fn noteFrameUsage(self: *RenderTex, used_w: i32, used_h: i32) void {
+        if (self.tex == null) {
+            self.unused_frames = 0;
+            self.shrink_streak = 0;
+            return;
+        }
+        if (used_w > 0 and used_h > 0) {
+            self.unused_frames = 0;
+            const cur_area = @as(i64, self.w) * @as(i64, self.h);
+            const want_w: i64 = @intCast(std.mem.alignForward(u32, @intCast(used_w), 64));
+            const want_h: i64 = @intCast(std.mem.alignForward(u32, @intCast(used_h), 64));
+            if (cur_area > want_w * want_h * 4 and cur_area > 256 * 256) {
+                self.shrink_streak +|= 1;
+                if (self.shrink_streak >= SHRINK_STREAK_LIMIT) {
+                    self.destroy();
+                }
+            } else {
+                self.shrink_streak = 0;
+            }
+        } else {
+            self.shrink_streak = 0;
+            self.unused_frames +|= 1;
+            if (self.unused_frames >= SHRINK_STREAK_LIMIT) {
+                self.destroy();
+            }
+        }
     }
 
     fn alloc(self: *RenderTex, dev: *ComObj, w: i32, h: i32, fmt: u32) bool {
@@ -1956,6 +1990,19 @@ pub fn computeD3d11CopyBox(tile: compositor.TileRects, tile_w: i32, tile_h: i32,
 // ---- Native Direct3D 11 2D & Zero-Copy Video Renderer -----------------------
 
 const MAX_LAYER_STACK: usize = 8;
+const SHRINK_STREAK_LIMIT: u8 = 64;
+
+fn roundBufCap(comptime T: type, need: usize, min_elems: usize) usize {
+    const elem_sz = @sizeOf(T);
+    const need_bytes = @max(need, min_elems) * elem_sz;
+    if (need_bytes <= 65536) {
+        var cap: usize = @max(min_elems, 1);
+        while (cap < need) cap *= 2;
+        return cap;
+    }
+    const aligned_bytes = std.mem.alignForward(usize, need_bytes, 65536);
+    return std.math.divCeil(usize, aligned_bytes, elem_sz) catch need;
+}
 
 pub const NativeD3d112D = struct {
     dev: ?*ComObj = null,
@@ -2000,12 +2047,15 @@ pub const NativeD3d112D = struct {
 
     vb: ?*ComObj = null,
     vb_cap_verts: usize = 0,
+    vb_shrink_streak: u8 = 0,
     prim_buf: ?*ComObj = null,
     prim_srv: ?*ComObj = null,
     prim_cap: usize = 0,
+    prim_shrink_streak: u8 = 0,
     clip_buf: ?*ComObj = null,
     clip_srv: ?*ComObj = null,
     clip_cap: usize = 0,
+    clip_shrink_streak: u8 = 0,
 
     glyph_tex: ?*ComObj = null,
     glyph_srv: ?*ComObj = null,
@@ -2432,19 +2482,34 @@ pub const NativeD3d112D = struct {
         const dev = self.dev orelse return false;
         const ctx = self.ctx orelse return false;
         const need = @max(verts.len, 6);
-        if (self.vb == null or self.vb_cap_verts < need) {
-            comRelease(self.vb);
-            self.vb = null;
-            var cap: usize = 256;
-            while (cap < need) cap *= 2;
+        var should_realloc = (self.vb == null or self.vb_cap_verts < need);
+        if (!should_realloc) {
+            if (self.vb_cap_verts * @sizeOf(n2d.GpuVertex) > 65536 and self.vb_cap_verts > @max(need *| 4, 256)) {
+                self.vb_shrink_streak +|= 1;
+                if (self.vb_shrink_streak >= SHRINK_STREAK_LIMIT) {
+                    should_realloc = true;
+                }
+            } else {
+                self.vb_shrink_streak = 0;
+            }
+        }
+        if (should_realloc) {
+            const cap = roundBufCap(n2d.GpuVertex, need, 256);
             const desc = D3D11_BUFFER_DESC{
                 .ByteWidth = @intCast(cap * @sizeOf(n2d.GpuVertex)),
                 .Usage = D3D11_USAGE_DYNAMIC,
                 .BindFlags = D3D11_BIND_VERTEX_BUFFER,
                 .CPUAccessFlags = D3D11_CPU_ACCESS_WRITE,
             };
-            self.vb = devCreateBuffer(dev, &desc, null) orelse return false;
+            const nb = devCreateBuffer(dev, &desc, null) orelse {
+                if (self.vb == null or self.vb_cap_verts < need) return false;
+                self.vb_shrink_streak = 0;
+                return true;
+            };
+            comRelease(self.vb);
+            self.vb = nb;
             self.vb_cap_verts = cap;
+            self.vb_shrink_streak = 0;
         }
         if (verts.len > 0) {
             const mapped = ctxMap(ctx, self.vb.?, D3D11_MAP_WRITE_DISCARD) orelse return false;
@@ -2462,16 +2527,23 @@ pub const NativeD3d112D = struct {
         buf_slot: *?*ComObj,
         srv_slot: *?*ComObj,
         cap_slot: *usize,
+        streak_slot: *u8,
         items: []const T,
     ) bool {
         const need = @max(items.len, 1);
-        if (buf_slot.* == null or srv_slot.* == null or cap_slot.* < need) {
-            comRelease(srv_slot.*);
-            comRelease(buf_slot.*);
-            srv_slot.* = null;
-            buf_slot.* = null;
-            var cap: usize = 64;
-            while (cap < need) cap *= 2;
+        var should_realloc = (buf_slot.* == null or srv_slot.* == null or cap_slot.* < need);
+        if (!should_realloc) {
+            if (cap_slot.* * @sizeOf(T) > 65536 and cap_slot.* > @max(need *| 4, 64)) {
+                streak_slot.* +|= 1;
+                if (streak_slot.* >= SHRINK_STREAK_LIMIT) {
+                    should_realloc = true;
+                }
+            } else {
+                streak_slot.* = 0;
+            }
+        }
+        if (should_realloc) {
+            const cap = roundBufCap(T, need, 64);
             const bdesc = D3D11_BUFFER_DESC{
                 .ByteWidth = @intCast(cap * @sizeOf(T)),
                 .Usage = D3D11_USAGE_DYNAMIC,
@@ -2480,7 +2552,11 @@ pub const NativeD3d112D = struct {
                 .MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED,
                 .StructureByteStride = @sizeOf(T),
             };
-            const b = devCreateBuffer(dev, &bdesc, null) orelse return false;
+            const b = devCreateBuffer(dev, &bdesc, null) orelse {
+                if (buf_slot.* == null or srv_slot.* == null or cap_slot.* < need) return false;
+                streak_slot.* = 0;
+                return true;
+            };
             const sdesc = D3D11_SHADER_RESOURCE_VIEW_DESC{
                 .Format = DXGI_FORMAT_UNKNOWN,
                 .ViewDimension = D3D11_SRV_DIMENSION_BUFFER,
@@ -2489,11 +2565,16 @@ pub const NativeD3d112D = struct {
             };
             const s = devCreateSrv(dev, b, &sdesc) orelse {
                 comRelease(b);
-                return false;
+                if (buf_slot.* == null or srv_slot.* == null or cap_slot.* < need) return false;
+                streak_slot.* = 0;
+                return true;
             };
+            comRelease(srv_slot.*);
+            comRelease(buf_slot.*);
             buf_slot.* = b;
             srv_slot.* = s;
             cap_slot.* = cap;
+            streak_slot.* = 0;
         }
         const mapped = ctxMap(ctx, buf_slot.*.?, D3D11_MAP_WRITE_DISCARD) orelse return false;
         if (items.len > 0) {
@@ -2789,8 +2870,8 @@ pub const NativeD3d112D = struct {
         self.syncGradAtlas(grad_rgba, grad_w, grad_h, grad_used_rows, grad_is_f16);
 
         if (!self.uploadVertexBuffer(verts)) return false;
-        if (!uploadStructuredBuf(dev, ctx, n2d.GpuPrim, &self.prim_buf, &self.prim_srv, &self.prim_cap, prims)) return false;
-        if (!uploadStructuredBuf(dev, ctx, n2d.GpuClip, &self.clip_buf, &self.clip_srv, &self.clip_cap, clips)) return false;
+        if (!uploadStructuredBuf(dev, ctx, n2d.GpuPrim, &self.prim_buf, &self.prim_srv, &self.prim_cap, &self.prim_shrink_streak, prims)) return false;
+        if (!uploadStructuredBuf(dev, ctx, n2d.GpuClip, &self.clip_buf, &self.clip_srv, &self.clip_cap, &self.clip_shrink_streak, clips)) return false;
 
         var transient_srvs: std.ArrayListUnmanaged(?*ComObj) = .empty;
         defer {
@@ -2839,6 +2920,10 @@ pub const NativeD3d112D = struct {
 
         var stack: [MAX_LAYER_STACK + 1]TargetStackEntry = undefined;
         var sp: usize = 0;
+        var frame_max_layer_w: [MAX_LAYER_STACK]i32 = @splat(0);
+        var frame_max_layer_h: [MAX_LAYER_STACK]i32 = @splat(0);
+        var frame_max_blur_w: i32 = 0;
+        var frame_max_blur_h: i32 = 0;
         stack[0] = .{
             .rtv = root_rt.rtv.?,
             .srv = root_rt.srv.?,
@@ -2927,6 +3012,8 @@ pub const NativeD3d112D = struct {
                     const lw = cmd.rect_px[2];
                     const lh = cmd.rect_px[3];
                     if (lw <= 0 or lh <= 0) continue;
+                    frame_max_layer_w[sp] = @max(frame_max_layer_w[sp], lw);
+                    frame_max_layer_h[sp] = @max(frame_max_layer_h[sp], lh);
                     const pool_entry = &self.layer_pool[sp];
                     if (!pool_entry.ensureGrowOnlyFormat(dev, lw, lh, rt_fmt)) continue;
 
@@ -2955,6 +3042,10 @@ pub const NativeD3d112D = struct {
                     var comp_tex_h = child.tex_h;
                     const sig_x = if (std.math.isNan(cmd.params[0])) @as(f32, 0.0) else std.math.clamp(cmd.params[0], 0.0, 16.0);
                     const sig_y = if (std.math.isNan(cmd.params[1])) @as(f32, 0.0) else std.math.clamp(cmd.params[1], 0.0, 16.0);
+                    if ((sig_x > 0.05 or sig_y > 0.05) and child.logic_w > 0 and child.logic_h > 0) {
+                        frame_max_blur_w = @max(frame_max_blur_w, child.logic_w);
+                        frame_max_blur_h = @max(frame_max_blur_h, child.logic_h);
+                    }
                     if ((sig_x > 0.05 or sig_y > 0.05) and child.logic_w > 0 and child.logic_h > 0 and
                         self.blur_ping.ensureGrowOnlyFormat(dev, child.logic_w, child.logic_h, rt_fmt) and
                         self.blur_pong.ensureGrowOnlyFormat(dev, child.logic_w, child.logic_h, rt_fmt))
@@ -3032,6 +3123,10 @@ pub const NativeD3d112D = struct {
 
                     const pop_bkind: n2d.BlendKind = @fromBackingInt(cmd.blend);
                     const is_prog_blend = (pop_bkind == .overlay or pop_bkind == .darken or pop_bkind == .lighten or pop_bkind == .difference);
+                    if (is_prog_blend and cmd.aux_prim_vert_count >= 6 and child.logic_w > 0 and child.logic_h > 0) {
+                        frame_max_blur_w = @max(frame_max_blur_w, child.logic_w);
+                        frame_max_blur_h = @max(frame_max_blur_h, child.logic_h);
+                    }
                     if (is_prog_blend and cmd.aux_prim_vert_count >= 6 and child.logic_w > 0 and child.logic_h > 0 and
                         self.blur_ping.ensureGrowOnlyFormat(dev, child.logic_w, child.logic_h, rt_fmt) and
                         self.blur_pong.ensureGrowOnlyFormat(dev, child.logic_w, child.logic_h, rt_fmt))
@@ -3197,6 +3292,8 @@ pub const NativeD3d112D = struct {
                     const sw = cmd.rect_px[2];
                     const sh = cmd.rect_px[3];
                     if (sw <= 0 or sh <= 0) continue;
+                    frame_max_blur_w = @max(frame_max_blur_w, sw);
+                    frame_max_blur_h = @max(frame_max_blur_h, sh);
                     if (!self.blur_ping.ensureGrowOnlyFormat(dev, sw, sh, rt_fmt) or !self.blur_pong.ensureGrowOnlyFormat(dev, sw, sh, rt_fmt)) continue;
 
                     const sigma = if (std.math.isNan(cmd.params[1])) @as(f32, 0.0) else std.math.clamp(cmd.params[1], 0.0, 16.0);
@@ -3305,7 +3402,15 @@ pub const NativeD3d112D = struct {
                     ctxCopySubresourceRegion(ctx, back_tex, cp.dst_x, cp.dst_y, tile_tex, &cp.box);
                 }
             }
+            backing.tile.noteFrameUsage(tile_w, tile_h);
+        } else {
+            backing.tile.noteFrameUsage(0, 0);
         }
+        for (0..MAX_LAYER_STACK) |li| {
+            self.layer_pool[li].noteFrameUsage(frame_max_layer_w[li], frame_max_layer_h[li]);
+        }
+        self.blur_ping.noteFrameUsage(frame_max_blur_w, frame_max_blur_h);
+        self.blur_pong.noteFrameUsage(frame_max_blur_w, frame_max_blur_h);
 
         backing.valid = true;
         return true;

@@ -703,6 +703,13 @@ typedef struct ZrBlendUniforms {
   id<MTLBuffer> _vertRing[ZR_RING_SLOTS];
   id<MTLBuffer> _primRing[ZR_RING_SLOTS];
   id<MTLBuffer> _clipRing[ZR_RING_SLOTS];
+  uint8_t _vertShrinkStreak[ZR_RING_SLOTS];
+  uint8_t _primShrinkStreak[ZR_RING_SLOTS];
+  uint8_t _clipShrinkStreak[ZR_RING_SLOTS];
+  uint8_t _layerUnusedFrames[ZR_MAX_LAYER_STACK];
+  uint8_t _layerShrinkStreak[ZR_MAX_LAYER_STACK];
+  uint8_t _blurUnusedFrames;
+  uint8_t _blurShrinkStreak;
   dispatch_semaphore_t _inFlightSem;
   int _ringIdx;
   _Atomic int _deviceLost;
@@ -732,19 +739,57 @@ typedef struct ZrBlendUniforms {
 @property(nonatomic, assign) int lastStatus;
 @end
 
+static const uint8_t ZR_SHRINK_STREAK_LIMIT = 64u;
+
+static NSUInteger zrRoundBufferSize(NSUInteger byteLen) {
+  if (byteLen <= 65536u) {
+    NSUInteger pow2 = 4096u;
+    while (pow2 < byteLen) pow2 <<= 1;
+    return pow2;
+  }
+  return (byteLen + 65535u) & ~(NSUInteger)65535u;
+}
+
 static id<MTLBuffer> zrUploadRingBuffer(id<MTLDevice> dev,
                                         id<MTLBuffer> __strong* slot,
+                                        uint8_t* streak,
                                         const void* src,
                                         NSUInteger byteLen) {
-  if (src == NULL || byteLen == 0) return nil;
   id<MTLBuffer> buf = *slot;
-  if (buf == nil || buf.device != dev || buf.length < byteLen) {
-    NSUInteger allocLen = byteLen < 4096 ? 4096 : byteLen;
-    NSUInteger pow2 = 4096;
-    while (pow2 < allocLen && pow2 < (64u * 1024u * 1024u)) pow2 <<= 1;
-    if (pow2 >= allocLen) allocLen = pow2;
+  if (src == NULL || byteLen == 0) {
+    if (buf != nil && buf.length > 65536u) {
+      if (*streak < 255u) *streak += 1u;
+      if (*streak >= ZR_SHRINK_STREAK_LIMIT) {
+        *slot = nil;
+        *streak = 0u;
+      }
+    } else {
+      *streak = 0u;
+    }
+    return nil;
+  }
+  if (buf != nil && buf.device == dev && buf.length >= byteLen) {
+    if (buf.length > 65536u && buf.length > byteLen * 4u) {
+      if (*streak < 255u) *streak += 1u;
+      if (*streak >= ZR_SHRINK_STREAK_LIMIT) {
+        NSUInteger newLen = zrRoundBufferSize(byteLen);
+        if (newLen < buf.length) {
+          id<MTLBuffer> smaller = [dev newBufferWithLength:newLen options:MTLResourceStorageModeShared];
+          if (smaller != nil) {
+            buf = smaller;
+            *slot = smaller;
+          }
+        }
+        *streak = 0u;
+      }
+    } else {
+      *streak = 0u;
+    }
+  } else {
+    NSUInteger allocLen = zrRoundBufferSize(byteLen);
     buf = [dev newBufferWithLength:allocLen options:MTLResourceStorageModeShared];
     *slot = buf;
+    *streak = 0u;
     if (buf == nil) return nil;
   }
   memcpy(buf.contents, src, byteLen);
@@ -778,11 +823,20 @@ static id<MTLBuffer> zrUploadRingBuffer(id<MTLDevice> dev,
     _gradTex = nil;
     _blurPing = nil;
     _blurPong = nil;
-    for (int i = 0; i < ZR_MAX_LAYER_STACK; ++i) _layerPool[i] = nil;
+    for (int i = 0; i < ZR_MAX_LAYER_STACK; ++i) {
+      _layerPool[i] = nil;
+      _layerUnusedFrames[i] = 0;
+      _layerShrinkStreak[i] = 0;
+    }
+    _blurUnusedFrames = 0;
+    _blurShrinkStreak = 0;
     for (int i = 0; i < ZR_RING_SLOTS; ++i) {
       _vertRing[i] = nil;
       _primRing[i] = nil;
       _clipRing[i] = nil;
+      _vertShrinkStreak[i] = 0;
+      _primShrinkStreak[i] = 0;
+      _clipShrinkStreak[i] = 0;
     }
 
     MTLSamplerDescriptor* sdesc = [[MTLSamplerDescriptor alloc] init];
@@ -1089,11 +1143,20 @@ void zrMetalNative2DReset(void* renderer_ptr) {
     r.gradTex = nil;
     r.blurPing = nil;
     r.blurPong = nil;
-    for (int i = 0; i < ZR_MAX_LAYER_STACK; ++i) r->_layerPool[i] = nil;
+    for (int i = 0; i < ZR_MAX_LAYER_STACK; ++i) {
+      r->_layerPool[i] = nil;
+      r->_layerUnusedFrames[i] = 0;
+      r->_layerShrinkStreak[i] = 0;
+    }
+    r->_blurUnusedFrames = 0;
+    r->_blurShrinkStreak = 0;
     for (int i = 0; i < ZR_RING_SLOTS; ++i) {
       r->_vertRing[i] = nil;
       r->_primRing[i] = nil;
       r->_clipRing[i] = nil;
+      r->_vertShrinkStreak[i] = 0;
+      r->_primShrinkStreak[i] = 0;
+      r->_clipShrinkStreak[i] = 0;
     }
     r.device = nil;
     r.psoFormat = MTLPixelFormatInvalid;
@@ -1439,15 +1502,15 @@ int zrMetalNative2DRenderWithPipeline(
     memset(&dummy_clip, 0, sizeof(dummy_clip));
     dummy_clip.parent_idx = -1;
 
-    id<MTLBuffer> vertBuf = (vert_count > 0 && verts != NULL)
-        ? zrUploadRingBuffer(dev, &r->_vertRing[ringSlot], verts, (NSUInteger)vert_count * sizeof(ZrGpuVertex))
-        : nil;
-    id<MTLBuffer> primBuf = (prim_count > 0 && prims != NULL)
-        ? zrUploadRingBuffer(dev, &r->_primRing[ringSlot], prims, (NSUInteger)prim_count * sizeof(ZrGpuPrim))
-        : nil;
+    id<MTLBuffer> vertBuf = zrUploadRingBuffer(
+        dev, &r->_vertRing[ringSlot], &r->_vertShrinkStreak[ringSlot],
+        (vert_count > 0 ? verts : NULL), (NSUInteger)vert_count * sizeof(ZrGpuVertex));
+    id<MTLBuffer> primBuf = zrUploadRingBuffer(
+        dev, &r->_primRing[ringSlot], &r->_primShrinkStreak[ringSlot],
+        (prim_count > 0 ? prims : NULL), (NSUInteger)prim_count * sizeof(ZrGpuPrim));
     id<MTLBuffer> clipBuf = (clip_count > 0 && clips != NULL)
-        ? zrUploadRingBuffer(dev, &r->_clipRing[ringSlot], clips, (NSUInteger)clip_count * sizeof(ZrGpuClip))
-        : zrUploadRingBuffer(dev, &r->_clipRing[ringSlot], &dummy_clip, sizeof(ZrGpuClip));
+        ? zrUploadRingBuffer(dev, &r->_clipRing[ringSlot], &r->_clipShrinkStreak[ringSlot], clips, (NSUInteger)clip_count * sizeof(ZrGpuClip))
+        : zrUploadRingBuffer(dev, &r->_clipRing[ringSlot], &r->_clipShrinkStreak[ringSlot], &dummy_clip, sizeof(ZrGpuClip));
 
     id<MTLCommandBuffer> cb = [b.commandQueue commandBuffer];
     if (cb == nil) {
@@ -1488,6 +1551,10 @@ int zrMetalNative2DRenderWithPipeline(
     int lastScissor[4] = {-1, -1, -1, -1};
     __unsafe_unretained id<MTLTexture> lastTex = nil;
     int lastSamplingNearest = -1;
+    int frameMaxLayerW[ZR_MAX_LAYER_STACK] = {0};
+    int frameMaxLayerH[ZR_MAX_LAYER_STACK] = {0};
+    int frameMaxBlurW = 0;
+    int frameMaxBlurH = 0;
 
     for (uint32_t ci = 0; ci < cmd_count; ++ci) {
       const ZrGpuCmdC* cmd = &cmds[ci];
@@ -1559,6 +1626,8 @@ int zrMetalNative2DRenderWithPipeline(
           skipped_layers += 1;
           continue;
         }
+        if (lw > frameMaxLayerW[sp]) frameMaxLayerW[sp] = lw;
+        if (lh > frameMaxLayerH[sp]) frameMaxLayerH[sp] = lh;
         id<MTLTexture> layerTex = [r ensureLayerTexAtDepth:sp width:lw height:lh format:fmt];
         if (layerTex == nil) {
           skipped_layers += 1;
@@ -1595,6 +1664,10 @@ int zrMetalNative2DRenderWithPipeline(
         float raw_sy = cmd->params[1];
         float sig_x = (isfinite(raw_sx) && raw_sx > 0.0f) ? (raw_sx > 16.0f ? 16.0f : raw_sx) : 0.0f;
         float sig_y = (isfinite(raw_sy) && raw_sy > 0.0f) ? (raw_sy > 16.0f ? 16.0f : raw_sy) : 0.0f;
+        if ((sig_x > 0.05f || sig_y > 0.05f) && child.logic_w > 0 && child.logic_h > 0) {
+          if (child.logic_w > frameMaxBlurW) frameMaxBlurW = child.logic_w;
+          if (child.logic_h > frameMaxBlurH) frameMaxBlurH = child.logic_h;
+        }
         if ((sig_x > 0.05f || sig_y > 0.05f) && child.logic_w > 0 && child.logic_h > 0 &&
             [r ensureBlurTexturesWidth:child.logic_w height:child.logic_h format:fmt]) {
           int lw = child.logic_w;
@@ -1681,6 +1754,11 @@ int zrMetalNative2DRenderWithPipeline(
         BOOL isProgBlend =
             (cmd->blend == ZR_BLEND_OVERLAY || cmd->blend == ZR_BLEND_DARKEN ||
              cmd->blend == ZR_BLEND_LIGHTEN || cmd->blend == ZR_BLEND_DIFFERENCE);
+        if (isProgBlend && cmd->aux_prim_vert_count >= 6 && vertBuf != nil && primBuf != nil &&
+            child.logic_w > 0 && child.logic_h > 0) {
+          if (child.logic_w > frameMaxBlurW) frameMaxBlurW = child.logic_w;
+          if (child.logic_h > frameMaxBlurH) frameMaxBlurH = child.logic_h;
+        }
         if (isProgBlend && cmd->aux_prim_vert_count >= 6 && vertBuf != nil && primBuf != nil &&
             child.logic_w > 0 && child.logic_h > 0 &&
             [r ensureBlurTexturesWidth:child.logic_w height:child.logic_h format:fmt]) {
@@ -1846,6 +1924,8 @@ int zrMetalNative2DRenderWithPipeline(
         int sw = cmd->rect_px[2];
         int sh = cmd->rect_px[3];
         if (sw <= 0 || sh <= 0) continue;
+        if (sw > frameMaxBlurW) frameMaxBlurW = sw;
+        if (sh > frameMaxBlurH) frameMaxBlurH = sh;
         if (![r ensureBlurTexturesWidth:sw height:sh format:fmt]) continue;
 
         [enc endEncoding];
@@ -2011,6 +2091,73 @@ int zrMetalNative2DRenderWithPipeline(
       }
     } else {
       b.backingValid = YES;
+      if (b.tileTexture != nil) {
+        if (b.tileUnusedFrames < 255u) b.tileUnusedFrames += 1u;
+        if (b.tileUnusedFrames >= ZR_SHRINK_STREAK_LIMIT) {
+          b.tileTexture = nil;
+          b.tileWidth = 0;
+          b.tileHeight = 0;
+          b.tileShrinkStreak = 0;
+          b.tileUnusedFrames = 0u;
+        }
+      }
+    }
+
+    for (int d = 0; d < ZR_MAX_LAYER_STACK; ++d) {
+      id<MTLTexture> lt = r->_layerPool[d];
+      if (lt == nil) {
+        r->_layerUnusedFrames[d] = 0;
+        r->_layerShrinkStreak[d] = 0;
+        continue;
+      }
+      if (frameMaxLayerW[d] > 0 && frameMaxLayerH[d] > 0) {
+        r->_layerUnusedFrames[d] = 0;
+        int64_t curArea = (int64_t)lt.width * (int64_t)lt.height;
+        int64_t wantW = (int64_t)((frameMaxLayerW[d] + 63) & ~63);
+        int64_t wantH = (int64_t)((frameMaxLayerH[d] + 63) & ~63);
+        if (curArea > wantW * wantH * 4LL && curArea > 256LL * 256LL) {
+          if (r->_layerShrinkStreak[d] < 255u) r->_layerShrinkStreak[d] += 1u;
+          if (r->_layerShrinkStreak[d] >= ZR_SHRINK_STREAK_LIMIT) {
+            r->_layerPool[d] = nil;
+            r->_layerShrinkStreak[d] = 0;
+          }
+        } else {
+          r->_layerShrinkStreak[d] = 0;
+        }
+      } else {
+        r->_layerShrinkStreak[d] = 0;
+        if (r->_layerUnusedFrames[d] < 255u) r->_layerUnusedFrames[d] += 1u;
+        if (r->_layerUnusedFrames[d] >= ZR_SHRINK_STREAK_LIMIT) {
+          r->_layerPool[d] = nil;
+          r->_layerUnusedFrames[d] = 0;
+        }
+      }
+    }
+    if (r.blurPing != nil || r.blurPong != nil) {
+      if (frameMaxBlurW > 0 && frameMaxBlurH > 0 && r.blurPing != nil) {
+        r->_blurUnusedFrames = 0;
+        int64_t curArea = (int64_t)r.blurPing.width * (int64_t)r.blurPing.height;
+        int64_t wantW = (int64_t)((frameMaxBlurW + 63) & ~63);
+        int64_t wantH = (int64_t)((frameMaxBlurH + 63) & ~63);
+        if (curArea > wantW * wantH * 4LL && curArea > 256LL * 256LL) {
+          if (r->_blurShrinkStreak < 255u) r->_blurShrinkStreak += 1u;
+          if (r->_blurShrinkStreak >= ZR_SHRINK_STREAK_LIMIT) {
+            r.blurPing = nil;
+            r.blurPong = nil;
+            r->_blurShrinkStreak = 0;
+          }
+        } else {
+          r->_blurShrinkStreak = 0;
+        }
+      } else {
+        r->_blurShrinkStreak = 0;
+        if (r->_blurUnusedFrames < 255u) r->_blurUnusedFrames += 1u;
+        if (r->_blurUnusedFrames >= ZR_SHRINK_STREAK_LIMIT) {
+          r.blurPing = nil;
+          r.blurPong = nil;
+          r->_blurUnusedFrames = 0;
+        }
+      }
     }
 
     // Acquire destination drawable / offscreen target and composite zero-copy video quads + 1x UI backing.
