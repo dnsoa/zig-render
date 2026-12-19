@@ -146,6 +146,7 @@ pub const TypoContext = struct {
     hb_face_cache: std.ArrayListUnmanaged(shaper_hb.HbFaceCacheEntry) = .empty,
     sys_match_cache: std.AutoHashMapUnmanaged(u64, ?sys_fc.MatchedFontPath) = .empty,
     sys_style_fb_cache: std.AutoHashMapUnmanaged(u64, shaper_hb.StyleFallbackBucket) = .empty,
+    style_font_cache: std.AutoHashMapUnmanaged(u64, shaper_hb.StyleFontEntry) = .empty,
     sys_sans: SysFontSlot = .{},
     sys_mono: SysFontSlot = .{},
     sys_serif: SysFontSlot = .{},
@@ -161,6 +162,7 @@ pub const TypoContext = struct {
             .hb_face_cache = &self.hb_face_cache,
             .sys_match_cache = &self.sys_match_cache,
             .sys_style_fb_cache = &self.sys_style_fb_cache,
+            .style_font_cache = &self.style_font_cache,
         };
     }
 
@@ -204,6 +206,11 @@ pub const TypoContext = struct {
         }
         self.sys_match_cache.deinit(gpa);
         self.sys_style_fb_cache.deinit(gpa);
+        var sf_it = self.style_font_cache.valueIterator();
+        while (sf_it.next()) |sf_entry| {
+            sf_entry.deinit();
+        }
+        self.style_font_cache.deinit(gpa);
         self.ft_lib.deinit();
         self.sys_sans.deinit();
         self.sys_mono.deinit();

@@ -186,6 +186,7 @@ pub const GradientAtlas = struct {
     row_count: u32 = 0,
     is_float16: bool = false,
     pixels: []u8 = &.{},
+    dedup: std.AutoHashMapUnmanaged(u64, u32) = .empty,
 
     pub fn init(gpa: std.mem.Allocator) GradientAtlas {
         return .{ .gpa = gpa };
@@ -193,6 +194,7 @@ pub const GradientAtlas = struct {
 
     pub fn deinit(self: *GradientAtlas) void {
         if (self.pixels.len > 0) self.gpa.free(self.pixels);
+        self.dedup.deinit(self.gpa);
         self.* = .{ .gpa = self.gpa };
     }
 
@@ -202,6 +204,7 @@ pub const GradientAtlas = struct {
 
     pub fn resetForFrame(self: *GradientAtlas) void {
         self.row_count = 0;
+        self.dedup.clearRetainingCapacity();
     }
 
     pub fn addRamp(
@@ -229,7 +232,25 @@ pub const GradientAtlas = struct {
             self.pixels = &.{};
             self.height = 0;
             self.row_count = 0;
+            self.dedup.clearRetainingCapacity();
             self.is_float16 = want_f16;
+        }
+
+        const key_hash: u64 = blk: {
+            var h = std.hash.Wyhash.init(0x9e3779b97f4a7c15);
+            const n_hash = @min(stops.len, 32);
+            h.update(std.mem.asBytes(&n_hash));
+            h.update(std.mem.sliceAsBytes(stops[0..n_hash]));
+            h.update(std.mem.asBytes(&pipeline));
+            const has_cf: u8 = if (color_filter != null) 1 else 0;
+            h.update(&.{has_cf});
+            if (color_filter) |cf| h.update(std.mem.asBytes(&cf));
+            break :blk h.final();
+        };
+        if (self.height > 0) {
+            if (self.dedup.get(key_hash)) |cached_row| {
+                return (@as(f32, @floatFromInt(cached_row)) + 0.5) / @as(f32, @floatFromInt(self.height));
+            }
         }
 
         if (self.row_count >= MAX_GRAD_ROWS) return null;
@@ -280,6 +301,7 @@ pub const GradientAtlas = struct {
 
         const row = self.row_count;
         self.row_count += 1;
+        self.dedup.put(self.gpa, key_hash, row) catch {};
         const row_len = @as(usize, GRAD_RAMP_WIDTH) * bpp;
         const row_bytes = self.pixels[@as(usize, row) * row_len ..][0..row_len];
         const headroom = pipeline.effectiveHeadroom();
@@ -551,6 +573,7 @@ const DirectedEdge = struct {
     y0: f32,
     x1: f32,
     y1: f32,
+    slope: f32,
     winding: i32,
 };
 
@@ -582,6 +605,7 @@ pub const FrameCompiler = struct {
     contour_pts: std.ArrayListUnmanaged(geom.Point) = .empty,
     contours: std.ArrayListUnmanaged(ContourSpan) = .empty,
     path_edges: std.ArrayListUnmanaged(DirectedEdge) = .empty,
+    aet_edges: std.ArrayListUnmanaged(DirectedEdge) = .empty,
     slab_ys: std.ArrayListUnmanaged(f32) = .empty,
     active_edges: std.ArrayListUnmanaged(ActiveSpanEdge) = .empty,
     stroke_dash_ops: std.ArrayListUnmanaged(canvas.PathOp) = .empty,
@@ -612,6 +636,7 @@ pub const FrameCompiler = struct {
         self.contour_pts.deinit(self.gpa);
         self.contours.deinit(self.gpa);
         self.path_edges.deinit(self.gpa);
+        self.aet_edges.deinit(self.gpa);
         self.slab_ys.deinit(self.gpa);
         self.active_edges.deinit(self.gpa);
         self.stroke_dash_ops.deinit(self.gpa);
@@ -2618,15 +2643,39 @@ pub const FrameCompiler = struct {
             while (i < pts.len) : (i += 1) {
                 const a = pts[i];
                 const b = pts[(i + 1) % pts.len];
-                if (@abs(b.y - a.y) < 1e-4) continue;
+                const dy = b.y - a.y;
+                if (@abs(dy) < 1e-4) continue;
+                const y0 = @min(a.y, b.y);
+                const y1 = @max(a.y, b.y);
+                if (y1 < sc_y0 - 1.0 or y0 > sc_y1 + 1.0) continue;
                 if (a.y < b.y) {
-                    try self.path_edges.append(self.gpa, .{ .x0 = a.x, .y0 = a.y, .x1 = b.x, .y1 = b.y, .winding = 1 });
+                    try self.path_edges.append(self.gpa, .{
+                        .x0 = a.x,
+                        .y0 = a.y,
+                        .x1 = b.x,
+                        .y1 = b.y,
+                        .slope = (b.x - a.x) / dy,
+                        .winding = 1,
+                    });
                 } else {
-                    try self.path_edges.append(self.gpa, .{ .x0 = b.x, .y0 = b.y, .x1 = a.x, .y1 = a.y, .winding = -1 });
+                    try self.path_edges.append(self.gpa, .{
+                        .x0 = b.x,
+                        .y0 = b.y,
+                        .x1 = a.x,
+                        .y1 = a.y,
+                        .slope = (a.x - b.x) / (-dy),
+                        .winding = -1,
+                    });
                 }
             }
         }
         if (self.path_edges.items.len < 2) return false;
+
+        std.mem.sort(DirectedEdge, self.path_edges.items, {}, struct {
+            fn less(_: void, lhs: DirectedEdge, rhs: DirectedEdge) bool {
+                return lhs.y0 < rhs.y0;
+            }
+        }.less);
 
         self.slab_ys.clearRetainingCapacity();
         if (self.path_edges.items.len <= 192) {
@@ -2639,16 +2688,15 @@ pub const FrameCompiler = struct {
 
             for (self.path_edges.items, 0..) |e1, i| {
                 for (self.path_edges.items[i + 1 ..]) |e2| {
+                    if (e2.y0 >= e1.y1 - 1e-4) break;
                     const y_lo = @max(e1.y0, e2.y0);
                     const y_hi = @min(e1.y1, e2.y1);
                     if (y_hi <= y_lo + 1e-4) continue;
-                    const s1 = (e1.x1 - e1.x0) / (e1.y1 - e1.y0);
-                    const s2 = (e2.x1 - e2.x0) / (e2.y1 - e2.y0);
-                    if (@abs(s1 - s2) < 1e-6) continue;
-                    const x1_lo = e1.x0 + (y_lo - e1.y0) * s1;
-                    const x2_lo = e2.x0 + (y_lo - e2.y0) * s2;
-                    const dy = (x2_lo - x1_lo) / (s1 - s2);
-                    const y_hit = y_lo + dy;
+                    const ds = e1.slope - e2.slope;
+                    if (@abs(ds) < 1e-6) continue;
+                    const x1_lo = e1.x0 + (y_lo - e1.y0) * e1.slope;
+                    const x2_lo = e2.x0 + (y_lo - e2.y0) * e2.slope;
+                    const y_hit = y_lo + (x2_lo - x1_lo) / ds;
                     if (y_hit > y_lo + 1e-4 and y_hit < y_hi - 1e-4 and y_hit >= sc_y0 and y_hit <= sc_y1) {
                         try self.slab_ys.append(self.gpa, y_hit);
                     }
@@ -2663,6 +2711,47 @@ pub const FrameCompiler = struct {
             }
         }
         return self.slab_ys.items.len >= 2;
+    }
+
+    fn collectActiveEdgesForSlab(self: *FrameCompiler, aet_cursor: *usize, y0: f32, y1: f32) !void {
+        const y_mid = (y0 + y1) * 0.5;
+        const all_edges = self.path_edges.items;
+        while (aet_cursor.* < all_edges.len and all_edges[aet_cursor.*].y0 <= y_mid) : (aet_cursor.* += 1) {
+            const e = all_edges[aet_cursor.*];
+            if (e.y1 > y_mid) {
+                try self.aet_edges.append(self.gpa, e);
+            }
+        }
+
+        self.active_edges.clearRetainingCapacity();
+        var write_i: usize = 0;
+        for (self.aet_edges.items) |e| {
+            if (e.y1 <= y_mid) continue;
+            self.aet_edges.items[write_i] = e;
+            write_i += 1;
+            const xt = e.x0 + (y0 - e.y0) * e.slope;
+            const xb = e.x0 + (y1 - e.y0) * e.slope;
+            try self.active_edges.append(self.gpa, .{
+                .xt = xt,
+                .xb = xb,
+                .xmid = (xt + xb) * 0.5,
+                .winding = e.winding,
+            });
+        }
+        self.aet_edges.items.len = write_i;
+
+        // Insertion sort: active edge count per scanband is small and nearly sorted from prior slab.
+        const items = self.active_edges.items;
+        if (items.len > 1) {
+            for (1..items.len) |i| {
+                const key = items[i];
+                var j = i;
+                while (j > 0 and items[j - 1].xmid > key.xmid) : (j -= 1) {
+                    items[j] = items[j - 1];
+                }
+                items[j] = key;
+            }
+        }
     }
 
     fn emitCurrentContoursBatch(
@@ -2691,6 +2780,9 @@ pub const FrameCompiler = struct {
         });
         const first_v: u32 = @intCast(self.verts.items.len);
 
+        self.aet_edges.clearRetainingCapacity();
+        var aet_cursor: usize = 0;
+
         var yi: usize = 0;
         while (yi + 1 < self.slab_ys.items.len) : (yi += 1) {
             const y0 = self.slab_ys.items[yi];
@@ -2698,29 +2790,9 @@ pub const FrameCompiler = struct {
             const h = y1 - y0;
             if (h < 1e-4) continue;
             if (y1 <= sc_y0 or y0 >= sc_y1) continue;
-            const y_mid = (y0 + y1) * 0.5;
 
-            self.active_edges.clearRetainingCapacity();
-            for (self.path_edges.items) |e| {
-                if (y_mid >= e.y0 and y_mid < e.y1) {
-                    const inv_eh = 1.0 / (e.y1 - e.y0);
-                    const xt = e.x0 + (y0 - e.y0) * (e.x1 - e.x0) * inv_eh;
-                    const xb = e.x0 + (y1 - e.y0) * (e.x1 - e.x0) * inv_eh;
-                    try self.active_edges.append(self.gpa, .{
-                        .xt = xt,
-                        .xb = xb,
-                        .xmid = (xt + xb) * 0.5,
-                        .winding = e.winding,
-                    });
-                }
-            }
+            try self.collectActiveEdgesForSlab(&aet_cursor, y0, y1);
             if (self.active_edges.items.len < 2) continue;
-
-            std.mem.sort(ActiveSpanEdge, self.active_edges.items, {}, struct {
-                fn less(_: void, lhs: ActiveSpanEdge, rhs: ActiveSpanEdge) bool {
-                    return lhs.xmid < rhs.xmid;
-                }
-            }.less);
 
             var w_acc: i32 = 0;
             var left_e: ActiveSpanEdge = undefined;
@@ -2868,6 +2940,9 @@ pub const FrameCompiler = struct {
             return;
         }
 
+        self.aet_edges.clearRetainingCapacity();
+        var aet_cursor: usize = 0;
+
         var prev_y = ly0;
         var yi: usize = 0;
         while (yi + 1 < self.slab_ys.items.len) : (yi += 1) {
@@ -2883,31 +2958,11 @@ pub const FrameCompiler = struct {
             prev_y = y1;
 
             const h = y1 - y0;
-            const y_mid = (y0 + y1) * 0.5;
-            self.active_edges.clearRetainingCapacity();
-            for (self.path_edges.items) |e| {
-                if (y_mid >= e.y0 and y_mid < e.y1) {
-                    const inv_eh = 1.0 / (e.y1 - e.y0);
-                    const xt = e.x0 + (y0 - e.y0) * (e.x1 - e.x0) * inv_eh;
-                    const xb = e.x0 + (y1 - e.y0) * (e.x1 - e.x0) * inv_eh;
-                    try self.active_edges.append(self.gpa, .{
-                        .xt = xt,
-                        .xb = xb,
-                        .xmid = (xt + xb) * 0.5,
-                        .winding = e.winding,
-                    });
-                }
-            }
+            try self.collectActiveEdgesForSlab(&aet_cursor, y0, y1);
             if (self.active_edges.items.len < 2) {
                 try self.emitTrapezoid(y0, y1, lx0, lx1, lx0, lx1, full_cov, full_cov, prim_idx);
                 continue;
             }
-
-            std.mem.sort(ActiveSpanEdge, self.active_edges.items, {}, struct {
-                fn less(_: void, lhs: ActiveSpanEdge, rhs: ActiveSpanEdge) bool {
-                    return lhs.xmid < rhs.xmid;
-                }
-            }.less);
 
             var cur_xt = lx0;
             var cur_xb = lx0;
@@ -4022,6 +4077,11 @@ pub const FrameCompiler = struct {
             var trans_color_prim_opt: ?u32 = null;
             var batch_first_v: u32 = @intCast(self.verts.items.len);
 
+            const sc_x0: f32 = @floatFromInt(st.scissor[0]);
+            const sc_y0: f32 = @floatFromInt(st.scissor[1]);
+            const sc_x1: f32 = @floatFromInt(st.scissor[0] + st.scissor[2]);
+            const sc_y1: f32 = @floatFromInt(st.scissor[1] + st.scissor[3]);
+
             for (np.glyphs) |g| {
                 var grew_old_h: ?u32 = null;
                 const resolved = glyph_atlas.resolveGlyphOrTransient(g, raster_sc, &grew_old_h) catch continue;
@@ -4032,14 +4092,6 @@ pub const FrameCompiler = struct {
                     .atlas => |entry| {
                         if (!entry.has_ink or entry.px_w == 0 or entry.px_h == 0 or glyph_atlas.height == 0) continue;
 
-                        const prim_idx = try self.ensureGlyphPrim(
-                            if (entry.is_color) &color_prim_opt else &mono_prim_opt,
-                            st.clip_idx,
-                            entry.is_color,
-                            false,
-                            st.color_filter,
-                        );
-
                         const gx = origin.x + g.x + @as(f32, @floatFromInt(entry.bearing_x)) * inv_sc;
                         const gy = origin.y + g.baseline_y + @as(f32, @floatFromInt(entry.bearing_y)) * inv_sc;
                         const gw = @as(f32, @floatFromInt(entry.px_w)) * inv_sc;
@@ -4049,6 +4101,20 @@ pub const FrameCompiler = struct {
                         const p1 = st.ctm.mapPoint(gx + gw, gy);
                         const p2 = st.ctm.mapPoint(gx + gw, gy + gh);
                         const p3 = st.ctm.mapPoint(gx, gy + gh);
+
+                        const g_min_x = @min(@min(p0.x, p1.x), @min(p2.x, p3.x));
+                        const g_max_x = @max(@max(p0.x, p1.x), @max(p2.x, p3.x));
+                        const g_min_y = @min(@min(p0.y, p1.y), @min(p2.y, p3.y));
+                        const g_max_y = @max(@max(p0.y, p1.y), @max(p2.y, p3.y));
+                        if (g_max_x <= sc_x0 or g_min_x >= sc_x1 or g_max_y <= sc_y0 or g_min_y >= sc_y1) continue;
+
+                        const prim_idx = try self.ensureGlyphPrim(
+                            if (entry.is_color) &color_prim_opt else &mono_prim_opt,
+                            st.clip_idx,
+                            entry.is_color,
+                            false,
+                            st.color_filter,
+                        );
 
                         const inv_aw = 1.0 / @as(f32, @floatFromInt(nfont.ATLAS_WIDTH));
                         const inv_ah = 1.0 / @as(f32, @floatFromInt(glyph_atlas.height));
