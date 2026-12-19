@@ -482,6 +482,7 @@ static BOOL zrIsFlutterDrawableProtocol(Protocol* proto) {
   _tileWidth = allocW;
   _tileHeight = allocH;
   _tileShrinkStreak = 0;
+  _tileUnusedFrames = 0;
   return YES;
 }
 

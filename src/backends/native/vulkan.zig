@@ -885,12 +885,24 @@ pub const VkOwnedTex = struct {
     }
 };
 
+const SHRINK_STREAK_LIMIT: u8 = 64;
+
+fn roundVkBufCap(need: usize) usize {
+    if (need <= 65536) {
+        var cap: usize = 4096;
+        while (cap < need) cap *= 2;
+        return cap;
+    }
+    return std.mem.alignForward(usize, need, 65536);
+}
+
 const HostBuffer = struct {
     buf: u64 = 0,
     mem: u64 = 0,
     mapped: ?[*]u8 = null,
     cap_bytes: usize = 0,
     coherent: bool = true,
+    shrink_streak: u8 = 0,
 
     fn destroy(self: *HostBuffer, dev: VkDevice, fns: *const DeviceFns) void {
         if (self.mapped != null and self.mem != 0) fns.unmapMemory(dev, self.mem);
@@ -909,6 +921,8 @@ pub const VkRenderTex = struct {
     h: i32 = 0,
     format: u32 = VK_FORMAT_R8G8B8A8_UNORM,
     layout: u32 = VK_IMAGE_LAYOUT_UNDEFINED,
+    unused_frames: u8 = 0,
+    shrink_streak: u8 = 0,
 
     pub fn destroy(self: *VkRenderTex, dev_opt: ?VkDevice, fns_opt: ?*const DeviceFns) void {
         if (dev_opt != null and fns_opt != null) {
@@ -1580,6 +1594,7 @@ pub const NativeVulkan2D = struct {
     prim_ssbo: HostBuffer = .{},
     clip_ssbo: HostBuffer = .{},
     upload_staging: HostBuffer = .{},
+    upload_staging_unused: u8 = 0,
 
     glyph_tex: VkOwnedTex = .{},
     grad_tex: VkOwnedTex = .{},
@@ -2091,10 +2106,21 @@ pub const NativeVulkan2D = struct {
     fn ensureHostBuffer(self: *NativeVulkan2D, hb: *HostBuffer, min_bytes: usize, usage: u32) bool {
         const dev = self.dev orelse return false;
         const need = @max(min_bytes, 64);
-        if (hb.buf != 0 and hb.mapped != null and hb.cap_bytes >= need) return true;
+        if (hb.buf != 0 and hb.mapped != null and hb.cap_bytes >= need) {
+            if (hb.cap_bytes > 65536 and hb.cap_bytes > need *| 4) {
+                hb.shrink_streak +|= 1;
+                if (hb.shrink_streak < SHRINK_STREAK_LIMIT) return true;
+                self.waitAllFramesIdle();
+            } else {
+                hb.shrink_streak = 0;
+                return true;
+            }
+        } else if (hb.buf != 0) {
+            self.waitAllFramesIdle();
+        }
 
         hb.destroy(dev, &self.dfns);
-        const cap = @max(need, 4096);
+        const cap = roundVkBufCap(need);
         const bci = VkBufferCreateInfo{
             .size = cap,
             .usage = usage,
@@ -2689,13 +2715,27 @@ pub const NativeVulkan2D = struct {
         const dev = self.dev orelse return false;
 
         const same_fmt = rt.format == format;
+        const want_w: i32 = if (grow_only) @intCast(std.mem.alignForward(u32, @intCast(w), 64)) else w;
+        const want_h: i32 = if (grow_only) @intCast(std.mem.alignForward(u32, @intCast(h), 64)) else h;
+        var shrinking = false;
         if (rt.fb != 0 and same_fmt) {
-            if (grow_only and rt.w >= w and rt.h >= h) return true;
+            if (grow_only and rt.w >= want_w and rt.h >= want_h) {
+                const cur_area = @as(i64, rt.w) * @as(i64, rt.h);
+                const want_area = @as(i64, want_w) * @as(i64, want_h);
+                if (cur_area > want_area * 4 and cur_area > 256 * 256) {
+                    rt.shrink_streak +|= 1;
+                    if (rt.shrink_streak < SHRINK_STREAK_LIMIT) return true;
+                    shrinking = true;
+                } else {
+                    rt.shrink_streak = 0;
+                    return true;
+                }
+            }
             if (!grow_only and rt.w == w and rt.h == h) return true;
         }
 
-        const alloc_w: u32 = @intCast(if (grow_only and same_fmt) @max(w, rt.w) else w);
-        const alloc_h: u32 = @intCast(if (grow_only and same_fmt) @max(h, rt.h) else h);
+        const alloc_w: u32 = @intCast(if (grow_only and same_fmt and !shrinking) @max(want_w, rt.w) else want_w);
+        const alloc_h: u32 = @intCast(if (grow_only and same_fmt and !shrinking) @max(want_h, rt.h) else want_h);
         if (rt.fb != 0) self.waitAllFramesIdle();
         rt.destroy(dev, &self.dfns);
 
@@ -2926,7 +2966,26 @@ pub const NativeVulkan2D = struct {
 
         if (!self.ensureRenderTexFormat(&backing.backing, phys_w, phys_h, false, rt_fmt, rp_clear)) return false;
         if (is_tile) {
+            backing.tile.unused_frames = 0;
             if (!self.ensureRenderTexFormat(&backing.tile, tile_w, tile_h, true, rt_fmt, rp_clear)) return false;
+        } else if (backing.tile.fb != 0) {
+            backing.tile.unused_frames +|= 1;
+            if (backing.tile.unused_frames >= SHRINK_STREAK_LIMIT) {
+                self.waitAllFramesIdle();
+                backing.tile.destroy(dev, &self.dfns);
+            }
+        }
+        if (self.upload_staging.buf != 0 and self.upload_staging.cap_bytes > 262144 and
+            glyph_dirty_y1 <= glyph_dirty_y0 and grad_used_rows == 0)
+        {
+            self.upload_staging_unused +|= 1;
+            if (self.upload_staging_unused >= SHRINK_STREAK_LIMIT) {
+                self.waitAllFramesIdle();
+                self.upload_staging.destroy(dev, &self.dfns);
+                self.upload_staging_unused = 0;
+            }
+        } else {
+            self.upload_staging_unused = 0;
         }
         backing.is_f16 = req_f16;
 
@@ -3012,14 +3071,41 @@ pub const NativeVulkan2D = struct {
             }
             for (0..MAX_LAYER_STACK) |li| {
                 if (max_layer_w[li] > 0 and max_layer_h[li] > 0) {
+                    self.layer_pool[li].unused_frames = 0;
                     if (!self.ensureRenderTexFormat(&self.layer_pool[li], max_layer_w[li], max_layer_h[li], true, rt_fmt, rp_clear)) return false;
+                } else if (self.layer_pool[li].fb != 0) {
+                    self.layer_pool[li].shrink_streak = 0;
+                    self.layer_pool[li].unused_frames +|= 1;
+                    if (self.layer_pool[li].unused_frames >= SHRINK_STREAK_LIMIT) {
+                        self.waitAllFramesIdle();
+                        self.layer_pool[li].destroy(dev, &self.dfns);
+                    }
                 }
             }
             if (max_blur_w > 0 and max_blur_h > 0) {
+                self.blur_ping.unused_frames = 0;
+                self.blur_pong.unused_frames = 0;
                 if (!self.ensureRenderTexFormat(&self.blur_ping, max_blur_w, max_blur_h, true, rt_fmt, rp_clear) or
                     !self.ensureRenderTexFormat(&self.blur_pong, max_blur_w, max_blur_h, true, rt_fmt, rp_clear))
                 {
                     return false;
+                }
+            } else {
+                if (self.blur_ping.fb != 0) {
+                    self.blur_ping.shrink_streak = 0;
+                    self.blur_ping.unused_frames +|= 1;
+                    if (self.blur_ping.unused_frames >= SHRINK_STREAK_LIMIT) {
+                        self.waitAllFramesIdle();
+                        self.blur_ping.destroy(dev, &self.dfns);
+                    }
+                }
+                if (self.blur_pong.fb != 0) {
+                    self.blur_pong.shrink_streak = 0;
+                    self.blur_pong.unused_frames +|= 1;
+                    if (self.blur_pong.unused_frames >= SHRINK_STREAK_LIMIT) {
+                        self.waitAllFramesIdle();
+                        self.blur_pong.destroy(dev, &self.dfns);
+                    }
                 }
             }
         }
