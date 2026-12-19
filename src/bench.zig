@@ -9,6 +9,9 @@ const zr = @import("zig_render");
 
 const is_apple_metal = zr.active_backend == .native and
     (builtin.target.os.tag == .macos or builtin.target.os.tag == .ios);
+const is_impeller_metal = zr.active_backend == .impeller and
+    (builtin.target.os.tag == .macos or builtin.target.os.tag == .ios);
+const has_sw_engine = zr.active_backend == .native or zr.active_backend == .headless;
 
 fn nowNs(io: std.Io) u64 {
     const ts = std.Io.Clock.awake.now(io);
@@ -184,6 +187,8 @@ fn benchRichTextShape(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer) !
 }
 
 fn benchBackdropBlurSw(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer) !void {
+    if (comptime !has_sw_engine) return;
+
     const W: u32 = 640;
     const H: u32 = 360;
     const vp = zr.Rect{ .x = 0, .y = 0, .w = @floatFromInt(W), .h = @floatFromInt(H) };
@@ -329,6 +334,101 @@ fn benchMetalGpu(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer) !void 
     }
 }
 
+const ChurnTier = struct { name: []const u8, w: u32, h: u32 };
+const churn_tiers = [_]ChurnTier{
+    .{ .name = "480", .w = 480, .h = 480 },
+    .{ .name = "720p", .w = 1280, .h = 720 },
+    .{ .name = "1080p", .w = 1920, .h = 1080 },
+};
+
+fn streamingTexChurnTier(
+    comptime desc: zr.BackendDesc,
+    comptime Target: type,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    out: *std.Io.Writer,
+    prefix: []const u8,
+    tier: ChurnTier,
+) !void {
+    const iters: usize = 60;
+    var engine = try zr.Engine.init(gpa, io, desc);
+    defer engine.deinit();
+    var offscreen = try if (comptime desc == .metal) Target.initMetal(tier.w, tier.h) else Target.init(gpa, tier.w, tier.h);
+    defer offscreen.deinit();
+
+    const Frame = struct {
+        released: usize = 0,
+
+        fn onRelease(raw: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.released += 1;
+        }
+    };
+    var frame: Frame = .{};
+    const pixels = try gpa.alloc(u8, @as(usize, tier.w) * tier.h * 4);
+    defer gpa.free(pixels);
+    @memset(pixels, 0x80);
+
+    const fw: f32 = @floatFromInt(tier.w);
+    const fh: f32 = @floatFromInt(tier.h);
+    const vp = zr.Rect{ .x = 0, .y = 0, .w = fw, .h = fh };
+    var tree: zr.LayerTree = .{};
+    defer tree.deinit(gpa);
+    var tracker: zr.DamageTracker = .{};
+    defer tracker.deinit(gpa);
+
+    const t0 = nowNs(io);
+    for (0..iters) |i| {
+        // Guard bytes + offscreen submit keep the per-frame upload observable to the driver and compiler.
+        const tag: u8 = @truncate(i);
+        pixels[0] = tag;
+        pixels[1] = tag ^ 0xFF;
+        pixels[pixels.len - 2] = tag;
+        pixels[pixels.len - 1] = tag ^ 0xFF;
+
+        var tex = engine.createTextureRgbaOwned(pixels.ptr, pixels.len, tier.w, tier.h, Frame.onRelease, &frame) orelse
+            return error.TextureCreateFailed;
+
+        var rec = zr.Recorder.init(gpa, vp);
+        defer rec.deinit();
+        try rec.drawTextureRect(.{ .x = 0, .y = 0, .w = fw, .h = fh }, vp, tex, .linear);
+        var dl = try rec.finish();
+
+        tree.clear();
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = dl, .local_bounds = vp, .dl_gen = @intCast(i + 1) });
+        tracker.invalidate();
+        const dmg = try tracker.compute(gpa, &tree, vp);
+        var plan = try zr.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
+        defer plan.deinit(gpa);
+        if (!engine.presentPlan(1, offscreen.presentTarget(), @intCast(tier.w), @intCast(tier.h), @intCast(i + 1), &plan, null))
+            return error.PresentFailed;
+
+        dl.release();
+        tex.release();
+    }
+    const readback = try gpa.alloc(u8, pixels.len);
+    defer gpa.free(readback);
+    if (!offscreen.readRgba(readback)) return error.ReadbackFailed;
+    const elapsed = nowNs(io) - t0;
+    if (frame.released != iters) return error.ReleaseCountMismatch;
+
+    var name_buf: [64]u8 = undefined;
+    const name = std.mem.print(&name_buf, "{s}_streaming_tex_churn_{s}", .{ prefix, tier.name }) catch unreachable;
+    var extra_buf: [96]u8 = undefined;
+    const extra = std.mem.print(&extra_buf, "{d}x{d} create+sample+release, on_release={d}", .{ tier.w, tier.h, frame.released }) catch "";
+    try printStat(out, name, iters, elapsed, extra);
+}
+
+fn benchStreamingTexChurn(gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer) !void {
+    if (comptime is_apple_metal or is_impeller_metal) {
+        inline for (churn_tiers) |tier| try streamingTexChurnTier(.metal, zr.MetalOffscreenTarget, gpa, io, out, "gpu", tier);
+    }
+    if (comptime has_sw_engine) {
+        inline for (churn_tiers) |tier| try streamingTexChurnTier(.software, zr.SwOffscreenTarget, gpa, io, out, "sw", tier);
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const gpa = init.gpa;
@@ -346,5 +446,6 @@ pub fn main(init: std.process.Init) !void {
     try benchRichTextShape(gpa, io, out);
     try benchBackdropBlurSw(gpa, io, out);
     try benchMetalGpu(gpa, io, out);
+    try benchStreamingTexChurn(gpa, io, out);
     try out.flush();
 }
