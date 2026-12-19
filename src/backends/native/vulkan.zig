@@ -95,6 +95,7 @@ const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
 const VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO: u32 = 43;
 const VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER: u32 = 45;
 
+const VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR: u32 = 1000001000;
 const VK_STRUCTURE_TYPE_PRESENT_INFO_KHR: u32 = 1000001001;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: u32 = 1000059000;
 const VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO: u32 = 1000072001;
@@ -388,6 +389,58 @@ pub const VkSubmitInfo = extern struct { sType: u32 = VK_STRUCTURE_TYPE_SUBMIT_I
 
 pub const VkPresentInfoKHR = extern struct { sType: u32 = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, pNext: ?*const anyopaque = null, waitSemaphoreCount: u32 = 0, pWaitSemaphores: ?[*]const u64 = null, swapchainCount: u32 = 1, pSwapchains: *const u64, pImageIndices: *const u32, pResults: ?*i32 = null };
 
+pub const VK_COLOR_SPACE_SRGB_NONLINEAR_KHR: u32 = 0;
+pub const VK_PRESENT_MODE_IMMEDIATE_KHR: u32 = 0;
+pub const VK_PRESENT_MODE_MAILBOX_KHR: u32 = 1;
+pub const VK_PRESENT_MODE_FIFO_KHR: u32 = 2;
+pub const VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR: u32 = 0x1;
+pub const VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR: u32 = 0x2;
+
+pub const VkSurfaceCapabilitiesKHR = extern struct {
+    minImageCount: u32 = 0,
+    maxImageCount: u32 = 0,
+    currentExtent: VkExtent2D = .{ .width = 0, .height = 0 },
+    minImageExtent: VkExtent2D = .{ .width = 0, .height = 0 },
+    maxImageExtent: VkExtent2D = .{ .width = 0, .height = 0 },
+    maxImageArrayLayers: u32 = 0,
+    supportedTransforms: u32 = 0,
+    currentTransform: u32 = 0,
+    supportedCompositeAlpha: u32 = 0,
+    supportedUsageFlags: u32 = 0,
+};
+
+pub const VkSurfaceFormatKHR = extern struct {
+    format: u32 = 0,
+    colorSpace: u32 = 0,
+};
+
+pub const VkSwapchainCreateInfoKHR = extern struct {
+    sType: u32 = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+    pNext: ?*const anyopaque = null,
+    flags: u32 = 0,
+    surface: u64,
+    minImageCount: u32,
+    imageFormat: u32,
+    imageColorSpace: u32,
+    imageExtent: VkExtent2D,
+    imageArrayLayers: u32 = 1,
+    imageUsage: u32,
+    imageSharingMode: u32 = VK_SHARING_MODE_EXCLUSIVE,
+    queueFamilyIndexCount: u32 = 0,
+    pQueueFamilyIndices: ?[*]const u32 = null,
+    preTransform: u32,
+    compositeAlpha: u32,
+    presentMode: u32,
+    clipped: u32 = VK_TRUE,
+    oldSwapchain: u64 = 0,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(VkSurfaceCapabilitiesKHR) == 52);
+    std.debug.assert(@sizeOf(VkSurfaceFormatKHR) == 8);
+    std.debug.assert(@sizeOf(VkSwapchainCreateInfoKHR) == 104);
+}
+
 // ---- External Memory & YCbCr Zero-Copy Extension Structs --------------------
 
 pub const VkExternalMemoryImageCreateInfo = extern struct { sType: u32 = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, pNext: ?*const anyopaque = null, handleTypes: u32 };
@@ -574,6 +627,10 @@ const InstanceFns = struct {
     createDevice: *const fn (VkPhysicalDevice, *const VkDeviceCreateInfo, ?*const anyopaque, *?VkDevice) callconv(vk_cc) i32,
     getDeviceProcAddr: PfnGetDeviceProcAddr,
     getPhysicalDeviceFeatures2: ?*const fn (VkPhysicalDevice, *VkPhysicalDeviceFeatures2) callconv(vk_cc) void = null,
+    getPhysicalDeviceSurfaceSupportKHR: ?*const fn (VkPhysicalDevice, u32, u64, *u32) callconv(vk_cc) i32 = null,
+    getPhysicalDeviceSurfaceCapabilitiesKHR: ?*const fn (VkPhysicalDevice, u64, *VkSurfaceCapabilitiesKHR) callconv(vk_cc) i32 = null,
+    getPhysicalDeviceSurfaceFormatsKHR: ?*const fn (VkPhysicalDevice, u64, *u32, ?[*]VkSurfaceFormatKHR) callconv(vk_cc) i32 = null,
+    getPhysicalDeviceSurfacePresentModesKHR: ?*const fn (VkPhysicalDevice, u64, *u32, ?[*]u32) callconv(vk_cc) i32 = null,
 
     fn load(gipa: PfnGetInstanceProcAddr, inst: VkInstance) ?InstanceFns {
         return .{
@@ -586,6 +643,22 @@ const InstanceFns = struct {
             .createDevice = @ptrCast(@alignCast(gipa(inst, "vkCreateDevice") orelse return null)),
             .getDeviceProcAddr = @ptrCast(@alignCast(gipa(inst, "vkGetDeviceProcAddr") orelse return null)),
             .getPhysicalDeviceFeatures2 = if (gipa(inst, "vkGetPhysicalDeviceFeatures2") orelse gipa(inst, "vkGetPhysicalDeviceFeatures2KHR")) |p|
+                @ptrCast(@alignCast(p))
+            else
+                null,
+            .getPhysicalDeviceSurfaceSupportKHR = if (gipa(inst, "vkGetPhysicalDeviceSurfaceSupportKHR")) |p|
+                @ptrCast(@alignCast(p))
+            else
+                null,
+            .getPhysicalDeviceSurfaceCapabilitiesKHR = if (gipa(inst, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")) |p|
+                @ptrCast(@alignCast(p))
+            else
+                null,
+            .getPhysicalDeviceSurfaceFormatsKHR = if (gipa(inst, "vkGetPhysicalDeviceSurfaceFormatsKHR")) |p|
+                @ptrCast(@alignCast(p))
+            else
+                null,
+            .getPhysicalDeviceSurfacePresentModesKHR = if (gipa(inst, "vkGetPhysicalDeviceSurfacePresentModesKHR")) |p|
                 @ptrCast(@alignCast(p))
             else
                 null,
@@ -671,6 +744,9 @@ pub const DeviceFns = struct {
     cmdCopyImage: *const fn (VkCommandBuffer, u64, u32, u64, u32, u32, [*]const VkImageCopy) callconv(vk_cc) void,
 
     // Optional Vulkan 1.1+ / extension entrypoints
+    createSwapchainKHR: ?*const fn (VkDevice, *const VkSwapchainCreateInfoKHR, ?*const anyopaque, *u64) callconv(vk_cc) i32 = null,
+    destroySwapchainKHR: ?*const fn (VkDevice, u64, ?*const anyopaque) callconv(vk_cc) void = null,
+    getSwapchainImagesKHR: ?*const fn (VkDevice, u64, *u32, ?[*]u64) callconv(vk_cc) i32 = null,
     acquireNextImageKHR: ?*const fn (VkDevice, u64, u64, u64, u64, *u32) callconv(vk_cc) i32 = null,
     queuePresentKHR: ?*const fn (VkQueue, *const VkPresentInfoKHR) callconv(vk_cc) i32 = null,
     createSamplerYcbcrConversion: ?*const fn (VkDevice, *const VkSamplerYcbcrConversionCreateInfo, ?*const anyopaque, *u64) callconv(vk_cc) i32 = null,
@@ -752,6 +828,9 @@ pub const DeviceFns = struct {
             .cmdCopyImageToBuffer = req(*const fn (VkCommandBuffer, u64, u32, u64, u32, [*]const VkBufferImageCopy) callconv(vk_cc) void, gdpa, dev, "vkCmdCopyImageToBuffer") orelse return null,
             .cmdCopyImage = req(*const fn (VkCommandBuffer, u64, u32, u64, u32, u32, [*]const VkImageCopy) callconv(vk_cc) void, gdpa, dev, "vkCmdCopyImage") orelse return null,
 
+            .createSwapchainKHR = req(*const fn (VkDevice, *const VkSwapchainCreateInfoKHR, ?*const anyopaque, *u64) callconv(vk_cc) i32, gdpa, dev, "vkCreateSwapchainKHR"),
+            .destroySwapchainKHR = req(*const fn (VkDevice, u64, ?*const anyopaque) callconv(vk_cc) void, gdpa, dev, "vkDestroySwapchainKHR"),
+            .getSwapchainImagesKHR = req(*const fn (VkDevice, u64, *u32, ?[*]u64) callconv(vk_cc) i32, gdpa, dev, "vkGetSwapchainImagesKHR"),
             .acquireNextImageKHR = req(*const fn (VkDevice, u64, u64, u64, u64, *u32) callconv(vk_cc) i32, gdpa, dev, "vkAcquireNextImageKHR"),
             .queuePresentKHR = req(*const fn (VkQueue, *const VkPresentInfoKHR) callconv(vk_cc) i32, gdpa, dev, "vkQueuePresentKHR"),
             .createSamplerYcbcrConversion = req(*const fn (VkDevice, *const VkSamplerYcbcrConversionCreateInfo, ?*const anyopaque, *u64) callconv(vk_cc) i32, gdpa, dev, "vkCreateSamplerYcbcrConversion") orelse
@@ -1091,6 +1170,279 @@ pub const VkOffscreenTarget = struct {
         }
         @memcpy(out_bytes[0..need], self.readback.mapped.?[0..need]);
         return true;
+    }
+};
+
+pub const VkSwapchainOptions = struct {
+    /// Preferred surface format (`VK_FORMAT_B8G8R8A8_UNORM` or `VK_FORMAT_R8G8B8A8_UNORM`).
+    preferred_format: u32 = VK_FORMAT_B8G8R8A8_UNORM,
+    /// Preferred present mode (`FIFO` = vsync, `MAILBOX` = low-latency triple-buffered, `IMMEDIATE`).
+    preferred_present_mode: u32 = VK_PRESENT_MODE_FIFO_KHR,
+    /// Desired minimum swapchain image count (clamped to surface capabilities).
+    min_image_count: u32 = 2,
+    /// Prefer `VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR` when supported (otherwise `OPAQUE` or first supported bit).
+    premultiplied_alpha: bool = false,
+};
+
+pub fn selectSurfaceFormat(formats: []const VkSurfaceFormatKHR, preferred_format: u32) VkSurfaceFormatKHR {
+    if (formats.len == 0) {
+        return .{ .format = preferred_format, .colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
+    }
+    if (formats.len == 1 and formats[0].format == VK_FORMAT_UNDEFINED) {
+        return .{ .format = preferred_format, .colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
+    }
+    for (formats) |f| {
+        if (f.format == preferred_format and f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) return f;
+    }
+    for (formats) |f| {
+        if ((f.format == VK_FORMAT_B8G8R8A8_UNORM or f.format == VK_FORMAT_R8G8B8A8_UNORM) and
+            f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) return f;
+    }
+    return formats[0];
+}
+
+pub fn selectPresentMode(modes: []const u32, preferred: u32) u32 {
+    for (modes) |m| {
+        if (m == preferred) return m;
+    }
+    for (modes) |m| {
+        if (m == VK_PRESENT_MODE_FIFO_KHR) return m;
+    }
+    return if (modes.len > 0) modes[0] else VK_PRESENT_MODE_FIFO_KHR;
+}
+
+pub fn clampSwapchainExtent(caps: VkSurfaceCapabilitiesKHR, req_w: u32, req_h: u32) VkExtent2D {
+    if (caps.currentExtent.width != 0xFFFF_FFFF and caps.currentExtent.height != 0xFFFF_FFFF) {
+        return caps.currentExtent;
+    }
+    const min_w = caps.minImageExtent.width;
+    const min_h = caps.minImageExtent.height;
+    const max_w = if (caps.maxImageExtent.width >= min_w) caps.maxImageExtent.width else min_w;
+    const max_h = if (caps.maxImageExtent.height >= min_h) caps.maxImageExtent.height else min_h;
+    return .{
+        .width = std.math.clamp(req_w, min_w, max_w),
+        .height = std.math.clamp(req_h, min_h, max_h),
+    };
+}
+
+/// Headerless Vulkan `VkSwapchainKHR` helper decoupled from GLFW/SDL3/Android window libraries.
+/// Queries surface capabilities/formats/present modes, creates per-image `VkImageView`s, and
+/// supports `resize` via `oldSwapchain` recreation.
+pub const VkWindowSwapchain = struct {
+    gpa: std.mem.Allocator = undefined,
+    renderer: ?*NativeVulkan2D = null,
+    surface: u64 = 0,
+    swapchain: u64 = 0,
+    images: []u64 = &.{},
+    views: []u64 = &.{},
+    format: u32 = VK_FORMAT_B8G8R8A8_UNORM,
+    color_space: u32 = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+    present_mode: u32 = VK_PRESENT_MODE_FIFO_KHR,
+    width: u32 = 0,
+    height: u32 = 0,
+    opts: VkSwapchainOptions = .{},
+    generation: u64 = 1,
+
+    fn createSwapchainInternal(
+        gpa: std.mem.Allocator,
+        r: *NativeVulkan2D,
+        surface: u64,
+        req_w: u32,
+        req_h: u32,
+        opts: VkSwapchainOptions,
+        old_swapchain: u64,
+    ) scheduler.PresentError!struct {
+        swapchain: u64,
+        images: []u64,
+        views: []u64,
+        format: u32,
+        color_space: u32,
+        present_mode: u32,
+        extent: VkExtent2D,
+    } {
+        const phys = r.phys orelse return error.DeviceLost;
+        const dev = r.dev orelse return error.DeviceLost;
+        const get_caps = r.ifns.getPhysicalDeviceSurfaceCapabilitiesKHR orelse return error.UnsupportedBackend;
+        const get_fmts = r.ifns.getPhysicalDeviceSurfaceFormatsKHR orelse return error.UnsupportedBackend;
+        const get_modes = r.ifns.getPhysicalDeviceSurfacePresentModesKHR orelse return error.UnsupportedBackend;
+        const create_sc = r.dfns.createSwapchainKHR orelse return error.UnsupportedBackend;
+        const destroy_sc = r.dfns.destroySwapchainKHR orelse return error.UnsupportedBackend;
+        const get_imgs = r.dfns.getSwapchainImagesKHR orelse return error.UnsupportedBackend;
+
+        var caps: VkSurfaceCapabilitiesKHR = .{};
+        if (get_caps(phys, surface, &caps) != VK_SUCCESS) return error.SwapchainOutOfDate;
+
+        var fmt_count: u32 = 0;
+        _ = get_fmts(phys, surface, &fmt_count, null);
+        var fmt_buf: [64]VkSurfaceFormatKHR = undefined;
+        var fmt_slice: []const VkSurfaceFormatKHR = &.{};
+        if (fmt_count > 0) {
+            const take: u32 = @min(fmt_count, fmt_buf.len);
+            var n = take;
+            if (get_fmts(phys, surface, &n, &fmt_buf) >= 0) {
+                fmt_slice = fmt_buf[0..n];
+            }
+        }
+        const chosen_fmt = selectSurfaceFormat(fmt_slice, opts.preferred_format);
+
+        var mode_count: u32 = 0;
+        _ = get_modes(phys, surface, &mode_count, null);
+        var mode_buf: [16]u32 = undefined;
+        var mode_slice: []const u32 = &.{};
+        if (mode_count > 0) {
+            const take: u32 = @min(mode_count, mode_buf.len);
+            var n = take;
+            if (get_modes(phys, surface, &n, &mode_buf) >= 0) {
+                mode_slice = mode_buf[0..n];
+            }
+        }
+        const chosen_mode = selectPresentMode(mode_slice, opts.preferred_present_mode);
+
+        const extent = clampSwapchainExtent(caps, req_w, req_h);
+        if (extent.width == 0 or extent.height == 0) return error.InvalidDimensions;
+
+        var img_count = @max(caps.minImageCount, opts.min_image_count);
+        if (caps.maxImageCount > 0 and img_count > caps.maxImageCount) img_count = caps.maxImageCount;
+
+        const comp_alpha: u32 = if (opts.premultiplied_alpha and (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR) != 0)
+            VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR
+        else if ((caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) != 0)
+            VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
+        else
+            VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+
+        const ci = VkSwapchainCreateInfoKHR{
+            .surface = surface,
+            .minImageCount = img_count,
+            .imageFormat = chosen_fmt.format,
+            .imageColorSpace = chosen_fmt.colorSpace,
+            .imageExtent = extent,
+            .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT),
+            .preTransform = caps.currentTransform,
+            .compositeAlpha = comp_alpha,
+            .presentMode = chosen_mode,
+            .oldSwapchain = old_swapchain,
+        };
+        var sc: u64 = 0;
+        const sc_res = create_sc(dev, &ci, null, &sc);
+        if (sc_res != VK_SUCCESS or sc == 0) {
+            return if (sc_res == VK_ERROR_OUT_OF_DATE_KHR) error.SwapchainOutOfDate else error.PresentFailed;
+        }
+        errdefer destroy_sc(dev, sc, null);
+
+        var actual_count: u32 = 0;
+        if (get_imgs(dev, sc, &actual_count, null) != VK_SUCCESS or actual_count == 0) {
+            return error.SwapchainOutOfDate;
+        }
+        const images = gpa.alloc(u64, actual_count) catch return error.OutOfMemory;
+        errdefer gpa.free(images);
+        if (get_imgs(dev, sc, &actual_count, images.ptr) != VK_SUCCESS) {
+            return error.SwapchainOutOfDate;
+        }
+
+        const views = gpa.alloc(u64, actual_count) catch return error.OutOfMemory;
+        @memset(views, 0);
+        errdefer {
+            for (views) |v| if (v != 0) r.dfns.destroyImageView(dev, v, null);
+            gpa.free(views);
+        }
+        for (images, 0..) |im, i| {
+            const vci = VkImageViewCreateInfo{
+                .image = im,
+                .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                .format = chosen_fmt.format,
+                .subresourceRange = .{ .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT },
+            };
+            if (r.dfns.createImageView(dev, &vci, null, &views[i]) != VK_SUCCESS or views[i] == 0) {
+                return error.PresentFailed;
+            }
+        }
+
+        return .{
+            .swapchain = sc,
+            .images = images,
+            .views = views,
+            .format = chosen_fmt.format,
+            .color_space = chosen_fmt.colorSpace,
+            .present_mode = chosen_mode,
+            .extent = extent,
+        };
+    }
+
+    pub fn init(
+        gpa: std.mem.Allocator,
+        renderer: *NativeVulkan2D,
+        surface_khr: u64,
+        width: u32,
+        height: u32,
+        opts: VkSwapchainOptions,
+    ) scheduler.PresentError!VkWindowSwapchain {
+        if (width == 0 or height == 0) return error.InvalidDimensions;
+        if (surface_khr == 0) return error.InvalidDimensions;
+        const created = try createSwapchainInternal(gpa, renderer, surface_khr, width, height, opts, 0);
+        return .{
+            .gpa = gpa,
+            .renderer = renderer,
+            .surface = surface_khr,
+            .swapchain = created.swapchain,
+            .images = created.images,
+            .views = created.views,
+            .format = created.format,
+            .color_space = created.color_space,
+            .present_mode = created.present_mode,
+            .width = created.extent.width,
+            .height = created.extent.height,
+            .opts = opts,
+            .generation = 1,
+        };
+    }
+
+    pub fn resize(self: *VkWindowSwapchain, width: u32, height: u32) scheduler.PresentError!void {
+        if (width == 0 or height == 0) return error.InvalidDimensions;
+        const r = self.renderer orelse return error.SwapchainOutOfDate;
+        const dev = r.dev orelse return error.DeviceLost;
+        const destroy_sc = r.dfns.destroySwapchainKHR orelse return error.UnsupportedBackend;
+        _ = r.dfns.deviceWaitIdle(dev);
+
+        const created = try createSwapchainInternal(self.gpa, r, self.surface, width, height, self.opts, self.swapchain);
+        for (self.views) |v| if (v != 0) r.dfns.destroyImageView(dev, v, null);
+        if (self.views.len > 0) self.gpa.free(self.views);
+        if (self.images.len > 0) self.gpa.free(self.images);
+        if (self.swapchain != 0) destroy_sc(dev, self.swapchain, null);
+
+        self.swapchain = created.swapchain;
+        self.images = created.images;
+        self.views = created.views;
+        self.format = created.format;
+        self.color_space = created.color_space;
+        self.present_mode = created.present_mode;
+        self.width = created.extent.width;
+        self.height = created.extent.height;
+        self.generation +%= 1;
+    }
+
+    pub fn presentTarget(self: *const VkWindowSwapchain) scheduler.PresentTarget {
+        return .{ .vk_swapchain = .{
+            .swapchain = self.swapchain,
+            .images = self.images,
+            .views = self.views,
+            .format = self.format,
+        } };
+    }
+
+    pub fn deinit(self: *VkWindowSwapchain) void {
+        if (self.renderer) |r| {
+            if (r.dev) |dev| {
+                _ = r.dfns.deviceWaitIdle(dev);
+                for (self.views) |v| if (v != 0) r.dfns.destroyImageView(dev, v, null);
+                if (self.swapchain != 0) {
+                    if (r.dfns.destroySwapchainKHR) |d| d(dev, self.swapchain, null);
+                }
+            }
+            if (self.views.len > 0) self.gpa.free(self.views);
+            if (self.images.len > 0) self.gpa.free(self.images);
+        }
+        self.* = .{};
     }
 };
 
@@ -5705,6 +6057,48 @@ test "Vulkan R1-M2 & R1-H1: pipeline_failed latch, PresentFormatSlot rollback, f
         try std.testing.expect(!vk.presentBackingOnly(gpa, 999, sc_target, 128, 128));
         try std.testing.expectEqual(scheduler.PresentError.DeviceLost, vk.lastPresentError());
     }
+}
+
+test "Issue #47: VkWindowSwapchain ABI, selection helpers, and lifecycle guards" {
+    try std.testing.expectEqual(@as(usize, 52), @sizeOf(VkSurfaceCapabilitiesKHR));
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(VkSurfaceFormatKHR));
+    try std.testing.expectEqual(@as(usize, 104), @sizeOf(VkSwapchainCreateInfoKHR));
+
+    // selectSurfaceFormat: exact preferred -> fallback BGRA/RGBA sRGB -> formats[0] -> undefined list
+    const fmts = [_]VkSurfaceFormatKHR{
+        .{ .format = VK_FORMAT_R8G8B8A8_UNORM, .colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+        .{ .format = VK_FORMAT_B8G8R8A8_UNORM, .colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+    };
+    try std.testing.expectEqual(VK_FORMAT_B8G8R8A8_UNORM, selectSurfaceFormat(&fmts, VK_FORMAT_B8G8R8A8_UNORM).format);
+    try std.testing.expectEqual(VK_FORMAT_R8G8B8A8_UNORM, selectSurfaceFormat(&fmts, VK_FORMAT_R8G8B8A8_UNORM).format);
+    const undef = [_]VkSurfaceFormatKHR{.{ .format = VK_FORMAT_UNDEFINED, .colorSpace = 0 }};
+    try std.testing.expectEqual(VK_FORMAT_R8G8B8A8_UNORM, selectSurfaceFormat(&undef, VK_FORMAT_R8G8B8A8_UNORM).format);
+
+    // selectPresentMode: preferred -> FIFO fallback
+    const modes = [_]u32{ VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR };
+    try std.testing.expectEqual(VK_PRESENT_MODE_IMMEDIATE_KHR, selectPresentMode(&modes, VK_PRESENT_MODE_IMMEDIATE_KHR));
+    try std.testing.expectEqual(VK_PRESENT_MODE_FIFO_KHR, selectPresentMode(&modes, VK_PRESENT_MODE_MAILBOX_KHR));
+
+    // clampSwapchainExtent: fixed vs 0xFFFFFFFF dynamic surface
+    const fixed_caps = VkSurfaceCapabilitiesKHR{ .currentExtent = .{ .width = 640, .height = 480 } };
+    try std.testing.expectEqual(VkExtent2D{ .width = 640, .height = 480 }, clampSwapchainExtent(fixed_caps, 1280, 720));
+    const dyn_caps = VkSurfaceCapabilitiesKHR{
+        .currentExtent = .{ .width = 0xFFFF_FFFF, .height = 0xFFFF_FFFF },
+        .minImageExtent = .{ .width = 64, .height = 64 },
+        .maxImageExtent = .{ .width = 1920, .height = 1080 },
+    };
+    try std.testing.expectEqual(VkExtent2D{ .width = 1920, .height = 64 }, clampSwapchainExtent(dyn_caps, 4096, 16));
+
+    // Invalid dims/surface and uninitialized resize guards
+    var r: NativeVulkan2D = .{};
+    try std.testing.expectError(error.InvalidDimensions, VkWindowSwapchain.init(std.testing.allocator, &r, 0, 128, 128, .{}));
+    try std.testing.expectError(error.InvalidDimensions, VkWindowSwapchain.init(std.testing.allocator, &r, 1, 0, 128, .{}));
+    try std.testing.expectError(error.DeviceLost, VkWindowSwapchain.init(std.testing.allocator, &r, 1, 128, 128, .{}));
+
+    var sc: VkWindowSwapchain = .{};
+    try std.testing.expectError(error.InvalidDimensions, sc.resize(0, 100));
+    try std.testing.expectError(error.SwapchainOutOfDate, sc.resize(100, 100));
+    sc.deinit();
 }
 
 comptime {

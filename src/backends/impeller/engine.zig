@@ -2680,6 +2680,53 @@ pub const Engine = struct {
         return 0;
     }
 
+    pub fn renderOffscreenRgba(
+        self: *Engine,
+        plan: *const compositor.CompositePlan,
+        phys_w: u32,
+        phys_h: u32,
+        format: scheduler.CpuRgbaFormat,
+        out_rgba: []u8,
+        ext_reg: ?*ext.ExternalTextureRegistry,
+    ) scheduler.PresentError!void {
+        if (self.mode != .metal or !is_apple_metal) return error.UnsupportedBackend;
+        if (phys_w == 0 or phys_h == 0 or phys_w > std.math.maxInt(i32) or phys_h > std.math.maxInt(i32)) {
+            return error.InvalidDimensions;
+        }
+        const row_bytes = std.math.mul(usize, phys_w, format.bytesPerPixel()) catch return error.InvalidDimensions;
+        const needed = std.math.mul(usize, row_bytes, phys_h) catch return error.InvalidDimensions;
+        if (out_rgba.len < needed) return error.InvalidDimensions;
+        if (format != .rgba8_premul and format != .rgba8_straight) return error.UnsupportedBackend;
+
+        var off = metal_ffi.OffscreenTarget.initMetalWithFormat(phys_w, phys_h, format) catch |err| {
+            return if (err == error.InvalidDimensions) error.InvalidDimensions else error.PresentFailed;
+        };
+        defer off.deinit();
+        const off_wid: u32 = 0xFFFF_FFFE;
+        defer self.destroyWindow(off_wid);
+        _ = try self.presentPlanDetailed(off_wid, off.presentTarget(), @intCast(phys_w), @intCast(phys_h), 1, plan, ext_reg, 0);
+        if (!off.readRgba(out_rgba[0..needed])) return error.PresentFailed;
+        if (format == .rgba8_straight) {
+            var y: usize = 0;
+            while (y < phys_h) : (y += 1) {
+                const row = out_rgba[y * row_bytes ..][0..row_bytes];
+                var x: usize = 0;
+                while (x < phys_w) : (x += 1) {
+                    const o = x * 4;
+                    const a = row[o + 3];
+                    if (a == 0) {
+                        @memset(row[o..][0..4], 0);
+                    } else if (a < 255) {
+                        const inv = 255.0 / @as(f32, @floatFromInt(a));
+                        row[o + 0] = @intFromFloat(@min(255.0, @as(f32, @floatFromInt(row[o + 0])) * inv + 0.5));
+                        row[o + 1] = @intFromFloat(@min(255.0, @as(f32, @floatFromInt(row[o + 1])) * inv + 0.5));
+                        row[o + 2] = @intFromFloat(@min(255.0, @as(f32, @floatFromInt(row[o + 2])) * inv + 0.5));
+                    }
+                }
+            }
+        }
+    }
+
     pub fn presentPlanDetailed(
         self: *Engine,
         window_id: u32,

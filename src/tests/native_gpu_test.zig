@@ -6173,6 +6173,120 @@ test "Issue #45: FillRule even_odd, singular-CTM resetTransform/setTransform, el
     }
 }
 
+test "Issue #47: Engine.renderOffscreenRgba unified readback parity (premul & straight alpha, top-left Y-down) across active drivers" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const W: u32 = 128;
+    const H: u32 = 96;
+
+    // Asymmetric scene: top-left opaque red, bottom-right opaque blue, center 50% alpha green on transparent bg.
+    const vp = geom.Rect{ .x = 0, .y = 0, .w = @floatFromInt(W), .h = @floatFromInt(H) };
+    var rec = canvas.Recorder.init(gpa, vp);
+    defer rec.deinit();
+    try rec.fillRect(.{ .x = 0, .y = 0, .w = 48, .h = 32 }, geom.Color.rgba(1.0, 0.0, 0.0, 1.0));
+    try rec.fillRect(.{ .x = 80, .y = 64, .w = 48, .h = 32 }, geom.Color.rgba(0.0, 0.0, 1.0, 1.0));
+    try rec.fillRect(.{ .x = 40, .y = 32, .w = 48, .h = 32 }, geom.Color.rgba(0.0, 1.0, 0.0, 0.5));
+    var dl = try rec.finish();
+    defer dl.release();
+
+    var tree: compositor.LayerTree = .{};
+    defer tree.deinit(gpa);
+    const root_node = try tree.addRoot(gpa);
+    _ = try tree.addDisplayList(gpa, root_node, 1, .{ .dl = dl, .local_bounds = vp, .dl_gen = 1 });
+
+    var tracker: compositor.DamageTracker = .{};
+    defer tracker.deinit(gpa);
+    var ext_reg = ext.ExternalTextureRegistry.init(gpa, io);
+    defer ext_reg.deinit();
+
+    const dmg = try tracker.compute(gpa, &tree, vp);
+    var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
+    defer plan.deinit(gpa);
+
+    const Probe = struct { name: []const u8, x: u32, y: u32, expected: [4]u8 };
+    const premul_probes = [_]Probe{
+        .{ .name = "top_left_red", .x = 16, .y = 12, .expected = .{ 255, 0, 0, 255 } },
+        .{ .name = "bottom_right_blue", .x = 104, .y = 80, .expected = .{ 0, 0, 255, 255 } },
+        .{ .name = "top_right_empty", .x = 104, .y = 12, .expected = .{ 0, 0, 0, 0 } },
+        .{ .name = "center_premul_green", .x = 64, .y = 48, .expected = .{ 0, 128, 0, 128 } },
+    };
+    const straight_probes = [_]Probe{
+        .{ .name = "top_left_red", .x = 16, .y = 12, .expected = .{ 255, 0, 0, 255 } },
+        .{ .name = "bottom_right_blue", .x = 104, .y = 80, .expected = .{ 0, 0, 255, 255 } },
+        .{ .name = "top_right_empty", .x = 104, .y = 12, .expected = .{ 0, 0, 0, 0 } },
+        .{ .name = "center_straight_green", .x = 64, .y = 48, .expected = .{ 0, 255, 0, 128 } },
+    };
+
+    const sw_premul = try gpa.alloc(u8, W * H * 4);
+    defer gpa.free(sw_premul);
+    const sw_straight = try gpa.alloc(u8, W * H * 4);
+    defer gpa.free(sw_straight);
+    const rb_buf = try gpa.alloc(u8, W * H * 4);
+    defer gpa.free(rb_buf);
+
+    var sw_engine = try Engine.init(gpa, io, .software);
+    defer sw_engine.deinit();
+    // Invalid buffer / dim guards
+    try std.testing.expectError(error.InvalidDimensions, sw_engine.renderOffscreenRgba(&plan, 0, H, .rgba8_premul, rb_buf, &ext_reg));
+    try std.testing.expectError(error.InvalidDimensions, sw_engine.renderOffscreenRgba(&plan, W, H, .rgba8_premul, rb_buf[0..16], &ext_reg));
+
+    try sw_engine.renderOffscreenRgba(&plan, W, H, .rgba8_premul, sw_premul, &ext_reg);
+    try sw_engine.renderOffscreenRgba(&plan, W, H, .rgba8_straight, sw_straight, &ext_reg);
+    for (premul_probes) |pr| try expectColorNear(pixelAt(sw_premul, W, pr.x, pr.y), pr.expected, 4);
+    for (straight_probes) |pr| try expectColorNear(pixelAt(sw_straight, W, pr.x, pr.y), pr.expected, 4);
+
+    // Headless engine returns UnsupportedBackend
+    var hl_engine = try Engine.init(gpa, io, .headless);
+    defer hl_engine.deinit();
+    try std.testing.expectError(error.UnsupportedBackend, hl_engine.renderOffscreenRgba(&plan, W, H, .rgba8_premul, rb_buf, &ext_reg));
+
+    const checkDriver = struct {
+        fn run(
+            label: []const u8,
+            eng: *Engine,
+            p: *const compositor.CompositePlan,
+            er: *ext.ExternalTextureRegistry,
+            ref_pre: []const u8,
+            ref_str: []const u8,
+            out: []u8,
+            pp: []const Probe,
+            sp: []const Probe,
+        ) !void {
+            try eng.renderOffscreenRgba(p, W, H, .rgba8_premul, out, er);
+            for (pp) |pr| try expectGoldenBackendParity(label, "Issue47_premul", pr.name, pr.x, pr.y, pixelAt(ref_pre, W, pr.x, pr.y), pixelAt(out, W, pr.x, pr.y), 4);
+            try eng.renderOffscreenRgba(p, W, H, .rgba8_straight, out, er);
+            for (sp) |pr| try expectGoldenBackendParity(label, "Issue47_straight", pr.name, pr.x, pr.y, pixelAt(ref_str, W, pr.x, pr.y), pixelAt(out, W, pr.x, pr.y), 4);
+        }
+    }.run;
+
+    if (comptime is_apple_metal) {
+        var me = try Engine.init(gpa, io, .metal);
+        defer me.deinit();
+        try checkDriver("Apple Metal", &me, &plan, &ext_reg, sw_premul, sw_straight, rb_buf, &premul_probes, &straight_probes);
+    }
+    if (try AngleTestContext.initPbuffer(gpa, W, H)) |angle_ctx| {
+        defer angle_ctx.deinit();
+        var ge = try Engine.init(gpa, io, angle_ctx.backendDesc());
+        defer ge.deinit();
+        try checkDriver("GLES 3.0 (ANGLE)", &ge, &plan, &ext_reg, sw_premul, sw_straight, rb_buf, &premul_probes, &straight_probes);
+    }
+    if (comptime is_windows_d3d11) {
+        var de = try Engine.init(gpa, io, .{ .d3d11 = .{ .prefer_warp = true } });
+        defer de.deinit();
+        try checkDriver("Direct3D 11 (WARP)", &de, &plan, &ext_reg, sw_premul, sw_straight, rb_buf, &premul_probes, &straight_probes);
+    }
+    if (comptime build_options.native_vulkan) {
+        if (Engine.init(gpa, io, .{ .vulkan = .{} }) catch |err| switch (err) {
+            error.VulkanLoaderUnavailable, error.VulkanNoPhysicalDevice, error.VulkanInstanceCreateFailed => null,
+            else => return err,
+        }) |ve_val| {
+            var ve = ve_val;
+            defer ve.deinit();
+            try checkDriver("Vulkan 1.1+", &ve, &plan, &ext_reg, sw_premul, sw_straight, rb_buf, &premul_probes, &straight_probes);
+        }
+    }
+}
+
 test {
     _ = @import("complex_text_e2e_test.zig");
 }

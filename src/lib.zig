@@ -28,9 +28,15 @@ pub const native_d3d11 = @import("backends/native/d3d11.zig");
 pub const native_vulkan = @import("backends/native/vulkan.zig");
 pub const native_sw = @import("backends/native/sw.zig");
 
+pub const MetalOffscreenTarget = @import("util/metal_ffi.zig").OffscreenTarget;
+pub const GlesOffscreenTarget = native_gles.GlesOffscreenTarget;
 pub const D3d11OffscreenTarget = native_d3d11.D3d11OffscreenTarget;
 pub const VkOffscreenTarget = native_vulkan.VkOffscreenTarget;
 pub const SwOffscreenTarget = native_sw.SwOffscreenTarget;
+pub const DxgiSwapchainOptions = native_d3d11.DxgiSwapchainOptions;
+pub const DxgiWindowSwapchain = native_d3d11.DxgiWindowSwapchain;
+pub const VkSwapchainOptions = native_vulkan.VkSwapchainOptions;
+pub const VkWindowSwapchain = native_vulkan.VkWindowSwapchain;
 pub const impeller_backend = if (build_options.backend == .impeller) @import("backends/impeller/engine.zig") else struct {};
 pub const native_backend = if (build_options.backend == .native) @import("backends/native/engine.zig") else struct {};
 
@@ -321,6 +327,32 @@ pub const HeadlessEngine = struct {
             self.seed_frames +|= 1;
             return .seed;
         }
+    }
+
+    pub fn renderOffscreenRgba(
+        self: *HeadlessEngine,
+        plan: *const CompositePlan,
+        phys_w: u32,
+        phys_h: u32,
+        format: CpuRgbaFormat,
+        out_rgba: []u8,
+        ext_reg: ?*ExternalTextureRegistry,
+    ) PresentError!void {
+        if (self.sw == null) return error.UnsupportedBackend;
+        if (phys_w == 0 or phys_h == 0 or phys_w > std.math.maxInt(i32) or phys_h > std.math.maxInt(i32)) {
+            return error.InvalidDimensions;
+        }
+        const row_bytes = std.math.mul(usize, phys_w, format.bytesPerPixel()) catch return error.InvalidDimensions;
+        const needed = std.math.mul(usize, row_bytes, phys_h) catch return error.InvalidDimensions;
+        if (out_rgba.len < needed) return error.InvalidDimensions;
+        const off_wid: u32 = 0xFFFF_FFFE;
+        defer self.destroyWindow(off_wid);
+        const target = PresentTarget{ .cpu_rgba = .{
+            .pixels = out_rgba[0..needed],
+            .stride_bytes = @intCast(row_bytes),
+            .format = format,
+        } };
+        _ = try self.presentPlanDetailed(off_wid, target, @intCast(phys_w), @intCast(phys_h), 1, plan, ext_reg, 0);
     }
 };
 

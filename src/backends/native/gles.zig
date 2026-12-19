@@ -938,6 +938,102 @@ const PooledTarget = struct {
     }
 };
 
+/// Offscreen OpenGL ES 3.0 render target (`RGBA8` / `RGBA16F`) with top-left `Y-down`
+/// CPU readback via `glReadPixels` + in-place vertical row flip.
+pub const GlesOffscreenTarget = struct {
+    gl: GlProcs,
+    fbo: u32 = 0,
+    tex: u32 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+    format: scheduler.CpuRgbaFormat = .rgba8_premul,
+
+    pub fn init(gl: GlProcs, width: u32, height: u32) !GlesOffscreenTarget {
+        return initWithFormat(gl, width, height, .rgba8_premul);
+    }
+
+    pub fn initWithFormat(gl: GlProcs, width: u32, height: u32, format: scheduler.CpuRgbaFormat) !GlesOffscreenTarget {
+        if (width == 0 or height == 0 or width > std.math.maxInt(i32) or height > std.math.maxInt(i32)) {
+            return error.InvalidDimensions;
+        }
+        if (format == .rgb10a2_unorm) return error.UnsupportedBackend;
+        const want_f16 = (format == .rgba16f_premul);
+        const guard = gles_comp.GlStateGuard.capture(gl);
+        defer guard.restore(gl);
+
+        const rt = createColorTargetFormat(gl, @intCast(width), @intCast(height), want_f16) orelse
+            return error.GlesOffscreenAllocFailed;
+        if (want_f16 and !rt.is_f16) {
+            gl.deleteFramebuffers(1, &rt.fbo);
+            gl.deleteTextures(1, &rt.tex);
+            return error.UnsupportedBackend;
+        }
+        return .{
+            .gl = gl,
+            .fbo = rt.fbo,
+            .tex = rt.tex,
+            .width = width,
+            .height = height,
+            .format = format,
+        };
+    }
+
+    pub fn deinit(self: *GlesOffscreenTarget) void {
+        if (self.fbo != 0) self.gl.deleteFramebuffers(1, &self.fbo);
+        if (self.tex != 0) self.gl.deleteTextures(1, &self.tex);
+        self.fbo = 0;
+        self.tex = 0;
+        self.width = 0;
+        self.height = 0;
+    }
+
+    pub fn presentTarget(self: *const GlesOffscreenTarget) scheduler.PresentTarget {
+        return .{ .gl_fbo = self.fbo };
+    }
+
+    pub fn bytesPerPixel(self: *const GlesOffscreenTarget) usize {
+        return self.format.bytesPerPixel();
+    }
+
+    pub fn readRgba(self: *const GlesOffscreenTarget, out_rgba: []u8) bool {
+        return self.readBytes(out_rgba);
+    }
+
+    pub fn readBytes(self: *const GlesOffscreenTarget, out_bytes: []u8) bool {
+        const read_px = self.gl.readPixels orelse return false;
+        if (self.fbo == 0 or self.width == 0 or self.height == 0) return false;
+        const bpp = self.bytesPerPixel();
+        const row_bytes = std.math.mul(usize, self.width, bpp) catch return false;
+        const needed = std.math.mul(usize, row_bytes, self.height) catch return false;
+        if (out_bytes.len < needed) return false;
+
+        const guard = gles_comp.GlStateGuard.capture(self.gl);
+        defer guard.restore(self.gl);
+
+        self.gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, self.fbo);
+        self.gl.pixelStorei(GlProcs.GL_PACK_ALIGNMENT, if (bpp == 8) 2 else 1);
+        const px_type: u32 = if (self.format == .rgba16f_premul) GlProcs.GL_HALF_FLOAT else GlProcs.GL_UNSIGNED_BYTE;
+        read_px(0, 0, @intCast(self.width), @intCast(self.height), GlProcs.GL_RGBA, px_type, out_bytes.ptr);
+
+        // Flip GL bottom-up origin into unified top-left Y-down origin in-place.
+        var y_top: usize = 0;
+        var y_bot: usize = @as(usize, self.height) - 1;
+        while (y_top < y_bot) : ({
+            y_top += 1;
+            y_bot -= 1;
+        }) {
+            const top_row = out_bytes[y_top * row_bytes ..][0..row_bytes];
+            const bot_row = out_bytes[y_bot * row_bytes ..][0..row_bytes];
+            for (top_row, bot_row) |*a, *b| {
+                const tmp = a.*;
+                a.* = b.*;
+                b.* = tmp;
+            }
+        }
+        return true;
+    }
+};
+
 pub const NativeGles2D = struct {
     prog_2d: ?Prog2D = null,
     prog_blur: ?ProgBlur = null,
