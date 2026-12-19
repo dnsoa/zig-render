@@ -1831,15 +1831,68 @@ fn rasterBatchTriangles(
                         const d = rrectSdf4(uv_x, uv_y, prim.rect, prim.radii);
                         const cov = @min(one_f, @max(zero_f, half_f - d * inv_sc_vec)) * clip_cov;
                         if (!@reduce(.Or, cov > zero_f)) continue;
-                        const dx = uv_x - @as(Vec4f, @splat(prim.p0[0]));
-                        const dy = uv_y - @as(Vec4f, @splat(prim.p0[1]));
-                        const inv_r: Vec4f = @splat(1.0 / @max(prim.p0[2], 1e-6));
-                        const t_v = @min(one_f, @max(zero_f, @sqrt(dx * dx + dy * dy) * inv_r));
-                        const u_v = (t_v * @as(Vec4f, @splat(255.0)) + half_f) * @as(Vec4f, @splat(1.0 / 256.0));
-                        inline for (0..4) |lane| {
-                            if (inside[lane] and cov[lane] > 0.0) {
-                                const gcol = sampleTexRgba(tex, u_v[lane], prim.p1[1], false);
-                                blendPixel(rt.buf.ptr, row_px + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))), is_f16, headroom, gcol * @as(Vec4f, @splat(prim.p1[0] * cov[lane])), cov[lane], blend_kind);
+                        if (prim.aux_rect[3] < 0.5) {
+                            const inv_rx: Vec4f = @splat(1.0 / @max(prim.p0[2], 1e-6));
+                            const raw_ry = if (prim.p0[3] > 0.0) prim.p0[3] else prim.p0[2];
+                            const inv_ry: Vec4f = @splat(1.0 / @max(raw_ry, 1e-6));
+                            const dx = (uv_x - @as(Vec4f, @splat(prim.p0[0]))) * inv_rx;
+                            const dy = (uv_y - @as(Vec4f, @splat(prim.p0[1]))) * inv_ry;
+                            const t_v = @min(one_f, @max(zero_f, @sqrt(dx * dx + dy * dy)));
+                            const u_v = (t_v * @as(Vec4f, @splat(255.0)) + half_f) * @as(Vec4f, @splat(1.0 / 256.0));
+                            inline for (0..4) |lane| {
+                                if (inside[lane] and cov[lane] > 0.0) {
+                                    const gcol = sampleTexRgba(tex, u_v[lane], prim.p1[1], false);
+                                    blendPixel(rt.buf.ptr, row_px + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))), is_f16, headroom, gcol * @as(Vec4f, @splat(prim.p1[0] * cov[lane])), cov[lane], blend_kind);
+                                }
+                            }
+                        } else {
+                            @setEvalBranchQuota(10000);
+                            const c0x = prim.aux_rect[0];
+                            const c0y = prim.aux_rect[1];
+                            const r0 = prim.aux_rect[2];
+                            const cdx = prim.p0[0] - c0x;
+                            const cdy = prim.p0[1] - c0y;
+                            const dr = prim.p0[2] - r0;
+                            const a = (cdx * cdx + cdy * cdy) - dr * dr;
+                            inline for (0..4) |lane| {
+                                if (inside[lane] and cov[lane] > 0.0) {
+                                    const pdx = uv_x[lane] - c0x;
+                                    const pdy = uv_y[lane] - c0y;
+                                    const b = pdx * cdx + pdy * cdy + r0 * dr;
+                                    const cc = (pdx * pdx + pdy * pdy) - r0 * r0;
+                                    var t_val: f32 = 0.0;
+                                    var valid = false;
+                                    if (@abs(a) < 1e-6) {
+                                        if (@abs(b) > 1e-6) {
+                                            const tc = cc / (2.0 * b);
+                                            if (r0 + tc * dr >= 0.0) {
+                                                t_val = std.math.clamp(tc, 0.0, 1.0);
+                                                valid = true;
+                                            }
+                                        }
+                                    } else {
+                                        const disc = b * b - a * cc;
+                                        if (disc >= 0.0) {
+                                            const s = @sqrt(disc);
+                                            const t1 = (b + s) / a;
+                                            const t2 = (b - s) / a;
+                                            const tmax = @max(t1, t2);
+                                            const tmin = @min(t1, t2);
+                                            if (r0 + tmax * dr >= 0.0) {
+                                                t_val = std.math.clamp(tmax, 0.0, 1.0);
+                                                valid = true;
+                                            } else if (r0 + tmin * dr >= 0.0) {
+                                                t_val = std.math.clamp(tmin, 0.0, 1.0);
+                                                valid = true;
+                                            }
+                                        }
+                                    }
+                                    if (valid) {
+                                        const u_coord = (t_val * 255.0 + 0.5) * (1.0 / 256.0);
+                                        const gcol = sampleTexRgba(tex, u_coord, prim.p1[1], false);
+                                        blendPixel(rt.buf.ptr, row_px + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))), is_f16, headroom, gcol * @as(Vec4f, @splat(prim.p1[0] * cov[lane])), cov[lane], blend_kind);
+                                    }
+                                }
                             }
                         }
                     },

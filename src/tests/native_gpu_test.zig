@@ -5938,6 +5938,241 @@ test "Issue #38: Fresh-engine programmable blend without prior blur" {
     }
 }
 
+test "Issue #45: FillRule even_odd, singular-CTM resetTransform/setTransform, elliptical & conical RadialGradient golden parity" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const W = 384;
+    const H = 128;
+
+    var sw_engine = try Engine.init(gpa, io, .software);
+    defer sw_engine.deinit();
+    var sw_out = try nsw.SwOffscreenTarget.init(gpa, W, H);
+    defer sw_out.deinit();
+
+    var metal_engine: ?Engine = null;
+    var metal_out: OffscreenTarget = .{};
+    defer {
+        metal_out.deinit();
+        if (metal_engine) |*me| me.deinit();
+    }
+    if (comptime is_apple_metal) {
+        metal_engine = try Engine.init(gpa, io, .metal);
+        metal_out = try OffscreenTarget.initMetal(W, H);
+    }
+
+    const angle_ctx: ?*AngleTestContext = try AngleTestContext.initPbuffer(gpa, W, H);
+    var gles_engine: ?Engine = null;
+    defer {
+        if (gles_engine) |*ge| ge.deinit();
+        if (angle_ctx) |a| a.deinit();
+    }
+    if (angle_ctx) |a| {
+        gles_engine = try Engine.init(gpa, io, a.backendDesc());
+    }
+
+    var d3d_engine: ?Engine = if (comptime is_windows_d3d11)
+        try Engine.init(gpa, io, .{ .d3d11 = .{ .prefer_warp = true } })
+    else
+        null;
+    var d3d_out: ?nd3d.D3d11OffscreenTarget = null;
+    defer {
+        if (d3d_out) |*dt| dt.deinit();
+        if (d3d_engine) |*de| de.deinit();
+    }
+    if (d3d_engine) |*de| {
+        d3d_out = try nd3d.D3d11OffscreenTarget.init(de.rawD3d11Device().?, W, H);
+    }
+
+    var vk_engine: ?Engine = if (comptime build_options.native_vulkan)
+        Engine.init(gpa, io, .{ .vulkan = .{} }) catch |err| switch (err) {
+            error.VulkanLoaderUnavailable, error.VulkanNoPhysicalDevice, error.VulkanInstanceCreateFailed => null,
+            else => return err,
+        }
+    else
+        null;
+    var vk_out: ?nvk.VkOffscreenTarget = null;
+    defer {
+        if (vk_out) |*vt| vt.deinit();
+        if (vk_engine) |*ve| ve.deinit();
+    }
+    if (vk_engine) |*ve| {
+        vk_out = try nvk.VkOffscreenTarget.init(ve.vulkanRenderer().?, W, H);
+    }
+
+    const makeDonut = struct {
+        fn build(a: std.mem.Allocator, ox: f32, oy: f32, rule: geom.FillRule) !canvas.Path {
+            var pb = canvas.PathBuilder.init(a);
+            defer pb.deinit();
+            // Outer CW rect
+            try pb.moveTo(.{ .x = ox, .y = oy });
+            try pb.lineTo(.{ .x = ox + 56, .y = oy });
+            try pb.lineTo(.{ .x = ox + 56, .y = oy + 56 });
+            try pb.lineTo(.{ .x = ox, .y = oy + 56 });
+            try pb.close();
+            // Inner SAME CW winding rect: solid under non_zero, hollow hole under even_odd
+            try pb.moveTo(.{ .x = ox + 14, .y = oy + 14 });
+            try pb.lineTo(.{ .x = ox + 42, .y = oy + 14 });
+            try pb.lineTo(.{ .x = ox + 42, .y = oy + 42 });
+            try pb.lineTo(.{ .x = ox + 14, .y = oy + 42 });
+            try pb.close();
+            return pb.buildWithRule(rule);
+        }
+    }.build;
+
+    var donut_nz = try makeDonut(gpa, 8, 12, .non_zero);
+    defer donut_nz.release();
+    var donut_eo = try makeDonut(gpa, 76, 12, .even_odd);
+    defer donut_eo.release();
+    var clip_eo = try makeDonut(gpa, 144, 12, .even_odd);
+    defer clip_eo.release();
+    var conical_path = try makeDonut(gpa, 0, 0, .non_zero);
+    defer conical_path.release();
+
+    const grad_stops = [_]geom.GradientStop{
+        .{ .offset = 0.0, .color = geom.Color.rgba(1, 0, 0, 1) },
+        .{ .offset = 1.0, .color = geom.Color.rgba(0, 0, 1, 1) },
+    };
+
+    const vp = geom.Rect{ .x = 0, .y = 0, .w = W, .h = H };
+    var rec = canvas.Recorder.init(gpa, vp);
+    defer rec.deinit();
+    try rec.fillRect(vp, geom.Color.rgba(0.0, 0.0, 0.0, 1.0));
+
+    // 1. Same-winding nested squares: non_zero = solid green center, even_odd = black hole center
+    try rec.fillPath(donut_nz, geom.Color.rgba(0.0, 1.0, 0.0, 1.0));
+    try rec.fillPath(donut_eo, geom.Color.rgba(0.0, 1.0, 0.0, 1.0));
+
+    // 2. even_odd clipPath: ring is cyan, inner hole stays black
+    try rec.save();
+    try rec.clipPath(clip_eo);
+    try rec.fillRect(.{ .x = 144, .y = 12, .w = 56, .h = 56 }, geom.Color.rgba(0.0, 0.9, 1.0, 1.0));
+    try rec.restore();
+
+    // 3. Singular CTM recovery: scale(0, 0) -> resetTransform -> setTransform
+    try rec.save();
+    try rec.scale(0.0, 0.0);
+    try rec.resetTransform();
+    try rec.setTransform(.{ .a = 1.0, .b = 0.0, .c = 0.0, .d = 1.0, .tx = 216.0, .ty = 16.0 });
+    try rec.fillRect(.{ .x = 0, .y = 0, .w = 40, .h = 40 }, geom.Color.rgba(1.0, 0.5, 0.0, 1.0));
+    try rec.restore();
+
+    // 4. Elliptical RadialGradient (rx=40, ry=15): right edge (dx=20,dy=0) is t=0.5, bottom (dx=0,dy=20) is clamped t=1.0
+    try rec.fillRadialGradient(
+        .{ .x = 270, .y = 10, .w = 100, .h = 60 },
+        .{},
+        .{
+            .center = .{ .x = 320.5, .y = 40.5 },
+            .radius = 40,
+            .radius_y = 15,
+            .stops = &grad_stops,
+        },
+    );
+
+    // 5. Two-circle non-overlapping conical RadialGradient: outside cone remains transparent (black bg)
+    try rec.fillRadialGradient(
+        .{ .x = 8, .y = 76, .w = 160, .h = 44 },
+        .{},
+        .{
+            .start_center = .{ .x = 30, .y = 98 },
+            .start_radius = 4,
+            .center = .{ .x = 110, .y = 98 },
+            .radius = 18,
+            .stops = &grad_stops,
+        },
+    );
+
+    // 6. Enclosed focal conical gradient via fillPathBrush
+    try rec.save();
+    try rec.translate(200, 74);
+    try rec.fillPathBrush(conical_path, .{ .radial_gradient = .{
+        .start_center = .{ .x = 18, .y = 28 },
+        .start_radius = 2,
+        .center = .{ .x = 28, .y = 28 },
+        .radius = 26,
+        .stops = &grad_stops,
+    } });
+    try rec.restore();
+
+    var dl = try rec.finish();
+    defer dl.release();
+
+    var tree: compositor.LayerTree = .{};
+    defer tree.deinit(gpa);
+    const root_node = try tree.addRoot(gpa);
+    _ = try tree.addDisplayList(gpa, root_node, 1, .{ .dl = dl, .local_bounds = vp, .dl_gen = 1 });
+
+    var tracker: compositor.DamageTracker = .{};
+    defer tracker.deinit(gpa);
+    var ext_reg = ext.ExternalTextureRegistry.init(gpa, io);
+    defer ext_reg.deinit();
+
+    const dmg = try tracker.compute(gpa, &tree, vp);
+    var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
+    defer plan.deinit(gpa);
+
+    const Probe = struct {
+        name: []const u8,
+        x: u32,
+        y: u32,
+        expected: [4]u8,
+    };
+    const probes = [_]Probe{
+        .{ .name = "nz_ring", .x = 15, .y = 40, .expected = .{ 0, 255, 0, 255 } },
+        .{ .name = "nz_center_solid", .x = 36, .y = 40, .expected = .{ 0, 255, 0, 255 } },
+        .{ .name = "eo_ring", .x = 83, .y = 40, .expected = .{ 0, 255, 0, 255 } },
+        .{ .name = "eo_center_hole", .x = 104, .y = 40, .expected = .{ 0, 0, 0, 255 } },
+        .{ .name = "eo_clip_ring", .x = 151, .y = 40, .expected = .{ 0, 230, 255, 255 } },
+        .{ .name = "eo_clip_hole", .x = 172, .y = 40, .expected = .{ 0, 0, 0, 255 } },
+        .{ .name = "singular_reset_set", .x = 236, .y = 36, .expected = .{ 255, 128, 0, 255 } },
+        .{ .name = "ellip_center_red", .x = 320, .y = 40, .expected = .{ 255, 0, 0, 255 } },
+        .{ .name = "ellip_dx20_mid", .x = 340, .y = 40, .expected = .{ 128, 0, 128, 255 } },
+        .{ .name = "ellip_dy20_blue", .x = 320, .y = 60, .expected = .{ 0, 0, 255, 255 } },
+        .{ .name = "conical_outside_cone", .x = 14, .y = 82, .expected = .{ 0, 0, 0, 255 } },
+        .{ .name = "conical_end_blue", .x = 122, .y = 98, .expected = .{ 0, 0, 255, 255 } },
+        .{ .name = "conical_path_focal", .x = 218, .y = 102, .expected = .{ 255, 0, 0, 255 } },
+    };
+
+    try std.testing.expect(sw_engine.presentPlan(1, sw_out.presentTarget(), W, H, 1, &plan, &ext_reg));
+    const sw_px = sw_out.pixels();
+    for (probes) |pr| {
+        try expectColorNear(pixelAt(sw_px, W, pr.x, pr.y), pr.expected, 5);
+    }
+
+    const rb_buf = try gpa.alloc(u8, W * H * 4);
+    defer gpa.free(rb_buf);
+
+    if (metal_engine) |*me| {
+        try std.testing.expect(me.presentPlan(2, metal_out.presentTarget(), W, H, 1, &plan, &ext_reg));
+        try std.testing.expect(metal_out.readRgba(rb_buf));
+        for (probes) |pr| {
+            try expectGoldenBackendParity("Apple Metal", "Issue45", pr.name, pr.x, pr.y, pixelAt(sw_px, W, pr.x, pr.y), pixelAt(rb_buf, W, pr.x, pr.y), 4);
+        }
+    }
+    if (gles_engine) |*ge| {
+        try std.testing.expect(ge.presentPlan(3, .{ .gl_fbo = 0 }, W, H, 1, &plan, &ext_reg));
+        try angle_ctx.?.readTopDownRgba(rb_buf);
+        for (probes) |pr| {
+            try expectGoldenBackendParity("GLES 3.0 (ANGLE)", "Issue45", pr.name, pr.x, pr.y, pixelAt(sw_px, W, pr.x, pr.y), pixelAt(rb_buf, W, pr.x, pr.y), 4);
+        }
+    }
+    if (d3d_engine) |*de| {
+        const dt = &d3d_out.?;
+        try std.testing.expect(de.presentPlan(4, dt.presentTarget(), W, H, 1, &plan, &ext_reg));
+        try std.testing.expect(dt.readRgba(rb_buf));
+        for (probes) |pr| {
+            try expectGoldenBackendParity("Direct3D 11 (WARP)", "Issue45", pr.name, pr.x, pr.y, pixelAt(sw_px, W, pr.x, pr.y), pixelAt(rb_buf, W, pr.x, pr.y), 4);
+        }
+    }
+    if (vk_engine) |*ve| {
+        const vt = &vk_out.?;
+        try std.testing.expect(ve.presentPlan(5, vt.presentTarget(), W, H, 1, &plan, &ext_reg));
+        try std.testing.expect(vt.readRgba(rb_buf));
+        for (probes) |pr| {
+            try expectGoldenBackendParity("Vulkan 1.1+", "Issue45", pr.name, pr.x, pr.y, pixelAt(sw_px, W, pr.x, pr.y), pixelAt(rb_buf, W, pr.x, pr.y), 4);
+        }
+    }
+}
+
 test {
     _ = @import("complex_text_e2e_test.zig");
 }

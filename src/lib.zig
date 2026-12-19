@@ -49,6 +49,7 @@ pub const GradientStop = geom.GradientStop;
 pub const LinearGradient = geom.LinearGradient;
 pub const RadialGradient = geom.RadialGradient;
 pub const SweepGradient = geom.SweepGradient;
+pub const FillRule = geom.FillRule;
 pub const PaintBrush = geom.PaintBrush;
 pub const RecordedGradient = canvas.RecordedGradient;
 pub const StrokeCap = geom.StrokeCap;

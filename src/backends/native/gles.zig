@@ -347,12 +347,49 @@ const kNative2DFsBody: [:0]const u8 =
     \\    float d = zrRRectSdf(v_uv, prim_rect, prim_radii);
     \\    float cov = clamp(0.5 - d / sc, 0.0, 1.0);
     \\    geom_cov = cov;
+    \\    geom_cov = 0.0;
     \\    if (cov > 0.0) {
     \\      vec4 prim_p0 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 4, prow), 0));
     \\      vec4 prim_p1 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 5, prow), 0));
-    \\      float t = clamp(length(v_uv - prim_p0.xy) / max(prim_p0.z, 1e-6), 0.0, 1.0);
-    \\      float u_coord = (t * 255.0 + 0.5) / 256.0;
-    \\      out_col = texture(u_tex0, vec2(u_coord, prim_p1.y)) * (prim_p1.x * cov);
+    \\      vec4 prim_aux_rect = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 6, prow), 0));
+    \\      float t = 0.0;
+    \\      bool valid = false;
+    \\      if (prim_aux_rect.w < 0.5) {
+    \\        float rx = max(prim_p0.z, 1e-6);
+    \\        float ry = max((prim_p0.w > 0.0) ? prim_p0.w : prim_p0.z, 1e-6);
+    \\        t = clamp(length((v_uv - prim_p0.xy) / vec2(rx, ry)), 0.0, 1.0);
+    \\        valid = true;
+    \\      } else {
+    \\        vec2 cd = prim_p0.xy - prim_aux_rect.xy;
+    \\        float r0 = prim_aux_rect.z;
+    \\        float dr = prim_p0.z - r0;
+    \\        vec2 pd = v_uv - prim_aux_rect.xy;
+    \\        float a = dot(cd, cd) - dr * dr;
+    \\        float b = dot(pd, cd) + r0 * dr;
+    \\        float c = dot(pd, pd) - r0 * r0;
+    \\        if (abs(a) < 1e-6) {
+    \\          if (abs(b) > 1e-6) {
+    \\            float tc = c / (2.0 * b);
+    \\            if (r0 + tc * dr >= 0.0) { t = clamp(tc, 0.0, 1.0); valid = true; }
+    \\          }
+    \\        } else {
+    \\          float disc = b * b - a * c;
+    \\          if (disc >= 0.0) {
+    \\            float s = sqrt(disc);
+    \\            float t1 = (b + s) / a;
+    \\            float t2 = (b - s) / a;
+    \\            float tmax = max(t1, t2);
+    \\            float tmin = min(t1, t2);
+    \\            if (r0 + tmax * dr >= 0.0) { t = clamp(tmax, 0.0, 1.0); valid = true; }
+    \\            else if (r0 + tmin * dr >= 0.0) { t = clamp(tmin, 0.0, 1.0); valid = true; }
+    \\          }
+    \\        }
+    \\      }
+    \\      if (valid) {
+    \\        geom_cov = cov;
+    \\        float u_coord = (t * 255.0 + 0.5) / 256.0;
+    \\        out_col = texture(u_tex0, vec2(u_coord, prim_p1.y)) * (prim_p1.x * cov);
+    \\      }
     \\    }
     \\  } else if (prim_kind == 5) {
     \\    vec4 prim_rect = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 1, prow), 0));

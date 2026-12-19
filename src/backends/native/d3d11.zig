@@ -991,11 +991,45 @@ pub const kD3d112dHlsl: []const u8 =
     \\    }
     \\  } else if (prim.kind == 4) {
     \\    float cov = saturate(0.5 - zrRRectSdf(inp.uv, prim.rect, prim.radii) / sc);
-    \\    geom_cov = cov;
     \\    if (cov > 0.0) {
-    \\      float t = saturate(length(inp.uv - prim.p0.xy) / max(prim.p0.z, 1e-6));
-    \\      float u_coord = (t * 255.0 + 0.5) / 256.0;
-    \\      out_col = g_tex0.SampleLevel(g_samp0, float2(u_coord, prim.p1.y), 0.0) * (prim.p1.x * cov);
+    \\      float t = 0.0;
+    \\      bool valid = false;
+    \\      if (prim.aux_rect.w < 0.5) {
+    \\        float rx = max(prim.p0.z, 1e-6);
+    \\        float ry = max((prim.p0.w > 0.0) ? prim.p0.w : prim.p0.z, 1e-6);
+    \\        t = saturate(length((inp.uv - prim.p0.xy) / float2(rx, ry)));
+    \\        valid = true;
+    \\      } else {
+    \\        float2 cd = prim.p0.xy - prim.aux_rect.xy;
+    \\        float r0 = prim.aux_rect.z;
+    \\        float dr = prim.p0.z - r0;
+    \\        float2 pd = inp.uv - prim.aux_rect.xy;
+    \\        float a = dot(cd, cd) - dr * dr;
+    \\        float b = dot(pd, cd) + r0 * dr;
+    \\        float c = dot(pd, pd) - r0 * r0;
+    \\        if (abs(a) < 1e-6) {
+    \\          if (abs(b) > 1e-6) {
+    \\            float tc = c / (2.0 * b);
+    \\            if (r0 + tc * dr >= 0.0) { t = saturate(tc); valid = true; }
+    \\          }
+    \\        } else {
+    \\          float disc = b * b - a * c;
+    \\          if (disc >= 0.0) {
+    \\            float s = sqrt(disc);
+    \\            float t1 = (b + s) / a;
+    \\            float t2 = (b - s) / a;
+    \\            float tmax = max(t1, t2);
+    \\            float tmin = min(t1, t2);
+    \\            if (r0 + tmax * dr >= 0.0) { t = saturate(tmax); valid = true; }
+    \\            else if (r0 + tmin * dr >= 0.0) { t = saturate(tmin); valid = true; }
+    \\          }
+    \\        }
+    \\      }
+    \\      if (valid) {
+    \\        geom_cov = cov;
+    \\        float u_coord = (t * 255.0 + 0.5) / 256.0;
+    \\        out_col = g_tex0.SampleLevel(g_samp0, float2(u_coord, prim.p1.y), 0.0) * (prim.p1.x * cov);
+    \\      }
     \\    }
     \\  } else if (prim.kind == 5) {
     \\    float cov = zrBoxShadowCov(inp.uv, prim.px_scale, prim.flags, prim.rect, prim.radii, prim.p0.x, prim.aux_rect, prim.aux_radii);

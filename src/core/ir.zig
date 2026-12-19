@@ -40,7 +40,7 @@ pub const CanvasHooks = struct {
         full_text: []const u8,
         max_width: f32,
     ) anyerror!Paragraph = null,
-    path_create: ?*const fn (ops: []const PathOp, io_bounds: *geom.Rect) anyerror!?*anyopaque = null,
+    path_create: ?*const fn (ops: []const PathOp, fill_rule: geom.FillRule, io_bounds: *geom.Rect) anyerror!?*anyopaque = null,
     path_release: ?NativeReleaseFn = null,
     dl_try_build_static: ?*const fn (
         cull_bounds: geom.Rect,
@@ -1301,6 +1301,7 @@ pub const Path = struct {
         ops: []PathOp,
         bounds: geom.Rect,
         content_hash: u64 = 0,
+        fill_rule: geom.FillRule = .non_zero,
         native_path: ?*anyopaque = null,
         native_release: ?NativeReleaseFn = null,
     };
@@ -1330,6 +1331,10 @@ pub const Path = struct {
 
     pub fn bounds(self: Path) geom.Rect {
         return if (self.inner) |p| p.bounds else .{};
+    }
+
+    pub fn fillRule(self: Path) geom.FillRule {
+        return if (self.inner) |p| p.fill_rule else .non_zero;
     }
 };
 
@@ -1463,8 +1468,27 @@ pub const Texture = struct {
 
 pub const RecordedGradient = union(enum) {
     linear: struct { start: geom.Point, end: geom.Point },
-    radial: struct { center: geom.Point, radius: f32 },
+    radial: struct {
+        center: geom.Point,
+        radius: f32,
+        radius_y: f32 = 0.0,
+        start_center: geom.Point = .{},
+        start_radius: f32 = 0.0,
+        is_conical: bool = false,
+    },
     sweep: struct { center: geom.Point, start_deg: f32, end_deg: f32 },
+};
+
+pub const RecordedRadialGrad = struct {
+    rrect: geom.RRect,
+    center: geom.Point,
+    radius: f32,
+    radius_y: f32 = 0.0,
+    start_center: geom.Point = .{},
+    start_radius: f32 = 0.0,
+    is_conical: bool = false,
+    stops_off: u32,
+    stops_len: u32,
 };
 
 pub const RecordedRRectDiff = struct {
@@ -1512,6 +1536,7 @@ pub const RecordedStrokePathGrad = struct {
 pub const DisplayListAux = struct {
     color_filters: []geom.ColorFilter = &.{},
     rrect_diffs: []RecordedRRectDiff = &.{},
+    radial_grads: []RecordedRadialGrad = &.{},
     box_shadows: []BoxShadow = &.{},
     backdrop_filters: []geom.BackdropFilter = &.{},
     fill_path_grads: []RecordedFillPathGrad = &.{},
@@ -1524,6 +1549,7 @@ pub const DisplayListAux = struct {
         for (self.stroke_path_grads) |*sg| sg.path.release();
         if (self.color_filters.len > 0) gpa.free(self.color_filters);
         if (self.rrect_diffs.len > 0) gpa.free(self.rrect_diffs);
+        if (self.radial_grads.len > 0) gpa.free(self.radial_grads);
         if (self.box_shadows.len > 0) gpa.free(self.box_shadows);
         if (self.backdrop_filters.len > 0) gpa.free(self.backdrop_filters);
         if (self.fill_path_grads.len > 0) gpa.free(self.fill_path_grads);
@@ -1547,6 +1573,7 @@ pub const RecordedOp = union(enum) {
     scale: geom.Point,
     rotate_deg: f32,
     concat: geom.Mat2D,
+    set_transform: geom.Mat2D,
     clip_rect: geom.Rect,
     clip_rrect: geom.RRect,
     clip_path: struct { path: Path, bounds: geom.Rect },
@@ -1566,13 +1593,7 @@ pub const RecordedOp = union(enum) {
         stops_off: u32,
         stops_len: u32,
     },
-    fill_radial_gradient: struct {
-        rrect: geom.RRect,
-        center: geom.Point,
-        radius: f32,
-        stops_off: u32,
-        stops_len: u32,
-    },
+    fill_radial_gradient: u32,
     fill_sweep_gradient: struct {
         rrect: geom.RRect,
         center: geom.Point,
@@ -2276,6 +2297,10 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
             }
 
             pub fn build(self: *Self) !Path {
+                return self.buildWithRule(.non_zero);
+            }
+
+            pub fn buildWithRule(self: *Self, fill_rule: geom.FillRule) !Path {
                 const owned = try self.gpa.dupe(PathOp, self.ops.items);
                 errdefer self.gpa.free(owned);
 
@@ -2286,7 +2311,7 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
 
                 var native_path: ?*anyopaque = null;
                 if (self.hooks.path_create) |createFn| {
-                    native_path = try createFn(owned, &b);
+                    native_path = try createFn(owned, fill_rule, &b);
                 } else {
                     refinePathBounds(owned, &b);
                 }
@@ -2300,6 +2325,7 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                     .ops = owned,
                     .bounds = b,
                     .content_hash = computePathOpsHash(owned),
+                    .fill_rule = fill_rule,
                     .native_path = native_path,
                     .native_release = if (native_path != null) self.hooks.path_release else null,
                 };
@@ -2317,6 +2343,7 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
             dash_intervals: std.ArrayListUnmanaged(f32) = .empty,
             color_filters: std.ArrayListUnmanaged(geom.ColorFilter) = .empty,
             rrect_diffs: std.ArrayListUnmanaged(RecordedRRectDiff) = .empty,
+            radial_grads: std.ArrayListUnmanaged(RecordedRadialGrad) = .empty,
             box_shadows: std.ArrayListUnmanaged(BoxShadow) = .empty,
             backdrop_filters: std.ArrayListUnmanaged(geom.BackdropFilter) = .empty,
             fill_path_grads: std.ArrayListUnmanaged(RecordedFillPathGrad) = .empty,
@@ -2339,6 +2366,7 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                 for (self.stroke_path_grads.items) |*sg| sg.path.release();
                 self.color_filters.deinit(self.gpa);
                 self.rrect_diffs.deinit(self.gpa);
+                self.radial_grads.deinit(self.gpa);
                 self.box_shadows.deinit(self.gpa);
                 self.backdrop_filters.deinit(self.gpa);
                 self.fill_path_grads.deinit(self.gpa);
@@ -2378,6 +2406,16 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                 try self.ops.append(self.gpa, .restore);
             }
 
+            pub fn saveDepth(self: *const Self) u32 {
+                return self.save_depth;
+            }
+
+            pub fn restoreToDepth(self: *Self, target_depth: u32) !void {
+                while (self.save_depth > target_depth) {
+                    try self.restore();
+                }
+            }
+
             pub fn translate(self: *Self, dx: f32, dy: f32) !void {
                 try self.ops.append(self.gpa, .{ .translate = .{ .x = dx, .y = dy } });
             }
@@ -2390,14 +2428,24 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                 try self.ops.append(self.gpa, .{ .rotate_deg = deg });
             }
 
+            fn isFiniteMat(m: geom.Mat2D) bool {
+                return std.math.isFinite(m.a) and std.math.isFinite(m.b) and
+                    std.math.isFinite(m.c) and std.math.isFinite(m.d) and
+                    std.math.isFinite(m.tx) and std.math.isFinite(m.ty);
+            }
+
             pub fn concat(self: *Self, m: geom.Mat2D) !void {
-                if (!std.math.isFinite(m.a) or !std.math.isFinite(m.b) or
-                    !std.math.isFinite(m.c) or !std.math.isFinite(m.d) or
-                    !std.math.isFinite(m.tx) or !std.math.isFinite(m.ty))
-                {
-                    return;
-                }
+                if (!isFiniteMat(m)) return;
                 try self.ops.append(self.gpa, .{ .concat = m });
+            }
+
+            pub fn setTransform(self: *Self, m: geom.Mat2D) !void {
+                if (!isFiniteMat(m)) return;
+                try self.ops.append(self.gpa, .{ .set_transform = m });
+            }
+
+            pub fn resetTransform(self: *Self) !void {
+                return self.setTransform(geom.Mat2D.identity());
             }
 
             pub fn clipRect(self: *Self, rect: geom.Rect) !void {
@@ -2494,18 +2542,77 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                 } });
             }
 
-            pub fn fillRadialGradient(self: *Self, rect: geom.Rect, radii: geom.CornerRadii, grad: geom.RadialGradient) !void {
-                if (grad.stops.len < 2 or grad.radius <= 0) return;
-                const off: u32 = @intCast(self.grad_stops.items.len);
-                const len: u32 = @intCast(grad.stops.len);
-                try self.grad_stops.appendSlice(self.gpa, grad.stops);
-                try self.ops.append(self.gpa, .{ .fill_radial_gradient = .{
-                    .rrect = .{ .rect = rect, .radii = radii },
+            fn validateRadialGradient(grad: geom.RadialGradient) ?struct {
+                center: geom.Point,
+                radius: f32,
+                radius_y: f32,
+                start_center: geom.Point,
+                start_radius: f32,
+                is_conical: bool,
+            } {
+                if (grad.stops.len < 2 or !std.math.isFinite(grad.center.x) or !std.math.isFinite(grad.center.y) or
+                    !std.math.isFinite(grad.radius))
+                {
+                    return null;
+                }
+                const is_conical = grad.isConical();
+                if (is_conical) {
+                    const sc = grad.start_center orelse grad.center;
+                    if (!std.math.isFinite(sc.x) or !std.math.isFinite(sc.y) or
+                        !std.math.isFinite(grad.start_radius) or grad.start_radius < 0.0 or grad.radius < 0.0)
+                    {
+                        return null;
+                    }
+                    if (grad.radius <= 0.0 and grad.start_radius <= 0.0 and
+                        @abs(sc.x - grad.center.x) <= 1e-4 and @abs(sc.y - grad.center.y) <= 1e-4)
+                    {
+                        return null;
+                    }
+                    return .{
+                        .center = grad.center,
+                        .radius = grad.radius,
+                        .radius_y = grad.radius,
+                        .start_center = sc,
+                        .start_radius = grad.start_radius,
+                        .is_conical = true,
+                    };
+                }
+                if (grad.radius <= 0.0) return null;
+                const ry = if (std.math.isFinite(grad.radius_y) and grad.radius_y > 0.0) grad.radius_y else grad.radius;
+                return .{
                     .center = grad.center,
                     .radius = grad.radius,
+                    .radius_y = ry,
+                    .start_center = grad.center,
+                    .start_radius = 0.0,
+                    .is_conical = false,
+                };
+            }
+
+            pub fn fillRadialGradient(self: *Self, rect: geom.Rect, radii: geom.CornerRadii, grad: geom.RadialGradient) !void {
+                const v = validateRadialGradient(grad) orelse return;
+                const old_stops_len = self.grad_stops.items.len;
+                const old_rg_len = self.radial_grads.items.len;
+                errdefer {
+                    self.grad_stops.items.len = old_stops_len;
+                    self.radial_grads.items.len = old_rg_len;
+                }
+                const off: u32 = @intCast(old_stops_len);
+                const len: u32 = @intCast(grad.stops.len);
+                try self.grad_stops.appendSlice(self.gpa, grad.stops);
+                const idx: u32 = @intCast(old_rg_len);
+                try self.radial_grads.append(self.gpa, .{
+                    .rrect = .{ .rect = rect, .radii = radii },
+                    .center = v.center,
+                    .radius = v.radius,
+                    .radius_y = v.radius_y,
+                    .start_center = v.start_center,
+                    .start_radius = v.start_radius,
+                    .is_conical = v.is_conical,
                     .stops_off = off,
                     .stops_len = len,
-                } });
+                });
+                try self.ops.append(self.gpa, .{ .fill_radial_gradient = idx });
             }
 
             pub fn fillSweepGradient(self: *Self, rect: geom.Rect, radii: geom.CornerRadii, grad: geom.SweepGradient) !void {
@@ -2583,12 +2690,15 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                         stops = lg.stops;
                     },
                     .radial_gradient => |rg| {
-                        if (rg.stops.len < 2 or !std.math.isFinite(rg.center.x) or !std.math.isFinite(rg.center.y) or
-                            !std.math.isFinite(rg.radius) or rg.radius <= 0)
-                        {
-                            return null;
-                        }
-                        rec_grad = .{ .radial = .{ .center = rg.center, .radius = rg.radius } };
+                        const v = validateRadialGradient(rg) orelse return null;
+                        rec_grad = .{ .radial = .{
+                            .center = v.center,
+                            .radius = v.radius,
+                            .radius_y = v.radius_y,
+                            .start_center = v.start_center,
+                            .start_radius = v.start_radius,
+                            .is_conical = v.is_conical,
+                        } };
                         stops = rg.stops;
                     },
                     .sweep_gradient => |sg| {
@@ -2801,6 +2911,12 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                     &.{};
                 errdefer if (owned_diffs.len > 0) self.gpa.free(owned_diffs);
 
+                const owned_rgs: []RecordedRadialGrad = if (self.radial_grads.items.len > 0)
+                    try self.gpa.dupe(RecordedRadialGrad, self.radial_grads.items)
+                else
+                    &.{};
+                errdefer if (owned_rgs.len > 0) self.gpa.free(owned_rgs);
+
                 const owned_shadows: []BoxShadow = if (self.box_shadows.items.len > 0)
                     try self.gpa.dupe(BoxShadow, self.box_shadows.items)
                 else
@@ -2834,6 +2950,7 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                 const owned_aux: DisplayListAux = .{
                     .color_filters = owned_cfs,
                     .rrect_diffs = owned_diffs,
+                    .radial_grads = owned_rgs,
                     .box_shadows = owned_shadows,
                     .backdrop_filters = owned_bfs,
                     .fill_path_grads = owned_fpgs,
@@ -2855,6 +2972,7 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                 self.dash_intervals.clearRetainingCapacity();
                 self.color_filters.clearRetainingCapacity();
                 self.rrect_diffs.clearRetainingCapacity();
+                self.radial_grads.clearRetainingCapacity();
                 self.box_shadows.clearRetainingCapacity();
                 self.backdrop_filters.clearRetainingCapacity();
                 self.fill_path_grads.clearRetainingCapacity();
@@ -3345,6 +3463,82 @@ test "Issue #38 IR ops (concat, fillRoundedRectDifference, fillPathBrush, stroke
         try std.testing.expectEqual(@as(usize, 4), dl.opCount());
         try std.testing.expectEqual(@as(usize, 4), dl.inner.?.grad_stops.len);
         try std.testing.expectEqual(@as(usize, 6), dl.inner.?.dash_intervals.len);
+        saw_ok = true;
+        break;
+    }
+    try std.testing.expect(saw_ok);
+}
+
+test "Issue #45 IR ops (FillRule, setTransform/resetTransform, saveDepth/restoreToDepth, conical/elliptical RadialGradient) & OOM zero-leak" {
+    const gpa = std.testing.allocator;
+    var pb = PathBuilder.init(gpa);
+    defer pb.deinit();
+    try pb.moveTo(.{ .x = 0, .y = 0 });
+    try pb.lineTo(.{ .x = 40, .y = 0 });
+    try pb.lineTo(.{ .x = 40, .y = 40 });
+    try pb.lineTo(.{ .x = 0, .y = 40 });
+    try pb.close();
+    var p_nz = try pb.build();
+    defer p_nz.release();
+    var p_eo = try pb.buildWithRule(.even_odd);
+    defer p_eo.release();
+    try std.testing.expectEqual(geom.FillRule.non_zero, p_nz.fillRule());
+    try std.testing.expectEqual(geom.FillRule.even_odd, p_eo.fillRule());
+
+    const stops = [_]geom.GradientStop{
+        .{ .offset = 0.0, .color = geom.Color.rgba(1, 0, 0, 1) },
+        .{ .offset = 1.0, .color = geom.Color.rgba(0, 0, 1, 1) },
+    };
+
+    var fail_idx: usize = 0;
+    var saw_ok = false;
+    while (fail_idx < 64) : (fail_idx += 1) {
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
+        const fa = failing.allocator();
+        var rec = Recorder.init(fa, .{ .x = 0, .y = 0, .w = 200, .h = 200 });
+        defer rec.deinit();
+
+        const base_d = rec.saveDepth();
+        rec.save() catch continue;
+        rec.save() catch continue;
+        rec.scale(0, 0) catch continue;
+        rec.resetTransform() catch continue;
+        rec.setTransform(.{ .a = 1, .b = 0, .c = 0.25, .d = 1, .tx = 10, .ty = 12 }) catch continue;
+        rec.setTransform(.{ .a = std.math.nan(f32) }) catch continue;
+        rec.fillRadialGradient(
+            .{ .x = 0, .y = 0, .w = 80, .h = 40 },
+            .{},
+            .{ .center = .{ .x = 40, .y = 20 }, .radius = 40, .radius_y = 20, .stops = &stops },
+        ) catch continue;
+        rec.fillRadialGradient(
+            .{ .x = 80, .y = 0, .w = 80, .h = 80 },
+            .{},
+            .{
+                .start_center = .{ .x = 95, .y = 20 },
+                .start_radius = 6,
+                .center = .{ .x = 125, .y = 50 },
+                .radius = 24,
+                .stops = &stops,
+            },
+        ) catch continue;
+        rec.fillPath(p_eo, geom.Color.rgba(0, 1, 0, 1)) catch continue;
+        rec.fillPathBrush(p_eo, .{ .radial_gradient = .{
+            .start_center = .{ .x = 10, .y = 10 },
+            .start_radius = 4,
+            .center = .{ .x = 30, .y = 30 },
+            .radius = 18,
+            .stops = &stops,
+        } }) catch continue;
+        rec.restoreToDepth(base_d) catch continue;
+
+        var dl = rec.finish() catch continue;
+        defer dl.release();
+        try std.testing.expectEqual(@as(usize, 2), dl.inner.?.aux.radial_grads.len);
+        try std.testing.expect(!dl.inner.?.aux.radial_grads[0].is_conical);
+        try std.testing.expectApproxEqAbs(@as(f32, 20.0), dl.inner.?.aux.radial_grads[0].radius_y, 1e-4);
+        try std.testing.expect(dl.inner.?.aux.radial_grads[1].is_conical);
+        try std.testing.expectEqual(@as(usize, 1), dl.inner.?.aux.fill_path_grads.len);
+        try std.testing.expect(dl.inner.?.aux.fill_path_grads[0].grad.radial.is_conical);
         saw_ok = true;
         break;
     }

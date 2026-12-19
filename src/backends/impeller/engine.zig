@@ -733,7 +733,7 @@ pub fn paragraphHitTestByteOnLine(
     return std.math.clamp(utf16ToUtf8Byte(full_text, chosen_cu), lm.start_byte, lm.end_byte);
 }
 
-pub fn pathCreate(ops: []const canvas.PathOp, io_bounds: *geom.Rect) !?*anyopaque {
+pub fn pathCreate(ops: []const canvas.PathOp, fill_rule: geom.FillRule, io_bounds: *geom.Rect) !?*anyopaque {
     const pb = imp.ImpellerPathBuilderNew() orelse return error.OutOfMemory;
     defer imp.ImpellerPathBuilderRelease(pb);
 
@@ -762,7 +762,8 @@ pub fn pathCreate(ops: []const canvas.PathOp, io_bounds: *geom.Rect) !?*anyopaqu
         }
     }
 
-    const path = imp.ImpellerPathBuilderTakePathNew(pb, imp.kImpellerFillTypeNonZero) orelse return error.OutOfMemory;
+    const imp_fill = if (fill_rule == .even_odd) imp.kImpellerFillTypeOdd else imp.kImpellerFillTypeNonZero;
+    const path = imp.ImpellerPathBuilderTakePathNew(pb, imp_fill) orelse return error.OutOfMemory;
     var ib: imp.ImpellerRect = undefined;
     imp.ImpellerPathGetBounds(path, &ib);
     if (ib.width > 0 and ib.height > 0) {
@@ -1353,6 +1354,40 @@ fn createImpGradientColorSource(
             );
         },
         .radial => |rg| blk: {
+            if (rg.is_conical) {
+                var c0 = imp.ImpellerPoint{ .x = rg.start_center.x, .y = rg.start_center.y };
+                var c1 = imp.ImpellerPoint{ .x = rg.center.x, .y = rg.center.y };
+                break :blk imp.ImpellerColorSourceCreateConicalGradientNew(
+                    &c0,
+                    rg.start_radius,
+                    &c1,
+                    rg.radius,
+                    @intCast(count),
+                    &colors,
+                    &stops,
+                    imp.kImpellerTileModeClamp,
+                    null,
+                );
+            }
+            const ry = if (rg.radius_y > 0.0) rg.radius_y else rg.radius;
+            if (@abs(ry - rg.radius) > 1e-3) {
+                var zero_center = imp.ImpellerPoint{ .x = 0, .y = 0 };
+                var xform = imp.ImpellerMatrix{ .m = .{
+                    rg.radius,   0,           0, 0,
+                    0,           ry,          0, 0,
+                    0,           0,           1, 0,
+                    rg.center.x, rg.center.y, 0, 1,
+                } };
+                break :blk imp.ImpellerColorSourceCreateRadialGradientNew(
+                    &zero_center,
+                    1.0,
+                    @intCast(count),
+                    &colors,
+                    &stops,
+                    imp.kImpellerTileModeClamp,
+                    &xform,
+                );
+            }
             var center = imp.ImpellerPoint{ .x = rg.center.x, .y = rg.center.y };
             break :blk imp.ImpellerColorSourceCreateRadialGradientNew(
                 &center,
@@ -1431,6 +1466,9 @@ fn buildImpellerDisplayList(
     var dashed_ops: std.ArrayListUnmanaged(canvas.PathOp) = .empty;
     defer dashed_ops.deinit(scratch_gpa);
 
+    var base_m: imp.ImpellerMatrix = undefined;
+    imp.ImpellerDisplayListBuilderGetTransform(b, &base_m);
+
     var cur_state = ImpPaintState{};
 
     for (ops) |op| {
@@ -1507,6 +1545,16 @@ fn buildImpellerDisplayList(
                 } };
                 imp.ImpellerDisplayListBuilderTransform(b, &im);
             },
+            .set_transform => |m| {
+                imp.ImpellerDisplayListBuilderSetTransform(b, &base_m);
+                var im = imp.ImpellerMatrix{ .m = .{
+                    m.a,  m.b,  0, 0,
+                    m.c,  m.d,  0, 0,
+                    0,    0,    1, 0,
+                    m.tx, m.ty, 0, 1,
+                } };
+                imp.ImpellerDisplayListBuilderTransform(b, &im);
+            },
             .clip_rect => |cr| {
                 var r = toImpRect(cr);
                 imp.ImpellerDisplayListBuilderClipRect(b, &r, imp.kImpellerClipOperationIntersect);
@@ -1526,7 +1574,7 @@ fn buildImpellerDisplayList(
                 const np: imp.ImpellerPath = if (pi.native_path) |raw|
                     @ptrCast(raw)
                 else
-                    @ptrCast((pathCreate(pi.ops, &tmp_b) catch null) orelse continue);
+                    @ptrCast((pathCreate(pi.ops, pi.fill_rule, &tmp_b) catch null) orelse continue);
                 defer if (pi.native_path == null) imp.ImpellerPathRelease(np);
                 imp.ImpellerDisplayListBuilderClipPath(b, np, imp.kImpellerClipOperationIntersect);
             },
@@ -1615,27 +1663,16 @@ fn buildImpellerDisplayList(
                 defer imp.ImpellerColorSourceRelease(cs);
                 drawGradRRectOnImpeller(b, lg.rrect, cs, cur_state);
             },
-            .fill_radial_gradient => |rg| {
-                const end_idx = @min(@as(usize, rg.stops_off) + @as(usize, rg.stops_len), grad_stops.len);
-                if (end_idx <= rg.stops_off + 1) continue;
-                const slice = grad_stops[rg.stops_off..end_idx];
-                const count = @min(slice.len, 16);
-                var colors: [16]imp.ImpellerColor = undefined;
-                var stops: [16]f32 = undefined;
-                for (slice[0..count], 0..) |st, i| {
-                    colors[i] = toImpColor(st.color);
-                    stops[i] = st.offset;
-                }
-                var center = imp.ImpellerPoint{ .x = rg.center.x, .y = rg.center.y };
-                const cs = imp.ImpellerColorSourceCreateRadialGradientNew(
-                    &center,
-                    rg.radius,
-                    @intCast(count),
-                    &colors,
-                    &stops,
-                    imp.kImpellerTileModeClamp,
-                    null,
-                ) orelse continue;
+            .fill_radial_gradient => |rg_idx| {
+                const rg = aux.radial_grads[rg_idx];
+                const cs = createImpGradientColorSource(.{ .radial = .{
+                    .center = rg.center,
+                    .radius = rg.radius,
+                    .radius_y = rg.radius_y,
+                    .start_center = rg.start_center,
+                    .start_radius = rg.start_radius,
+                    .is_conical = rg.is_conical,
+                } }, rg.stops_off, rg.stops_len, grad_stops) orelse continue;
                 defer imp.ImpellerColorSourceRelease(cs);
                 drawGradRRectOnImpeller(b, rg.rrect, cs, cur_state);
             },
@@ -1684,7 +1721,7 @@ fn buildImpellerDisplayList(
                 const np: imp.ImpellerPath = if (pi.native_path) |raw|
                     @ptrCast(raw)
                 else
-                    @ptrCast((pathCreate(pi.ops, &tmp_b) catch null) orelse continue);
+                    @ptrCast((pathCreate(pi.ops, pi.fill_rule, &tmp_b) catch null) orelse continue);
                 defer if (pi.native_path == null) imp.ImpellerPathRelease(np);
 
                 const p = makeStyledPaint(cur_state) orelse continue;
@@ -1704,7 +1741,7 @@ fn buildImpellerDisplayList(
                 const np: imp.ImpellerPath = if (pi.native_path) |raw|
                     @ptrCast(raw)
                 else
-                    @ptrCast((pathCreate(pi.ops, &tmp_b) catch null) orelse continue);
+                    @ptrCast((pathCreate(pi.ops, pi.fill_rule, &tmp_b) catch null) orelse continue);
                 defer if (pi.native_path == null) imp.ImpellerPathRelease(np);
 
                 const p = makeStyledPaint(cur_state) orelse continue;
@@ -1740,7 +1777,7 @@ fn buildImpellerDisplayList(
                     ) catch continue;
                     if (dashed_ops.items.len == 0) continue;
                     var tmp_b = sp.bounds;
-                    const dashed_raw = (pathCreate(dashed_ops.items, &tmp_b) catch null) orelse continue;
+                    const dashed_raw = (pathCreate(dashed_ops.items, .non_zero, &tmp_b) catch null) orelse continue;
                     const dashed_np: imp.ImpellerPath = @ptrCast(dashed_raw);
                     defer imp.ImpellerPathRelease(dashed_np);
                     imp.ImpellerDisplayListBuilderDrawPath(b, dashed_np, p);
@@ -1749,7 +1786,7 @@ fn buildImpellerDisplayList(
                     const np: imp.ImpellerPath = if (pi.native_path) |raw|
                         @ptrCast(raw)
                     else
-                        @ptrCast((pathCreate(pi.ops, &tmp_b) catch null) orelse continue);
+                        @ptrCast((pathCreate(pi.ops, .non_zero, &tmp_b) catch null) orelse continue);
                     defer if (pi.native_path == null) imp.ImpellerPathRelease(np);
                     imp.ImpellerDisplayListBuilderDrawPath(b, np, p);
                 }
@@ -1783,7 +1820,7 @@ fn buildImpellerDisplayList(
                     ) catch continue;
                     if (dashed_ops.items.len == 0) continue;
                     var tmp_b = spg.bounds;
-                    const dashed_raw = (pathCreate(dashed_ops.items, &tmp_b) catch null) orelse continue;
+                    const dashed_raw = (pathCreate(dashed_ops.items, .non_zero, &tmp_b) catch null) orelse continue;
                     const dashed_np: imp.ImpellerPath = @ptrCast(dashed_raw);
                     defer imp.ImpellerPathRelease(dashed_np);
                     imp.ImpellerDisplayListBuilderDrawPath(b, dashed_np, p);
@@ -1792,7 +1829,7 @@ fn buildImpellerDisplayList(
                     const np: imp.ImpellerPath = if (pi.native_path) |raw|
                         @ptrCast(raw)
                     else
-                        @ptrCast((pathCreate(pi.ops, &tmp_b) catch null) orelse continue);
+                        @ptrCast((pathCreate(pi.ops, .non_zero, &tmp_b) catch null) orelse continue);
                     defer if (pi.native_path == null) imp.ImpellerPathRelease(np);
                     imp.ImpellerDisplayListBuilderDrawPath(b, np, p);
                 }
