@@ -56,12 +56,14 @@ pub fn main(init: std.process.Init) !void {
     var stdout = std.Io.File.stdout().writerStreaming(io, &out_buf);
     const out = &stdout.interface;
 
-    if (imp.scenes.len != nat.scenes.len or imp.benches.len != nat.benches.len) {
-        try out.print("ERROR: capture count mismatch (scenes {d} vs {d}, benches {d} vs {d})\n", .{
+    if (imp.scenes.len != nat.scenes.len or imp.benches.len != nat.benches.len or imp.mems.len != nat.mems.len) {
+        try out.print("ERROR: capture count mismatch (scenes {d} vs {d}, benches {d} vs {d}, mems {d} vs {d})\n", .{
             imp.scenes.len,
             nat.scenes.len,
             imp.benches.len,
             nat.benches.len,
+            imp.mems.len,
+            nat.mems.len,
         });
         try out.flush();
         return error.CaptureMismatch;
@@ -129,6 +131,34 @@ pub fn main(init: std.process.Init) !void {
         const b_us = bb.usPerOp();
         const ratio = if (b_us > 0) a_us / b_us else 0;
         try out.print("  {s:<32} {d:>14.2} {d:>14.2} {d:>11.2}x\n", .{ ba.name, a_us, b_us, ratio });
+    }
+    if (imp.mems.len > 0) {
+        try out.print("\n=== Memory Footprint Comparison ({s} vs {s}, phys_footprint delta) ===\n", .{ imp.backend_name, nat.backend_name });
+        try out.print("  {s:<28} {s:>11} {s:>11} {s:>11} {s:>11} {s:>10}\n", .{
+            "workload", "imp idle MB", "nat idle MB", "imp peak MB", "nat peak MB", "nat/imp",
+        });
+        const mib: f64 = 1024.0 * 1024.0;
+        for (imp.mems, nat.mems) |ma, mb| {
+            const imp_idle = @as(f64, @floatFromInt(ma.idle_0fps_bytes)) / mib;
+            const nat_idle = @as(f64, @floatFromInt(mb.idle_0fps_bytes)) / mib;
+            const imp_peak = @as(f64, @floatFromInt(ma.peak_bytes)) / mib;
+            const nat_peak = @as(f64, @floatFromInt(mb.peak_bytes)) / mib;
+            const imp_steady = @as(f64, @floatFromInt(ma.steady_bytes)) / mib;
+            const nat_steady = @as(f64, @floatFromInt(mb.steady_bytes)) / mib;
+            const ratio = if (imp_idle > 0.01) nat_idle / imp_idle else 0.0;
+            const idle_limit = imp_idle * 1.15 + 4.0;
+            const steady_limit = imp_steady * 1.25 + 4.0;
+            const mem_ok = (imp_idle == 0.0 or nat_idle <= idle_limit) and
+                (imp_steady == 0.0 or nat_steady <= steady_limit);
+            if (!mem_ok) failures += 1;
+            const steady_ratio: f64 = if (imp_steady > 0.0) nat_steady / imp_steady else 0.0;
+            try out.print("  {s:<28} {d:>11.2} {d:>11.2} {d:>11.2} {d:>11.2} {d:>9.2}x  {s}\n", .{
+                ma.name, imp_idle, nat_idle, imp_peak, nat_peak, ratio, if (mem_ok) "PASS" else "FAIL",
+            });
+            try out.print("      steady (after 10 partial frames): imp {d:.2} MB vs nat {d:.2} MB ({d:.2}x)\n", .{
+                imp_steady, nat_steady, steady_ratio,
+            });
+        }
     }
     try out.print("\n", .{});
     try out.flush();

@@ -19,6 +19,28 @@ const SCENE_W: u32 = 320;
 const SCENE_H: u32 = 200;
 const SCENE_VP = zr.Rect{ .x = 0, .y = 0, .w = @floatFromInt(SCENE_W), .h = @floatFromInt(SCENE_H) };
 
+const TASK_VM_INFO: u32 = 22;
+const TASK_VM_INFO_COUNT: u32 = 93;
+
+extern "c" var mach_task_self_: u32;
+extern "c" fn task_info(target_task: u32, flavor: u32, task_info_out: [*]u32, task_info_outCnt: *u32) i32;
+
+const FootprintSample = struct {
+    phys_footprint: u64 = 0,
+    peak_footprint: u64 = 0,
+};
+
+fn sampleFootprint() FootprintSample {
+    var words: [TASK_VM_INFO_COUNT]u32 = @splat(0);
+    var count: u32 = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self_, TASK_VM_INFO, &words, &count) != 0) return .{};
+    const raw = std.mem.sliceAsBytes(&words);
+    return .{
+        .phys_footprint = std.mem.readInt(u64, raw[144..152], .little),
+        .peak_footprint = std.mem.readInt(u64, raw[168..176], .little),
+    };
+}
+
 fn nowNs(io: std.Io) u64 {
     const ts = std.Io.Clock.awake.now(io);
     return @intCast(@max(@as(i96, 0), ts.nanoseconds));
@@ -561,6 +583,191 @@ fn benchTextWrap2k(gpa: std.mem.Allocator, io: std.Io) !fmt.BenchCapture {
     return .{ .name = "text_shape_layout_2k_wrap", .iters = iters, .total_ns = elapsed };
 }
 
+fn benchMemoryChatSpikeAndIdle(gpa: std.mem.Allocator, io: std.Io) !fmt.MemCapture {
+    // 1920x1080 window simulating a dense Retina chat UI spike (rich CJK/Latin text,
+    // 600 cards, complex curved paths, saveLayer, backdropBlur, large dirty tile)
+    // followed by 0-FPS idle (no extra frames) and then 10 small partial updates.
+    const W: u32 = 1920;
+    const H: u32 = 1080;
+    const vp = zr.Rect{ .x = 0, .y = 0, .w = @floatFromInt(W), .h = @floatFromInt(H) };
+
+    var engine = try zr.Engine.init(gpa, io, .metal);
+    defer engine.deinit();
+    var offscreen = try zr.MetalOffscreenTarget.initMetal(W, H);
+    defer offscreen.deinit();
+    var fonts = zr.FontContext.init(gpa);
+    defer fonts.deinit();
+
+    const readback = try gpa.alloc(u8, W * H * 4);
+    defer gpa.free(readback);
+
+    // Warm up empty frame so Metal pipelines & base backing are included in baseline.
+    var base_rec = zr.Recorder.init(gpa, vp);
+    defer base_rec.deinit();
+    try base_rec.fillRect(vp, zr.Color.hex(0x0F172A));
+    var base_dl = try base_rec.finish();
+    defer base_dl.release();
+
+    var tree: zr.LayerTree = .{};
+    defer tree.deinit(gpa);
+    var tracker: zr.DamageTracker = .{};
+    defer tracker.deinit(gpa);
+    {
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = base_dl, .local_bounds = vp, .dl_gen = 1 });
+        const dmg = try tracker.compute(gpa, &tree, vp);
+        var plan = try zr.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
+        defer plan.deinit(gpa);
+        if (!engine.presentPlan(20, offscreen.presentTarget(), @intCast(W), @intCast(H), 1, &plan, null)) return error.PresentFailed;
+        if (!offscreen.readRgba(readback)) return error.ReadbackFailed;
+    }
+
+    const base_mem = sampleFootprint().phys_footprint;
+    var peak_bytes: u64 = 0;
+
+    // Build dense rich text with diverse CJK + Latin glyphs across multiple sizes so GlyphAtlas grows.
+    var paras: [16]zr.Paragraph = undefined;
+    var para_count: usize = 0;
+    defer for (paras[0..para_count]) |*p| p.release();
+
+    var text_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer text_buf.deinit(gpa);
+    var cp_cursor: u21 = 0x4E00;
+    for (0..paras.len) |pi| {
+        text_buf.clearRetainingCapacity();
+        var k: usize = 0;
+        while (k < 48) : (k += 1) {
+            var enc: [4]u8 = undefined;
+            const n = std.unicode.utf8Encode(cp_cursor, &enc) catch 0;
+            try text_buf.appendSlice(gpa, enc[0..n]);
+            cp_cursor += 1;
+        }
+        try text_buf.appendSlice(gpa, " Message #0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz");
+
+        var pb = zr.ParagraphBuilder.init(&fonts);
+        defer pb.deinit();
+        const sz: f32 = switch (pi % 3) {
+            0 => 13.0,
+            1 => 15.0,
+            else => 18.0,
+        };
+        try pb.pushStyle(.{ .size = sz, .color = zr.Color.hex(0xE2E8F0) });
+        try pb.addText(text_buf.items);
+        pb.popStyle();
+        paras[pi] = try pb.build(880.0);
+        para_count += 1;
+    }
+
+    // Build a spike frame with 600 cards, 16 rich paragraphs, complex dashed paths, saveLayer + backdropBlur.
+    var spike_rec = zr.Recorder.init(gpa, vp);
+    defer spike_rec.deinit();
+    try spike_rec.fillRect(vp, zr.Color.hex(0x0F172A));
+    var c: u32 = 0;
+    while (c < 600) : (c += 1) {
+        const x: f32 = @floatFromInt((c % 24) * 78 + 16);
+        const y: f32 = @floatFromInt((c / 24) * 42 + 12);
+        try spike_rec.fillRoundedRect(.{ .x = x, .y = y, .w = 72, .h = 34 }, zr.CornerRadii.all(8), zr.Color.hex(0x1E293B));
+    }
+    try spike_rec.saveLayer(.{ .x = 80, .y = 80, .w = 1200, .h = 720 }, .{ .opacity = 0.92 });
+    for (paras[0..para_count], 0..) |p, pi| {
+        try spike_rec.drawParagraph(p, .{ .x = 100.0, .y = 100.0 + @as(f32, @floatFromInt(pi)) * 42.0 });
+    }
+    try spike_rec.restore();
+
+    var path_pb = zr.PathBuilder.init(gpa);
+    defer path_pb.deinit();
+    try appendCircleSubpath(&path_pb, 1480.0, 420.0, 180.0);
+    try appendCircleSubpath(&path_pb, 1480.0, 420.0, 110.0);
+    var big_ring = try path_pb.buildWithRule(.even_odd);
+    defer big_ring.release();
+    try spike_rec.fillPath(big_ring, zr.Color.hex(0x38BDF8));
+    try spike_rec.strokePathStyled(big_ring, zr.Color.hex(0xFACC15), .{ .width = 4.0, .cap = .round, .join = .round, .dash = &.{ 12.0, 6.0 } });
+
+    var spike_dl = try spike_rec.finish();
+    defer spike_dl.release();
+
+    // Render 3 burst frames (including backdropFilter and a large partial-damage tile update).
+    var fseq: u64 = 2;
+    for (0..3) |step| {
+        tree.clear();
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = spike_dl, .local_bounds = vp, .dl_gen = @intCast(step + 2) });
+        if (step < 2) {
+            _ = try tree.addBackdropFilter(gpa, root, 2, .{
+                .filter = .{
+                    .rect = .{ .x = 200, .y = 160, .w = 1024, .h = 600 },
+                    .radii = zr.CornerRadii.all(16),
+                    .blur_sigma = 10.0,
+                },
+                .dl_gen = @intCast(step + 2),
+            });
+        }
+        const dmg = try tracker.compute(gpa, &tree, vp);
+        var plan = try zr.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
+        defer plan.deinit(gpa);
+        if (!engine.presentPlan(20, offscreen.presentTarget(), @intCast(W), @intCast(H), fseq, &plan, null)) return error.PresentFailed;
+        fseq += 1;
+        const cur = sampleFootprint().phys_footprint;
+        if (cur > base_mem) peak_bytes = @max(peak_bytes, cur - base_mem);
+    }
+
+    // Large partial-damage frame (exercises tileTexture).
+    var tile_rec = zr.Recorder.init(gpa, .{ .x = 40, .y = 40, .w = 1400, .h = 760 });
+    defer tile_rec.deinit();
+    try tile_rec.fillRoundedRect(.{ .x = 40, .y = 40, .w = 1400, .h = 760 }, zr.CornerRadii.all(12), zr.Color.hex(0x1E293B));
+    var tile_dl = try tile_rec.finish();
+    defer tile_dl.release();
+    {
+        tree.clear();
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = spike_dl, .local_bounds = vp, .dl_gen = 4 });
+        _ = try tree.addDisplayList(gpa, root, 3, .{ .dl = tile_dl, .local_bounds = .{ .x = 40, .y = 40, .w = 1400, .h = 760 }, .dl_gen = 1 });
+        const dmg = try tracker.compute(gpa, &tree, vp);
+        var plan = try zr.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
+        defer plan.deinit(gpa);
+        if (!engine.presentPlan(20, offscreen.presentTarget(), @intCast(W), @intCast(H), fseq, &plan, null)) return error.PresentFailed;
+        fseq += 1;
+    }
+
+    // Wait for GPU completion + brief settle, simulating 0-FPS idle immediately after burst.
+    if (!offscreen.readRgba(readback)) return error.ReadbackFailed;
+    const after_spike = sampleFootprint().phys_footprint;
+    if (after_spike > base_mem) peak_bytes = @max(peak_bytes, after_spike - base_mem);
+    io.sleep(std.Io.Duration.fromMilliseconds(80), .awake) catch {};
+    const idle_0fps_bytes = sampleFootprint().phys_footprint -| base_mem;
+
+    // 10 small partial updates (simulating cursor blink / badge update) to measure steady footprint.
+    var small_rec = zr.Recorder.init(gpa, .{ .x = 20, .y = 20, .w = 120, .h = 40 });
+    defer small_rec.deinit();
+    try small_rec.fillRect(.{ .x = 20, .y = 20, .w = 120, .h = 40 }, zr.Color.hex(0x2563EB));
+    var small_dl = try small_rec.finish();
+    defer small_dl.release();
+
+    for (0..10) |si| {
+        tree.clear();
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = spike_dl, .local_bounds = vp, .dl_gen = 4 });
+        _ = try tree.addDisplayList(gpa, root, 3, .{ .dl = tile_dl, .local_bounds = .{ .x = 40, .y = 40, .w = 1400, .h = 760 }, .dl_gen = 1 });
+        _ = try tree.addDisplayList(gpa, root, 4, .{ .dl = small_dl, .local_bounds = .{ .x = 20, .y = 20, .w = 120, .h = 40 }, .dl_gen = @intCast(si + 1) });
+        const dmg = try tracker.compute(gpa, &tree, vp);
+        var plan = try zr.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
+        defer plan.deinit(gpa);
+        if (!engine.presentPlan(20, offscreen.presentTarget(), @intCast(W), @intCast(H), fseq, &plan, null)) return error.PresentFailed;
+        fseq += 1;
+    }
+    if (!offscreen.readRgba(readback)) return error.ReadbackFailed;
+    io.sleep(std.Io.Duration.fromMilliseconds(80), .awake) catch {};
+    const steady_bytes = sampleFootprint().phys_footprint -| base_mem;
+
+    engine.destroyWindow(20);
+    return .{
+        .name = "chat_spike_1080p_0fps_idle",
+        .idle_0fps_bytes = idle_0fps_bytes,
+        .peak_bytes = peak_bytes,
+        .steady_bytes = steady_bytes,
+    };
+}
+
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const gpa = init.gpa;
@@ -605,5 +812,9 @@ pub fn main(init: std.process.Init) !void {
         try benchTextWrap2k(gpa, io),
     };
 
-    try fmt.writeCapture(gpa, io, path, @tagName(zr.active_backend), scenes.items, &benches);
+    const mems = [_]fmt.MemCapture{
+        try benchMemoryChatSpikeAndIdle(gpa, io),
+    };
+
+    try fmt.writeCapture(gpa, io, path, @tagName(zr.active_backend), scenes.items, &benches, &mems);
 }

@@ -40,6 +40,7 @@ pub const win_dwrite = dwrite.win_dwrite;
 pub const ATLAS_WIDTH = glyph_atlas.ATLAS_WIDTH;
 pub const INITIAL_ATLAS_HEIGHT = glyph_atlas.INITIAL_ATLAS_HEIGHT;
 pub const MAX_ATLAS_HEIGHT = glyph_atlas.MAX_ATLAS_HEIGHT;
+pub const COLOR_ATLAS_WIDTH = glyph_atlas.COLOR_ATLAS_WIDTH;
 pub const REGION_HEIGHT = glyph_atlas.REGION_HEIGHT;
 pub const MAX_REGIONS = glyph_atlas.MAX_REGIONS;
 pub const MAX_ATLAS_GLYPH_W = glyph_atlas.MAX_ATLAS_GLYPH_W;

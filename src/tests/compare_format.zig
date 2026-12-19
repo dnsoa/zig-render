@@ -2,7 +2,7 @@
 
 const std = @import("std");
 
-pub const MAGIC = "ZRCMP001";
+pub const MAGIC = "ZRCMP002";
 
 pub const SceneCapture = struct {
     name: []const u8,
@@ -23,15 +23,24 @@ pub const BenchCapture = struct {
     }
 };
 
+pub const MemCapture = struct {
+    name: []const u8,
+    idle_0fps_bytes: u64,
+    peak_bytes: u64,
+    steady_bytes: u64,
+};
+
 pub const OwnedCapture = struct {
     raw: []u8,
     backend_name: []const u8,
     scenes: []SceneCapture,
     benches: []BenchCapture,
+    mems: []MemCapture,
 
     pub fn deinit(self: *OwnedCapture, gpa: std.mem.Allocator) void {
         gpa.free(self.scenes);
         gpa.free(self.benches);
+        gpa.free(self.mems);
         gpa.free(self.raw);
         self.* = undefined;
     }
@@ -68,8 +77,9 @@ pub fn encodeCapture(
     backend_name: []const u8,
     scenes: []const SceneCapture,
     benches: []const BenchCapture,
+    mems: []const MemCapture,
 ) ![]u8 {
-    if (scenes.len > std.math.maxInt(u32) or benches.len > std.math.maxInt(u32)) {
+    if (scenes.len > std.math.maxInt(u32) or benches.len > std.math.maxInt(u32) or mems.len > std.math.maxInt(u32)) {
         return error.InvalidCapture;
     }
     var out: std.ArrayListUnmanaged(u8) = .empty;
@@ -79,6 +89,7 @@ pub fn encodeCapture(
     try appendBytes(gpa, &out, backend_name);
     try appendInt(gpa, &out, u32, @intCast(scenes.len));
     try appendInt(gpa, &out, u32, @intCast(benches.len));
+    try appendInt(gpa, &out, u32, @intCast(mems.len));
 
     for (scenes) |sc| {
         const expected_len = @as(usize, sc.width) * @as(usize, sc.height) * 4;
@@ -94,6 +105,13 @@ pub fn encodeCapture(
         try appendBytes(gpa, &out, b.name);
         try appendInt(gpa, &out, u32, b.iters);
         try appendInt(gpa, &out, u64, b.total_ns);
+    }
+
+    for (mems) |m| {
+        try appendBytes(gpa, &out, m.name);
+        try appendInt(gpa, &out, u64, m.idle_0fps_bytes);
+        try appendInt(gpa, &out, u64, m.peak_bytes);
+        try appendInt(gpa, &out, u64, m.steady_bytes);
     }
 
     return out.toOwnedSlice(gpa);
@@ -133,11 +151,14 @@ pub fn decodeCapture(gpa: std.mem.Allocator, raw: []u8) !OwnedCapture {
     const backend_name = try r.readBytes();
     const scene_count = try r.readInt(u32);
     const bench_count = try r.readInt(u32);
+    const mem_count = try r.readInt(u32);
 
     const scenes = try gpa.alloc(SceneCapture, scene_count);
     errdefer gpa.free(scenes);
     const benches = try gpa.alloc(BenchCapture, bench_count);
     errdefer gpa.free(benches);
+    const mems = try gpa.alloc(MemCapture, mem_count);
+    errdefer gpa.free(mems);
 
     for (scenes) |*sc| {
         const name = try r.readBytes();
@@ -165,6 +186,15 @@ pub fn decodeCapture(gpa: std.mem.Allocator, raw: []u8) !OwnedCapture {
         };
     }
 
+    for (mems) |*m| {
+        m.* = .{
+            .name = try r.readBytes(),
+            .idle_0fps_bytes = try r.readInt(u64),
+            .peak_bytes = try r.readInt(u64),
+            .steady_bytes = try r.readInt(u64),
+        };
+    }
+
     if (r.pos != raw.len) return error.InvalidCapture;
 
     return .{
@@ -172,6 +202,7 @@ pub fn decodeCapture(gpa: std.mem.Allocator, raw: []u8) !OwnedCapture {
         .backend_name = backend_name,
         .scenes = scenes,
         .benches = benches,
+        .mems = mems,
     };
 }
 
@@ -182,8 +213,9 @@ pub fn writeCapture(
     backend_name: []const u8,
     scenes: []const SceneCapture,
     benches: []const BenchCapture,
+    mems: []const MemCapture,
 ) !void {
-    const encoded = try encodeCapture(gpa, backend_name, scenes, benches);
+    const encoded = try encodeCapture(gpa, backend_name, scenes, benches, mems);
     defer gpa.free(encoded);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = encoded });
 }
@@ -284,7 +316,14 @@ test "compare_format: round-trip encode/decode, compareRgba metrics, and Failing
         .total_ns = 250_000,
     }};
 
-    const raw = try encodeCapture(gpa, "native", &scenes, &benches);
+    const mems = [_]MemCapture{.{
+        .name = "chat_spike_idle",
+        .idle_0fps_bytes = 12 * 1024 * 1024,
+        .peak_bytes = 28 * 1024 * 1024,
+        .steady_bytes = 11 * 1024 * 1024,
+    }};
+
+    const raw = try encodeCapture(gpa, "native", &scenes, &benches, &mems);
     var parsed = try decodeCapture(gpa, raw);
     defer parsed.deinit(gpa);
 
@@ -295,6 +334,8 @@ test "compare_format: round-trip encode/decode, compareRgba metrics, and Failing
     try std.testing.expectApproxEqAbs(@as(f32, 120.5), parsed.scenes[0].extra_meta[1], 1e-4);
     try std.testing.expectEqual(@as(usize, 1), parsed.benches.len);
     try std.testing.expectApproxEqAbs(@as(f64, 25.0), parsed.benches[0].usPerOp(), 1e-6);
+    try std.testing.expectEqual(@as(usize, 1), parsed.mems.len);
+    try std.testing.expectEqual(@as(u64, 12 * 1024 * 1024), parsed.mems[0].idle_0fps_bytes);
 
     const exact = try compareRgba(&rgba_a, &rgba_a, .{ 15, 23, 42 });
     try std.testing.expectEqual(@as(u8, 0), exact.max_abs_diff);
@@ -308,9 +349,9 @@ test "compare_format: round-trip encode/decode, compareRgba metrics, and Failing
     try std.testing.expectApproxEqAbs(@as(f64, 100.0), diff.pct_within_16, 1e-6);
 
     var fail_idx: usize = 0;
-    while (fail_idx < 32) : (fail_idx += 1) {
+    while (fail_idx < 40) : (fail_idx += 1) {
         var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
-        const enc = encodeCapture(fa.allocator(), "impeller", &scenes, &benches) catch continue;
+        const enc = encodeCapture(fa.allocator(), "impeller", &scenes, &benches, &mems) catch continue;
         var dec = decodeCapture(fa.allocator(), enc) catch {
             fa.allocator().free(enc);
             continue;

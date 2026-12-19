@@ -98,8 +98,8 @@ pub const SwRenderBuf = struct {
     w: i32 = 0,
     h: i32 = 0,
     is_f16: bool = false,
-    unused_frames: u8 = 0,
-    shrink_streak: u8 = 0,
+
+    const WARM_MAX_PIXELS: i64 = 512 * 512;
 
     pub inline fn bpp(self: *const SwRenderBuf) usize {
         return if (self.is_f16) 8 else 4;
@@ -140,8 +140,6 @@ pub const SwRenderBuf = struct {
         return self.ensureGrowOnlyFormat(gpa, w, h, false);
     }
 
-    const SHRINK_STREAK_LIMIT: u8 = 64;
-
     pub fn ensureGrowOnlyFormat(self: *SwRenderBuf, gpa: std.mem.Allocator, w: i32, h: i32, want_f16: bool) bool {
         if (w <= 0 or h <= 0) return false;
         const px_bytes: usize = if (want_f16) 8 else 4;
@@ -151,7 +149,6 @@ pub const SwRenderBuf = struct {
             const next = gpa.alloc(u8, need) catch return false;
             if (self.buf.len > 0) gpa.free(self.buf);
             self.buf = next;
-            self.shrink_streak = 0;
         }
         self.w = w;
         self.h = h;
@@ -160,37 +157,11 @@ pub const SwRenderBuf = struct {
     }
 
     fn noteFrameUsage(self: *SwRenderBuf, gpa: std.mem.Allocator, used_w: i32, used_h: i32, want_f16: bool) void {
-        if (self.buf.len == 0) {
-            self.unused_frames = 0;
-            self.shrink_streak = 0;
-            return;
-        }
-        if (used_w > 0 and used_h > 0) {
-            self.unused_frames = 0;
-            const px_bytes: usize = if (want_f16) 8 else 4;
-            const want_bytes = (@as(usize, @intCast(used_w)) * @as(usize, @intCast(used_h))) *| px_bytes;
-            if (self.buf.len > want_bytes *| 4 and self.buf.len > 256 * 256 * 4) {
-                self.shrink_streak +|= 1;
-                if (self.shrink_streak >= SHRINK_STREAK_LIMIT) {
-                    const target = @max(want_bytes, 64 * 64 * px_bytes);
-                    if (gpa.alloc(u8, target)) |smaller| {
-                        gpa.free(self.buf);
-                        self.buf = smaller;
-                        self.w = used_w;
-                        self.h = used_h;
-                        self.is_f16 = want_f16;
-                    } else |_| {}
-                    self.shrink_streak = 0;
-                }
-            } else {
-                self.shrink_streak = 0;
-            }
-        } else {
-            self.shrink_streak = 0;
-            self.unused_frames +|= 1;
-            if (self.unused_frames >= SHRINK_STREAK_LIMIT) {
-                self.destroy(gpa);
-            }
+        if (self.buf.len == 0) return;
+        const px_bytes: usize = if (want_f16) 8 else 4;
+        const warm_max_bytes: usize = @as(usize, @intCast(WARM_MAX_PIXELS)) * px_bytes;
+        if (used_w <= 0 or used_h <= 0 or self.buf.len > warm_max_bytes) {
+            self.destroy(gpa);
         }
     }
 
@@ -203,14 +174,11 @@ pub const SwWindowBacking = struct {
     backing: SwRenderBuf = .{},
     tile: SwRenderBuf = .{},
     valid: bool = false,
-    tile_unused_frames: u8 = 0,
-    tile_shrink_streak: u8 = 0,
 
     pub fn destroyAll(self: *SwWindowBacking, gpa: std.mem.Allocator) void {
         self.tile.destroy(gpa);
         self.backing.destroy(gpa);
         self.valid = false;
-        self.tile_shrink_streak = 0;
     }
 
     pub fn isValidFor(self: *const SwWindowBacking, w: i32, h: i32) bool {
@@ -241,27 +209,22 @@ pub const SwWindowBacking = struct {
         if (w <= 0 or h <= 0) return false;
         const want_w: i32 = (w + 63) & ~@as(i32, 63);
         const want_h: i32 = (h + 63) & ~@as(i32, 63);
-        if (self.tile.buf.len > 0 and self.tile.is_f16 == want_f16 and self.tile.w >= want_w and self.tile.h >= want_h) {
-            const cur_area: i64 = @as(i64, self.tile.w) * @as(i64, self.tile.h);
-            const want_area: i64 = @as(i64, want_w) * @as(i64, want_h);
-            if (cur_area > want_area * 4 and cur_area > 512 * 512) {
-                self.tile_shrink_streak +|= 1;
-                if (self.tile_shrink_streak < 64) return true;
-            } else {
-                self.tile_shrink_streak = 0;
-                return true;
-            }
+        const want_area: i64 = @as(i64, want_w) * @as(i64, want_h);
+        if (self.tile.buf.len > 0 and self.tile.is_f16 == want_f16 and
+            self.tile.w >= want_w and self.tile.h >= want_h and
+            @as(i64, self.tile.w) * @as(i64, self.tile.h) <= SwRenderBuf.WARM_MAX_PIXELS)
+        {
+            return true;
         }
         var alloc_w = want_w;
         var alloc_h = want_h;
-        if (self.tile.buf.len > 0 and self.tile.is_f16 == want_f16 and self.tile_shrink_streak < 64) {
+        if (want_area <= SwRenderBuf.WARM_MAX_PIXELS and self.tile.buf.len > 0 and self.tile.is_f16 == want_f16 and
+            @as(i64, self.tile.w) * @as(i64, self.tile.h) <= SwRenderBuf.WARM_MAX_PIXELS)
+        {
             if (self.tile.w > alloc_w) alloc_w = self.tile.w;
             if (self.tile.h > alloc_h) alloc_h = self.tile.h;
         }
-        if (!self.tile.ensureExactFormat(gpa, alloc_w, alloc_h, want_f16)) return false;
-        self.tile_shrink_streak = 0;
-        self.tile_unused_frames = 0;
-        return true;
+        return self.tile.ensureExactFormat(gpa, alloc_w, alloc_h, want_f16);
     }
 };
 
@@ -360,8 +323,10 @@ const TexView = struct {
     h: u32 = 0,
     stride: u32 = 0,
     is_f16: bool = false,
+    is_r8: bool = false,
 
     inline fn bpp(self: TexView) u32 {
+        if (self.is_r8) return 1;
         return if (self.is_f16) 8 else 4;
     }
 
@@ -1030,7 +995,7 @@ pub const NativeSoftware2D = struct {
         prims: []const n2d.GpuPrim,
         clips: []const n2d.GpuClip,
         cmds: []const n2d.GpuCmdC,
-        glyph_rgba: []const u8,
+        glyph_alpha: []const u8,
         glyph_w: u32,
         glyph_h: u32,
         grad_rgba: []const u8,
@@ -1052,9 +1017,12 @@ pub const NativeSoftware2D = struct {
             prims,
             clips,
             cmds,
-            glyph_rgba,
+            glyph_alpha,
             glyph_w,
             glyph_h,
+            &.{},
+            0,
+            0,
             grad_rgba,
             grad_w,
             grad_h,
@@ -1078,9 +1046,12 @@ pub const NativeSoftware2D = struct {
         prims: []const n2d.GpuPrim,
         clips: []const n2d.GpuClip,
         cmds: []const n2d.GpuCmdC,
-        glyph_rgba: []const u8,
+        glyph_alpha: []const u8,
         glyph_w: u32,
         glyph_h: u32,
+        glyph_color_rgba: []const u8,
+        glyph_color_w: u32,
+        glyph_color_h: u32,
         grad_rgba: []const u8,
         grad_w: u32,
         grad_h: u32,
@@ -1098,8 +1069,12 @@ pub const NativeSoftware2D = struct {
             if (!backing.ensureTileFormat(gpa, tile_w, tile_h, use_f16)) return false;
         }
 
-        const glyph_view: TexView = if (glyph_w > 0 and glyph_h > 0 and glyph_rgba.len >= @as(usize, glyph_w) * @as(usize, glyph_h) * 4)
-            .{ .ptr = glyph_rgba.ptr, .w = glyph_w, .h = glyph_h, .stride = glyph_w * 4, .is_f16 = false }
+        const glyph_view: TexView = if (glyph_w > 0 and glyph_h > 0 and glyph_alpha.len >= @as(usize, glyph_w) * @as(usize, glyph_h))
+            .{ .ptr = glyph_alpha.ptr, .w = glyph_w, .h = glyph_h, .stride = glyph_w, .is_r8 = true }
+        else
+            .{};
+        const glyph_color_view: TexView = if (glyph_color_w > 0 and glyph_color_h > 0 and glyph_color_rgba.len >= @as(usize, glyph_color_w) * @as(usize, glyph_color_h) * 4)
+            .{ .ptr = glyph_color_rgba.ptr, .w = glyph_color_w, .h = glyph_color_h, .stride = glyph_color_w * 4 }
         else
             .{};
         const grad_bpp: u32 = if (grad_is_f16) 8 else 4;
@@ -1142,6 +1117,7 @@ pub const NativeSoftware2D = struct {
                     const tex: TexView = switch (tk) {
                         .none => .{},
                         .glyph_atlas => glyph_view,
+                        .glyph_color_atlas => glyph_color_view,
                         .grad_atlas => grad_view,
                         .external_gpu => if (cmd.gpu_tex) |p| @as(*const TexView, @ptrCast(@alignCast(p))).* else .{},
                         .transient => blk: {
@@ -1332,15 +1308,8 @@ pub const NativeSoftware2D = struct {
             }
         }
 
-        if (is_tile) {
-            backing.tile_unused_frames = 0;
-        } else if (backing.tile.buf.len > 0) {
-            backing.tile_unused_frames +|= 1;
-            if (backing.tile_unused_frames >= SwRenderBuf.SHRINK_STREAK_LIMIT) {
-                backing.tile.destroy(gpa);
-                backing.tile_shrink_streak = 0;
-                backing.tile_unused_frames = 0;
-            }
+        if (!is_tile or @as(i64, backing.tile.w) * @as(i64, backing.tile.h) > SwRenderBuf.WARM_MAX_PIXELS) {
+            if (backing.tile.buf.len > 0) backing.tile.destroy(gpa);
         }
         for (0..MAX_LAYER_STACK) |li| {
             self.layer_pool[li].noteFrameUsage(gpa, frame_max_layer_w[li], frame_max_layer_h[li], use_f16);
@@ -2049,27 +2018,37 @@ fn rasterBatchTriangles(
                     .glyph_mask => {
                         const decode_srgb = (prim.flags & 128) != 0 and linear_mode > 0;
                         const ef_headroom: f32 = if (is_f16) headroom else 1.0;
+                        const is_color = (prim.flags & 1) != 0;
                         inline for (0..4) |lane| {
                             if (inside[lane] and clip_cov[lane] > 0.0) {
-                                var s = sampleTexRgba(tex, uv_x[lane], uv_y[lane], nearest);
-                                const cov = s[3] * clip_cov[lane];
-                                if (cov > 0.0) {
-                                    const vc = if (flat_color)
-                                        c0_vec
-                                    else
-                                        c0_vec * @as(Vec4f, @splat(w0_v[lane])) +
-                                            c1_vec * @as(Vec4f, @splat(w1_v[lane])) +
-                                            c2_vec * @as(Vec4f, @splat(w2_v[lane]));
-                                    if ((prim.flags & 1) != 0 and decode_srgb and s[3] > 1e-5) {
-                                        const inv_sa = 1.0 / s[3];
-                                        const lin = decodeSrgbToBackingSw(.{ s[0] * inv_sa, s[1] * inv_sa, s[2] * inv_sa }, linear_mode);
-                                        s = Vec4f{ @max(0.0, lin[0]) * s[3], @max(0.0, lin[1]) * s[3], @max(0.0, lin[2]) * s[3], s[3] };
+                                const vc = if (flat_color)
+                                    c0_vec
+                                else
+                                    c0_vec * @as(Vec4f, @splat(w0_v[lane])) +
+                                        c1_vec * @as(Vec4f, @splat(w1_v[lane])) +
+                                        c2_vec * @as(Vec4f, @splat(w2_v[lane]));
+                                if (is_color) {
+                                    var s = sampleTexRgba(tex, uv_x[lane], uv_y[lane], nearest);
+                                    const cov = s[3] * clip_cov[lane];
+                                    if (cov > 0.0) {
+                                        if (decode_srgb and s[3] > 1e-5) {
+                                            const inv_sa = 1.0 / s[3];
+                                            const lin = decodeSrgbToBackingSw(.{ s[0] * inv_sa, s[1] * inv_sa, s[2] * inv_sa }, linear_mode);
+                                            s = Vec4f{ @max(0.0, lin[0]) * s[3], @max(0.0, lin[1]) * s[3], @max(0.0, lin[2]) * s[3], s[3] };
+                                        }
+                                        const out_c = applyColorFilterSw(s, prim, ef_headroom) * @as(Vec4f, @splat(vc[3] * clip_cov[lane]));
+                                        blendPixel(rt.buf.ptr, row_px + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))), is_f16, headroom, out_c, cov, blend_kind);
                                     }
-                                    const out_c = if ((prim.flags & 1) != 0)
-                                        applyColorFilterSw(s, prim, ef_headroom) * @as(Vec4f, @splat(vc[3] * clip_cov[lane]))
+                                } else {
+                                    const alpha: f32 = if (tex.is_r8)
+                                        samplePlaneR8(tex.ptr.?, tex.w, tex.h, tex.stride, uv_x[lane], uv_y[lane], nearest)
                                     else
-                                        vc * @as(Vec4f, @splat(cov));
-                                    blendPixel(rt.buf.ptr, row_px + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))), is_f16, headroom, out_c, cov, blend_kind);
+                                        sampleTexRgba(tex, uv_x[lane], uv_y[lane], nearest)[3];
+                                    const cov = alpha * clip_cov[lane];
+                                    if (cov > 0.0) {
+                                        const out_c = vc * @as(Vec4f, @splat(cov));
+                                        blendPixel(rt.buf.ptr, row_px + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))), is_f16, headroom, out_c, cov, blend_kind);
+                                    }
                                 }
                             }
                         }
@@ -2705,6 +2684,9 @@ pub const SwPresenter = struct {
             self.glyph_atlas.pixels,
             self.glyph_atlas.width,
             self.glyph_atlas.height,
+            self.glyph_atlas.colorPixels(),
+            self.glyph_atlas.colorWidth(),
+            self.glyph_atlas.colorHeight(),
             if (self.grad_atlas.row_count > 0) self.grad_atlas.pixels else &.{},
             n2d.GRAD_RAMP_WIDTH,
             self.grad_atlas.height,
@@ -3332,30 +3314,22 @@ test "Golden Pixel Suite (Pure CPU SIMD): full 2D vector, gradients, outer/inset
     }
 }
 
-test "SwRenderBuf shrinks oversized allocations and frees idle buffers after 64 frames" {
+test "SwRenderBuf keeps small warm buffers and immediately frees oversized or unused buffers" {
     const gpa = std.testing.allocator;
     var buf: SwRenderBuf = .{};
     defer buf.destroy(gpa);
 
-    try std.testing.expect(buf.ensureGrowOnlyFormat(gpa, 512, 512, false));
-    const peak_len = buf.buf.len;
-    try std.testing.expectEqual(@as(usize, 512 * 512 * 4), peak_len);
+    // Warm size (<= 512x512) stays retained while used.
+    try std.testing.expect(buf.ensureGrowOnlyFormat(gpa, 256, 256, false));
+    buf.noteFrameUsage(gpa, 256, 256, false);
+    try std.testing.expectEqual(@as(usize, 256 * 256 * 4), buf.buf.len);
 
-    // 63 small frames should not shrink yet.
-    var i: usize = 0;
-    while (i < 63) : (i += 1) {
-        buf.noteFrameUsage(gpa, 64, 64, false);
-    }
-    try std.testing.expectEqual(peak_len, buf.buf.len);
+    // Unused frame immediately releases without waiting 64 frames.
+    buf.noteFrameUsage(gpa, 0, 0, false);
+    try std.testing.expectEqual(@as(usize, 0), buf.buf.len);
 
-    // 64th small frame shrinks.
-    buf.noteFrameUsage(gpa, 64, 64, false);
-    try std.testing.expect(buf.buf.len < peak_len);
-
-    // 64 unused frames release completely.
-    i = 0;
-    while (i < 64) : (i += 1) {
-        buf.noteFrameUsage(gpa, 0, 0, false);
-    }
+    // Oversized (> 512x512) transient allocation is immediately released at end of frame.
+    try std.testing.expect(buf.ensureGrowOnlyFormat(gpa, 1024, 1024, false));
+    buf.noteFrameUsage(gpa, 1024, 1024, false);
     try std.testing.expectEqual(@as(usize, 0), buf.buf.len);
 }

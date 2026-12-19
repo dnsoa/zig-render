@@ -61,6 +61,7 @@ enum {
   ZR_TEX_GRAD_ATLAS = 2,
   ZR_TEX_EXTERNAL_GPU = 3,
   ZR_TEX_TRANSIENT = 4,
+  ZR_TEX_GLYPH_COLOR_ATLAS = 5,
 };
 
 enum {
@@ -124,7 +125,7 @@ typedef struct Zr2DUniforms {
 } Zr2DUniforms;
 
 #define ZR_BLUR_MAX_TAPS 25
-#define ZR_RING_SLOTS 3
+#define ZR_RING_SLOTS 2
 
 typedef struct ZrBlurUniforms {
   float dst_size[2];
@@ -548,8 +549,8 @@ static NSString* const kZrNative2DMslSource = @
     "    }\n"
     "  } else if (prim.kind == 8) {\n"
     "    float4 s = tex0.sample(samp, in.uv);\n"
-    "    geom_cov = s.a;\n"
     "    if ((prim.flags & 1) != 0) {\n"
+    "      geom_cov = s.a;\n"
     "      float4 s_col = s;\n"
     "      if ((prim.flags & 128) != 0 && linear_mode > 0) {\n"
     "        float a = clamp(s.a, 0.0, 1.0);\n"
@@ -559,7 +560,9 @@ static NSString* const kZrNative2DMslSource = @
     "      float4 c = zrApplyColorFilter(s_col, prim.flags, prim.rect, prim.radii, prim.p0, prim.p1, prim.aux_rect, linear_mode);\n"
     "      out_col = c * in.color.a;\n"
     "    } else {\n"
-    "      out_col = in.color * s.a;\n"
+    "      float alpha = ((prim.flags & 2) != 0) ? s.a : s.r;\n"
+    "      geom_cov = alpha;\n"
+    "      out_col = in.color * alpha;\n"
     "    }\n"
     "  } else if (prim.kind == 9) {\n"
     "    float d = zrRRectSdf(in.uv, prim.rect, prim.radii);\n"
@@ -703,13 +706,6 @@ typedef struct ZrBlendUniforms {
   id<MTLBuffer> _vertRing[ZR_RING_SLOTS];
   id<MTLBuffer> _primRing[ZR_RING_SLOTS];
   id<MTLBuffer> _clipRing[ZR_RING_SLOTS];
-  uint8_t _vertShrinkStreak[ZR_RING_SLOTS];
-  uint8_t _primShrinkStreak[ZR_RING_SLOTS];
-  uint8_t _clipShrinkStreak[ZR_RING_SLOTS];
-  uint8_t _layerUnusedFrames[ZR_MAX_LAYER_STACK];
-  uint8_t _layerShrinkStreak[ZR_MAX_LAYER_STACK];
-  uint8_t _blurUnusedFrames;
-  uint8_t _blurShrinkStreak;
   dispatch_semaphore_t _inFlightSem;
   int _ringIdx;
   _Atomic int _deviceLost;
@@ -732,6 +728,7 @@ typedef struct ZrBlendUniforms {
 @property(nonatomic, strong, nullable) id<MTLSamplerState> nearestSampler;
 @property(nonatomic, strong, nullable) id<MTLTexture> whiteTex;
 @property(nonatomic, strong, nullable) id<MTLTexture> glyphTex;
+@property(nonatomic, strong, nullable) id<MTLTexture> glyphColorTex;
 @property(nonatomic, strong, nullable) id<MTLTexture> gradTex;
 @property(nonatomic, strong, nullable) id<MTLTexture> blurPing;
 @property(nonatomic, strong, nullable) id<MTLTexture> blurPong;
@@ -739,7 +736,10 @@ typedef struct ZrBlendUniforms {
 @property(nonatomic, assign) int lastStatus;
 @end
 
-static const uint8_t ZR_SHRINK_STREAK_LIMIT = 64u;
+static const NSUInteger ZR_WARM_VERT_BYTES = 128u * 1024u;
+static const NSUInteger ZR_WARM_PRIM_BYTES = 64u * 1024u;
+static const NSUInteger ZR_WARM_CLIP_BYTES = 16u * 1024u;
+static const int64_t ZR_WARM_RT_MAX_PIXELS = 512LL * 512LL;
 
 static NSUInteger zrRoundBufferSize(NSUInteger byteLen) {
   if (byteLen <= 65536u) {
@@ -752,44 +752,25 @@ static NSUInteger zrRoundBufferSize(NSUInteger byteLen) {
 
 static id<MTLBuffer> zrUploadRingBuffer(id<MTLDevice> dev,
                                         id<MTLBuffer> __strong* slot,
-                                        uint8_t* streak,
                                         const void* src,
-                                        NSUInteger byteLen) {
-  id<MTLBuffer> buf = *slot;
-  if (src == NULL || byteLen == 0) {
-    if (buf != nil && buf.length > 65536u) {
-      if (*streak < 255u) *streak += 1u;
-      if (*streak >= ZR_SHRINK_STREAK_LIMIT) {
-        *slot = nil;
-        *streak = 0u;
-      }
-    } else {
-      *streak = 0u;
-    }
-    return nil;
-  }
-  if (buf != nil && buf.device == dev && buf.length >= byteLen) {
-    if (buf.length > 65536u && buf.length > byteLen * 4u) {
-      if (*streak < 255u) *streak += 1u;
-      if (*streak >= ZR_SHRINK_STREAK_LIMIT) {
-        NSUInteger newLen = zrRoundBufferSize(byteLen);
-        if (newLen < buf.length) {
-          id<MTLBuffer> smaller = [dev newBufferWithLength:newLen options:MTLResourceStorageModeShared];
-          if (smaller != nil) {
-            buf = smaller;
-            *slot = smaller;
-          }
-        }
-        *streak = 0u;
-      }
-    } else {
-      *streak = 0u;
-    }
-  } else {
+                                        NSUInteger byteLen,
+                                        NSUInteger warmCap) {
+  if (src == NULL || byteLen == 0) return nil;
+  if (byteLen > warmCap) {
+    // Transient command-buffer-scoped upload buffer (Impeller HostBuffer style):
+    // freed automatically when the command buffer completes, even at 0 FPS idle.
     NSUInteger allocLen = zrRoundBufferSize(byteLen);
+    id<MTLBuffer> transient = [dev newBufferWithLength:allocLen options:MTLResourceStorageModeShared];
+    if (transient == nil) return nil;
+    memcpy(transient.contents, src, byteLen);
+    return transient;
+  }
+  id<MTLBuffer> buf = *slot;
+  if (buf == nil || buf.device != dev || buf.length < byteLen || buf.length > warmCap) {
+    NSUInteger allocLen = zrRoundBufferSize(byteLen);
+    if (allocLen > warmCap) allocLen = warmCap;
     buf = [dev newBufferWithLength:allocLen options:MTLResourceStorageModeShared];
     *slot = buf;
-    *streak = 0u;
     if (buf == nil) return nil;
   }
   memcpy(buf.contents, src, byteLen);
@@ -820,23 +801,17 @@ static id<MTLBuffer> zrUploadRingBuffer(id<MTLDevice> dev,
 
   if (_device != dev) {
     _glyphTex = nil;
+    _glyphColorTex = nil;
     _gradTex = nil;
     _blurPing = nil;
     _blurPong = nil;
     for (int i = 0; i < ZR_MAX_LAYER_STACK; ++i) {
       _layerPool[i] = nil;
-      _layerUnusedFrames[i] = 0;
-      _layerShrinkStreak[i] = 0;
     }
-    _blurUnusedFrames = 0;
-    _blurShrinkStreak = 0;
     for (int i = 0; i < ZR_RING_SLOTS; ++i) {
       _vertRing[i] = nil;
       _primRing[i] = nil;
       _clipRing[i] = nil;
-      _vertShrinkStreak[i] = 0;
-      _primShrinkStreak[i] = 0;
-      _clipShrinkStreak[i] = 0;
     }
 
     MTLSamplerDescriptor* sdesc = [[MTLSamplerDescriptor alloc] init];
@@ -1061,15 +1036,17 @@ static id<MTLBuffer> zrUploadRingBuffer(id<MTLDevice> dev,
 }
 
 - (void)syncAtlasTexture:(id<MTLTexture> __strong*)ioTex
-                    rgba:(const uint8_t*)rgba
+                    data:(const uint8_t*)data
                    width:(uint32_t)w
                   height:(uint32_t)h
                  dirtyY0:(uint32_t)dirtyY0
                  dirtyY1:(uint32_t)dirtyY1
-                   isF16:(BOOL)isF16 {
-  if (_device == nil || rgba == NULL || w == 0 || h == 0) return;
-  MTLPixelFormat expectedFmt = isF16 ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm;
-  size_t bpp = isF16 ? 8u : 4u;
+              formatMode:(int)formatMode {
+  if (_device == nil || data == NULL || w == 0 || h == 0) return;
+  MTLPixelFormat expectedFmt =
+      (formatMode == 2) ? MTLPixelFormatR8Unorm
+                        : (formatMode == 1 ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm);
+  size_t bpp = (formatMode == 2) ? 1u : (formatMode == 1 ? 8u : 4u);
   id<MTLTexture> tex = *ioTex;
   BOOL recreated = NO;
   if (tex == nil || (uint32_t)tex.width != w || (uint32_t)tex.height != h ||
@@ -1090,7 +1067,7 @@ static id<MTLBuffer> zrUploadRingBuffer(id<MTLDevice> dev,
   if (y1 > y0) {
     [tex replaceRegion:MTLRegionMake2D(0, y0, w, y1 - y0)
            mipmapLevel:0
-             withBytes:(rgba + (size_t)y0 * (size_t)w * bpp)
+             withBytes:(data + (size_t)y0 * (size_t)w * bpp)
            bytesPerRow:(size_t)w * bpp];
   }
 }
@@ -1140,23 +1117,17 @@ void zrMetalNative2DReset(void* renderer_ptr) {
     r.nearestSampler = nil;
     r.whiteTex = nil;
     r.glyphTex = nil;
+    r.glyphColorTex = nil;
     r.gradTex = nil;
     r.blurPing = nil;
     r.blurPong = nil;
     for (int i = 0; i < ZR_MAX_LAYER_STACK; ++i) {
       r->_layerPool[i] = nil;
-      r->_layerUnusedFrames[i] = 0;
-      r->_layerShrinkStreak[i] = 0;
     }
-    r->_blurUnusedFrames = 0;
-    r->_blurShrinkStreak = 0;
     for (int i = 0; i < ZR_RING_SLOTS; ++i) {
       r->_vertRing[i] = nil;
       r->_primRing[i] = nil;
       r->_clipRing[i] = nil;
-      r->_vertShrinkStreak[i] = 0;
-      r->_primShrinkStreak[i] = 0;
-      r->_clipShrinkStreak[i] = 0;
     }
     r.device = nil;
     r.psoFormat = MTLPixelFormatInvalid;
@@ -1351,11 +1322,16 @@ int zrMetalNative2DRenderWithPipeline(
     uint32_t clip_count,
     const ZrGpuCmdC* cmds,
     uint32_t cmd_count,
-    const uint8_t* glyph_rgba,
+    const uint8_t* glyph_alpha,
     uint32_t glyph_w,
     uint32_t glyph_h,
     uint32_t glyph_dirty_y0,
     uint32_t glyph_dirty_y1,
+    const uint8_t* glyph_color_rgba,
+    uint32_t glyph_color_w,
+    uint32_t glyph_color_h,
+    uint32_t glyph_color_dirty_y0,
+    uint32_t glyph_color_dirty_y1,
     const uint8_t* grad_rgba,
     uint32_t grad_w,
     uint32_t grad_h,
@@ -1436,26 +1412,37 @@ int zrMetalNative2DRenderWithPipeline(
       return 0;
     }
 
-    if (glyph_rgba != NULL && glyph_w > 0 && glyph_h > 0) {
+    if (glyph_alpha != NULL && glyph_w > 0 && glyph_h > 0) {
       id<MTLTexture> gTex = r.glyphTex;
       [r syncAtlasTexture:&gTex
-                     rgba:glyph_rgba
+                     data:glyph_alpha
                     width:glyph_w
                    height:glyph_h
                   dirtyY0:glyph_dirty_y0
                   dirtyY1:glyph_dirty_y1
-                    isF16:NO];
+               formatMode:2];
       r.glyphTex = gTex;
+    }
+    if (glyph_color_rgba != NULL && glyph_color_w > 0 && glyph_color_h > 0) {
+      id<MTLTexture> gcTex = r.glyphColorTex;
+      [r syncAtlasTexture:&gcTex
+                     data:glyph_color_rgba
+                    width:glyph_color_w
+                   height:glyph_color_h
+                  dirtyY0:glyph_color_dirty_y0
+                  dirtyY1:glyph_color_dirty_y1
+               formatMode:0];
+      r.glyphColorTex = gcTex;
     }
     if (grad_rgba != NULL && grad_w > 0 && grad_h > 0) {
       id<MTLTexture> grTex = r.gradTex;
       [r syncAtlasTexture:&grTex
-                     rgba:grad_rgba
+                     data:grad_rgba
                     width:grad_w
                    height:grad_h
                   dirtyY0:0
                   dirtyY1:grad_dirty_rows
-                    isF16:(grad_is_f16 != 0)];
+               formatMode:(grad_is_f16 != 0 ? 1 : 0)];
       r.gradTex = grTex;
     }
 
@@ -1503,14 +1490,16 @@ int zrMetalNative2DRenderWithPipeline(
     dummy_clip.parent_idx = -1;
 
     id<MTLBuffer> vertBuf = zrUploadRingBuffer(
-        dev, &r->_vertRing[ringSlot], &r->_vertShrinkStreak[ringSlot],
-        (vert_count > 0 ? verts : NULL), (NSUInteger)vert_count * sizeof(ZrGpuVertex));
+        dev, &r->_vertRing[ringSlot],
+        (vert_count > 0 ? verts : NULL), (NSUInteger)vert_count * sizeof(ZrGpuVertex),
+        ZR_WARM_VERT_BYTES);
     id<MTLBuffer> primBuf = zrUploadRingBuffer(
-        dev, &r->_primRing[ringSlot], &r->_primShrinkStreak[ringSlot],
-        (prim_count > 0 ? prims : NULL), (NSUInteger)prim_count * sizeof(ZrGpuPrim));
+        dev, &r->_primRing[ringSlot],
+        (prim_count > 0 ? prims : NULL), (NSUInteger)prim_count * sizeof(ZrGpuPrim),
+        ZR_WARM_PRIM_BYTES);
     id<MTLBuffer> clipBuf = (clip_count > 0 && clips != NULL)
-        ? zrUploadRingBuffer(dev, &r->_clipRing[ringSlot], &r->_clipShrinkStreak[ringSlot], clips, (NSUInteger)clip_count * sizeof(ZrGpuClip))
-        : zrUploadRingBuffer(dev, &r->_clipRing[ringSlot], &r->_clipShrinkStreak[ringSlot], &dummy_clip, sizeof(ZrGpuClip));
+        ? zrUploadRingBuffer(dev, &r->_clipRing[ringSlot], clips, (NSUInteger)clip_count * sizeof(ZrGpuClip), ZR_WARM_CLIP_BYTES)
+        : zrUploadRingBuffer(dev, &r->_clipRing[ringSlot], &dummy_clip, sizeof(ZrGpuClip), ZR_WARM_CLIP_BYTES);
 
     id<MTLCommandBuffer> cb = [b.commandQueue commandBuffer];
     if (cb == nil) {
@@ -1595,6 +1584,8 @@ int zrMetalNative2DRenderWithPipeline(
         id<MTLTexture> bindTex = r.whiteTex;
         if (cmd->tex_kind == ZR_TEX_GLYPH_ATLAS && r.glyphTex != nil) {
           bindTex = r.glyphTex;
+        } else if (cmd->tex_kind == ZR_TEX_GLYPH_COLOR_ATLAS && r.glyphColorTex != nil) {
+          bindTex = r.glyphColorTex;
         } else if (cmd->tex_kind == ZR_TEX_GRAD_ATLAS && r.gradTex != nil) {
           bindTex = r.gradTex;
         } else if (cmd->tex_kind == ZR_TEX_EXTERNAL_GPU && cmd->gpu_tex != NULL) {
@@ -2089,74 +2080,36 @@ int zrMetalNative2DRenderWithPipeline(
           [blit endEncoding];
         }
       }
+      if (tile != nil && (int64_t)tile.width * (int64_t)tile.height > ZR_WARM_RT_MAX_PIXELS) {
+        b.tileTexture = nil;
+        b.tileWidth = 0;
+        b.tileHeight = 0;
+      }
     } else {
       b.backingValid = YES;
       if (b.tileTexture != nil) {
-        if (b.tileUnusedFrames < 255u) b.tileUnusedFrames += 1u;
-        if (b.tileUnusedFrames >= ZR_SHRINK_STREAK_LIMIT) {
-          b.tileTexture = nil;
-          b.tileWidth = 0;
-          b.tileHeight = 0;
-          b.tileShrinkStreak = 0;
-          b.tileUnusedFrames = 0u;
-        }
+        b.tileTexture = nil;
+        b.tileWidth = 0;
+        b.tileHeight = 0;
       }
     }
 
+    // Frame-scoped transient render target reclamation (Impeller RenderTargetCache style):
+    // unused targets and oversized (> 512x512) offscreens are released immediately so 0-FPS idle
+    // never pins multi-MB Private textures; the command buffer retains them until GPU completion.
     for (int d = 0; d < ZR_MAX_LAYER_STACK; ++d) {
       id<MTLTexture> lt = r->_layerPool[d];
-      if (lt == nil) {
-        r->_layerUnusedFrames[d] = 0;
-        r->_layerShrinkStreak[d] = 0;
-        continue;
-      }
-      if (frameMaxLayerW[d] > 0 && frameMaxLayerH[d] > 0) {
-        r->_layerUnusedFrames[d] = 0;
-        int64_t curArea = (int64_t)lt.width * (int64_t)lt.height;
-        int64_t wantW = (int64_t)((frameMaxLayerW[d] + 63) & ~63);
-        int64_t wantH = (int64_t)((frameMaxLayerH[d] + 63) & ~63);
-        if (curArea > wantW * wantH * 4LL && curArea > 256LL * 256LL) {
-          if (r->_layerShrinkStreak[d] < 255u) r->_layerShrinkStreak[d] += 1u;
-          if (r->_layerShrinkStreak[d] >= ZR_SHRINK_STREAK_LIMIT) {
-            r->_layerPool[d] = nil;
-            r->_layerShrinkStreak[d] = 0;
-          }
-        } else {
-          r->_layerShrinkStreak[d] = 0;
-        }
-      } else {
-        r->_layerShrinkStreak[d] = 0;
-        if (r->_layerUnusedFrames[d] < 255u) r->_layerUnusedFrames[d] += 1u;
-        if (r->_layerUnusedFrames[d] >= ZR_SHRINK_STREAK_LIMIT) {
-          r->_layerPool[d] = nil;
-          r->_layerUnusedFrames[d] = 0;
-        }
+      if (lt == nil) continue;
+      if (frameMaxLayerW[d] == 0 || frameMaxLayerH[d] == 0 ||
+          (int64_t)lt.width * (int64_t)lt.height > ZR_WARM_RT_MAX_PIXELS) {
+        r->_layerPool[d] = nil;
       }
     }
     if (r.blurPing != nil || r.blurPong != nil) {
-      if (frameMaxBlurW > 0 && frameMaxBlurH > 0 && r.blurPing != nil) {
-        r->_blurUnusedFrames = 0;
-        int64_t curArea = (int64_t)r.blurPing.width * (int64_t)r.blurPing.height;
-        int64_t wantW = (int64_t)((frameMaxBlurW + 63) & ~63);
-        int64_t wantH = (int64_t)((frameMaxBlurH + 63) & ~63);
-        if (curArea > wantW * wantH * 4LL && curArea > 256LL * 256LL) {
-          if (r->_blurShrinkStreak < 255u) r->_blurShrinkStreak += 1u;
-          if (r->_blurShrinkStreak >= ZR_SHRINK_STREAK_LIMIT) {
-            r.blurPing = nil;
-            r.blurPong = nil;
-            r->_blurShrinkStreak = 0;
-          }
-        } else {
-          r->_blurShrinkStreak = 0;
-        }
-      } else {
-        r->_blurShrinkStreak = 0;
-        if (r->_blurUnusedFrames < 255u) r->_blurUnusedFrames += 1u;
-        if (r->_blurUnusedFrames >= ZR_SHRINK_STREAK_LIMIT) {
-          r.blurPing = nil;
-          r.blurPong = nil;
-          r->_blurUnusedFrames = 0;
-        }
+      if (frameMaxBlurW == 0 || frameMaxBlurH == 0 || r.blurPing == nil ||
+          (int64_t)r.blurPing.width * (int64_t)r.blurPing.height > ZR_WARM_RT_MAX_PIXELS) {
+        r.blurPing = nil;
+        r.blurPong = nil;
       }
     }
 
@@ -2280,6 +2233,7 @@ int zrMetalNative2DRender(
       is_tile, tile_w, tile_h, regions, region_count, quads, quad_count,
       verts, vert_count, prims, prim_count, clips, clip_count, cmds, cmd_count,
       glyph_rgba, glyph_w, glyph_h, glyph_dirty_y0, glyph_dirty_y1,
+      NULL, 0, 0, 0, 0,
       grad_rgba, grad_w, grad_h, grad_dirty_rows, 0,
       transients, transient_count, 0, 0, 0, 203.0f, 1.0f);
 }

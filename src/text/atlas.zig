@@ -13,11 +13,16 @@ const is_win_dwrite = types.is_win_dwrite;
 // ---- Generational LRU Region + Best-Height-Fit Shelf RGBA8 Glyph Atlas ------
 
 pub const ATLAS_WIDTH: u32 = 1024;
-pub const INITIAL_ATLAS_HEIGHT: u32 = 512;
+pub const INITIAL_ATLAS_HEIGHT: u32 = 256;
 pub const MAX_ATLAS_HEIGHT: u32 = 4096;
+pub const COLOR_ATLAS_WIDTH: u32 = 512;
+pub const INITIAL_COLOR_HEIGHT: u32 = 256;
+pub const MAX_COLOR_HEIGHT: u32 = 2048;
 pub const REGION_HEIGHT: u32 = 256;
 pub const MAX_REGIONS: usize = MAX_ATLAS_HEIGHT / REGION_HEIGHT;
+pub const MAX_COLOR_REGIONS: usize = MAX_COLOR_HEIGHT / REGION_HEIGHT;
 pub const MAX_ATLAS_GLYPH_W: u32 = ATLAS_WIDTH - 2;
+pub const MAX_COLOR_GLYPH_W: u32 = COLOR_ATLAS_WIDTH - 2;
 pub const MAX_ATLAS_GLYPH_H: u32 = REGION_HEIGHT - 2;
 const MAX_SHELVES_PER_REGION: usize = REGION_HEIGHT / 8;
 
@@ -92,15 +97,50 @@ fn clampI16(v: i32) i16 {
     return @intCast(std.math.clamp(v, std.math.minInt(i16), std.math.maxInt(i16)));
 }
 
+pub const ColorPlane = struct {
+    width: u32 = COLOR_ATLAS_WIDTH,
+    height: u32 = 0,
+    pixels: []u8 = &.{},
+    regions: [MAX_COLOR_REGIONS]Region,
+    dirty_y0: u32 = std.math.maxInt(u32),
+    dirty_y1: u32 = 0,
+
+    pub fn init() ColorPlane {
+        var regs: [MAX_COLOR_REGIONS]Region = @splat(.{});
+        for (&regs, 0..) |*r, i| {
+            r.y_start = @intCast(i * REGION_HEIGHT);
+        }
+        return .{ .regions = regs };
+    }
+
+    pub fn hasDirty(self: *const ColorPlane) bool {
+        return self.dirty_y1 > self.dirty_y0 and self.pixels.len > 0;
+    }
+
+    pub fn clearDirty(self: *ColorPlane) void {
+        self.dirty_y0 = std.math.maxInt(u32);
+        self.dirty_y1 = 0;
+    }
+
+    pub fn markAllDirty(self: *ColorPlane) void {
+        if (self.height > 0 and self.pixels.len > 0) {
+            self.dirty_y0 = 0;
+            self.dirty_y1 = self.height;
+        }
+    }
+};
+
 pub const GlyphAtlas = struct {
     gpa: std.mem.Allocator,
     width: u32 = ATLAS_WIDTH,
     height: u32 = 0,
+    /// R8Unorm (1 byte/pixel) monochrome alpha mask storage.
     pixels: []u8 = &.{},
     entries: std.AutoHashMapUnmanaged(GlyphKey, AtlasEntry) = .empty,
     scratch: std.ArrayListUnmanaged(u8) = .empty,
 
     regions: [MAX_REGIONS]Region,
+    color: ColorPlane,
     current_frame: u64 = 1,
     dirty_y0: u32 = std.math.maxInt(u32),
     dirty_y1: u32 = 0,
@@ -119,14 +159,19 @@ pub const GlyphAtlas = struct {
         return .{
             .gpa = gpa,
             .regions = regs,
+            .color = ColorPlane.init(),
         };
     }
 
     pub fn deinit(self: *GlyphAtlas) void {
         if (self.pixels.len > 0) self.gpa.free(self.pixels);
+        if (self.color.pixels.len > 0) self.gpa.free(self.color.pixels);
         self.entries.deinit(self.gpa);
         self.scratch.deinit(self.gpa);
         for (&self.regions) |*r| {
+            r.keys.deinit(self.gpa);
+        }
+        for (&self.color.regions) |*r| {
             r.keys.deinit(self.gpa);
         }
         self.* = init(self.gpa);
@@ -147,6 +192,15 @@ pub const GlyphAtlas = struct {
         }
         self.dirty_y0 = 0;
         self.dirty_y1 = self.height;
+        if (self.color.pixels.len > 0) @memset(self.color.pixels, 0);
+        for (&self.color.regions) |*r| {
+            r.keys.clearRetainingCapacity();
+            r.next_y = 1;
+            r.shelf_count = 0;
+            r.last_used_frame = 0;
+        }
+        self.color.dirty_y0 = 0;
+        self.color.dirty_y1 = self.color.height;
         self.full_hit = false;
         self.full_reset_count += 1;
     }
@@ -154,6 +208,7 @@ pub const GlyphAtlas = struct {
     pub fn clearDirty(self: *GlyphAtlas) void {
         self.dirty_y0 = std.math.maxInt(u32);
         self.dirty_y1 = 0;
+        self.color.clearDirty();
     }
 
     pub fn hasDirty(self: *const GlyphAtlas) bool {
@@ -165,35 +220,82 @@ pub const GlyphAtlas = struct {
             self.dirty_y0 = 0;
             self.dirty_y1 = self.height;
         }
+        self.color.markAllDirty();
     }
 
-    fn ensureHeight(self: *GlyphAtlas, min_h: u32) !bool {
-        if (min_h <= self.height) return false;
-        if (min_h > MAX_ATLAS_HEIGHT) {
-            self.full_hit = true;
+    pub fn colorPixels(self: *const GlyphAtlas) []const u8 {
+        return self.color.pixels;
+    }
+
+    pub fn colorWidth(self: *const GlyphAtlas) u32 {
+        return self.color.width;
+    }
+
+    pub fn colorHeight(self: *const GlyphAtlas) u32 {
+        return self.color.height;
+    }
+
+    pub fn hasColorDirty(self: *const GlyphAtlas) bool {
+        return self.color.hasDirty();
+    }
+
+    pub fn colorDirtyY0(self: *const GlyphAtlas) u32 {
+        return self.color.dirty_y0;
+    }
+
+    pub fn colorDirtyY1(self: *const GlyphAtlas) u32 {
+        return self.color.dirty_y1;
+    }
+
+    fn ensurePlaneHeight(
+        gpa: std.mem.Allocator,
+        pixels: *[]u8,
+        height: *u32,
+        dirty_y0: *u32,
+        dirty_y1: *u32,
+        width: u32,
+        init_h: u32,
+        max_h: u32,
+        bpp: usize,
+        min_h: u32,
+        full_hit: *bool,
+    ) !bool {
+        if (min_h <= height.*) return false;
+        if (min_h > max_h) {
+            full_hit.* = true;
             return error.GlyphAtlasFull;
         }
 
-        var new_h: u32 = if (self.height == 0) INITIAL_ATLAS_HEIGHT else self.height * 2;
+        var new_h: u32 = if (height.* == 0) init_h else height.* * 2;
         while (new_h < min_h) new_h *= 2;
-        if (new_h > MAX_ATLAS_HEIGHT) new_h = MAX_ATLAS_HEIGHT;
+        if (new_h > max_h) new_h = max_h;
 
-        const new_len = @as(usize, ATLAS_WIDTH) * @as(usize, new_h) * 4;
-        const new_buf = try self.gpa.alloc(u8, new_len);
+        const new_len = @as(usize, width) * @as(usize, new_h) * bpp;
+        const new_buf = try gpa.alloc(u8, new_len);
         @memset(new_buf, 0);
-        if (self.pixels.len > 0) {
-            @memcpy(new_buf[0..self.pixels.len], self.pixels);
-            self.gpa.free(self.pixels);
+        if (pixels.*.len > 0) {
+            @memcpy(new_buf[0..pixels.*.len], pixels.*);
+            gpa.free(pixels.*);
         }
-        self.pixels = new_buf;
-        self.height = new_h;
-        self.dirty_y0 = 0;
-        self.dirty_y1 = new_h;
+        pixels.* = new_buf;
+        height.* = new_h;
+        dirty_y0.* = 0;
+        dirty_y1.* = new_h;
         return true;
     }
 
-    fn evictRegion(self: *GlyphAtlas, victim_idx: usize) void {
-        const r = &self.regions[victim_idx];
+    fn evictPlaneRegion(
+        self: *GlyphAtlas,
+        regions: []Region,
+        pixels: []u8,
+        height: u32,
+        dirty_y0: *u32,
+        dirty_y1: *u32,
+        width: u32,
+        bpp: usize,
+        victim_idx: usize,
+    ) void {
+        const r = &regions[victim_idx];
         for (r.keys.items) |k| {
             _ = self.entries.remove(k);
         }
@@ -201,13 +303,13 @@ pub const GlyphAtlas = struct {
         r.keys.clearRetainingCapacity();
 
         const y0: u32 = r.y_start;
-        const y1: u32 = @min(y0 + REGION_HEIGHT, self.height);
-        if (y1 > y0 and self.pixels.len > 0) {
-            const row_bytes = @as(usize, ATLAS_WIDTH) * 4;
+        const y1: u32 = @min(y0 + REGION_HEIGHT, height);
+        if (y1 > y0 and pixels.len > 0) {
+            const row_bytes = @as(usize, width) * bpp;
             const off0 = @as(usize, y0) * row_bytes;
-            const off1 = @min(@as(usize, y1) * row_bytes, self.pixels.len);
+            const off1 = @min(@as(usize, y1) * row_bytes, pixels.len);
             if (off1 > off0) {
-                @memset(self.pixels[off0..off1], 0);
+                @memset(pixels[off0..off1], 0);
             }
         }
 
@@ -215,20 +317,24 @@ pub const GlyphAtlas = struct {
         r.shelf_count = 0;
         r.last_used_frame = self.current_frame;
         if (y1 > y0) {
-            self.dirty_y0 = @min(self.dirty_y0, y0);
-            self.dirty_y1 = @max(self.dirty_y1, y1);
+            dirty_y0.* = @min(dirty_y0.*, y0);
+            dirty_y1.* = @max(dirty_y1.*, y1);
         }
         self.eviction_count += 1;
     }
 
+    fn evictRegion(self: *GlyphAtlas, victim_idx: usize) void {
+        self.evictPlaneRegion(&self.regions, self.pixels, self.height, &self.dirty_y0, &self.dirty_y1, ATLAS_WIDTH, 1, victim_idx);
+    }
+
     fn openShelfAndAlloc(
-        self: *GlyphAtlas,
+        regions: []Region,
         region_idx: usize,
         pad_w: u32,
         pad_h: u32,
         grew_from_h: ?u32,
     ) AllocSlot {
-        const r = &self.regions[region_idx];
+        const r = &regions[region_idx];
         const sy: u32 = r.next_y;
         const rem: u32 = REGION_HEIGHT - sy;
         const sh_quant: u32 = (pad_h + 7) & ~@as(u32, 7);
@@ -249,7 +355,11 @@ pub const GlyphAtlas = struct {
     }
 
     fn tryAllocInTier(
-        self: *GlyphAtlas,
+        regions: []Region,
+        width: u32,
+        height: u32,
+        max_h: u32,
+        current_frame: u64,
         active_regions: usize,
         pad_w: u32,
         pad_h: u32,
@@ -267,19 +377,19 @@ pub const GlyphAtlas = struct {
         const max_acceptable_h = @max(pad_h * 2, pad_h + 8);
 
         for (0..active_regions) |ri| {
-            const r = &self.regions[ri];
-            const is_warm_or_empty = (r.keys.items.len == 0) or (self.current_frame <= r.last_used_frame + 2);
+            const r = &regions[ri];
+            const is_warm_or_empty = (r.keys.items.len == 0) or (current_frame <= r.last_used_frame + 2);
             if (tier1) {
                 if (!is_warm_or_empty) continue;
             } else {
                 if (is_warm_or_empty) continue;
-                if (self.height >= MAX_ATLAS_HEIGHT and r.next_y > REGION_HEIGHT / 2) continue;
+                if (height >= max_h and r.next_y > REGION_HEIGHT / 2) continue;
             }
 
             const sc: usize = r.shelf_count;
             for (0..sc) |si| {
                 const s = r.shelves[si];
-                if (@as(u32, s.x) + pad_w <= ATLAS_WIDTH and pad_h <= s.h and s.h <= max_acceptable_h) {
+                if (@as(u32, s.x) + pad_w <= width and pad_h <= s.h and s.h <= max_acceptable_h) {
                     const waste = @as(u32, s.h) - pad_h;
                     if (best_shelf_reg == null or
                         waste < best_waste or
@@ -294,7 +404,7 @@ pub const GlyphAtlas = struct {
             }
 
             if (@as(u32, r.next_y) + pad_h <= REGION_HEIGHT and sc < MAX_SHELVES_PER_REGION) {
-                const prio: u8 = if (r.last_used_frame == self.current_frame)
+                const prio: u8 = if (r.last_used_frame == current_frame)
                     2
                 else if (r.keys.items.len > 0)
                     1
@@ -312,7 +422,7 @@ pub const GlyphAtlas = struct {
         }
 
         if (best_shelf_reg) |ri| {
-            const r = &self.regions[ri];
+            const r = &regions[ri];
             const s = &r.shelves[best_shelf_idx];
             const rx: u32 = s.x;
             const ry: u32 = @as(u32, r.y_start) + @as(u32, s.y);
@@ -326,46 +436,51 @@ pub const GlyphAtlas = struct {
         }
 
         if (best_new_reg) |ri| {
-            return self.openShelfAndAlloc(ri, pad_w, pad_h, null);
+            return openShelfAndAlloc(regions, ri, pad_w, pad_h, null);
         }
 
         return null;
     }
 
-    fn allocRect(self: *GlyphAtlas, w: u32, h: u32) !AllocSlot {
+    fn allocRect(self: *GlyphAtlas, w: u32, h: u32, is_color: bool) !AllocSlot {
+        const plane_w: u32 = if (is_color) COLOR_ATLAS_WIDTH else ATLAS_WIDTH;
+        const init_h: u32 = if (is_color) INITIAL_COLOR_HEIGHT else INITIAL_ATLAS_HEIGHT;
+        const max_h: u32 = if (is_color) MAX_COLOR_HEIGHT else MAX_ATLAS_HEIGHT;
+        const bpp: usize = if (is_color) 4 else 1;
+        const regions: []Region = if (is_color) &self.color.regions else &self.regions;
+        const pixels: *[]u8 = if (is_color) &self.color.pixels else &self.pixels;
+        const height: *u32 = if (is_color) &self.color.height else &self.height;
+        const dirty_y0: *u32 = if (is_color) &self.color.dirty_y0 else &self.dirty_y0;
+        const dirty_y1: *u32 = if (is_color) &self.color.dirty_y1 else &self.dirty_y1;
+
         if (w == 0 or h == 0) return error.EmptyGlyph;
-        if (w > MAX_ATLAS_GLYPH_W) return error.GlyphTooWide;
+        if (w > plane_w - 2) return error.GlyphTooWide;
         if (h > MAX_ATLAS_GLYPH_H) return error.GlyphOversized;
 
         const pad_w = w + 1;
         const pad_h = h + 1;
 
-        const prev_h = self.height;
-        if (self.height == 0) {
-            _ = try self.ensureHeight(INITIAL_ATLAS_HEIGHT);
+        const prev_h = height.*;
+        if (height.* == 0) {
+            _ = try ensurePlaneHeight(self.gpa, pixels, height, dirty_y0, dirty_y1, plane_w, init_h, max_h, bpp, init_h, &self.full_hit);
         }
 
-        const active_regions: usize = self.height / REGION_HEIGHT;
+        const active_regions: usize = height.* / REGION_HEIGHT;
 
-        // Tier 1: warm or empty regions.
-        if (self.tryAllocInTier(active_regions, pad_w, pad_h, true)) |slot| return slot;
+        if (tryAllocInTier(regions, plane_w, height.*, max_h, self.current_frame, active_regions, pad_w, pad_h, true)) |slot| return slot;
+        if (tryAllocInTier(regions, plane_w, height.*, max_h, self.current_frame, active_regions, pad_w, pad_h, false)) |slot| return slot;
 
-        // Tier 2: older allocated regions (without pinning nearly-full cold bands at max height).
-        if (self.tryAllocInTier(active_regions, pad_w, pad_h, false)) |slot| return slot;
-
-        // Grow height if below MAX_ATLAS_HEIGHT.
-        if (self.height < MAX_ATLAS_HEIGHT) {
-            const old_region_count: usize = self.height / REGION_HEIGHT;
-            const did_grow = try self.ensureHeight(self.height * 2);
+        if (height.* < max_h) {
+            const old_region_count: usize = height.* / REGION_HEIGHT;
+            const did_grow = try ensurePlaneHeight(self.gpa, pixels, height, dirty_y0, dirty_y1, plane_w, init_h, max_h, bpp, height.* * 2, &self.full_hit);
             const grew: ?u32 = if (did_grow and prev_h > 0) prev_h else null;
-            return self.openShelfAndAlloc(old_region_count, pad_w, pad_h, grew);
+            return openShelfAndAlloc(regions, old_region_count, pad_w, pad_h, grew);
         }
 
-        // LRU region eviction: find coldest region with last_used_frame < current_frame.
         var victim_idx: ?usize = null;
         var victim_lru: u64 = std.math.maxInt(u64);
-        for (0..MAX_REGIONS) |ri| {
-            const r = &self.regions[ri];
+        for (0..regions.len) |ri| {
+            const r = &regions[ri];
             if (r.last_used_frame < self.current_frame and r.last_used_frame < victim_lru) {
                 victim_lru = r.last_used_frame;
                 victim_idx = ri;
@@ -373,8 +488,8 @@ pub const GlyphAtlas = struct {
         }
 
         if (victim_idx) |vi| {
-            self.evictRegion(vi);
-            return self.openShelfAndAlloc(vi, pad_w, pad_h, null);
+            self.evictPlaneRegion(regions, pixels.*, height.*, dirty_y0, dirty_y1, plane_w, bpp, vi);
+            return openShelfAndAlloc(regions, vi, pad_w, pad_h, null);
         }
 
         self.full_hit = true;
@@ -534,7 +649,11 @@ pub const GlyphAtlas = struct {
         if (self.entries.getPtr(key)) |cached| {
             cached.last_used_frame = self.current_frame;
             if (cached.has_ink) {
-                self.regions[cached.region_idx].last_used_frame = self.current_frame;
+                if (cached.is_color) {
+                    self.color.regions[cached.region_idx].last_used_frame = self.current_frame;
+                } else {
+                    self.regions[cached.region_idx].last_used_frame = self.current_frame;
+                }
             }
             return cached.*;
         }
@@ -572,7 +691,11 @@ pub const GlyphAtlas = struct {
         if (self.entries.getPtr(key)) |cached| {
             cached.last_used_frame = self.current_frame;
             if (cached.has_ink) {
-                self.regions[cached.region_idx].last_used_frame = self.current_frame;
+                if (cached.is_color) {
+                    self.color.regions[cached.region_idx].last_used_frame = self.current_frame;
+                } else {
+                    self.regions[cached.region_idx].last_used_frame = self.current_frame;
+                }
                 return .{ .atlas = cached.* };
             }
             return .empty;
@@ -589,7 +712,8 @@ pub const GlyphAtlas = struct {
         var owned = bmp.owned_buf;
         errdefer if (owned) |b| self.gpa.free(b);
 
-        if (bmp.width > MAX_ATLAS_GLYPH_W or bmp.height > MAX_ATLAS_GLYPH_H) {
+        const max_w = if (bmp.is_color) MAX_COLOR_GLYPH_W else MAX_ATLAS_GLYPH_W;
+        if (bmp.width > max_w or bmp.height > MAX_ATLAS_GLYPH_H) {
             const tg_rgba = owned orelse try self.gpa.dupe(u8, bmp.rgba);
             owned = null;
             self.transient_fallback_count += 1;
@@ -646,32 +770,51 @@ pub const GlyphAtlas = struct {
         is_color: bool,
         out_grew_old_h: *?u32,
     ) !AtlasEntry {
-        const slot = try self.allocRect(w, h);
+        const slot = try self.allocRect(w, h, is_color);
         out_grew_old_h.* = slot.grew_from_h;
 
+        const regions: []Region = if (is_color) &self.color.regions else &self.regions;
         const prev_entry = self.entries.get(key);
-        const prev_ink_reg: ?u8 = if (prev_entry) |pe| (if (pe.has_ink) pe.region_idx else null) else null;
-        const need_append_key = (prev_ink_reg == null) or (prev_ink_reg.? != slot.region_idx);
+        const prev_same_plane_reg: ?u8 = if (prev_entry) |pe|
+            (if (pe.has_ink and pe.is_color == is_color) pe.region_idx else null)
+        else
+            null;
+        const need_append_key = (prev_same_plane_reg == null) or (prev_same_plane_reg.? != slot.region_idx);
 
         if (prev_entry == null) {
             try self.entries.ensureUnusedCapacity(self.gpa, 1);
         }
         if (need_append_key) {
-            try self.regions[slot.region_idx].keys.ensureUnusedCapacity(self.gpa, 1);
+            try regions[slot.region_idx].keys.ensureUnusedCapacity(self.gpa, 1);
         }
 
-        var row: u32 = 0;
-        while (row < h) : (row += 1) {
-            const dst_off = (@as(usize, slot.y + row) * @as(usize, ATLAS_WIDTH) + @as(usize, slot.x)) * 4;
-            const src_off = @as(usize, row) * @as(usize, w) * 4;
-            @memcpy(self.pixels[dst_off .. dst_off + @as(usize, w) * 4], src_rgba[src_off .. src_off + @as(usize, w) * 4]);
+        if (is_color) {
+            var row: u32 = 0;
+            while (row < h) : (row += 1) {
+                const dst_off = (@as(usize, slot.y + row) * @as(usize, COLOR_ATLAS_WIDTH) + @as(usize, slot.x)) * 4;
+                const src_off = @as(usize, row) * @as(usize, w) * 4;
+                @memcpy(self.color.pixels[dst_off .. dst_off + @as(usize, w) * 4], src_rgba[src_off .. src_off + @as(usize, w) * 4]);
+            }
+            self.color.dirty_y0 = @min(self.color.dirty_y0, slot.y);
+            self.color.dirty_y1 = @max(self.color.dirty_y1, slot.y + h);
+        } else {
+            var row: u32 = 0;
+            while (row < h) : (row += 1) {
+                const dst_off = @as(usize, slot.y + row) * @as(usize, ATLAS_WIDTH) + @as(usize, slot.x);
+                const src_off = @as(usize, row) * @as(usize, w) * 4;
+                var col: u32 = 0;
+                while (col < w) : (col += 1) {
+                    self.pixels[dst_off + col] = src_rgba[src_off + @as(usize, col) * 4 + 3];
+                }
+            }
+            self.dirty_y0 = @min(self.dirty_y0, slot.y);
+            self.dirty_y1 = @max(self.dirty_y1, slot.y + h);
         }
-        self.dirty_y0 = @min(self.dirty_y0, slot.y);
-        self.dirty_y1 = @max(self.dirty_y1, slot.y + h);
 
-        if (prev_ink_reg) |old_ri| {
-            if (old_ri != slot.region_idx) {
-                const old_keys = &self.regions[old_ri].keys;
+        if (prev_entry) |pe| {
+            if (pe.has_ink and (pe.is_color != is_color or pe.region_idx != slot.region_idx)) {
+                const old_regions: []Region = if (pe.is_color) &self.color.regions else &self.regions;
+                const old_keys = &old_regions[pe.region_idx].keys;
                 for (old_keys.items, 0..) |ok, idx| {
                     if (std.meta.eql(ok, key)) {
                         _ = old_keys.swapRemove(idx);
@@ -681,9 +824,9 @@ pub const GlyphAtlas = struct {
             }
         }
 
-        self.regions[slot.region_idx].last_used_frame = self.current_frame;
+        regions[slot.region_idx].last_used_frame = self.current_frame;
         if (need_append_key) {
-            self.regions[slot.region_idx].keys.appendAssumeCapacity(key);
+            regions[slot.region_idx].keys.appendAssumeCapacity(key);
         }
 
         const entry = AtlasEntry{
@@ -809,6 +952,36 @@ test "P1: GlyphAtlas 5000+ mixed CJK/Latin/Emoji streaming uses LRU region evict
     atlas.evictRegion(cold_idx);
     try std.testing.expect(atlas.hasDirty());
     try std.testing.expectEqual(@as(u32, REGION_HEIGHT), atlas.dirty_y1 - atlas.dirty_y0);
+}
+
+test "GlyphAtlas uses 1 B/px R8Unorm mono plane and lazy ColorPlane" {
+    const gpa = std.testing.allocator;
+    var atlas = GlyphAtlas.init(gpa);
+    defer atlas.deinit();
+
+    // Before any glyph is inserted, both planes occupy 0 bytes.
+    try std.testing.expectEqual(@as(usize, 0), atlas.pixels.len);
+    try std.testing.expectEqual(@as(usize, 0), atlas.colorPixels().len);
+
+    // Insert a monochrome glyph: allocates 1 B/px R8Unorm plane, color plane stays 0 bytes.
+    var mono_rgba: [16 * 16 * 4]u8 = @splat(0);
+    for (0..16 * 16) |i| mono_rgba[i * 4 + 3] = 0xAB;
+    var grew: ?u32 = null;
+    const mono_key = GlyphKey{ .font_hash = 0x1111, .code_or_gid = 65, .size_q4 = 256, .scale_q6 = 64 };
+    const me = try atlas.insertBitmap(mono_key, &mono_rgba, 16, 16, 0, -14, false, &grew);
+    try std.testing.expect(!me.is_color);
+    try std.testing.expectEqual(@as(usize, ATLAS_WIDTH * INITIAL_ATLAS_HEIGHT), atlas.pixels.len);
+    try std.testing.expectEqual(@as(usize, 0), atlas.colorPixels().len);
+    try std.testing.expectEqual(@as(u8, 0xAB), atlas.pixels[@as(usize, me.px_y) * ATLAS_WIDTH + me.px_x]);
+
+    // Insert a color emoji glyph: lazily allocates RGBA8 color plane without growing mono plane.
+    var emoji_rgba: [24 * 24 * 4]u8 = @splat(0x7F);
+    const color_key = GlyphKey{ .font_hash = 0x2222, .code_or_gid = 0x1F600, .size_q4 = 384, .scale_q6 = 64 };
+    const ce = try atlas.insertBitmap(color_key, &emoji_rgba, 24, 24, 0, -20, true, &grew);
+    try std.testing.expect(ce.is_color);
+    try std.testing.expectEqual(@as(usize, COLOR_ATLAS_WIDTH * INITIAL_COLOR_HEIGHT * 4), atlas.colorPixels().len);
+    try std.testing.expectEqual(@as(u32, COLOR_ATLAS_WIDTH), atlas.colorWidth());
+    try std.testing.expectEqual(@as(u32, INITIAL_COLOR_HEIGHT), atlas.colorHeight());
 }
 
 test "P1: GlyphAtlas oversized glyph (>254px) falls back to transient texture and >1022px rejects resolveGlyph" {
