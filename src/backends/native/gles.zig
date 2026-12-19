@@ -479,6 +479,12 @@ const kNative2DFsBody: [:0]const u8 =
     \\      out_col = c * v_color.a;
     \\    } else {
     \\      float alpha = ((prim_flags & 2) != 0) ? s.a : s.r;
+    \\      if (u_linear_mode <= 0 && alpha > 0.0 && alpha < 1.0 && v_color.a > 1e-5) {
+    \\        vec3 fg = clamp(v_color.rgb / v_color.a, vec3(0.0), vec3(1.0));
+    \\        float luma = dot(fg, vec3(0.2126, 0.7152, 0.0722));
+    \\        float k = 0.50 * (1.0 - luma);
+    \\        alpha = (alpha * (1.0 + k)) / (1.0 + k * alpha);
+    \\      }
     \\      geom_cov = alpha;
     \\      out_col = v_color * alpha;
     \\    }

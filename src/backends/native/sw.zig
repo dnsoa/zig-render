@@ -2040,10 +2040,14 @@ fn rasterBatchTriangles(
                                         blendPixel(rt.buf.ptr, row_px + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))), is_f16, headroom, out_c, cov, blend_kind);
                                     }
                                 } else {
-                                    const alpha: f32 = if (tex.is_r8)
-                                        samplePlaneR8(tex.ptr.?, tex.w, tex.h, tex.stride, uv_x[lane], uv_y[lane], nearest)
-                                    else
-                                        sampleTexRgba(tex, uv_x[lane], uv_y[lane], nearest)[3];
+                                    const alpha = applyGlyphStemContrastSw(
+                                        if (tex.is_r8)
+                                            samplePlaneR8(tex.ptr.?, tex.w, tex.h, tex.stride, uv_x[lane], uv_y[lane], nearest)
+                                        else
+                                            sampleTexRgba(tex, uv_x[lane], uv_y[lane], nearest)[3],
+                                        vc,
+                                        linear_mode,
+                                    );
                                     const cov = alpha * clip_cov[lane];
                                     if (cov > 0.0) {
                                         const out_c = vc * @as(Vec4f, @splat(cov));
@@ -3332,4 +3336,34 @@ test "SwRenderBuf keeps small warm buffers and immediately frees oversized or un
     try std.testing.expect(buf.ensureGrowOnlyFormat(gpa, 1024, 1024, false));
     buf.noteFrameUsage(gpa, 1024, 1024, false);
     try std.testing.expectEqual(@as(usize, 0), buf.buf.len);
+}
+
+inline fn applyGlyphStemContrastSw(alpha: f32, vc: Vec4f, linear_mode: u32) f32 {
+    if (linear_mode == 0 and alpha > 0.0 and alpha < 1.0 and vc[3] > 1e-5) {
+        const inv_a = 1.0 / vc[3];
+        const r = std.math.clamp(vc[0] * inv_a, 0.0, 1.0);
+        const g = std.math.clamp(vc[1] * inv_a, 0.0, 1.0);
+        const b = std.math.clamp(vc[2] * inv_a, 0.0, 1.0);
+        const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        const k = 0.50 * (1.0 - luma);
+        return (alpha * (1.0 + k)) / (1.0 + k * alpha);
+    }
+    return alpha;
+}
+
+test "applyGlyphStemContrastSw boosts dark text in sRGB while keeping white text and linear mode invariant" {
+    const black: Vec4f = .{ 0.0, 0.0, 0.0, 1.0 };
+    const semi_black: Vec4f = .{ 0.0, 0.0, 0.0, 0.5 };
+    const white: Vec4f = .{ 1.0, 1.0, 1.0, 1.0 };
+
+    // Dark text on light surface (luma = 0, k = 0.5): 0.5 * 1.5 / 1.25 = 0.6.
+    try std.testing.expectApproxEqAbs(@as(f32, 0.6), applyGlyphStemContrastSw(0.5, black, 0), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.6), applyGlyphStemContrastSw(0.5, semi_black, 0), 1e-6);
+    // White text (luma = 1, k = 0): invariant to avoid blooming on dark backgrounds.
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), applyGlyphStemContrastSw(0.5, white, 0), 1e-6);
+    // Linear F16 pipeline already blends physically; skip sRGB compensation.
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), applyGlyphStemContrastSw(0.5, black, 1), 1e-6);
+    // Endpoints remain exact.
+    try std.testing.expectEqual(@as(f32, 0.0), applyGlyphStemContrastSw(0.0, black, 0));
+    try std.testing.expectEqual(@as(f32, 1.0), applyGlyphStemContrastSw(1.0, black, 0));
 }

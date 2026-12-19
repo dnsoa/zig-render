@@ -352,7 +352,15 @@ void main() {
             vec4 c = zrApplyColorFilter(s_col, pr.flags, pr.rect, pr.radii, pr.p0, pr.p1, pr.aux_rect, linear_mode);
             out_col = c * v_color.a;
         } else {
-            out_col = v_color * s.a;
+            float alpha = s.a;
+            if (linear_mode <= 0 && alpha > 0.0 && alpha < 1.0 && v_color.a > 1e-5) {
+                vec3 fg = clamp(v_color.rgb / v_color.a, vec3(0.0), vec3(1.0));
+                float luma = dot(fg, vec3(0.2126, 0.7152, 0.0722));
+                float k = 0.50 * (1.0 - luma);
+                alpha = (alpha * (1.0 + k)) / (1.0 + k * alpha);
+            }
+            geom_cov = alpha;
+            out_col = v_color * alpha;
         }
     } else if (pr.kind == 9) {
         float cov = clamp(0.5 - zrRRectSdf(v_uv, pr.rect, pr.radii) / sc, 0.0, 1.0);

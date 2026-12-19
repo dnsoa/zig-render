@@ -1135,6 +1135,12 @@ pub const kD3d112dHlsl: []const u8 =
     \\      out_col = c * inp.color.a;
     \\    } else {
     \\      float alpha = ((prim.flags & 2) != 0) ? s.a : s.r;
+    \\      if (linear_mode <= 0 && alpha > 0.0 && alpha < 1.0 && inp.color.a > 1e-5) {
+    \\        float3 fg = saturate(inp.color.rgb / inp.color.a);
+    \\        float luma = dot(fg, float3(0.2126, 0.7152, 0.0722));
+    \\        float k = 0.50 * (1.0 - luma);
+    \\        alpha = (alpha * (1.0 + k)) / (1.0 + k * alpha);
+    \\      }
     \\      geom_cov = alpha;
     \\      out_col = inp.color * alpha;
     \\    }
