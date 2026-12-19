@@ -479,6 +479,7 @@ test "Impeller OpenGL ES 3.0 + EGL (ANGLE): GlBacking + GlesVideoCompositor NV12
         0x3023, 8, // EGL_GREEN_SIZE
         0x3022, 8, // EGL_BLUE_SIZE
         0x3021, 8, // EGL_ALPHA_SIZE
+        0x3025, 24, // EGL_DEPTH_SIZE
         0x3026, 8, // EGL_STENCIL_SIZE
         0x3038, // EGL_NONE
     };
@@ -615,6 +616,7 @@ test "Impeller OpenGL ES 3.0 + EGL (ANGLE): GlBacking + GlesVideoCompositor NV12
     // OpenGL glReadPixels y=0 is bottom of pbuffer -> top-down y maps to `200 - 1 - y`.
     glReadPixels(0, 0, 320, 200, GlProcs.GL_RGBA, GlProcs.GL_UNSIGNED_BYTE, gl_rgba.ptr);
     try expectColorNear(pixelAt(gl_rgba, 320, 10, 200 - 1 - 10), .{ 0x10, 0x20, 0x30, 0xFF }, 4);
+    try expectColorNear(pixelAt(gl_rgba, 320, 41, 200 - 1 - 31), .{ 0x10, 0x20, 0x30, 0xFF }, 4);
     try expectColorNear(pixelAt(gl_rgba, 320, 100, 200 - 1 - 80), .{ 0, 255, 0, 255 }, 8);
 
     // Frame 2: Video swaps to pure red, static UI -> 0-Impeller `video_only_frames` path!
@@ -653,10 +655,13 @@ test "Impeller OpenGL ES 3.0 + EGL (ANGLE): GlBacking + GlesVideoCompositor NV12
     glReadPixels(0, 0, 320, 200, GlProcs.GL_RGBA, GlProcs.GL_UNSIGNED_BYTE, gl_rgba.ptr);
     try expectColorNear(pixelAt(gl_rgba, 320, 100, 200 - 1 - 80), .{ 255, 0, 0, 255 }, 8);
 
-    // Frame 3: 32x32 UI badge turns bright blue -> GLES dirty-tile `glBlitFramebuffer`!
+    // Frame 3: 32x32 UI badge turns bright blue inside a rounded clip -> GLES dirty-tile MSAA FBO!
     var badge_rec2 = canvas.Recorder.init(gpa, badge_rect);
     defer badge_rec2.deinit();
+    try badge_rec2.save();
+    try badge_rec2.clipRoundedRect(badge_rect, geom.CornerRadii.all(12));
     try badge_rec2.fillRect(badge_rect, geom.Color.rgba(0.0, 0.5, 1.0, 1.0));
+    try badge_rec2.restore();
     var badge_dl2 = try badge_rec2.finish();
     defer badge_dl2.release();
 
@@ -682,6 +687,7 @@ test "Impeller OpenGL ES 3.0 + EGL (ANGLE): GlBacking + GlesVideoCompositor NV12
     try std.testing.expectEqual(@as(u64, 1), engine.partial_tile_frames);
     glReadPixels(0, 0, 320, 200, GlProcs.GL_RGBA, GlProcs.GL_UNSIGNED_BYTE, gl_rgba.ptr);
     try expectColorNear(pixelAt(gl_rgba, 320, 266, 200 - 1 - 36), .{ 0, 128, 255, 255 }, 6);
+    try expectColorNear(pixelAt(gl_rgba, 320, 251, 200 - 1 - 21), .{ 0x10, 0x20, 0x30, 0xFF }, 4);
     try expectColorNear(pixelAt(gl_rgba, 320, 100, 200 - 1 - 80), .{ 255, 0, 0, 255 }, 8);
 }
 

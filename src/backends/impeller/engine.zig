@@ -1043,7 +1043,12 @@ fn encodeBackdropFilter(b: imp.ImpellerDisplayListBuilder, bf: geom.BackdropFilt
             });
             imp.ImpellerPaintSetColor(tp, &tc);
             imp.ImpellerPaintSetDrawStyle(tp, imp.kImpellerDrawStyleFill);
-            imp.ImpellerDisplayListBuilderDrawRect(b, &r, tp);
+            if (bf.radii.isZero()) {
+                imp.ImpellerDisplayListBuilderDrawRect(b, &r, tp);
+            } else {
+                var ir = toImpRadii(bf.radii);
+                imp.ImpellerDisplayListBuilderDrawRoundedRect(b, &r, &ir, tp);
+            }
         }
     }
 
@@ -2220,16 +2225,28 @@ const GlBacking = struct {
         self.destroyBacking(gl);
     }
 
-    fn attachStencil(gl: GlProcs, fbo: u32, rbo: u32, w: i32, h: i32) bool {
+    // Impeller clips via depth buffer (`Entity::GetShaderClipDepth`), so FBOs must
+    // prefer packed DEPTH24_STENCIL8 before falling back to STENCIL_INDEX8.
+    fn attachDepthStencil(gl: GlProcs, fbo: u32, rbo: u32, w: i32, h: i32, samples: i32) bool {
         gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, fbo);
         gl.bindRenderbuffer(GlProcs.GL_RENDERBUFFER, rbo);
-        gl.renderbufferStorage(GlProcs.GL_RENDERBUFFER, GlProcs.GL_STENCIL_INDEX8, w, h);
-        gl.framebufferRenderbuffer(GlProcs.GL_FRAMEBUFFER, GlProcs.GL_STENCIL_ATTACHMENT, GlProcs.GL_RENDERBUFFER, rbo);
+        if (samples > 1) {
+            const msaa_fn = gl.renderbufferStorageMultisample orelse return false;
+            msaa_fn(GlProcs.GL_RENDERBUFFER, samples, GlProcs.GL_DEPTH24_STENCIL8, w, h);
+        } else {
+            gl.renderbufferStorage(GlProcs.GL_RENDERBUFFER, GlProcs.GL_DEPTH24_STENCIL8, w, h);
+        }
+        gl.framebufferRenderbuffer(GlProcs.GL_FRAMEBUFFER, GlProcs.GL_DEPTH_STENCIL_ATTACHMENT, GlProcs.GL_RENDERBUFFER, rbo);
         if (gl.checkFramebufferStatus(GlProcs.GL_FRAMEBUFFER) == GlProcs.GL_FRAMEBUFFER_COMPLETE) return true;
 
-        gl.framebufferRenderbuffer(GlProcs.GL_FRAMEBUFFER, GlProcs.GL_STENCIL_ATTACHMENT, GlProcs.GL_RENDERBUFFER, 0);
-        gl.renderbufferStorage(GlProcs.GL_RENDERBUFFER, GlProcs.GL_DEPTH24_STENCIL8, w, h);
-        gl.framebufferRenderbuffer(GlProcs.GL_FRAMEBUFFER, GlProcs.GL_DEPTH_STENCIL_ATTACHMENT, GlProcs.GL_RENDERBUFFER, rbo);
+        gl.framebufferRenderbuffer(GlProcs.GL_FRAMEBUFFER, GlProcs.GL_DEPTH_STENCIL_ATTACHMENT, GlProcs.GL_RENDERBUFFER, 0);
+        if (samples > 1) {
+            const msaa_fn = gl.renderbufferStorageMultisample orelse return false;
+            msaa_fn(GlProcs.GL_RENDERBUFFER, samples, GlProcs.GL_STENCIL_INDEX8, w, h);
+        } else {
+            gl.renderbufferStorage(GlProcs.GL_RENDERBUFFER, GlProcs.GL_STENCIL_INDEX8, w, h);
+        }
+        gl.framebufferRenderbuffer(GlProcs.GL_FRAMEBUFFER, GlProcs.GL_STENCIL_ATTACHMENT, GlProcs.GL_RENDERBUFFER, rbo);
         return gl.checkFramebufferStatus(GlProcs.GL_FRAMEBUFFER) == GlProcs.GL_FRAMEBUFFER_COMPLETE;
     }
 
@@ -2280,7 +2297,7 @@ const GlBacking = struct {
         gl.texImage2D(
             GlProcs.GL_TEXTURE_2D,
             0,
-            @intCast(GlProcs.GL_RGBA),
+            @intCast(GlProcs.GL_RGBA8),
             w,
             h,
             0,
@@ -2310,7 +2327,7 @@ const GlBacking = struct {
         }
         gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, self.backing_fbo);
         gl.framebufferTexture2D(GlProcs.GL_FRAMEBUFFER, GlProcs.GL_COLOR_ATTACHMENT0, GlProcs.GL_TEXTURE_2D, gl_tex, 0);
-        const ok_fbo = attachStencil(gl, self.backing_fbo, self.backing_rbo, w, h);
+        const ok_fbo = attachDepthStencil(gl, self.backing_fbo, self.backing_rbo, w, h, 0);
         gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, 0);
         gl.bindRenderbuffer(GlProcs.GL_RENDERBUFFER, 0);
         if (!ok_fbo) {
@@ -2367,7 +2384,7 @@ const GlBacking = struct {
         gl.texImage2D(
             GlProcs.GL_TEXTURE_2D,
             0,
-            @intCast(GlProcs.GL_RGBA),
+            @intCast(GlProcs.GL_RGBA8),
             alloc_w,
             alloc_h,
             0,
@@ -2379,7 +2396,7 @@ const GlBacking = struct {
 
         gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, self.tile_resolve_fbo);
         gl.framebufferTexture2D(GlProcs.GL_FRAMEBUFFER, GlProcs.GL_COLOR_ATTACHMENT0, GlProcs.GL_TEXTURE_2D, self.tile_resolve_tex, 0);
-        if (!attachStencil(gl, self.tile_resolve_fbo, self.tile_resolve_rbo, alloc_w, alloc_h)) {
+        if (!attachDepthStencil(gl, self.tile_resolve_fbo, self.tile_resolve_rbo, alloc_w, alloc_h, 0)) {
             gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, 0);
             self.destroyTile(gl);
             return false;
@@ -2399,10 +2416,7 @@ const GlBacking = struct {
                     msaa_fn(GlProcs.GL_RENDERBUFFER, samples, GlProcs.GL_RGBA8, alloc_w, alloc_h);
                     gl.framebufferRenderbuffer(GlProcs.GL_FRAMEBUFFER, GlProcs.GL_COLOR_ATTACHMENT0, GlProcs.GL_RENDERBUFFER, self.tile_msaa_color_rbo);
 
-                    gl.bindRenderbuffer(GlProcs.GL_RENDERBUFFER, self.tile_msaa_stencil_rbo);
-                    msaa_fn(GlProcs.GL_RENDERBUFFER, samples, GlProcs.GL_STENCIL_INDEX8, alloc_w, alloc_h);
-                    gl.framebufferRenderbuffer(GlProcs.GL_FRAMEBUFFER, GlProcs.GL_STENCIL_ATTACHMENT, GlProcs.GL_RENDERBUFFER, self.tile_msaa_stencil_rbo);
-                    if (gl.checkFramebufferStatus(GlProcs.GL_FRAMEBUFFER) == GlProcs.GL_FRAMEBUFFER_COMPLETE) {
+                    if (attachDepthStencil(gl, self.tile_msaa_fbo, self.tile_msaa_stencil_rbo, alloc_w, alloc_h, samples)) {
                         self.tile_samples = samples;
                     } else {
                         gl.deleteFramebuffers(1, &self.tile_msaa_fbo);
