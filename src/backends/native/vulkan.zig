@@ -1593,6 +1593,7 @@ pub const NativeVulkan2D = struct {
     prim_ssbo: HostBuffer = .{},
     clip_ssbo: HostBuffer = .{},
     upload_staging: HostBuffer = .{},
+    pending_reclaim: bool = false,
 
     glyph_tex: VkOwnedTex = .{},
     glyph_color_tex: VkOwnedTex = .{},
@@ -2946,6 +2947,28 @@ pub const NativeVulkan2D = struct {
         const queue = self.queue.?;
         const cb = self.main_cb.?;
 
+        // Reclaim oversized transient resources from the previous frame now that
+        // `waitMainIdle()` has confirmed GPU completion — preserving CPU/GPU
+        // overlap without stalling at the end of every complex frame.
+        if (self.pending_reclaim) {
+            self.pending_reclaim = false;
+            if (self.vb.cap_bytes > VK_WARM_HOST_BYTES and std.mem.sliceAsBytes(verts).len <= VK_WARM_HOST_BYTES) {
+                self.vb.destroy(dev, &self.dfns);
+            }
+            if (self.prim_ssbo.cap_bytes > VK_WARM_HOST_BYTES and std.mem.sliceAsBytes(prims).len <= VK_WARM_HOST_BYTES) {
+                self.prim_ssbo.destroy(dev, &self.dfns);
+            }
+            if (self.clip_ssbo.cap_bytes > VK_WARM_HOST_BYTES and std.mem.sliceAsBytes(clips).len <= VK_WARM_HOST_BYTES) {
+                self.clip_ssbo.destroy(dev, &self.dfns);
+            }
+            if (backing.tile.fb != 0 and
+                @as(i64, backing.tile.w) * @as(i64, backing.tile.h) > VK_WARM_RT_MAX_PIXELS and
+                (!is_tile or @as(i64, tile_w) * @as(i64, tile_h) <= VK_WARM_RT_MAX_PIXELS))
+            {
+                backing.tile.destroy(dev, &self.dfns);
+            }
+        }
+
         const req_f16 = pipeline.useLinearBacking() and self.ensureF16Pipelines();
         const rt_fmt: u32 = if (req_f16) VK_FORMAT_R16G16B16A16_SFLOAT else VK_FORMAT_R8G8B8A8_UNORM;
         const rp_clear: u64 = if (req_f16) self.rp_f16_clear else self.rp_rgba_clear;
@@ -3881,46 +3904,32 @@ pub const NativeVulkan2D = struct {
         _ = self.dfns.resetFences(dev, 1, @ptrCast(&self.main_fence));
         const submit = VkSubmitInfo{ .pCommandBuffers = &cb };
         if (self.dfns.queueSubmit(queue, 1, @ptrCast(&submit), self.main_fence) != VK_SUCCESS) return false;
-        // Release oversized transient buffers/targets immediately after GPU completion
-        // (matching Impeller's frame-scoped transient resource lifecycle, even at 0 FPS).
-        var need_post_reclaim = trans_texs.items.len > 0 or
-            (self.vb.cap_bytes > VK_WARM_HOST_BYTES) or
+        if (self.upload_staging.buf != 0 and self.upload_staging.cap_bytes > VK_WARM_STAGING_BYTES) {
+            // `upload_staging` is only referenced by `aux_cb`, which already waited on `aux_fence`.
+            self.upload_staging.destroy(dev, &self.dfns);
+        }
+        var has_oversized = (self.vb.cap_bytes > VK_WARM_HOST_BYTES) or
             (self.prim_ssbo.cap_bytes > VK_WARM_HOST_BYTES) or
             (self.clip_ssbo.cap_bytes > VK_WARM_HOST_BYTES) or
             (backing.tile.fb != 0 and @as(i64, backing.tile.w) * @as(i64, backing.tile.h) > VK_WARM_RT_MAX_PIXELS) or
             (self.blur_ping.fb != 0 and @as(i64, self.blur_ping.w) * @as(i64, self.blur_ping.h) > VK_WARM_RT_MAX_PIXELS) or
             (self.blur_pong.fb != 0 and @as(i64, self.blur_pong.w) * @as(i64, self.blur_pong.h) > VK_WARM_RT_MAX_PIXELS);
-        if (!need_post_reclaim) {
+        if (!has_oversized) {
             for (&self.layer_pool) |*lp| {
                 if (lp.fb != 0 and @as(i64, lp.w) * @as(i64, lp.h) > VK_WARM_RT_MAX_PIXELS) {
-                    need_post_reclaim = true;
+                    has_oversized = true;
                     break;
                 }
             }
         }
-        if (self.upload_staging.buf != 0 and self.upload_staging.cap_bytes > VK_WARM_STAGING_BYTES) {
-            self.upload_staging.destroy(dev, &self.dfns);
-        }
-        if (need_post_reclaim) {
+        if (trans_texs.items.len > 0) {
+            // Transient textures are destroyed by `defer` on return; wait only when present.
             if (self.dfns.waitForFences(dev, 1, @ptrCast(&self.main_fence), VK_TRUE, ~@as(u64, 0)) != VK_SUCCESS) return false;
-            if (self.vb.cap_bytes > VK_WARM_HOST_BYTES) self.vb.destroy(dev, &self.dfns);
-            if (self.prim_ssbo.cap_bytes > VK_WARM_HOST_BYTES) self.prim_ssbo.destroy(dev, &self.dfns);
-            if (self.clip_ssbo.cap_bytes > VK_WARM_HOST_BYTES) self.clip_ssbo.destroy(dev, &self.dfns);
-            if (backing.tile.fb != 0 and @as(i64, backing.tile.w) * @as(i64, backing.tile.h) > VK_WARM_RT_MAX_PIXELS) {
-                backing.tile.destroy(dev, &self.dfns);
-            }
-            for (&self.layer_pool) |*lp| {
-                if (lp.fb != 0 and @as(i64, lp.w) * @as(i64, lp.h) > VK_WARM_RT_MAX_PIXELS) {
-                    lp.destroy(dev, &self.dfns);
-                }
-            }
-            if (self.blur_ping.fb != 0 and @as(i64, self.blur_ping.w) * @as(i64, self.blur_ping.h) > VK_WARM_RT_MAX_PIXELS) {
-                self.blur_ping.destroy(dev, &self.dfns);
-            }
-            if (self.blur_pong.fb != 0 and @as(i64, self.blur_pong.w) * @as(i64, self.blur_pong.h) > VK_WARM_RT_MAX_PIXELS) {
-                self.blur_pong.destroy(dev, &self.dfns);
-            }
+            self.pending_reclaim = has_oversized;
         } else {
+            // Defer oversized buffer/RT reclamation to the next frame's `waitMainIdle()`
+            // so normal frames keep full CPU/GPU overlap.
+            self.pending_reclaim = has_oversized;
             self.main_in_flight = true;
         }
 

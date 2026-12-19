@@ -336,6 +336,10 @@ void main() {
             out_col = c * pr.color0.a;
         }
     } else if (pr.kind == 8) {
+        // Note: `glyph_tex` (VK_FORMAT_R8_UNORM) is created with VkComponentMapping
+        // `(ONE, ONE, ONE, R)` in `src/backends/native/vulkan.zig`, so `s.a` reads
+        // coverage uniformly for both R8_UNORM mono atlas and RGBA8 transient glyphs.
+        // Do NOT switch mono sampling to `s.r` unless that swizzle is removed.
         vec4 s = texture(u_tex0, v_uv);
         geom_cov = s.a;
         if ((pr.flags & 1) != 0) {
