@@ -269,20 +269,37 @@ pub fn typoRegisterFontEx(
     return resolved_family_buf[0..out_len];
 }
 
-fn utf16ToUtf8Byte(utf8_text: []const u8, target_cu: usize) usize {
-    if (target_cu == 0 or utf8_text.len == 0) return 0;
-    var cu_acc: usize = 0;
-    var i: usize = 0;
-    while (i < utf8_text.len and cu_acc < target_cu) {
-        const seq_len = std.unicode.utf8ByteSequenceLength(utf8_text[i]) catch 1;
-        const next_i = @min(i + seq_len, utf8_text.len);
-        const cp = std.unicode.utf8Decode(utf8_text[i..next_i]) catch 0xFFFD;
-        const cu_step: usize = if (cp >= 0x10000) 2 else 1;
-        if (cu_acc + cu_step > target_cu) return i;
-        cu_acc += cu_step;
-        i = next_i;
+const Utf16Cursor = struct {
+    text: []const u8,
+    byte_pos: usize = 0,
+    cu_pos: usize = 0,
+
+    fn byteAt(self: *Utf16Cursor, target_cu: usize) usize {
+        if (target_cu == 0 or self.text.len == 0) {
+            self.byte_pos = 0;
+            self.cu_pos = 0;
+            return 0;
+        }
+        if (target_cu < self.cu_pos) {
+            self.byte_pos = 0;
+            self.cu_pos = 0;
+        }
+        while (self.byte_pos < self.text.len and self.cu_pos < target_cu) {
+            const seq_len = std.unicode.utf8ByteSequenceLength(self.text[self.byte_pos]) catch 1;
+            const next_i = @min(self.byte_pos + seq_len, self.text.len);
+            const cp = std.unicode.utf8Decode(self.text[self.byte_pos..next_i]) catch 0xFFFD;
+            const cu_step: usize = if (cp >= 0x10000) 2 else 1;
+            if (self.cu_pos + cu_step > target_cu) return self.byte_pos;
+            self.cu_pos += cu_step;
+            self.byte_pos = next_i;
+        }
+        return self.byte_pos;
     }
-    return i;
+};
+
+fn utf16ToUtf8Byte(utf8_text: []const u8, target_cu: usize) usize {
+    var cur = Utf16Cursor{ .text = utf8_text };
+    return cur.byteAt(target_cu);
 }
 
 fn applyTextStyleToImpeller(
@@ -469,6 +486,7 @@ pub fn paragraphBuild(
     if (line_count > 0) {
         // Borrowed handle owned by `para` — never call ImpellerLineMetricsRelease.
         if (imp_lm_opt) |lm| {
+            var line_cursor = Utf16Cursor{ .text = owned_text };
             var y_acc: f32 = 0;
             var li: usize = 0;
             while (li < line_count) : (li += 1) {
@@ -481,8 +499,8 @@ pub fn paragraphBuild(
                 const rel_base = if (raw_base >= y_acc and raw_base <= y_acc + lh + 1.0) raw_base - y_acc else asc;
                 y_acc += lh;
                 lines_buf[li] = .{
-                    .start_byte = utf16ToUtf8Byte(owned_text, cu_s),
-                    .end_byte = utf16ToUtf8Byte(owned_text, cu_e),
+                    .start_byte = line_cursor.byteAt(cu_s),
+                    .end_byte = line_cursor.byteAt(cu_e),
                     .left = if (std.math.isFinite(raw_left)) @floatCast(raw_left) else 0,
                     .width = @floatCast(imp.ImpellerLineMetricsGetWidth(lm, li)),
                     .height = lh,
@@ -518,6 +536,8 @@ pub fn paragraphBuild(
     var did_exceed_max_lines = false;
 
     if (owned_text.len > 0) {
+        try clusters_list.ensureTotalCapacity(gpa, @min(owned_text.len, 1024));
+        var cl_cursor = Utf16Cursor{ .text = owned_text };
         var utf8_pos: usize = 0;
         var cu_pos: usize = 0;
         var cur_li: usize = 0;
@@ -567,8 +587,13 @@ pub fn paragraphBuild(
                 const cu_e = imp.ImpellerGlyphInfoGetGraphemeClusterCodeUnitRangeEnd(gi);
                 const dir = imp.ImpellerGlyphInfoGetTextDirection(gi);
 
-                const u8_b = @max(prev_end, utf16ToUtf8Byte(owned_text, cu_b));
-                const u8_e = utf16ToUtf8Byte(owned_text, cu_e);
+                const raw_u8_b = if (cu_b == cu_pos) utf8_pos else cl_cursor.byteAt(cu_b);
+                const u8_b = @max(prev_end, raw_u8_b);
+                if (cu_e >= cu_pos and cl_cursor.cu_pos < cu_pos) {
+                    cl_cursor.byte_pos = utf8_pos;
+                    cl_cursor.cu_pos = cu_pos;
+                }
+                const u8_e = cl_cursor.byteAt(cu_e);
                 const lm = lines_buf[cur_li];
                 const is_tws = if (imp_lm_opt) |ilm|
                     cu_pos >= imp.ImpellerLineMetricsGetCodeUnitEndIndexExcludingWhitespace(ilm, cur_li) and
@@ -594,7 +619,7 @@ pub fn paragraphBuild(
                 }
 
                 const next_cu = @max(cu_pos + cp_cu, cu_e);
-                const next_u8 = @max(cp_end, utf16ToUtf8Byte(owned_text, next_cu));
+                const next_u8 = @max(cp_end, cl_cursor.byteAt(next_cu));
                 cu_pos = next_cu;
                 utf8_pos = next_u8;
             } else {
@@ -805,6 +830,24 @@ test "typoRegisterFontEx: invalid font invokes on_release exactly once (with ali
         typoRegisterFontEx(raw_typo, "not-a-valid-font", Counter.onRelease, &c2, .{ .family_alias = null }, &resolved_buf),
     );
     try std.testing.expectEqual(@as(usize, 1), c2.calls);
+}
+
+test "Utf16Cursor: monotonic advance, surrogate pairs, CJK, and backward reset" {
+    // "a" (1B, 1cu), "中" (3B, 1cu), "😀" (4B, 2cu), "z" (1B, 1cu) => total 9B, 5cu
+    const s = "a中😀z";
+    var cur = Utf16Cursor{ .text = s };
+    try std.testing.expectEqual(@as(usize, 0), cur.byteAt(0));
+    try std.testing.expectEqual(@as(usize, 1), cur.byteAt(1));
+    try std.testing.expectEqual(@as(usize, 4), cur.byteAt(2));
+    // Mid-surrogate-pair clamps to start of emoji codepoint.
+    try std.testing.expectEqual(@as(usize, 4), cur.byteAt(3));
+    try std.testing.expectEqual(@as(usize, 8), cur.byteAt(4));
+    try std.testing.expectEqual(@as(usize, 9), cur.byteAt(5));
+    // Past-end clamps to len.
+    try std.testing.expectEqual(@as(usize, 9), cur.byteAt(99));
+    // Backward reset.
+    try std.testing.expectEqual(@as(usize, 1), cur.byteAt(1));
+    try std.testing.expectEqual(@as(usize, 8), cur.byteAt(4));
 }
 
 pub fn paragraphHitTestByteOnLine(
