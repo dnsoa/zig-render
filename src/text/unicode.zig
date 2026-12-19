@@ -782,6 +782,7 @@ pub fn computeClusters(gpa: std.mem.Allocator, text: []const u8) ![]GraphemeClus
 
     var list: std.ArrayListUnmanaged(GraphemeCluster) = .empty;
     defer list.deinit(gpa);
+    try list.ensureTotalCapacity(gpa, text.len);
 
     var it = GraphemeIterator{ .text = text };
     var prev_lb: ?LineBreakClass = null;
