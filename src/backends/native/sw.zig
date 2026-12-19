@@ -938,7 +938,7 @@ pub fn unpremulRowSimd(dst: []u8, src: []const u8, pixel_count: usize) void {
         const off = i * 4;
         const a = src[off + 3];
         if (a == 255) {
-            @memcpy(dst[off..][0..4], src[off..][0..4]);
+            if (dst.ptr != src.ptr) @memcpy(dst[off..][0..4], src[off..][0..4]);
         } else if (a == 0) {
             @memset(dst[off..][0..4], 0);
         } else {

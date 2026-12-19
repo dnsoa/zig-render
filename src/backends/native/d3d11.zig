@@ -49,6 +49,55 @@ pub const IID_IDXGIKeyedMutex = GUID{
     .Data4 = .{ 0x81, 0x26, 0x25, 0x0e, 0x34, 0x9a, 0xf8, 0x5d },
 };
 
+pub const IID_IDXGIDevice = GUID{
+    .Data1 = 0x54ec77fa,
+    .Data2 = 0x1377,
+    .Data3 = 0x44e6,
+    .Data4 = .{ 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c },
+};
+
+pub const IID_IDXGIAdapter = GUID{
+    .Data1 = 0x2411e7e1,
+    .Data2 = 0x12ac,
+    .Data3 = 0x4ccf,
+    .Data4 = .{ 0xbd, 0x14, 0x97, 0x98, 0xe8, 0x53, 0x4d, 0xc0 },
+};
+
+pub const IID_IDXGIFactory2 = GUID{
+    .Data1 = 0x50c83a1c,
+    .Data2 = 0xe072,
+    .Data3 = 0x4c48,
+    .Data4 = .{ 0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0 },
+};
+
+pub const DXGI_USAGE_RENDER_TARGET_OUTPUT: u32 = 0x20;
+pub const DXGI_SCALING_STRETCH: u32 = 0;
+pub const DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL: u32 = 3;
+pub const DXGI_SWAP_EFFECT_FLIP_DISCARD: u32 = 4;
+pub const DXGI_ALPHA_MODE_UNSPECIFIED: u32 = 0;
+pub const DXGI_ALPHA_MODE_PREMULTIPLIED: u32 = 1;
+pub const DXGI_ALPHA_MODE_IGNORE: u32 = 3;
+pub const DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING: u32 = 0x800;
+pub const DXGI_MWA_NO_ALT_ENTER: u32 = 2;
+
+pub const DXGI_SWAP_CHAIN_DESC1 = extern struct {
+    Width: u32 = 0,
+    Height: u32 = 0,
+    Format: u32 = DXGI_FORMAT_B8G8R8A8_UNORM,
+    Stereo: i32 = 0,
+    SampleDesc: DXGI_SAMPLE_DESC = .{},
+    BufferUsage: u32 = DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    BufferCount: u32 = 2,
+    Scaling: u32 = DXGI_SCALING_STRETCH,
+    SwapEffect: u32 = DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    AlphaMode: u32 = DXGI_ALPHA_MODE_IGNORE,
+    Flags: u32 = 0,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(DXGI_SWAP_CHAIN_DESC1) == 48);
+}
+
 pub const DXGI_FORMAT_UNKNOWN: u32 = 0x0;
 pub const DXGI_FORMAT_R32G32B32A32_FLOAT: u32 = 0x2;
 pub const DXGI_FORMAT_R16G16B16A16_FLOAT: u32 = 0x0a;
@@ -1740,6 +1789,138 @@ pub const D3d11OffscreenTarget = struct {
 
     pub fn readRgba(self: *D3d11OffscreenTarget, out_rgba: []u8) bool {
         return self.readBytes(out_rgba);
+    }
+};
+
+pub const DxgiSwapchainOptions = struct {
+    /// Preferred backbuffer format (`DXGI_FORMAT_B8G8R8A8_UNORM` by default; supports
+    /// `DXGI_FORMAT_R8G8B8A8_UNORM`, `DXGI_FORMAT_R10G10B10A2_UNORM`, `DXGI_FORMAT_R16G16B16A16_FLOAT`).
+    format: u32 = DXGI_FORMAT_B8G8R8A8_UNORM,
+    /// Swapchain buffer count (clamped to `[2, 4]`).
+    buffer_count: u32 = 2,
+    /// Use `DXGI_SWAP_EFFECT_FLIP_DISCARD` (true) or `FLIP_SEQUENTIAL` (false).
+    flip_discard: bool = true,
+    /// Request `DXGI_ALPHA_MODE_PREMULTIPLIED` when supported (otherwise `IGNORE`).
+    premultiplied_alpha: bool = false,
+    /// Enable `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` for variable-refresh / low-latency present.
+    allow_tearing: bool = false,
+    /// Disable DXGI automatic Alt+Enter fullscreen toggle via `MakeWindowAssociation`.
+    disable_alt_enter: bool = true,
+};
+
+/// Headerless Windows DXGI flip-model `HWND` swapchain helper decoupled from GLFW/SDL3.
+/// Owns an `IDXGISwapChain1*` and supports `resize` with `DeviceLost` / `SwapchainOutOfDate` mapping.
+pub const DxgiWindowSwapchain = struct {
+    swapchain: ?*ComObj = null,
+    width: u32 = 0,
+    height: u32 = 0,
+    format: u32 = DXGI_FORMAT_B8G8R8A8_UNORM,
+    buffer_count: u32 = 2,
+    flags: u32 = 0,
+    generation: u64 = 1,
+
+    pub fn init(
+        raw_d3d11_device: *anyopaque,
+        hwnd: *anyopaque,
+        width: u32,
+        height: u32,
+        opts: DxgiSwapchainOptions,
+    ) scheduler.PresentError!DxgiWindowSwapchain {
+        if (width == 0 or height == 0) return error.InvalidDimensions;
+        if (comptime builtin.target.os.tag != .windows) return error.UnsupportedBackend;
+
+        const dev: *ComObj = @ptrCast(@alignCast(raw_d3d11_device));
+        var dxgi_dev_raw: ?*anyopaque = null;
+        if (comQueryInterface(dev, &IID_IDXGIDevice, &dxgi_dev_raw) < 0 or dxgi_dev_raw == null) {
+            return error.PresentFailed;
+        }
+        const dxgi_dev: *ComObj = @ptrCast(@alignCast(dxgi_dev_raw.?));
+        defer comRelease(dxgi_dev);
+
+        // IDXGIDevice::GetAdapter is vtable slot 7.
+        const get_adapter: *const fn (*ComObj, *?*ComObj) callconv(win_cc) i32 = @ptrCast(@alignCast(dxgi_dev.vtbl[7]));
+        var adapter: ?*ComObj = null;
+        if (get_adapter(dxgi_dev, &adapter) < 0 or adapter == null) {
+            return error.PresentFailed;
+        }
+        defer comRelease(adapter);
+
+        // IDXGIAdapter::GetParent is vtable slot 6.
+        const get_parent: *const fn (*ComObj, *const GUID, *?*anyopaque) callconv(win_cc) i32 = @ptrCast(@alignCast(adapter.?.vtbl[6]));
+        var factory_raw: ?*anyopaque = null;
+        if (get_parent(adapter.?, &IID_IDXGIFactory2, &factory_raw) < 0 or factory_raw == null) {
+            return error.PresentFailed;
+        }
+        const factory: *ComObj = @ptrCast(@alignCast(factory_raw.?));
+        defer comRelease(factory);
+
+        const buf_count = std.math.clamp(opts.buffer_count, 2, 4);
+        const flags: u32 = if (opts.allow_tearing) DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING else 0;
+        const desc = DXGI_SWAP_CHAIN_DESC1{
+            .Width = width,
+            .Height = height,
+            .Format = opts.format,
+            .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            .BufferCount = buf_count,
+            .Scaling = DXGI_SCALING_STRETCH,
+            .SwapEffect = if (opts.flip_discard) DXGI_SWAP_EFFECT_FLIP_DISCARD else DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            .AlphaMode = if (opts.premultiplied_alpha) DXGI_ALPHA_MODE_PREMULTIPLIED else DXGI_ALPHA_MODE_IGNORE,
+            .Flags = flags,
+        };
+
+        // IDXGIFactory2::CreateSwapChainForHwnd is vtable slot 15.
+        const create_sc: *const fn (
+            *ComObj,
+            *ComObj,
+            *anyopaque,
+            *const DXGI_SWAP_CHAIN_DESC1,
+            ?*const anyopaque,
+            ?*anyopaque,
+            *?*ComObj,
+        ) callconv(win_cc) i32 = @ptrCast(@alignCast(factory.vtbl[15]));
+        var sc: ?*ComObj = null;
+        const hr = create_sc(factory, dev, hwnd, &desc, null, null, &sc);
+        if (hr < 0 or sc == null) {
+            return mapHResultToPresentError(hr);
+        }
+
+        if (opts.disable_alt_enter) {
+            // IDXGIFactory::MakeWindowAssociation is vtable slot 8.
+            const make_assoc: *const fn (*ComObj, *anyopaque, u32) callconv(win_cc) i32 = @ptrCast(@alignCast(factory.vtbl[8]));
+            _ = make_assoc(factory, hwnd, DXGI_MWA_NO_ALT_ENTER);
+        }
+
+        return .{
+            .swapchain = sc,
+            .width = width,
+            .height = height,
+            .format = opts.format,
+            .buffer_count = buf_count,
+            .flags = flags,
+            .generation = 1,
+        };
+    }
+
+    pub fn resize(self: *DxgiWindowSwapchain, width: u32, height: u32) scheduler.PresentError!void {
+        if (width == 0 or height == 0) return error.InvalidDimensions;
+        const sc = self.swapchain orelse return error.SwapchainOutOfDate;
+        if (comptime builtin.target.os.tag != .windows) return error.UnsupportedBackend;
+        // IDXGISwapChain::ResizeBuffers is vtable slot 13.
+        const resize_fn: *const fn (*ComObj, u32, u32, u32, u32, u32) callconv(win_cc) i32 = @ptrCast(@alignCast(sc.vtbl[13]));
+        const hr = resize_fn(sc, self.buffer_count, width, height, self.format, self.flags);
+        if (hr < 0) return mapHResultToPresentError(hr);
+        self.width = width;
+        self.height = height;
+        self.generation +%= 1;
+    }
+
+    pub fn presentTarget(self: *const DxgiWindowSwapchain) scheduler.PresentTarget {
+        return .{ .dxgi_swapchain = @ptrCast(self.swapchain.?) };
+    }
+
+    pub fn deinit(self: *DxgiWindowSwapchain) void {
+        comRelease(self.swapchain);
+        self.* = .{};
     }
 };
 
@@ -3836,4 +4017,23 @@ test "P3: D3D11 HRESULT mapping and mock ID3D11Device GetDeviceRemovedReason det
     d.dev = null;
     d.last_hr = S_OK;
     try std.testing.expectEqual(scheduler.PresentError.DeviceLost, d.lastPresentError());
+}
+
+test "Issue #47: DxgiWindowSwapchain ABI, defaults, and lifecycle guards" {
+    try std.testing.expectEqual(@as(usize, 48), @sizeOf(DXGI_SWAP_CHAIN_DESC1));
+    const opts: DxgiSwapchainOptions = .{};
+    try std.testing.expectEqual(DXGI_FORMAT_B8G8R8A8_UNORM, opts.format);
+    try std.testing.expectEqual(@as(u32, 2), opts.buffer_count);
+    try std.testing.expect(opts.flip_discard);
+
+    var dummy: u8 = 0;
+    try std.testing.expectError(error.InvalidDimensions, DxgiWindowSwapchain.init(&dummy, &dummy, 0, 100, opts));
+    if (comptime builtin.target.os.tag != .windows) {
+        try std.testing.expectError(error.UnsupportedBackend, DxgiWindowSwapchain.init(&dummy, &dummy, 100, 100, opts));
+    }
+
+    var sc: DxgiWindowSwapchain = .{};
+    try std.testing.expectError(error.InvalidDimensions, sc.resize(0, 100));
+    try std.testing.expectError(error.SwapchainOutOfDate, sc.resize(100, 100));
+    sc.deinit();
 }

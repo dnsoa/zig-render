@@ -1478,6 +1478,7 @@ fn computePartialPlanImpl(
     const default_halo: i32 = @min(@max(0, fallback_halo_px), 512);
 
     var tiles: [MAX_DAMAGE_RECTS]TileRects = undefined;
+    var tile_halos: [MAX_DAMAGE_RECTS]i32 = undefined;
     var count: usize = 0;
     var total_copy_area: i64 = 0;
     var total_render_area: i64 = 0;
@@ -1522,6 +1523,7 @@ fn computePartialPlanImpl(
             .copy_w = cx1 - cx0,
             .copy_h = cy1 - cy0,
         };
+        tile_halos[count] = tile_halo;
         total_copy_area += @as(i64, cx1 - cx0) * @as(i64, cy1 - cy0);
         total_render_area += @as(i64, rw + gutter) * @as(i64, rh + gutter);
         max_tile_w = @max(max_tile_w, rw);
@@ -1606,6 +1608,27 @@ fn computePartialPlanImpl(
     const aligned_h = (raw_h + 63) & ~@as(i32, 63);
     const atlas_area: i64 = @as(i64, aligned_w) * @as(i64, aligned_h);
     if (atlas_area * 100 >= win_area * 50) return .full;
+
+    // Issue #47 / millken/zi#909: when a backdrop-blur tile is clamped against the viewport
+    // edge (so margin < halo) and sits next to unpainted atlas gutter/64px padding, Gaussian blur
+    // sampling would bleed transparent padding pixels into the copied edge. Fall back to `.full`.
+    for (0..count) |idx| {
+        const halo = tile_halos[idx];
+        if (halo > 0) {
+            const t = tiles[idx];
+            const left_margin = t.copy_x - t.render_x;
+            const top_margin = t.copy_y - t.render_y;
+            const right_margin = (t.render_x + t.render_w) - (t.copy_x + t.copy_w);
+            const bottom_margin = (t.render_y + t.render_h) - (t.copy_y + t.copy_h);
+            if ((t.atlas_x > 0 and left_margin < halo) or
+                (t.atlas_y > 0 and top_margin < halo) or
+                (t.atlas_x + t.render_w < aligned_w and right_margin < halo) or
+                (t.atlas_y + t.render_h < aligned_h and bottom_margin < halo))
+            {
+                return .full;
+            }
+        }
+    }
 
     var plan = AtlasPlan{
         .atlas_w = aligned_w,
@@ -2105,4 +2128,36 @@ test "CompositePlan.buildInto reuses buffers with zero steady-state allocations"
     try std.testing.expect(!failing.has_induced_failure);
     try std.testing.expectEqual(@as(usize, 16), plan.retained_dls.len);
     try std.testing.expectEqual(@as(usize, 1), plan.external_slots.len);
+}
+
+test "Issue #47: partial-present backdrop-blur padded-tile edge bleed guard (zi#909)" {
+    const bd = [_]BackdropHalo{
+        .{ .world_rect = .{ .x = 0, .y = 0, .w = 800, .h = 600 }, .halo = 12.0 },
+    };
+
+    // 1. Right-edge dirty rect overlapping BackdropFilter -> clamped right_margin < halo with 64px atlas padding -> .full
+    const right_dmg = [_]geom.Rect{.{ .x = 770, .y = 200, .w = 30, .h = 40 }};
+    try std.testing.expect(computePartialPlanImpl(800, 600, 1.0, &right_dmg, 0, &bd) == .full);
+
+    // 2. Bottom-edge dirty rect overlapping BackdropFilter -> clamped bottom_margin < halo with 64px atlas padding -> .full
+    const bottom_dmg = [_]geom.Rect{.{ .x = 300, .y = 570, .w = 40, .h = 30 }};
+    try std.testing.expect(computePartialPlanImpl(800, 600, 1.0, &bottom_dmg, 0, &bd) == .full);
+
+    // 3. Multi-tile shelf packing where a left/top-edge clamped tile lands at atlas_x > 0 or atlas_y > 0 -> .full
+    const multi_dmg = [_]geom.Rect{
+        .{ .x = 200, .y = 200, .w = 60, .h = 60 },
+        .{ .x = 0, .y = 0, .w = 30, .h = 40 },
+    };
+    try std.testing.expect(computePartialPlanImpl(800, 600, 1.0, &multi_dmg, 0, &bd) == .full);
+
+    // 4. Interior dirty rect overlapping BackdropFilter (all 4 margins >= halo) -> .atlas
+    const interior_dmg = [_]geom.Rect{.{ .x = 200, .y = 200, .w = 40, .h = 40 }};
+    try std.testing.expect(computePartialPlanImpl(800, 600, 1.0, &interior_dmg, 0, &bd) == .atlas);
+
+    // 5. Right/bottom-edge dirty rect NOT overlapping any BackdropFilter (tile_halo == 0) -> .atlas
+    const far_bd = [_]BackdropHalo{
+        .{ .world_rect = .{ .x = 0, .y = 0, .w = 100, .h = 100 }, .halo = 12.0 },
+    };
+    try std.testing.expect(computePartialPlanImpl(800, 600, 1.0, &right_dmg, 0, &far_bd) == .atlas);
+    try std.testing.expect(computePartialPlanImpl(800, 600, 1.0, &bottom_dmg, 0, &far_bd) == .atlas);
 }

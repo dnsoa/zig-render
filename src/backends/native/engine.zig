@@ -390,6 +390,7 @@ pub const Engine = struct {
     seed_frames: u64 = 0,
     partial_tile_frames: u64 = 0,
     video_only_frames: u64 = 0,
+    offscreen_seq: u64 = 0,
 
     pub const collectMetalQuads = metal_ffi.collectMetalQuads;
 
@@ -969,6 +970,113 @@ pub const Engine = struct {
 
         const slot = self.getOrCreateSlotLocked(window_id) orelse return error.OutOfMemory;
         return self.presentDriverLocked(slot, target, phys_w, phys_h, frame_seq, swap_interval, plan, ext_reg);
+    }
+
+    const OFFSCREEN_WINDOW_ID: u32 = 0xFFFF_FFFE;
+
+    /// Unified cross-backend offscreen render & CPU readback (top-left `Y-down` origin).
+    /// Automatically routes through Metal, GLES FBO, D3D11 staging, Vulkan staging, or Software
+    /// and unpremultiplies rows in-place when `format == .rgba8_straight`.
+    pub fn renderOffscreenRgba(
+        self: *Engine,
+        plan: *const compositor.CompositePlan,
+        phys_w: u32,
+        phys_h: u32,
+        format: scheduler.CpuRgbaFormat,
+        out_rgba: []u8,
+        ext_reg: ?*ext.ExternalTextureRegistry,
+    ) scheduler.PresentError!void {
+        if (phys_w == 0 or phys_h == 0 or phys_w > std.math.maxInt(i32) or phys_h > std.math.maxInt(i32)) {
+            return error.InvalidDimensions;
+        }
+        const row_bytes = std.math.mul(usize, phys_w, format.bytesPerPixel()) catch return error.InvalidDimensions;
+        const needed = std.math.mul(usize, row_bytes, phys_h) catch return error.InvalidDimensions;
+        if (out_rgba.len < needed) return error.InvalidDimensions;
+
+        const iw: i32 = @intCast(phys_w);
+        const ih: i32 = @intCast(phys_h);
+        self.offscreen_seq +%= 1;
+        const seq = if (self.offscreen_seq == 0) 1 else self.offscreen_seq;
+        defer self.destroyWindow(OFFSCREEN_WINDOW_ID);
+
+        switch (self.driver) {
+            .headless => return error.UnsupportedBackend,
+            .software => {
+                const target = scheduler.PresentTarget{ .cpu_rgba = .{
+                    .pixels = out_rgba[0..needed],
+                    .stride_bytes = @intCast(row_bytes),
+                    .format = format,
+                } };
+                _ = try self.presentPlanDetailed(OFFSCREEN_WINDOW_ID, target, iw, ih, seq, plan, ext_reg, 0);
+            },
+            .metal => {
+                if (comptime !enable_metal) return error.UnsupportedBackend;
+                var off = metal_ffi.OffscreenTarget.initMetalWithFormat(phys_w, phys_h, format) catch |err| {
+                    return if (err == error.InvalidDimensions) error.InvalidDimensions else error.PresentFailed;
+                };
+                defer off.deinit();
+                _ = try self.presentPlanDetailed(OFFSCREEN_WINDOW_ID, off.presentTarget(), iw, ih, seq, plan, ext_reg, 0);
+                const ok = if (format == .rgba8_premul or format == .rgba8_straight)
+                    off.readRgba(out_rgba[0..needed])
+                else
+                    off.readRaw(out_rgba[0..needed]);
+                if (!ok) return error.PresentFailed;
+                if (format == .rgba8_straight) unpremulInPlace(out_rgba[0..needed], phys_w, phys_h, row_bytes);
+            },
+            .gles => |*g| {
+                if (comptime !enable_gles) return error.UnsupportedBackend;
+                var off = ngles.GlesOffscreenTarget.initWithFormat(g.gl_procs, phys_w, phys_h, format) catch |err| {
+                    return switch (err) {
+                        error.InvalidDimensions => error.InvalidDimensions,
+                        error.UnsupportedBackend => error.UnsupportedBackend,
+                        else => error.PresentFailed,
+                    };
+                };
+                defer off.deinit();
+                _ = try self.presentPlanDetailed(OFFSCREEN_WINDOW_ID, off.presentTarget(), iw, ih, seq, plan, ext_reg, 0);
+                if (!off.readBytes(out_rgba[0..needed])) return error.PresentFailed;
+                if (format == .rgba8_straight) unpremulInPlace(out_rgba[0..needed], phys_w, phys_h, row_bytes);
+            },
+            .d3d11 => |*d| {
+                if (comptime !enable_d3d11) return error.UnsupportedBackend;
+                const dev = d.dev orelse return error.DeviceLost;
+                const dxgi_fmt: u32 = switch (format) {
+                    .rgba8_premul, .rgba8_straight => nd3d.DXGI_FORMAT_R8G8B8A8_UNORM,
+                    .rgb10a2_unorm => nd3d.DXGI_FORMAT_R10G10B10A2_UNORM,
+                    .rgba16f_premul => nd3d.DXGI_FORMAT_R16G16B16A16_FLOAT,
+                };
+                var off = nd3d.D3d11OffscreenTarget.initWithFormat(@ptrCast(dev), phys_w, phys_h, dxgi_fmt) catch |err| {
+                    return if (err == error.InvalidDimensions) error.InvalidDimensions else error.PresentFailed;
+                };
+                defer off.deinit();
+                _ = try self.presentPlanDetailed(OFFSCREEN_WINDOW_ID, off.presentTarget(), iw, ih, seq, plan, ext_reg, 0);
+                if (!off.readBytes(out_rgba[0..needed])) return error.PresentFailed;
+                if (format == .rgba8_straight) unpremulInPlace(out_rgba[0..needed], phys_w, phys_h, row_bytes);
+            },
+            .vulkan => |*v| {
+                if (comptime !enable_vulkan) return error.UnsupportedBackend;
+                const vk_fmt: u32 = switch (format) {
+                    .rgba8_premul, .rgba8_straight => nvk.VK_FORMAT_R8G8B8A8_UNORM,
+                    .rgb10a2_unorm => nvk.VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+                    .rgba16f_premul => nvk.VK_FORMAT_R16G16B16A16_SFLOAT,
+                };
+                var off = nvk.VkOffscreenTarget.initWithFormat(&v.renderer, phys_w, phys_h, vk_fmt) catch |err| {
+                    return if (err == error.InvalidDimensions) error.InvalidDimensions else error.PresentFailed;
+                };
+                defer off.deinit();
+                _ = try self.presentPlanDetailed(OFFSCREEN_WINDOW_ID, off.presentTarget(), iw, ih, seq, plan, ext_reg, 0);
+                if (!off.readBytes(out_rgba[0..needed])) return error.PresentFailed;
+                if (format == .rgba8_straight) unpremulInPlace(out_rgba[0..needed], phys_w, phys_h, row_bytes);
+            },
+        }
+    }
+
+    fn unpremulInPlace(buf: []u8, width: u32, height: u32, row_bytes: usize) void {
+        var y: usize = 0;
+        while (y < height) : (y += 1) {
+            const row = buf[y * row_bytes ..][0..row_bytes];
+            nsw.unpremulRowSimd(row, row, width);
+        }
     }
 
     fn getOrCreateSlotLocked(self: *Engine, window_id: u32) ?*WindowSlot {
