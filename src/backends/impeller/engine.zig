@@ -159,6 +159,8 @@ pub fn typoRegisterFont(raw_typo: ?*anyopaque, font_bytes: []const u8, family_al
     // Impeller's Skia font manager may hold font mappings past TypographyContext destruction;
     // back with C malloc + freeMallocBlob so deferred release never trips scoped Zig allocators.
     const blob_raw = malloc(font_bytes.len) orelse return error.OutOfMemory;
+    var ownership_transferred = false;
+    errdefer if (!ownership_transferred) free(blob_raw);
     const blob: [*]u8 = @ptrCast(blob_raw);
     @memcpy(blob[0..font_bytes.len], font_bytes);
 
@@ -181,8 +183,9 @@ pub fn typoRegisterFont(raw_typo: ?*anyopaque, font_bytes: []const u8, family_al
         .length = font_bytes.len,
         .on_release = freeMallocBlob,
     };
+    // Impeller always invokes `mapping.on_release` exactly once, even when registration returns false.
+    ownership_transferred = true;
     if (!imp.ImpellerTypographyContextRegisterFont(typo, &mapping, blob_raw, alias_z)) {
-        free(blob_raw);
         return error.InvalidFontData;
     }
 }
@@ -254,11 +257,12 @@ pub fn typoRegisterFontEx(
             .length = font_bytes.len,
             .on_release = impFontReleaseTrampoline,
         };
+        // Impeller always invokes `mapping.on_release` exactly once, even when registration returns false.
+        // `impFontReleaseTrampoline` frees `box_raw` and invokes `cb(release_ctx, font_bytes)`.
+        released = true;
         if (!imp.ImpellerTypographyContextRegisterFont(typo, &mapping, box_raw, alias_z)) {
-            free(box_raw);
             return error.InvalidFontData;
         }
-        released = true;
     } else {
         try typoRegisterFont(raw_typo, font_bytes, fam);
     }
@@ -772,6 +776,35 @@ test "reconstructLineVisualX: RTL base direction lays out [second RTL] [123] [fi
     try std.testing.expectApproxEqAbs(@as(f32, 30.0), clusters[1].visual_x, 1e-4);
     try std.testing.expectApproxEqAbs(@as(f32, 40.0), clusters[2].visual_x, 1e-4);
     try std.testing.expectApproxEqAbs(@as(f32, 10.0), clusters[3].visual_x, 1e-4);
+}
+
+test "typoRegisterFontEx: invalid font invokes on_release exactly once (with alias and null alias)" {
+    const raw_typo = typoCreate() orelse return error.SkipZigTest;
+    defer typoRelease(raw_typo);
+
+    const Counter = struct {
+        calls: usize = 0,
+        fn onRelease(ctx: ?*anyopaque, _: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+        }
+    };
+
+    var resolved_buf: [256]u8 = undefined;
+
+    var c1 = Counter{};
+    try std.testing.expectError(
+        error.InvalidFontData,
+        typoRegisterFontEx(raw_typo, "not-a-valid-font", Counter.onRelease, &c1, .{ .family_alias = "bad-alias" }, &resolved_buf),
+    );
+    try std.testing.expectEqual(@as(usize, 1), c1.calls);
+
+    var c2 = Counter{};
+    try std.testing.expectError(
+        error.InvalidFontData,
+        typoRegisterFontEx(raw_typo, "not-a-valid-font", Counter.onRelease, &c2, .{ .family_alias = null }, &resolved_buf),
+    );
+    try std.testing.expectEqual(@as(usize, 1), c2.calls);
 }
 
 pub fn paragraphHitTestByteOnLine(
