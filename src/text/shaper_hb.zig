@@ -2536,8 +2536,8 @@ test "resolveSlotScripts: UAX #24 Common/Inherited attachment and multi-script s
 test "R1-H1: sys_match_cache hits/negative-misses and StyleFallbackBucket deduplication without leaks" {
     const gpa = std.testing.allocator;
     var mu: types.AtomicSpinLock = .{};
-    var ft_lib: ft.FtLibrary = .{};
-    defer ft_lib.deinit();
+    const ft_lib = try ft.FtLibrary.create(gpa);
+    defer ft_lib.release();
     var mem_fonts: std.ArrayListUnmanaged(MemoryFontRef) = .empty;
     defer mem_fonts.deinit(gpa);
     var sys_ft_cache: std.ArrayListUnmanaged(SysFtCacheEntry) = .empty;
@@ -2574,7 +2574,7 @@ test "R1-H1: sys_match_cache hits/negative-misses and StyleFallbackBucket dedupl
     const bridge = TypoBridge{
         .gpa = gpa,
         .mu = &mu,
-        .ft_lib = &ft_lib,
+        .ft_lib = ft_lib,
         .mem_fonts = &mem_fonts,
         .sys_ft_cache = &sys_ft_cache,
         .hb_face_cache = &hb_face_cache,
@@ -2614,8 +2614,8 @@ test "shaper_hb: syncStyleFont*ToBridge OOM releases retained font without leak"
     const base_gpa = std.testing.allocator;
     var failing = std.testing.FailingAllocator.init(base_gpa, .{ .fail_index = 0 });
     var mu: types.AtomicSpinLock = .{};
-    var ft_lib: ft.FtLibrary = .{};
-    defer ft_lib.deinit();
+    const ft_lib = try ft.FtLibrary.create(base_gpa);
+    defer ft_lib.release();
     var mem_fonts: std.ArrayListUnmanaged(MemoryFontRef) = .empty;
     defer mem_fonts.deinit(base_gpa);
     var sys_ft_cache: std.ArrayListUnmanaged(SysFtCacheEntry) = .empty;
@@ -2639,7 +2639,7 @@ test "shaper_hb: syncStyleFont*ToBridge OOM releases retained font without leak"
     const bridge = TypoBridge{
         .gpa = failing.allocator(),
         .mu = &mu,
-        .ft_lib = &ft_lib,
+        .ft_lib = ft_lib,
         .mem_fonts = &mem_fonts,
         .sys_ft_cache = &sys_ft_cache,
         .hb_face_cache = &hb_face_cache,
@@ -2655,7 +2655,7 @@ test "shaper_hb: syncStyleFont*ToBridge OOM releases retained font without leak"
             const init_bridge = TypoBridge{
                 .gpa = base_gpa,
                 .mu = &mu,
-                .ft_lib = &ft_lib,
+                .ft_lib = ft_lib,
                 .mem_fonts = &mem_fonts,
                 .sys_ft_cache = &sys_ft_cache,
                 .hb_face_cache = &hb_face_cache,

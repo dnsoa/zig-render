@@ -139,7 +139,7 @@ pub const TypoContext = struct {
 
     gpa: std.mem.Allocator,
     mu: types.AtomicSpinLock = .{},
-    ft_lib: ft.FtLibrary = .{},
+    ft_lib: *ft.FtLibrary,
     fonts: std.ArrayListUnmanaged(MemoryFontEntry) = .empty,
     hb_mem_fonts: std.ArrayListUnmanaged(shaper_hb.MemoryFontRef) = .empty,
     sys_ft_cache: std.ArrayListUnmanaged(shaper_hb.SysFtCacheEntry) = .empty,
@@ -156,7 +156,7 @@ pub const TypoContext = struct {
         return .{
             .gpa = self.gpa,
             .mu = &self.mu,
-            .ft_lib = &self.ft_lib,
+            .ft_lib = self.ft_lib,
             .mem_fonts = &self.hb_mem_fonts,
             .sys_ft_cache = &self.sys_ft_cache,
             .hb_face_cache = &self.hb_face_cache,
@@ -167,8 +167,12 @@ pub const TypoContext = struct {
     }
 
     pub fn create(gpa: std.mem.Allocator) ?*TypoContext {
-        const ctx = gpa.create(TypoContext) catch return null;
-        ctx.* = .{ .gpa = gpa };
+        const ft_lib = ft.FtLibrary.create(gpa) catch return null;
+        const ctx = gpa.create(TypoContext) catch {
+            ft_lib.release();
+            return null;
+        };
+        ctx.* = .{ .gpa = gpa, .ft_lib = ft_lib };
         return ctx;
     }
 
@@ -211,7 +215,7 @@ pub const TypoContext = struct {
             sf_entry.deinit();
         }
         self.style_font_cache.deinit(gpa);
-        self.ft_lib.deinit();
+        self.ft_lib.release();
         self.sys_sans.deinit();
         self.sys_mono.deinit();
         self.sys_serif.deinit();
@@ -234,7 +238,7 @@ pub const TypoContext = struct {
         var ft_face: ?*ft.FtFace = null;
         var hb_face: ?*anyopaque = null;
         if (comptime types.use_freetype) {
-            if (ft.FtFace.createFromBytes(self.gpa, &self.ft_lib, font_bytes, 0)) |ff| {
+            if (ft.FtFace.createFromBytes(self.gpa, self.ft_lib, font_bytes, 0)) |ff| {
                 ft_face = ff;
                 if (comptime types.use_harfbuzz) {
                     hb_face = shaper_hb.createHbFaceFromBytes(ff.owned_bytes, 0);
