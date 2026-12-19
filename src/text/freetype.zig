@@ -228,8 +228,31 @@ const ft_c = if (types.use_freetype) struct {
 } else struct {};
 
 pub const FtLibrary = struct {
+    gpa: std.mem.Allocator,
+    refs: std.atomic.Value(u32) = .init(1),
     mu: types.AtomicSpinLock = .{},
     handle: ?*anyopaque = null,
+
+    pub fn create(gpa: std.mem.Allocator) !*FtLibrary {
+        const self = try gpa.create(FtLibrary);
+        self.* = .{ .gpa = gpa };
+        return self;
+    }
+
+    pub fn retain(self: *FtLibrary) *FtLibrary {
+        _ = self.refs.fetchAdd(1, .monotonic);
+        return self;
+    }
+
+    pub fn release(self: *FtLibrary) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            if (comptime types.use_freetype) {
+                if (self.handle) |h| _ = ft_c.FT_Done_FreeType(h);
+            }
+            const gpa = self.gpa;
+            gpa.destroy(self);
+        }
+    }
 
     pub fn ensure(self: *FtLibrary) !*anyopaque {
         if (comptime !types.use_freetype) return error.FreeTypeUnavailable;
@@ -243,22 +266,13 @@ pub const FtLibrary = struct {
         self.handle = lib;
         return lib.?;
     }
-
-    pub fn deinit(self: *FtLibrary) void {
-        if (comptime !types.use_freetype) return;
-        self.mu.lock();
-        const lib = self.handle;
-        self.handle = null;
-        self.mu.unlock();
-        if (lib) |h| _ = ft_c.FT_Done_FreeType(h);
-    }
 };
 
 pub const FtFace = struct {
     gpa: std.mem.Allocator,
     refs: std.atomic.Value(u32) = .init(1),
     mu: types.AtomicSpinLock = .{},
-    ft_lib: ?*anyopaque = null,
+    lib: *FtLibrary,
     raw: ?*FT_FaceRec = null,
     owned_bytes: []u8,
     stable_id: u64,
@@ -290,7 +304,7 @@ pub const FtFace = struct {
         const flags = raw_face.?.face_flags;
         node.* = .{
             .gpa = gpa,
-            .ft_lib = lib_h,
+            .lib = lib.retain(),
             .raw = raw_face,
             .owned_bytes = copy,
             .stable_id = types.nextStableFontId(),
@@ -361,9 +375,11 @@ pub const FtFace = struct {
             if (comptime types.use_freetype) {
                 if (self.raw) |r| _ = ft_c.FT_Done_Face(r);
             }
+            const lib = self.lib;
             const gpa = self.gpa;
             gpa.free(self.owned_bytes);
             gpa.destroy(self);
+            lib.release();
         }
     }
 
@@ -466,7 +482,7 @@ pub const FtFace = struct {
         const raw = self.raw orelse return 0;
         var mm: ?*FT_MM_Var = null;
         if (ft_c.FT_Get_MM_Var(raw, &mm) != 0 or mm == null) return 0;
-        defer _ = ft_c.FT_Done_MM_Var(self.ft_lib, mm);
+        defer _ = ft_c.FT_Done_MM_Var(self.lib.handle, mm);
 
         const axes = mm.?.axis orelse return 0;
         const n_axis: usize = @intCast(mm.?.num_axis);
@@ -508,7 +524,7 @@ pub const FtFace = struct {
         if (!self.has_var) return;
         var mm: ?*FT_MM_Var = null;
         if (ft_c.FT_Get_MM_Var(raw, &mm) != 0 or mm == null) return;
-        defer _ = ft_c.FT_Done_MM_Var(self.ft_lib, mm);
+        defer _ = ft_c.FT_Done_MM_Var(self.lib.handle, mm);
 
         const axes = mm.?.axis orelse return;
         const n_axis: usize = @intCast(mm.?.num_axis);
@@ -753,4 +769,25 @@ pub fn rasterizeFaceInstance(
         .bearing_y = out_by,
         .is_color = is_bgra,
     };
+}
+
+test "FtFace retains FtLibrary past owner release without UAF" {
+    if (comptime !types.use_freetype) return;
+    const gpa = std.testing.allocator;
+    const ttf_bytes = try ttf.buildMinimalTestTtf(gpa);
+    defer gpa.free(ttf_bytes);
+
+    const lib = try FtLibrary.create(gpa);
+    const face = try FtFace.createFromBytes(gpa, lib, ttf_bytes, 0);
+    const inst = try FtFaceInstance.create(gpa, face, &.{}, 0);
+    face.release();
+
+    try std.testing.expectEqual(@as(u32, 2), lib.refs.load(.acquire));
+    lib.release();
+
+    try std.testing.expectEqual(@as(u32, 1), lib.refs.load(.acquire));
+    try std.testing.expect(lib.handle != null);
+    try std.testing.expect(inst.face.hasGlyph('A'));
+    try std.testing.expect(inst.face.getMetrics(16.0).ascent > 0);
+    inst.release();
 }
