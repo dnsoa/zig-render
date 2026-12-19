@@ -2169,36 +2169,60 @@ _Static_assert(sizeof(ZrCtShapedGlyph) == 40, "ZrCtShapedGlyph must be 40 bytes"
 _Static_assert(sizeof(ZrCtGlyphBitmapInfo) == 24, "ZrCtGlyphBitmapInfo must be 24 bytes");
 _Static_assert(sizeof(ZrCtVariationAxis) == 8, "ZrCtVariationAxis must be 8 bytes");
 
-// Uses CFDataCreate (C-heap copy) because Apple's libFontParser caches CGDataProviderRef
-// process-wide past CFRelease(cgFont), so retaining Zig-owned backing pointers or caller
-// release_ctx here would trip scoped Zig allocators and cause cross-test UAF.
-void* zrCtRegisterFontBytesFace(const uint8_t* bytes, size_t len, uint32_t face_index) {
-  if (bytes == NULL || len == 0) return NULL;
+// Uses a single CFDataCreate (C-heap copy) per call because Apple's libFontParser caches
+// CGDataProviderRef process-wide past CFRelease(cgFont), so retaining Zig-owned backing pointers
+// or caller release_ctx here would trip scoped Zig allocators and cause cross-test UAF.
+// Extracting all requested faces from one CFDataRef avoids N× full-buffer copies for .ttc files.
+void zrCtRegisterFontBytesFaces(const uint8_t* bytes,
+                                size_t len,
+                                uint32_t start_face,
+                                uint32_t face_count,
+                                void** out_cgfonts) {
+  if (out_cgfonts == NULL || face_count == 0) return;
+  for (uint32_t i = 0; i < face_count; ++i) out_cgfonts[i] = NULL;
+  if (bytes == NULL || len == 0) return;
+
   CFDataRef data = CFDataCreate(kCFAllocatorDefault, bytes, (CFIndex)len);
-  if (data == NULL) return NULL;
-  if (face_index == 0) {
+  if (data == NULL) return;
+
+  if (face_count == 1 && start_face == 0) {
     CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
     CFRelease(data);
-    if (provider == NULL) return NULL;
+    if (provider == NULL) return;
     CGFontRef cgFont = CGFontCreateWithDataProvider(provider);
     CGDataProviderRelease(provider);
-    return (void*)cgFont;
+    out_cgfonts[0] = (void*)cgFont;
+    return;
   }
+
   CFArrayRef descs = CTFontManagerCreateFontDescriptorsFromData(data);
-  CFRelease(data);
-  if (descs == NULL) return NULL;
-  CFIndex count = CFArrayGetCount(descs);
-  if ((CFIndex)face_index >= count) {
+  if (descs != NULL) {
+    CFIndex count = CFArrayGetCount(descs);
+    for (uint32_t i = 0; i < face_count; ++i) {
+      uint32_t fi = start_face + i;
+      if ((CFIndex)fi >= count) break;
+      CTFontDescriptorRef desc = (CTFontDescriptorRef)CFArrayGetValueAtIndex(descs, (CFIndex)fi);
+      CTFontRef ctFont = CTFontCreateWithFontDescriptor(desc, 0.0, NULL);
+      if (ctFont != NULL) {
+        out_cgfonts[i] = (void*)CTFontCopyGraphicsFont(ctFont, NULL);
+        CFRelease(ctFont);
+      }
+    }
     CFRelease(descs);
-    return NULL;
+  } else if (start_face == 0) {
+    CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
+    if (provider != NULL) {
+      out_cgfonts[0] = (void*)CGFontCreateWithDataProvider(provider);
+      CGDataProviderRelease(provider);
+    }
   }
-  CTFontDescriptorRef desc = (CTFontDescriptorRef)CFArrayGetValueAtIndex(descs, (CFIndex)face_index);
-  CTFontRef ctFont = CTFontCreateWithFontDescriptor(desc, 0.0, NULL);
-  CFRelease(descs);
-  if (ctFont == NULL) return NULL;
-  CGFontRef cgFont = CTFontCopyGraphicsFont(ctFont, NULL);
-  CFRelease(ctFont);
-  return (void*)cgFont;
+  CFRelease(data);
+}
+
+void* zrCtRegisterFontBytesFace(const uint8_t* bytes, size_t len, uint32_t face_index) {
+  void* cg = NULL;
+  zrCtRegisterFontBytesFaces(bytes, len, face_index, 1, &cg);
+  return cg;
 }
 
 void* zrCtRegisterFontBytes(const uint8_t* bytes, size_t len) {

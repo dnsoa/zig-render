@@ -299,6 +299,29 @@ pub const TypoContext = struct {
             self.mu.unlock();
         }
 
+        const face_count: usize = end_fi - start_fi;
+        var ct_stack: [64]?*anyopaque = undefined;
+        var ct_heap: ?[]?*anyopaque = null;
+        defer if (comptime is_apple_ct) {
+            if (ct_heap) |h| self.gpa.free(h);
+        };
+        const ct_cgfonts: []?*anyopaque = if (comptime is_apple_ct) blk: {
+            const slice = if (face_count <= ct_stack.len)
+                ct_stack[0..face_count]
+            else hblk: {
+                const allocated = try self.gpa.alloc(?*anyopaque, face_count);
+                ct_heap = allocated;
+                break :hblk allocated;
+            };
+            types.zrCtRegisterFontBytesFacesFn(backing.bytes.ptr, backing.bytes.len, start_fi, slice);
+            break :blk slice;
+        } else &.{};
+        defer if (comptime is_apple_ct) {
+            for (ct_cgfonts) |slot| {
+                if (slot) |cg| types.zrCtReleaseRefFn(cg);
+            }
+        };
+
         var first_resolved_len: usize = 0;
         var fi: u32 = start_fi;
         while (fi < end_fi) : (fi += 1) {
@@ -329,7 +352,9 @@ pub const TypoContext = struct {
 
             var cg_font: ?*anyopaque = null;
             if (comptime is_apple_ct) {
-                cg_font = types.zrCtRegisterFontBytesFaceFn(backing.bytes.ptr, backing.bytes.len, fi);
+                const rel: usize = fi - start_fi;
+                cg_font = ct_cgfonts[rel];
+                ct_cgfonts[rel] = null;
             }
             errdefer if (comptime is_apple_ct) if (cg_font) |cg| types.zrCtReleaseRefFn(cg);
 
@@ -2524,6 +2549,28 @@ test "Issue #56: 2 KiB single-line ASCII JSON shaping and wrapping stays linear 
     for (clusters, 0..) |c, i| {
         if (i > 0) try std.testing.expect(c.utf8_start >= prev_start);
         prev_start = c.utf8_start;
+    }
+}
+
+test "Issue #60: macOS register_all_faces batches .ttc into single CFDataRef with all faces valid" {
+    if (comptime !is_apple_ct) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const blob = loadPosixTtfBlob(gpa, "/System/Library/Fonts/Menlo.ttc") orelse return error.SkipZigTest;
+    defer blob.release();
+
+    const ctx = TypoContext.create(gpa) orelse return error.OutOfMemory;
+    defer ctx.destroy();
+
+    var buf: [256]u8 = undefined;
+    _ = try ctx.registerFontEx(blob.bytes, null, null, .{
+        .family_alias = "MenloBatchTest",
+        .register_all_faces = true,
+    }, &buf);
+
+    try std.testing.expectEqual(@as(usize, 4), ctx.fonts.items.len);
+    for (ctx.fonts.items, 0..) |entry, i| {
+        try std.testing.expectEqual(@as(u32, @intCast(i)), entry.face_index);
+        try std.testing.expect(entry.apple_cgfont != null);
     }
 }
 
