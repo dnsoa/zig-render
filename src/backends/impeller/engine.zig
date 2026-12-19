@@ -842,7 +842,7 @@ pub fn pathCreate(ops: []const canvas.PathOp, fill_rule: geom.FillRule, io_bound
         }
     }
 
-    const imp_fill = if (fill_rule == .even_odd) imp.kImpellerFillTypeOdd else imp.kImpellerFillTypeNonZero;
+    const imp_fill: imp.ImpellerFillType = if (fill_rule == .even_odd) imp.kImpellerFillTypeOdd else imp.kImpellerFillTypeNonZero;
     const path = imp.ImpellerPathBuilderTakePathNew(pb, imp_fill) orelse return error.OutOfMemory;
     var ib: imp.ImpellerRect = undefined;
     imp.ImpellerPathGetBounds(path, &ib);
