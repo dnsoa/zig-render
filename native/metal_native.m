@@ -3016,9 +3016,12 @@ int zrCtRasterizeGlyph(void* ct_font_ptr,
 
   CGContextSetAllowsAntialiasing(ctx, true);
   CGContextSetShouldAntialias(ctx, true);
-  BOOL smooth = (is_col == 0);
-  CGContextSetAllowsFontSmoothing(ctx, smooth);
-  CGContextSetShouldSmoothFonts(ctx, smooth);
+  // Keep CoreGraphics font smoothing disabled: white-on-transparent smoothing
+  // applies +41% stem dilation and horizontal LCD blur to the shared monochrome
+  // atlas, making dark-on-light Retina text overly bold and soft vs Impeller.
+  // Sharpness comes from 1:1 device-pixel snapping + nearest atlas sampling.
+  CGContextSetAllowsFontSmoothing(ctx, false);
+  CGContextSetShouldSmoothFonts(ctx, false);
   CGContextSetAllowsFontSubpixelPositioning(ctx, true);
   CGContextSetShouldSubpixelPositionFonts(ctx, true);
   CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
