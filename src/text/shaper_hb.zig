@@ -162,6 +162,7 @@ pub const TypoBridge = struct {
     hb_face_cache: *std.ArrayListUnmanaged(HbFaceCacheEntry),
     sys_match_cache: *std.AutoHashMapUnmanaged(u64, ?sys_fc.MatchedFontPath),
     sys_style_fb_cache: *std.AutoHashMapUnmanaged(u64, StyleFallbackBucket),
+    style_font_cache: *std.AutoHashMapUnmanaged(u64, StyleFontEntry),
 };
 
 pub fn hbTag(name: *const [4]u8) u32 {
@@ -612,8 +613,26 @@ const ResolvedClusterFont = struct {
     variations: [32]ir.FontVariation = undefined,
     variations_applied: bool = false,
 
+    fn retainCopy(self: *const ResolvedClusterFont) ResolvedClusterFont {
+        var copy = self.*;
+        if (comptime types.use_harfbuzz) {
+            if (copy.hb_face) |hf| copy.hb_face = hb_c.hb_face_reference(hf);
+        }
+        if (comptime types.is_apple_ct) {
+            if (copy.ct_ptr) |p| copy.ct_ptr = CtExtern.CFRetain(p);
+        }
+        if (comptime types.is_win_dwrite) {
+            if (copy.dw_ptr) |p| win_dwrite.comAddRef(p);
+            if (copy.dw_blob) |db| copy.dw_blob = db.retain();
+        }
+        if (copy.ft_inst) |fi| copy.ft_inst = fi.retain();
+        return copy;
+    }
+
     fn deinitOwned(self: *ResolvedClusterFont) void {
-        if (self.hb_face) |hf| hb_c.hb_face_destroy(hf);
+        if (comptime types.use_harfbuzz) {
+            if (self.hb_face) |hf| hb_c.hb_face_destroy(hf);
+        }
         if (comptime types.is_apple_ct) {
             if (self.ct_ptr) |p| types.zrCtReleaseRefFn(p);
         }
@@ -625,6 +644,255 @@ const ResolvedClusterFont = struct {
         self.* = .{ .kind = .fallback };
     }
 };
+
+const CachedFallbackFont = struct {
+    prefer_emoji: bool,
+    font: ResolvedClusterFont,
+};
+
+pub const StyleFontEntry = struct {
+    key: u64 = 0,
+    primary: ?ResolvedClusterFont = null,
+    fallbacks: [8]CachedFallbackFont = undefined,
+    fb_len: usize = 0,
+
+    pub fn deinit(self: *StyleFontEntry) void {
+        if (self.primary) |*p| p.deinitOwned();
+        self.primary = null;
+        for (self.fallbacks[0..self.fb_len]) |*fb| fb.font.deinitOwned();
+        self.fb_len = 0;
+    }
+
+    fn retainCopy(self: *const StyleFontEntry) StyleFontEntry {
+        var out: StyleFontEntry = .{
+            .key = self.key,
+            .primary = if (self.primary) |*p| p.retainCopy() else null,
+            .fb_len = self.fb_len,
+        };
+        for (0..self.fb_len) |i| {
+            out.fallbacks[i] = .{
+                .prefer_emoji = self.fallbacks[i].prefer_emoji,
+                .font = self.fallbacks[i].font.retainCopy(),
+            };
+        }
+        return out;
+    }
+
+    fn appendFallback(self: *StyleFontEntry, prefer_emoji: bool, rf: *const ResolvedClusterFont) void {
+        if (self.fb_len >= self.fallbacks.len) return;
+        for (self.fallbacks[0..self.fb_len]) |existing| {
+            if (existing.prefer_emoji == prefer_emoji and
+                existing.font.kind == rf.kind and
+                existing.font.font_hash == rf.font_hash)
+            {
+                return;
+            }
+        }
+        self.fallbacks[self.fb_len] = .{
+            .prefer_emoji = prefer_emoji,
+            .font = rf.retainCopy(),
+        };
+        self.fb_len += 1;
+    }
+};
+
+fn syncStyleFontPrimaryToBridge(bridge: *const TypoBridge, key: u64, primary: *const ResolvedClusterFont) void {
+    bridge.mu.lock();
+    defer bridge.mu.unlock();
+    if (bridge.style_font_cache.getPtr(key)) |entry| {
+        if (entry.primary == null) {
+            entry.primary = primary.retainCopy();
+        }
+        return;
+    }
+    if (bridge.style_font_cache.count() >= 64) return;
+    bridge.style_font_cache.put(bridge.gpa, key, .{
+        .key = key,
+        .primary = primary.retainCopy(),
+    }) catch {};
+}
+
+fn syncStyleFontFallbackToBridge(bridge: *const TypoBridge, key: u64, prefer_emoji: bool, fb: *const ResolvedClusterFont) void {
+    bridge.mu.lock();
+    defer bridge.mu.unlock();
+    if (bridge.style_font_cache.getPtr(key)) |entry| {
+        entry.appendFallback(prefer_emoji, fb);
+        return;
+    }
+    if (bridge.style_font_cache.count() >= 64) return;
+    var entry: StyleFontEntry = .{ .key = key };
+    entry.appendFallback(prefer_emoji, fb);
+    bridge.style_font_cache.put(bridge.gpa, key, entry) catch {
+        entry.deinit();
+    };
+}
+
+const ParagraphStyleFontCache = struct {
+    entries: [8]StyleFontEntry = undefined,
+    len: usize = 0,
+    scratch: StyleFontEntry = .{},
+
+    fn deinit(self: *ParagraphStyleFontCache) void {
+        for (self.entries[0..self.len]) |*e| e.deinit();
+        self.len = 0;
+        self.scratch.deinit();
+    }
+
+    fn loadFromBridge(bridge: *const TypoBridge, key: u64) StyleFontEntry {
+        bridge.mu.lock();
+        defer bridge.mu.unlock();
+        if (bridge.style_font_cache.getPtr(key)) |shared| {
+            return shared.retainCopy();
+        }
+        return .{ .key = key };
+    }
+
+    fn getOrCreate(
+        self: *ParagraphStyleFontCache,
+        bridge: *const TypoBridge,
+        st: ir.TextStyle,
+        eff_locale: []const u8,
+        mem_opt: ?MemoryFontRef,
+        safe_size: f32,
+        line_mult: f32,
+    ) *StyleFontEntry {
+        var h = std.hash.Wyhash.init(0x5A52_5354);
+        h.update(st.family);
+        h.update(&.{ 0, @backingInt(st.style) });
+        const w_val: u16 = @intCast(@backingInt(st.weight));
+        h.update(std.mem.asBytes(&w_val));
+        const sz_bits: u32 = @bitCast(safe_size);
+        const lm_bits: u32 = @bitCast(line_mult);
+        h.update(std.mem.asBytes(&sz_bits));
+        h.update(std.mem.asBytes(&lm_bits));
+        h.update(eff_locale);
+        h.update(&.{0});
+        const mem_id: u64 = if (mem_opt) |m| m.stable_id else 0;
+        h.update(std.mem.asBytes(&mem_id));
+        for (st.variations) |v| {
+            h.update(&v.tag);
+            const vb: u32 = @bitCast(v.value);
+            h.update(std.mem.asBytes(&vb));
+        }
+        const key = h.final();
+
+        for (self.entries[0..self.len]) |*e| {
+            if (e.key == key) return e;
+        }
+        if (self.len < self.entries.len) {
+            self.entries[self.len] = loadFromBridge(bridge, key);
+            const ptr = &self.entries[self.len];
+            self.len += 1;
+            return ptr;
+        }
+        if (self.scratch.key != key) {
+            self.scratch.deinit();
+            self.scratch = loadFromBridge(bridge, key);
+        }
+        return &self.scratch;
+    }
+};
+
+const HbFontCache = struct {
+    const Entry = struct {
+        hb_face: *anyopaque,
+        scale_26_6: c_int,
+        var_hash: u64,
+        hb_font: *anyopaque,
+    };
+
+    entries: [16]Entry = undefined,
+    len: usize = 0,
+
+    fn deinit(self: *HbFontCache) void {
+        if (comptime !types.use_harfbuzz) return;
+        for (self.entries[0..self.len]) |e| {
+            hb_c.hb_font_destroy(e.hb_font);
+        }
+        self.len = 0;
+    }
+
+    fn getOrCreate(
+        self: *HbFontCache,
+        hb_face: *anyopaque,
+        safe_size: f32,
+        scale_26_6: c_int,
+        variations_applied: bool,
+        variations: []const ir.FontVariation,
+    ) !struct { font: *anyopaque, owned: bool } {
+        var var_hash: u64 = 0;
+        if (variations_applied and variations.len > 0) {
+            var h = std.hash.Wyhash.init(0x5A52_4842);
+            for (variations) |v| {
+                h.update(&v.tag);
+                const vb: u32 = @bitCast(v.value);
+                h.update(std.mem.asBytes(&vb));
+            }
+            var_hash = h.final();
+        }
+        for (self.entries[0..self.len]) |e| {
+            if (e.hb_face == hb_face and e.scale_26_6 == scale_26_6 and e.var_hash == var_hash) {
+                return .{ .font = e.hb_font, .owned = false };
+            }
+        }
+        const hb_font = hb_c.hb_font_create(hb_face) orelse return error.OutOfMemory;
+        hb_c.hb_ot_font_set_funcs(hb_font);
+        hb_c.hb_font_set_scale(hb_font, scale_26_6, scale_26_6);
+        hb_c.hb_font_set_ptem(hb_font, safe_size);
+        if (variations_applied and variations.len > 0) {
+            var hb_vars: [32]hb_variation_t = undefined;
+            const n = @min(variations.len, hb_vars.len);
+            for (0..n) |vi| {
+                hb_vars[vi] = .{
+                    .tag = hbTag(&variations[vi].tag),
+                    .value = variations[vi].value,
+                };
+            }
+            hb_c.hb_font_set_variations(hb_font, &hb_vars, @intCast(n));
+        }
+        if (self.len < self.entries.len) {
+            self.entries[self.len] = .{
+                .hb_face = hb_face,
+                .scale_26_6 = scale_26_6,
+                .var_hash = var_hash,
+                .hb_font = hb_font,
+            };
+            self.len += 1;
+            return .{ .font = hb_font, .owned = false };
+        }
+        return .{ .font = hb_font, .owned = true };
+    }
+};
+
+fn ctFontCoversCluster(ct_ptr: *anyopaque, cluster_slice: []const u8) bool {
+    if (comptime !types.is_apple_ct) return false;
+    var i: usize = 0;
+    var checked_any = false;
+    while (i < cluster_slice.len) {
+        const d = unicode.decodeUtf8Next(cluster_slice, i);
+        i = d.next;
+        const cp = d.cp;
+        if (cp == 0xFE0E or cp == 0xFE0F or cp == 0x200D) continue;
+        checked_any = true;
+        if (types.zrCtFontGetGlyphForCodepointFn(ct_ptr, cp) == 0) return false;
+    }
+    return checked_any;
+}
+
+fn dwFontCoversCluster(dw_ptr: *anyopaque, cluster_slice: []const u8) bool {
+    if (comptime !types.is_win_dwrite) return false;
+    var i: usize = 0;
+    var checked_any = false;
+    while (i < cluster_slice.len) {
+        const d = unicode.decodeUtf8Next(cluster_slice, i);
+        i = d.next;
+        const cp = d.cp;
+        if (cp == 0xFE0E or cp == 0xFE0F or cp == 0x200D) continue;
+        checked_any = true;
+        if (win_dwrite.faceGlyphIndex(@ptrCast(@alignCast(dw_ptr)), cp) == 0) return false;
+    }
+    return checked_any;
+}
 
 fn buildCtPrimaryFont(st: ir.TextStyle, mem_cg: ?*anyopaque, safe_size: f32) ?*anyopaque {
     if (comptime !types.is_apple_ct) return null;
@@ -707,12 +975,13 @@ fn resolveClusterFont(
     st: ir.TextStyle,
     para_locale: []const u8,
     mem_opt: ?MemoryFontRef,
-    primary_ft_cache: *?ResolvedClusterFont,
+    style_cache: *StyleFontEntry,
     safe_size: f32,
     line_mult: f32,
     cluster_slice: []const u8,
     cf: ClusterFlags,
 ) !ResolvedClusterFont {
+    const primary_ft_cache = &style_cache.primary;
     const oblique: f32 = if (st.style == .italic) 0.21 else 0.0;
     const eff_locale = if (st.locale.len > 0) st.locale else para_locale;
 
@@ -723,31 +992,30 @@ fn resolveClusterFont(
             if (buildCtPrimaryFont(st, mem_cg, safe_size)) |pct| {
                 if (fillCtResolved(bridge, pct, safe_size, line_mult, false, mem_sid, st.style == .italic)) |r| {
                     primary_ft_cache.* = r;
+                    syncStyleFontPrimaryToBridge(bridge, style_cache.key, &r);
                 } else {
                     types.zrCtReleaseRefFn(pct);
                 }
             }
         }
-        if (primary_ft_cache.*) |p| {
+        if (primary_ft_cache.*) |*p| {
             const has_g = cf.is_space or types.zrCtFontGetGlyphForCodepointFn(p.ct_ptr, cf.base_cp) != 0;
             if (has_g and (!cf.prefer_emoji or p.is_color)) {
-                return ResolvedClusterFont{
-                    .kind = .ct,
-                    .ct_ptr = CtExtern.CFRetain(p.ct_ptr),
-                    .hb_face = hb_c.hb_face_reference(p.hb_face),
-                    .font_hash = p.font_hash,
-                    .is_color = p.is_color,
-                    .ascent = p.ascent,
-                    .descent = p.descent,
-                    .line_height = p.line_height,
-                    .dec = p.dec,
-                    .var_count = p.var_count,
-                    .variations = p.variations,
-                    .variations_applied = p.variations_applied,
-                };
+                return p.retainCopy();
+            }
+            for (style_cache.fallbacks[0..style_cache.fb_len]) |*fb| {
+                if (fb.prefer_emoji == cf.prefer_emoji and fb.font.kind == .ct) {
+                    if (fb.font.ct_ptr) |fb_ct| {
+                        if (ctFontCoversCluster(fb_ct, cluster_slice)) {
+                            return fb.font.retainCopy();
+                        }
+                    }
+                }
             }
             if (types.zrCtFontCreateFallbackForStringFn(p.ct_ptr, cluster_slice, eff_locale, cf.prefer_emoji)) |fb_ct| {
                 if (fillCtResolved(bridge, fb_ct, safe_size, line_mult, cf.prefer_emoji, null, st.style == .italic)) |r| {
+                    style_cache.appendFallback(cf.prefer_emoji, &r);
+                    syncStyleFontFallbackToBridge(bridge, style_cache.key, cf.prefer_emoji, &r);
                     return r;
                 }
                 types.zrCtReleaseRefFn(fb_ct);
@@ -785,36 +1053,31 @@ fn resolveClusterFont(
                         @memcpy(res.variations[0..res.var_count], varied.norm_vars[0..res.var_count]);
                     }
                     primary_ft_cache.* = res;
+                    syncStyleFontPrimaryToBridge(bridge, style_cache.key, &res);
                 } else {
                     win_dwrite.comRelease(varied.face);
                 }
             }
         }
-        if (primary_ft_cache.*) |p| {
+        if (primary_ft_cache.*) |*p| {
             const has_g = cf.is_space or win_dwrite.faceGlyphIndex(@ptrCast(@alignCast(p.dw_ptr.?)), cf.base_cp) != 0;
             if (has_g and (!cf.prefer_emoji or p.is_color)) {
-                win_dwrite.comAddRef(p.dw_ptr);
-                return ResolvedClusterFont{
-                    .kind = .dw,
-                    .dw_ptr = p.dw_ptr,
-                    .dw_blob = if (p.dw_blob) |db| db.retain() else null,
-                    .hb_face = hb_c.hb_face_reference(p.hb_face),
-                    .font_hash = p.font_hash,
-                    .is_color = p.is_color,
-                    .ascent = p.ascent,
-                    .descent = p.descent,
-                    .line_height = p.line_height,
-                    .dec = p.dec,
-                    .var_count = p.var_count,
-                    .variations = p.variations,
-                    .variations_applied = p.variations_applied,
-                };
+                return p.retainCopy();
+            }
+            for (style_cache.fallbacks[0..style_cache.fb_len]) |*fb| {
+                if (fb.prefer_emoji == cf.prefer_emoji and fb.font.kind == .dw) {
+                    if (fb.font.dw_ptr) |fb_dw| {
+                        if (dwFontCoversCluster(fb_dw, cluster_slice)) {
+                            return fb.font.retainCopy();
+                        }
+                    }
+                }
             }
             if (win_dwrite.mapFallbackCluster(st.family, st.weight, st.style == .italic, eff_locale, cluster_slice, cf.prefer_emoji)) |fb_df| {
                 const fhash = win_dwrite.computeFaceHash(@ptrCast(fb_df), null, &.{});
                 const m = win_dwrite.faceMetricsAndDecorations(fb_df, safe_size, line_mult);
                 if (getOrCreateDwHbFace(bridge, @ptrCast(fb_df), fhash)) |hf| {
-                    return ResolvedClusterFont{
+                    const r = ResolvedClusterFont{
                         .kind = .dw,
                         .dw_ptr = @ptrCast(fb_df),
                         .hb_face = hf,
@@ -825,6 +1088,9 @@ fn resolveClusterFont(
                         .line_height = m.line_height,
                         .dec = m.dec,
                     };
+                    style_cache.appendFallback(cf.prefer_emoji, &r);
+                    syncStyleFontFallbackToBridge(bridge, style_cache.key, cf.prefer_emoji, &r);
+                    return r;
                 }
                 win_dwrite.comRelease(fb_df);
             }
@@ -1092,6 +1358,7 @@ fn reuseGlyphSource(font_source: types.GlyphSource, cp: u21) types.GlyphSource {
 fn shapeHbRunIntoAtoms(
     gpa: std.mem.Allocator,
     hb_buf: *anyopaque,
+    hb_font_cache: *HbFontCache,
     para_slice: []const u8,
     para_byte_base: u32,
     slots: []ClusterSlot,
@@ -1149,23 +1416,15 @@ fn shapeHbRunIntoAtoms(
     hb_c.hb_buffer_set_flags(hb_buf, flags);
     hb_c.hb_buffer_guess_segment_properties(hb_buf);
 
-    const hb_font = hb_c.hb_font_create(first.font.hb_face) orelse return error.OutOfMemory;
-    defer hb_c.hb_font_destroy(hb_font);
-    hb_c.hb_ot_font_set_funcs(hb_font);
     const scale_26_6: c_int = @max(@as(c_int, 64), @as(c_int, @intFromFloat(@round(safe_size * 64.0))));
-    hb_c.hb_font_set_scale(hb_font, scale_26_6, scale_26_6);
-    hb_c.hb_font_set_ptem(hb_font, safe_size);
-
-    if (first.font.variations_applied and first.font.var_count > 0) {
-        var hb_vars: [32]hb_variation_t = undefined;
-        for (0..first.font.var_count) |vi| {
-            hb_vars[vi] = .{
-                .tag = hbTag(&first.font.variations[vi].tag),
-                .value = first.font.variations[vi].value,
-            };
-        }
-        hb_c.hb_font_set_variations(hb_font, &hb_vars, @intCast(first.font.var_count));
-    }
+    const hbf = try hb_font_cache.getOrCreate(
+        first.font.hb_face.?,
+        safe_size,
+        scale_26_6,
+        first.font.variations_applied,
+        first.font.variations[0..first.font.var_count],
+    );
+    defer if (hbf.owned) hb_c.hb_font_destroy(hbf.font);
 
     var feat_buf: [3]hb_feature_t = undefined;
     var feat_count: c_uint = 0;
@@ -1176,7 +1435,7 @@ fn shapeHbRunIntoAtoms(
         feat_count = 3;
     }
 
-    hb_c.hb_shape(hb_font, hb_buf, if (feat_count > 0) &feat_buf else null, feat_count);
+    hb_c.hb_shape(hbf.font, hb_buf, if (feat_count > 0) &feat_buf else null, feat_count);
 
     var info_len: c_uint = 0;
     var pos_len: c_uint = 0;
@@ -1326,6 +1585,8 @@ fn buildHardParagraph(
     gpa: std.mem.Allocator,
     bridge: *const TypoBridge,
     hb_buf: *anyopaque,
+    style_font_cache: *ParagraphStyleFontCache,
+    hb_font_cache: *HbFontCache,
     gclusters: []const unicode.GraphemeCluster,
     full_text: []const u8,
     p_start: u32,
@@ -1414,8 +1675,8 @@ fn buildHardParagraph(
                 if (tx.end <= tx.start) continue;
                 const safe_size = @max(1.0, tx.style.size);
                 const line_mult = @max(1.0, tx.style.line_height_multiplier);
-                var primary_cache: ?ResolvedClusterFont = null;
-                defer if (primary_cache) |*pc| pc.deinitOwned();
+                const eff_locale = if (tx.style.locale.len > 0) tx.style.locale else para_locale;
+                const style_entry = style_font_cache.getOrCreate(bridge, tx.style, eff_locale, tx.mem_entry, safe_size, line_mult);
 
                 for (run_slots.items) |*rs| rs.font.deinitOwned();
                 run_slots.clearRetainingCapacity();
@@ -1437,7 +1698,7 @@ fn buildHardParagraph(
                     const cf = inspectCluster(c_slice);
                     const rel = cursor - p_start;
                     const b_lvl = if (p_levels != null and rel < p_levels.?.len) p_levels.?[rel] else default_lvl;
-                    var rf = try resolveClusterFont(bridge, tx.style, para_locale, tx.mem_entry, &primary_cache, safe_size, line_mult, c_slice, cf);
+                    var rf = try resolveClusterFont(bridge, tx.style, para_locale, tx.mem_entry, style_entry, safe_size, line_mult, c_slice, cf);
                     errdefer rf.deinitOwned();
 
                     try run_slots.append(gpa, .{
@@ -1467,6 +1728,7 @@ fn buildHardParagraph(
                     try shapeHbRunIntoAtoms(
                         gpa,
                         hb_buf,
+                        hb_font_cache,
                         p_slice,
                         p_start,
                         run_slots.items[r_i..r_end],
@@ -1506,6 +1768,10 @@ pub fn shapeParagraph(
     if (comptime !types.use_harfbuzz) return;
     const hb_buf = hb_c.hb_buffer_create() orelse return error.OutOfMemory;
     defer hb_c.hb_buffer_destroy(hb_buf);
+    var style_font_cache: ParagraphStyleFontCache = .{};
+    defer style_font_cache.deinit();
+    var hb_font_cache: HbFontCache = .{};
+    defer hb_font_cache.deinit();
 
     var style_stack: std.ArrayListUnmanaged(ir.TextStyle) = .empty;
     defer style_stack.deinit(gpa);
@@ -1605,6 +1871,8 @@ pub fn shapeParagraph(
                                 gpa,
                                 bridge,
                                 hb_buf,
+                                &style_font_cache,
+                                &hb_font_cache,
                                 gclusters,
                                 full_text,
                                 p_start,
@@ -1663,6 +1931,8 @@ pub fn shapeParagraph(
             gpa,
             bridge,
             hb_buf,
+            &style_font_cache,
+            &hb_font_cache,
             gclusters,
             full_text,
             p_start,
@@ -2291,6 +2561,12 @@ test "R1-H1: sys_match_cache hits/negative-misses and StyleFallbackBucket dedupl
     }
     var sys_style_fb_cache: std.AutoHashMapUnmanaged(u64, StyleFallbackBucket) = .empty;
     defer sys_style_fb_cache.deinit(gpa);
+    var style_font_cache: std.AutoHashMapUnmanaged(u64, StyleFontEntry) = .empty;
+    defer {
+        var sf_it = style_font_cache.valueIterator();
+        while (sf_it.next()) |e| e.deinit();
+        style_font_cache.deinit(gpa);
+    }
 
     const bridge = TypoBridge{
         .gpa = gpa,
@@ -2301,6 +2577,7 @@ test "R1-H1: sys_match_cache hits/negative-misses and StyleFallbackBucket dedupl
         .hb_face_cache = &hb_face_cache,
         .sys_match_cache = &sys_match_cache,
         .sys_style_fb_cache = &sys_style_fb_cache,
+        .style_font_cache = &style_font_cache,
     };
 
     // 1. Negative miss memoization: lookupOrMatchSystemFont returns null and caches null key.
