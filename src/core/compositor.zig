@@ -994,7 +994,7 @@ pub const PlanPaintOp = union(enum) {
 
 /// Raster-thread execution plan compiled from `LayerTree` + `DamageResult`.
 pub const CompositePlan = struct {
-    viewport: geom.Rect,
+    viewport: geom.Rect = .{},
     paint_scale: f32 = 1.0,
     color_pipeline: geom.ColorPipeline = .{},
     damage: DamageList = .{},
@@ -1006,6 +1006,13 @@ pub const CompositePlan = struct {
     external_slots: []PlannedExternalSlot = &.{},
     retained_dls: []canvas.DisplayList = &.{},
     paint_ops: []PlanPaintOp = &.{},
+
+    // Reusable backing buffers for zero-allocation steady-state `buildInto` calls.
+    _slots_buf: std.ArrayListUnmanaged(PlannedExternalSlot) = .empty,
+    _dls_buf: std.ArrayListUnmanaged(canvas.DisplayList) = .empty,
+    _ops_buf: std.ArrayListUnmanaged(PlanPaintOp) = .empty,
+    _raw_slots: std.ArrayListUnmanaged(RawSlot) = .empty,
+    _backdrops: std.ArrayListUnmanaged(UpperBackdrop) = .empty,
 
     const UpperBackdrop = struct {
         world_rect: geom.Rect,
@@ -1027,20 +1034,43 @@ pub const CompositePlan = struct {
         viewport: geom.Rect,
         paint_scale: f32,
     ) !CompositePlan {
-        var raw_slots: std.ArrayListUnmanaged(RawSlot) = .empty;
-        defer raw_slots.deinit(gpa);
+        var plan: CompositePlan = .{ .viewport = viewport };
+        errdefer plan.deinit(gpa);
+        try plan.buildInto(gpa, tree, dmg, viewport, paint_scale);
+        return plan;
+    }
 
-        var backdrops: std.ArrayListUnmanaged(UpperBackdrop) = .empty;
-        defer backdrops.deinit(gpa);
+    /// Rebuilds the composite plan in place, reusing internal backing capacities for
+    /// zero-allocation steady-state frame planning.
+    pub fn buildInto(
+        self: *CompositePlan,
+        gpa: std.mem.Allocator,
+        tree: *const LayerTree,
+        dmg: DamageResult,
+        viewport: geom.Rect,
+        paint_scale: f32,
+    ) !void {
+        for (self._dls_buf.items) |*d| d.release();
+        self._dls_buf.clearRetainingCapacity();
+        self._ops_buf.clearRetainingCapacity();
+        self._slots_buf.clearRetainingCapacity();
+        self._raw_slots.clearRetainingCapacity();
+        self._backdrops.clearRetainingCapacity();
+        self.external_slots = &.{};
+        self.retained_dls = &.{};
+        self.paint_ops = &.{};
 
-        var dls: std.ArrayListUnmanaged(canvas.DisplayList) = .empty;
         errdefer {
-            for (dls.items) |*d| d.release();
-            dls.deinit(gpa);
+            for (self._dls_buf.items) |*d| d.release();
+            self._dls_buf.clearRetainingCapacity();
+            self._ops_buf.clearRetainingCapacity();
+            self._slots_buf.clearRetainingCapacity();
+            self._raw_slots.clearRetainingCapacity();
+            self._backdrops.clearRetainingCapacity();
+            self.external_slots = &.{};
+            self.retained_dls = &.{};
+            self.paint_ops = &.{};
         }
-
-        var ops: std.ArrayListUnmanaged(PlanPaintOp) = .empty;
-        errdefer ops.deinit(gpa);
 
         var paint_order: u32 = 0;
         if (tree.root != NO_NODE and tree.root < tree.nodes.items.len) {
@@ -1052,29 +1082,29 @@ pub const CompositePlan = struct {
                 .{ .rect = viewport },
                 1.0,
                 &paint_order,
-                &raw_slots,
-                &backdrops,
-                &dls,
-                &ops,
+                &self._raw_slots,
+                &self._backdrops,
+                &self._dls_buf,
+                &self._ops_buf,
                 0,
             );
         }
 
-        var final_slots = try gpa.alloc(PlannedExternalSlot, raw_slots.items.len);
-        errdefer gpa.free(final_slots);
+        try self._slots_buf.resize(gpa, self._raw_slots.items.len);
+        const final_slots = self._slots_buf.items;
 
         var any_dirty_inline = false;
         var has_localized_split = false;
         var underlay_quad_count: usize = 0;
 
-        for (raw_slots.items, 0..) |item, i| {
+        for (self._raw_slots.items, 0..) |item, i| {
             var s = item.slot;
             const eligible_underlay = s.opacity >= 0.999 and item.axis_aligned;
             var mode: ExternalCompositeMode = if (eligible_underlay) .present_underlay else .inline_dl;
             var overlap_sample_union: geom.Rect = .{};
 
             if (eligible_underlay) {
-                for (backdrops.items) |bf| {
+                for (self._backdrops.items) |bf| {
                     if (bf.paint_order > item.paint_order and geom.Rect.overlaps(bf.world_rect, s.world_rect)) {
                         mode = .inline_dl;
                         overlap_sample_union = geom.Rect.unionRect(overlap_sample_union, bf.sample_rect);
@@ -1155,38 +1185,34 @@ pub const CompositePlan = struct {
             }
         }
 
-        const owned_dls = try dls.toOwnedSlice(gpa);
-        errdefer gpa.free(owned_dls);
-        const owned_ops = try ops.toOwnedSlice(gpa);
-
         const scaled_halo = if (std.math.isFinite(dmg.backdrop_halo) and dmg.backdrop_halo > 0 and std.math.isFinite(paint_scale) and paint_scale > 0)
             @min(@ceil(dmg.backdrop_halo * paint_scale), 512.0)
         else
             0.0;
         const halo_px: i32 = @intFromFloat(scaled_halo);
 
-        return .{
-            .viewport = viewport,
-            .paint_scale = paint_scale,
-            .color_pipeline = tree.color_pipeline,
-            .damage = plan_damage,
-            // Only mark UI dirty for `.inline_dl` when that inline stream actually changed this frame!
-            .ui_dirty = dmg.ui_dirty or any_dirty_inline,
-            .full_repaint = dmg.full_repaint,
-            .backdrop_halo_px = halo_px,
-            .active_backdrops = dmg.active_backdrops,
-            .active_backdrop_len = dmg.active_backdrop_len,
-            .external_slots = final_slots,
-            .retained_dls = owned_dls,
-            .paint_ops = owned_ops,
-        };
+        self.viewport = viewport;
+        self.paint_scale = paint_scale;
+        self.color_pipeline = tree.color_pipeline;
+        self.damage = plan_damage;
+        // Only mark UI dirty for `.inline_dl` when that inline stream actually changed this frame!
+        self.ui_dirty = dmg.ui_dirty or any_dirty_inline;
+        self.full_repaint = dmg.full_repaint;
+        self.backdrop_halo_px = halo_px;
+        self.active_backdrops = dmg.active_backdrops;
+        self.active_backdrop_len = dmg.active_backdrop_len;
+        self.external_slots = self._slots_buf.items;
+        self.retained_dls = self._dls_buf.items;
+        self.paint_ops = self._ops_buf.items;
     }
 
     pub fn deinit(self: *CompositePlan, gpa: std.mem.Allocator) void {
-        for (self.retained_dls) |*d| d.release();
-        if (self.retained_dls.len > 0) gpa.free(self.retained_dls);
-        if (self.external_slots.len > 0) gpa.free(self.external_slots);
-        if (self.paint_ops.len > 0) gpa.free(self.paint_ops);
+        for (self._dls_buf.items) |*d| d.release();
+        self._dls_buf.deinit(gpa);
+        self._slots_buf.deinit(gpa);
+        self._ops_buf.deinit(gpa);
+        self._raw_slots.deinit(gpa);
+        self._backdrops.deinit(gpa);
         self.* = .{ .viewport = .{} };
     }
 
@@ -2026,4 +2052,57 @@ test "P3/P4: DamageTracker.computeWithScale forces full_repaint on DPI scale, re
     const d6 = try tracker.computeWithScale(gpa, &tree, .{ .x = 0, .y = 0, .w = 480, .h = 300 }, 2.0);
     try std.testing.expect(d6.full_repaint);
     try std.testing.expect(d6.ui_dirty);
+}
+
+test "CompositePlan.buildInto reuses buffers with zero steady-state allocations" {
+    const gpa = std.testing.allocator;
+    const viewport = geom.Rect{ .x = 0, .y = 0, .w = 800, .h = 600 };
+
+    var rec = canvas.Recorder.init(gpa, viewport);
+    defer rec.deinit();
+    try rec.fillRect(.{ .x = 0, .y = 0, .w = 100, .h = 50 }, geom.Color.hex(0x3B82F6));
+    var dl = try rec.finish();
+    defer dl.release();
+
+    var tree: LayerTree = .{};
+    defer tree.deinit(gpa);
+    var tracker: DamageTracker = .{};
+    defer tracker.deinit(gpa);
+    var plan: CompositePlan = .{};
+    defer plan.deinit(gpa);
+
+    const buildTree = struct {
+        fn run(a: std.mem.Allocator, t: *LayerTree, card: canvas.DisplayList, gen: u32) !void {
+            t.clear();
+            const root = try t.addRoot(a);
+            var j: u32 = 0;
+            while (j < 16) : (j += 1) {
+                _ = try t.addDisplayList(a, root, 10 + j, .{
+                    .dl = card,
+                    .local_bounds = .{ .x = @floatFromInt(j * 40), .y = 10, .w = 32, .h = 32 },
+                    .dl_gen = if (j == 3) gen else 1,
+                });
+            }
+            _ = try t.addExternalTexture(a, root, 99, .{
+                .cmd = .{ .stream = ext.ExternalStreamId.pack(1, 1), .dst = .{ .x = 10, .y = 100, .w = 160, .h = 90 } },
+                .frame_gen = gen,
+            });
+        }
+    }.run;
+
+    // Warm frame 1 with real allocator
+    try buildTree(gpa, &tree, dl, 1);
+    const d1 = try tracker.computeWithScale(gpa, &tree, viewport, 2.0);
+    try plan.buildInto(gpa, &tree, d1, viewport, 2.0);
+    try std.testing.expectEqual(@as(usize, 16), plan.retained_dls.len);
+    try std.testing.expectEqual(@as(usize, 1), plan.external_slots.len);
+
+    // Steady-state frame 2 must perform ZERO allocations in `buildInto`
+    try buildTree(gpa, &tree, dl, 2);
+    const d2 = try tracker.computeWithScale(gpa, &tree, viewport, 2.0);
+    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    try plan.buildInto(failing.allocator(), &tree, d2, viewport, 2.0);
+    try std.testing.expect(!failing.has_induced_failure);
+    try std.testing.expectEqual(@as(usize, 16), plan.retained_dls.len);
+    try std.testing.expectEqual(@as(usize, 1), plan.external_slots.len);
 }

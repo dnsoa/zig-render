@@ -47,6 +47,7 @@ pub const CanvasHooks = struct {
         ops: []const RecordedOp,
         grad_stops: []const geom.GradientStop,
         dash_intervals: []const f32,
+        aux: *const DisplayListAux,
     ) ?*anyopaque = null,
     dl_release: ?NativeReleaseFn = null,
 };
@@ -948,6 +949,40 @@ pub const PathOp = union(enum) {
     close,
 };
 
+pub fn computePathOpsHash(ops: []const PathOp) u64 {
+    var h = std.hash.Wyhash.init(0x5A52_5054);
+    const len_u64: u64 = ops.len;
+    h.update(std.mem.asBytes(&len_u64));
+    for (ops) |op| {
+        const tag: u8 = @backingInt(op);
+        h.update(&.{tag});
+        switch (op) {
+            .move_to => |p| {
+                const bits = [2]u32{ @bitCast(p.x), @bitCast(p.y) };
+                h.update(std.mem.asBytes(&bits));
+            },
+            .line_to => |p| {
+                const bits = [2]u32{ @bitCast(p.x), @bitCast(p.y) };
+                h.update(std.mem.asBytes(&bits));
+            },
+            .quad_to => |q| {
+                const bits = [4]u32{ @bitCast(q.ctrl.x), @bitCast(q.ctrl.y), @bitCast(q.to.x), @bitCast(q.to.y) };
+                h.update(std.mem.asBytes(&bits));
+            },
+            .cubic_to => |c| {
+                const bits = [6]u32{
+                    @bitCast(c.c1.x), @bitCast(c.c1.y),
+                    @bitCast(c.c2.x), @bitCast(c.c2.y),
+                    @bitCast(c.to.x), @bitCast(c.to.y),
+                };
+                h.update(std.mem.asBytes(&bits));
+            },
+            .close => {},
+        }
+    }
+    return h.final();
+}
+
 pub fn refinePathBounds(ops: []const PathOp, io_bounds: *geom.Rect) void {
     if (ops.len == 0) return;
     var min_x = std.math.inf(f32);
@@ -1265,6 +1300,7 @@ pub const Path = struct {
         refs: std.atomic.Value(u32) = .init(1),
         ops: []PathOp,
         bounds: geom.Rect,
+        content_hash: u64 = 0,
         native_path: ?*anyopaque = null,
         native_release: ?NativeReleaseFn = null,
     };
@@ -1431,9 +1467,81 @@ pub const RecordedGradient = union(enum) {
     sweep: struct { center: geom.Point, start_deg: f32, end_deg: f32 },
 };
 
+pub const RecordedRRectDiff = struct {
+    outer: geom.RRect,
+    inner: geom.RRect,
+    color: geom.Color,
+};
+
+pub const RecordedFillPathGrad = struct {
+    path: Path,
+    bounds: geom.Rect,
+    grad: RecordedGradient,
+    stops_off: u32,
+    stops_len: u32,
+};
+
+pub const RecordedStrokePath = struct {
+    path: Path,
+    bounds: geom.Rect,
+    color: geom.Color,
+    width: f32,
+    cap: geom.StrokeCap = .round,
+    join: geom.StrokeJoin = .round,
+    miter_limit: f32 = 4.0,
+    dash_off: u32 = 0,
+    dash_len: u32 = 0,
+    dash_offset: f32 = 0.0,
+};
+
+pub const RecordedStrokePathGrad = struct {
+    path: Path,
+    bounds: geom.Rect,
+    grad: RecordedGradient,
+    stops_off: u32,
+    stops_len: u32,
+    width: f32,
+    cap: geom.StrokeCap = .round,
+    join: geom.StrokeJoin = .round,
+    miter_limit: f32 = 4.0,
+    dash_off: u32 = 0,
+    dash_len: u32 = 0,
+    dash_offset: f32 = 0.0,
+};
+
+pub const DisplayListAux = struct {
+    color_filters: []geom.ColorFilter = &.{},
+    rrect_diffs: []RecordedRRectDiff = &.{},
+    box_shadows: []BoxShadow = &.{},
+    backdrop_filters: []geom.BackdropFilter = &.{},
+    fill_path_grads: []RecordedFillPathGrad = &.{},
+    stroke_paths: []RecordedStrokePath = &.{},
+    stroke_path_grads: []RecordedStrokePathGrad = &.{},
+
+    pub fn deinit(self: *DisplayListAux, gpa: std.mem.Allocator) void {
+        for (self.fill_path_grads) |*fg| fg.path.release();
+        for (self.stroke_paths) |*sp| sp.path.release();
+        for (self.stroke_path_grads) |*sg| sg.path.release();
+        if (self.color_filters.len > 0) gpa.free(self.color_filters);
+        if (self.rrect_diffs.len > 0) gpa.free(self.rrect_diffs);
+        if (self.box_shadows.len > 0) gpa.free(self.box_shadows);
+        if (self.backdrop_filters.len > 0) gpa.free(self.backdrop_filters);
+        if (self.fill_path_grads.len > 0) gpa.free(self.fill_path_grads);
+        if (self.stroke_paths.len > 0) gpa.free(self.stroke_paths);
+        if (self.stroke_path_grads.len > 0) gpa.free(self.stroke_path_grads);
+        self.* = .{};
+    }
+};
+
 pub const RecordedOp = union(enum) {
     save,
-    save_layer: struct { bounds: geom.Rect, opts: geom.LayerOptions },
+    save_layer: struct {
+        bounds: geom.Rect,
+        opacity: f32,
+        blend_mode: geom.BlendMode,
+        color_filter_idx: ?u32,
+        image_filter: ?geom.ImageFilter,
+    },
     restore,
     translate: geom.Point,
     scale: geom.Point,
@@ -1443,12 +1551,12 @@ pub const RecordedOp = union(enum) {
     clip_rrect: geom.RRect,
     clip_path: struct { path: Path, bounds: geom.Rect },
     set_blend_mode: geom.BlendMode,
-    set_color_filter: ?geom.ColorFilter,
+    set_color_filter: ?u32,
     set_image_filter: ?geom.ImageFilter,
     draw_paint: geom.Color,
     fill_rect: struct { rect: geom.Rect, color: geom.Color },
     fill_rrect: struct { rrect: geom.RRect, color: geom.Color },
-    fill_rrect_diff: struct { outer: geom.RRect, inner: geom.RRect, color: geom.Color },
+    fill_rrect_diff: u32,
     clear_rrect: geom.RRect,
     stroke_rrect: struct { rrect: geom.RRect, color: geom.Color, width: f32 },
     fill_linear_gradient: struct {
@@ -1473,49 +1581,17 @@ pub const RecordedOp = union(enum) {
         stops_off: u32,
         stops_len: u32,
     },
-    box_shadow: BoxShadow,
-    backdrop_filter: geom.BackdropFilter,
+    box_shadow: u32,
+    backdrop_filter: u32,
     draw_line: struct { p0: geom.Point, p1: geom.Point, color: geom.Color, width: f32 },
     fill_path: struct { path: Path, bounds: geom.Rect, color: geom.Color },
-    fill_path_gradient: struct {
-        path: Path,
-        bounds: geom.Rect,
-        grad: RecordedGradient,
-        stops_off: u32,
-        stops_len: u32,
-    },
-    stroke_path: struct {
-        path: Path,
-        bounds: geom.Rect,
-        color: geom.Color,
-        width: f32,
-        cap: geom.StrokeCap = .round,
-        join: geom.StrokeJoin = .round,
-        miter_limit: f32 = 4.0,
-        dash_off: u32 = 0,
-        dash_len: u32 = 0,
-        dash_offset: f32 = 0.0,
-    },
-    stroke_path_gradient: struct {
-        path: Path,
-        bounds: geom.Rect,
-        grad: RecordedGradient,
-        stops_off: u32,
-        stops_len: u32,
-        width: f32,
-        cap: geom.StrokeCap = .round,
-        join: geom.StrokeJoin = .round,
-        miter_limit: f32 = 4.0,
-        dash_off: u32 = 0,
-        dash_len: u32 = 0,
-        dash_offset: f32 = 0.0,
-    },
+    fill_path_gradient: u32,
+    stroke_path: u32,
+    stroke_path_gradient: u32,
     draw_texture: struct {
         tex: Texture,
         src: geom.Rect,
         dst: geom.Rect,
-        tex_w: u32,
-        tex_h: u32,
         sampling: geom.Sampling,
     },
     draw_paragraph: struct { para: Paragraph, origin: geom.Point, size: geom.Size },
@@ -1527,9 +1603,6 @@ fn releaseOpHandles(op: *RecordedOp) void {
     switch (op.*) {
         .clip_path => |*cp| cp.path.release(),
         .fill_path => |*fp| fp.path.release(),
-        .fill_path_gradient => |*fg| fg.path.release(),
-        .stroke_path => |*sp| sp.path.release(),
-        .stroke_path_gradient => |*sg| sg.path.release(),
         .draw_texture => |*dt| dt.tex.release(),
         .draw_paragraph => |*dp| dp.para.release(),
         .draw_display_list => |*dd| dd.child.release(),
@@ -1548,6 +1621,7 @@ pub const DisplayList = struct {
         ops: []RecordedOp,
         grad_stops: []geom.GradientStop,
         dash_intervals: []f32 = &.{},
+        aux: DisplayListAux = .{},
         native_dl: ?*anyopaque = null,
         native_release: ?NativeReleaseFn = null,
     };
@@ -1566,6 +1640,7 @@ pub const DisplayList = struct {
                 }
                 const gpa = d.gpa;
                 for (d.ops) |*op| releaseOpHandles(op);
+                d.aux.deinit(gpa);
                 if (d.dash_intervals.len > 0) gpa.free(d.dash_intervals);
                 if (d.grad_stops.len > 0) gpa.free(d.grad_stops);
                 gpa.free(d.ops);
@@ -2224,6 +2299,7 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                     .gpa = self.gpa,
                     .ops = owned,
                     .bounds = b,
+                    .content_hash = computePathOpsHash(owned),
                     .native_path = native_path,
                     .native_release = if (native_path != null) self.hooks.path_release else null,
                 };
@@ -2239,6 +2315,13 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
             ops: std.ArrayListUnmanaged(RecordedOp) = .empty,
             grad_stops: std.ArrayListUnmanaged(geom.GradientStop) = .empty,
             dash_intervals: std.ArrayListUnmanaged(f32) = .empty,
+            color_filters: std.ArrayListUnmanaged(geom.ColorFilter) = .empty,
+            rrect_diffs: std.ArrayListUnmanaged(RecordedRRectDiff) = .empty,
+            box_shadows: std.ArrayListUnmanaged(BoxShadow) = .empty,
+            backdrop_filters: std.ArrayListUnmanaged(geom.BackdropFilter) = .empty,
+            fill_path_grads: std.ArrayListUnmanaged(RecordedFillPathGrad) = .empty,
+            stroke_paths: std.ArrayListUnmanaged(RecordedStrokePath) = .empty,
+            stroke_path_grads: std.ArrayListUnmanaged(RecordedStrokePathGrad) = .empty,
             hooks: *const CanvasHooks = default_hooks,
 
             pub fn initWithHooks(gpa: std.mem.Allocator, cull_bounds: geom.Rect, hooks: *const CanvasHooks) Self {
@@ -2251,6 +2334,16 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
 
             pub fn deinit(self: *Self) void {
                 for (self.ops.items) |*op| releaseOpHandles(op);
+                for (self.fill_path_grads.items) |*fg| fg.path.release();
+                for (self.stroke_paths.items) |*sp| sp.path.release();
+                for (self.stroke_path_grads.items) |*sg| sg.path.release();
+                self.color_filters.deinit(self.gpa);
+                self.rrect_diffs.deinit(self.gpa);
+                self.box_shadows.deinit(self.gpa);
+                self.backdrop_filters.deinit(self.gpa);
+                self.fill_path_grads.deinit(self.gpa);
+                self.stroke_paths.deinit(self.gpa);
+                self.stroke_path_grads.deinit(self.gpa);
                 self.dash_intervals.deinit(self.gpa);
                 self.grad_stops.deinit(self.gpa);
                 self.ops.deinit(self.gpa);
@@ -2262,8 +2355,21 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
             }
 
             pub fn saveLayer(self: *Self, bounds: geom.Rect, opts: geom.LayerOptions) !void {
+                const old_cf_len = self.color_filters.items.len;
+                errdefer self.color_filters.items.len = old_cf_len;
+                var cf_idx: ?u32 = null;
+                if (opts.color_filter) |cf| {
+                    cf_idx = @intCast(self.color_filters.items.len);
+                    try self.color_filters.append(self.gpa, cf);
+                }
+                try self.ops.append(self.gpa, .{ .save_layer = .{
+                    .bounds = bounds,
+                    .opacity = opts.opacity,
+                    .blend_mode = opts.blend_mode,
+                    .color_filter_idx = cf_idx,
+                    .image_filter = opts.image_filter,
+                } });
                 self.save_depth += 1;
-                try self.ops.append(self.gpa, .{ .save_layer = .{ .bounds = bounds, .opts = opts } });
             }
 
             pub fn restore(self: *Self) !void {
@@ -2314,7 +2420,14 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
             }
 
             pub fn setColorFilter(self: *Self, filter: ?geom.ColorFilter) !void {
-                try self.ops.append(self.gpa, .{ .set_color_filter = filter });
+                const old_cf_len = self.color_filters.items.len;
+                errdefer self.color_filters.items.len = old_cf_len;
+                var cf_idx: ?u32 = null;
+                if (filter) |cf| {
+                    cf_idx = @intCast(self.color_filters.items.len);
+                    try self.color_filters.append(self.gpa, cf);
+                }
+                try self.ops.append(self.gpa, .{ .set_color_filter = cf_idx });
             }
 
             pub fn setImageFilter(self: *Self, filter: ?geom.ImageFilter) !void {
@@ -2344,11 +2457,15 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                 inner_radii: geom.CornerRadii,
                 color: geom.Color,
             ) !void {
-                try self.ops.append(self.gpa, .{ .fill_rrect_diff = .{
+                const old_len = self.rrect_diffs.items.len;
+                errdefer self.rrect_diffs.items.len = old_len;
+                const idx: u32 = @intCast(old_len);
+                try self.rrect_diffs.append(self.gpa, .{
                     .outer = .{ .rect = outer_rect, .radii = outer_radii },
                     .inner = .{ .rect = inner_rect, .radii = inner_radii },
                     .color = color,
-                } });
+                });
+                try self.ops.append(self.gpa, .{ .fill_rrect_diff = idx });
             }
 
             pub fn clearRoundedRect(self: *Self, rect: geom.Rect, radii: geom.CornerRadii) !void {
@@ -2408,11 +2525,19 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
             }
 
             pub fn fillBoxShadow(self: *Self, shadow: BoxShadow) !void {
-                try self.ops.append(self.gpa, .{ .box_shadow = shadow });
+                const old_len = self.box_shadows.items.len;
+                errdefer self.box_shadows.items.len = old_len;
+                const idx: u32 = @intCast(old_len);
+                try self.box_shadows.append(self.gpa, shadow);
+                try self.ops.append(self.gpa, .{ .box_shadow = idx });
             }
 
             pub fn applyBackdropFilter(self: *Self, filter: geom.BackdropFilter) !void {
-                try self.ops.append(self.gpa, .{ .backdrop_filter = filter });
+                const old_len = self.backdrop_filters.items.len;
+                errdefer self.backdrop_filters.items.len = old_len;
+                const idx: u32 = @intCast(old_len);
+                try self.backdrop_filters.append(self.gpa, filter);
+                try self.ops.append(self.gpa, .{ .backdrop_filter = idx });
             }
 
             pub fn drawLine(self: *Self, p0: geom.Point, p1: geom.Point, color: geom.Color, width: f32) !void {
@@ -2499,17 +2624,27 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                 }
                 if (path.inner == null) return;
                 const old_stops_len = self.grad_stops.items.len;
-                errdefer self.grad_stops.items.len = old_stops_len;
+                const old_fpg_len = self.fill_path_grads.items.len;
+                errdefer {
+                    self.grad_stops.items.len = old_stops_len;
+                    while (self.fill_path_grads.items.len > old_fpg_len) {
+                        var dropped = self.fill_path_grads.pop().?;
+                        dropped.path.release();
+                    }
+                }
                 const g = (try self.appendBrushGradientStops(brush)) orelse return;
                 var retained = path.retain();
                 errdefer retained.release();
-                try self.ops.append(self.gpa, .{ .fill_path_gradient = .{
+                const idx: u32 = @intCast(self.fill_path_grads.items.len);
+                try self.fill_path_grads.append(self.gpa, .{
                     .path = retained,
                     .bounds = path.bounds(),
                     .grad = g.grad,
                     .stops_off = g.off,
                     .stops_len = g.len,
-                } });
+                });
+                retained = .{};
+                try self.ops.append(self.gpa, .{ .fill_path_gradient = idx });
             }
 
             pub fn strokePath(self: *Self, path: Path, color: geom.Color, width: f32) !void {
@@ -2519,11 +2654,19 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
             pub fn strokePathStyled(self: *Self, path: Path, color: geom.Color, style: geom.StrokeStyle) !void {
                 if (path.inner == null) return;
                 const old_dash_len = self.dash_intervals.items.len;
-                errdefer self.dash_intervals.items.len = old_dash_len;
+                const old_sp_len = self.stroke_paths.items.len;
+                errdefer {
+                    self.dash_intervals.items.len = old_dash_len;
+                    while (self.stroke_paths.items.len > old_sp_len) {
+                        var dropped = self.stroke_paths.pop().?;
+                        dropped.path.release();
+                    }
+                }
                 const dp = try self.appendDashPattern(style.dash);
                 var retained = path.retain();
                 errdefer retained.release();
-                try self.ops.append(self.gpa, .{ .stroke_path = .{
+                const idx: u32 = @intCast(self.stroke_paths.items.len);
+                try self.stroke_paths.append(self.gpa, .{
                     .path = retained,
                     .bounds = path.bounds(),
                     .color = color,
@@ -2534,7 +2677,9 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                     .dash_off = dp.off,
                     .dash_len = dp.len,
                     .dash_offset = if (std.math.isFinite(style.dash_offset)) style.dash_offset else 0.0,
-                } });
+                });
+                retained = .{};
+                try self.ops.append(self.gpa, .{ .stroke_path = idx });
             }
 
             pub fn strokePathBrush(self: *Self, path: Path, brush: geom.PaintBrush, style: geom.StrokeStyle) !void {
@@ -2545,15 +2690,21 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                 if (path.inner == null) return;
                 const old_stops_len = self.grad_stops.items.len;
                 const old_dash_len = self.dash_intervals.items.len;
+                const old_spg_len = self.stroke_path_grads.items.len;
                 errdefer {
                     self.grad_stops.items.len = old_stops_len;
                     self.dash_intervals.items.len = old_dash_len;
+                    while (self.stroke_path_grads.items.len > old_spg_len) {
+                        var dropped = self.stroke_path_grads.pop().?;
+                        dropped.path.release();
+                    }
                 }
                 const g = (try self.appendBrushGradientStops(brush)) orelse return;
                 const dp = try self.appendDashPattern(style.dash);
                 var retained = path.retain();
                 errdefer retained.release();
-                try self.ops.append(self.gpa, .{ .stroke_path_gradient = .{
+                const idx: u32 = @intCast(self.stroke_path_grads.items.len);
+                try self.stroke_path_grads.append(self.gpa, .{
                     .path = retained,
                     .bounds = path.bounds(),
                     .grad = g.grad,
@@ -2566,7 +2717,9 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                     .dash_off = dp.off,
                     .dash_len = dp.len,
                     .dash_offset = if (std.math.isFinite(style.dash_offset)) style.dash_offset else 0.0,
-                } });
+                });
+                retained = .{};
+                try self.ops.append(self.gpa, .{ .stroke_path_gradient = idx });
             }
 
             pub fn drawTexture(self: *Self, dst: geom.Rect, tex: Texture) !void {
@@ -2586,8 +2739,6 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                     .tex = retained,
                     .src = src,
                     .dst = dst,
-                    .tex_w = tex.w,
-                    .tex_h = tex.h,
                     .sampling = sampling,
                 } });
             }
@@ -2638,9 +2789,61 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                     &.{};
                 errdefer if (owned_dashes.len > 0) self.gpa.free(owned_dashes);
 
+                const owned_cfs: []geom.ColorFilter = if (self.color_filters.items.len > 0)
+                    try self.gpa.dupe(geom.ColorFilter, self.color_filters.items)
+                else
+                    &.{};
+                errdefer if (owned_cfs.len > 0) self.gpa.free(owned_cfs);
+
+                const owned_diffs: []RecordedRRectDiff = if (self.rrect_diffs.items.len > 0)
+                    try self.gpa.dupe(RecordedRRectDiff, self.rrect_diffs.items)
+                else
+                    &.{};
+                errdefer if (owned_diffs.len > 0) self.gpa.free(owned_diffs);
+
+                const owned_shadows: []BoxShadow = if (self.box_shadows.items.len > 0)
+                    try self.gpa.dupe(BoxShadow, self.box_shadows.items)
+                else
+                    &.{};
+                errdefer if (owned_shadows.len > 0) self.gpa.free(owned_shadows);
+
+                const owned_bfs: []geom.BackdropFilter = if (self.backdrop_filters.items.len > 0)
+                    try self.gpa.dupe(geom.BackdropFilter, self.backdrop_filters.items)
+                else
+                    &.{};
+                errdefer if (owned_bfs.len > 0) self.gpa.free(owned_bfs);
+
+                const owned_fpgs: []RecordedFillPathGrad = if (self.fill_path_grads.items.len > 0)
+                    try self.gpa.dupe(RecordedFillPathGrad, self.fill_path_grads.items)
+                else
+                    &.{};
+                errdefer if (owned_fpgs.len > 0) self.gpa.free(owned_fpgs);
+
+                const owned_sps: []RecordedStrokePath = if (self.stroke_paths.items.len > 0)
+                    try self.gpa.dupe(RecordedStrokePath, self.stroke_paths.items)
+                else
+                    &.{};
+                errdefer if (owned_sps.len > 0) self.gpa.free(owned_sps);
+
+                const owned_spgs: []RecordedStrokePathGrad = if (self.stroke_path_grads.items.len > 0)
+                    try self.gpa.dupe(RecordedStrokePathGrad, self.stroke_path_grads.items)
+                else
+                    &.{};
+                errdefer if (owned_spgs.len > 0) self.gpa.free(owned_spgs);
+
+                const owned_aux: DisplayListAux = .{
+                    .color_filters = owned_cfs,
+                    .rrect_diffs = owned_diffs,
+                    .box_shadows = owned_shadows,
+                    .backdrop_filters = owned_bfs,
+                    .fill_path_grads = owned_fpgs,
+                    .stroke_paths = owned_sps,
+                    .stroke_path_grads = owned_spgs,
+                };
+
                 var native_dl: ?*anyopaque = null;
                 if (self.hooks.dl_try_build_static) |buildFn| {
-                    native_dl = buildFn(self.cull_bounds, owned_ops, owned_stops, owned_dashes);
+                    native_dl = buildFn(self.cull_bounds, owned_ops, owned_stops, owned_dashes, &owned_aux);
                 }
                 errdefer if (native_dl != null) {
                     if (self.hooks.dl_release) |relFn| relFn(native_dl);
@@ -2650,6 +2853,13 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                 self.ops.clearRetainingCapacity();
                 self.grad_stops.clearRetainingCapacity();
                 self.dash_intervals.clearRetainingCapacity();
+                self.color_filters.clearRetainingCapacity();
+                self.rrect_diffs.clearRetainingCapacity();
+                self.box_shadows.clearRetainingCapacity();
+                self.backdrop_filters.clearRetainingCapacity();
+                self.fill_path_grads.clearRetainingCapacity();
+                self.stroke_paths.clearRetainingCapacity();
+                self.stroke_path_grads.clearRetainingCapacity();
 
                 inner.* = .{
                     .gpa = self.gpa,
@@ -2657,6 +2867,7 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                     .ops = owned_ops,
                     .grad_stops = owned_stops,
                     .dash_intervals = owned_dashes,
+                    .aux = owned_aux,
                     .native_dl = native_dl,
                     .native_release = if (native_dl != null) self.hooks.dl_release else null,
                 };
@@ -3075,6 +3286,10 @@ test "ParagraphBuilder PR-2 deep-copy slice lifetime, pool growth, InlinePlaceho
         break;
     }
     try std.testing.expect(saw_ok);
+}
+
+test "RecordedOp fits within a single 64-byte cache line" {
+    try std.testing.expect(@sizeOf(RecordedOp) <= 64);
 }
 
 test "Issue #38 IR ops (concat, fillRoundedRectDifference, fillPathBrush, strokePathBrush) & OOM zero-leak" {
