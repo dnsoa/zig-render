@@ -760,6 +760,51 @@ pub const NativeGlBacking = struct {
     tile_is_f16: bool = false,
     tile_req_f16: bool = false,
 
+    // Per-context GL container objects (VAO / FBO are NOT shared across GLES share contexts).
+    vao: u32 = 0,
+    vao_vbo: u32 = 0,
+    empty_vao: u32 = 0,
+    layer_pool: [MAX_LAYER_STACK]PooledTarget = @splat(.{}),
+    blur_ping: PooledTarget = .{},
+    blur_pong: PooledTarget = .{},
+
+    pub fn ensureContextObjects(self: *NativeGlBacking, gl: GlProcs, vbo: u32) bool {
+        if (self.vao != 0 and self.vao_vbo == vbo and self.empty_vao != 0) {
+            return true;
+        }
+        if (vbo == 0) return false;
+        const gva = gl.genVertexArrays orelse return false;
+        const bva = gl.bindVertexArray orelse return false;
+        const bb = gl.bindBuffer orelse return false;
+        const evaa = gl.enableVertexAttribArray orelse return false;
+        const vap = gl.vertexAttribPointer orelse return false;
+        const vaip = gl.vertexAttribIPointer orelse return false;
+
+        if (self.vao == 0) {
+            gva(1, &self.vao);
+            if (self.vao == 0) return false;
+        }
+        if (self.vao_vbo != vbo) {
+            bva(self.vao);
+            bb(GlProcs.GL_ARRAY_BUFFER, vbo);
+            evaa(0);
+            vap(0, 2, GlProcs.GL_FLOAT, GlProcs.GL_FALSE, @sizeOf(n2d.GpuVertex), null);
+            evaa(1);
+            vap(1, 2, GlProcs.GL_FLOAT, GlProcs.GL_FALSE, @sizeOf(n2d.GpuVertex), @ptrFromInt(8));
+            evaa(2);
+            vap(2, 4, GlProcs.GL_FLOAT, GlProcs.GL_FALSE, @sizeOf(n2d.GpuVertex), @ptrFromInt(16));
+            evaa(3);
+            vaip(3, 1, GlProcs.GL_UNSIGNED_INT, @sizeOf(n2d.GpuVertex), @ptrFromInt(32));
+            bva(0);
+            self.vao_vbo = vbo;
+        }
+        if (self.empty_vao == 0) {
+            gva(1, &self.empty_vao);
+            if (self.empty_vao == 0) return false;
+        }
+        return true;
+    }
+
     pub fn destroyBacking(self: *NativeGlBacking, gl_opt: ?GlProcs) void {
         if (gl_opt) |gl| {
             if (self.backing_fbo != 0) gl.deleteFramebuffers(1, &self.backing_fbo);
@@ -788,6 +833,20 @@ pub const NativeGlBacking = struct {
     }
 
     pub fn destroyAll(self: *NativeGlBacking, gl_opt: ?GlProcs) void {
+        for (&self.layer_pool) |*lp| lp.destroy(gl_opt);
+        self.blur_ping.destroy(gl_opt);
+        self.blur_pong.destroy(gl_opt);
+        if (gl_opt) |gl| {
+            if (self.vao != 0) {
+                if (gl.deleteVertexArrays) |dva| dva(1, &self.vao);
+            }
+            if (self.empty_vao != 0) {
+                if (gl.deleteVertexArrays) |dva| dva(1, &self.empty_vao);
+            }
+        }
+        self.vao = 0;
+        self.vao_vbo = 0;
+        self.empty_vao = 0;
         self.destroyTile(gl_opt);
         self.destroyBacking(gl_opt);
     }
@@ -1044,8 +1103,6 @@ pub const NativeGles2D = struct {
     prog_2d: ?Prog2D = null,
     prog_blur: ?ProgBlur = null,
     prog_blend: ?ProgBlend = null,
-    vao: u32 = 0,
-    empty_vao: u32 = 0,
     vbo: u32 = 0,
     linear_sampler: u32 = 0,
     nearest_sampler: u32 = 0,
@@ -1066,28 +1123,15 @@ pub const NativeGles2D = struct {
     prim_tex_rows: u32 = 0,
     clip_tex: u32 = 0,
     clip_tex_rows: u32 = 0,
-    layer_pool: [MAX_LAYER_STACK]PooledTarget = @splat(.{}),
-    blur_ping: PooledTarget = .{},
-    blur_pong: PooledTarget = .{},
     last_err: ?scheduler.PresentError = null,
 
     const AtlasFormat = enum { rgba8, rgba16f, r8 };
 
     pub fn destroy(self: *NativeGles2D, gl_opt: ?GlProcs) void {
-        for (&self.layer_pool) |*lp| lp.destroy(gl_opt);
-        self.blur_ping.destroy(gl_opt);
-        self.blur_pong.destroy(gl_opt);
-
         if (gl_opt) |gl| {
             if (self.prog_2d) |p| gl.deleteProgram(p.prog);
             if (self.prog_blur) |p| gl.deleteProgram(p.prog);
             if (self.prog_blend) |p| gl.deleteProgram(p.prog);
-            if (self.vao != 0) {
-                if (gl.deleteVertexArrays) |dva| dva(1, &self.vao);
-            }
-            if (self.empty_vao != 0) {
-                if (gl.deleteVertexArrays) |dva| dva(1, &self.empty_vao);
-            }
             if (self.vbo != 0) {
                 if (gl.deleteBuffers) |db| db(1, &self.vbo);
             }
@@ -1151,20 +1195,14 @@ pub const NativeGles2D = struct {
     }
 
     fn ensurePipelines(self: *NativeGles2D, gl: GlProcs) bool {
-        if (self.prog_2d != null and self.prog_blur != null and self.prog_blend != null and self.vao != 0 and
-            self.empty_vao != 0 and self.vbo != 0 and self.white_tex != 0)
+        if (self.prog_2d != null and self.prog_blur != null and self.prog_blend != null and
+            self.vbo != 0 and self.white_tex != 0)
         {
             return true;
         }
 
-        const gva = gl.genVertexArrays orelse return false;
-        const bva = gl.bindVertexArray orelse return false;
         const gb = gl.genBuffers orelse return false;
-        const bb = gl.bindBuffer orelse return false;
-        const evaa = gl.enableVertexAttribArray orelse return false;
-        const vap = gl.vertexAttribPointer orelse return false;
-        const vaip = gl.vertexAttribIPointer orelse return false;
-        if (gl.bufferData == null or gl.uniform1f == null) return false;
+        if (gl.bindBuffer == null or gl.bufferData == null or gl.uniform1f == null) return false;
 
         if (self.prog_2d == null) {
             const p2d = if (gl.isGlesContext())
@@ -1243,28 +1281,9 @@ pub const NativeGles2D = struct {
             self.prog_blend = info;
         }
 
-        if (self.vao == 0) {
-            gva(1, &self.vao);
-            if (self.vao == 0) return false;
-            if (self.vbo == 0) gb(1, &self.vbo);
+        if (self.vbo == 0) {
+            gb(1, &self.vbo);
             if (self.vbo == 0) return false;
-
-            bva(self.vao);
-            bb(GlProcs.GL_ARRAY_BUFFER, self.vbo);
-            evaa(0);
-            vap(0, 2, GlProcs.GL_FLOAT, GlProcs.GL_FALSE, @sizeOf(n2d.GpuVertex), null);
-            evaa(1);
-            vap(1, 2, GlProcs.GL_FLOAT, GlProcs.GL_FALSE, @sizeOf(n2d.GpuVertex), @ptrFromInt(8));
-            evaa(2);
-            vap(2, 4, GlProcs.GL_FLOAT, GlProcs.GL_FALSE, @sizeOf(n2d.GpuVertex), @ptrFromInt(16));
-            evaa(3);
-            vaip(3, 1, GlProcs.GL_UNSIGNED_INT, @sizeOf(n2d.GpuVertex), @ptrFromInt(32));
-            bva(0);
-        }
-
-        if (self.empty_vao == 0) {
-            gva(1, &self.empty_vao);
-            if (self.empty_vao == 0) return false;
         }
 
         if (self.linear_sampler == 0 and gl.genSamplers != null and gl.samplerParameteri != null and gl.bindSampler != null) {
@@ -1621,6 +1640,10 @@ pub const NativeGles2D = struct {
             _ = self.checkDeviceHealth(gl, .{});
             return false;
         }
+        if (!backing.ensureContextObjects(gl, self.vbo)) {
+            _ = self.checkDeviceHealth(gl, .{});
+            return false;
+        }
         const p2d = self.prog_2d.?;
         const pblur = self.prog_blur.?;
         const bva = gl.bindVertexArray.?;
@@ -1768,7 +1791,7 @@ pub const NativeGles2D = struct {
         gl.enable(GlProcs.GL_SCISSOR_TEST);
         gl.enable(GlProcs.GL_BLEND);
         gl.blendEquation(GlProcs.GL_FUNC_ADD);
-        bva(self.vao);
+        bva(backing.vao);
         gl.useProgram(p2d.prog);
         if (p2d.u_linear_mode >= 0) gl.uniform1i(p2d.u_linear_mode, lin_mode);
 
@@ -1823,11 +1846,11 @@ pub const NativeGles2D = struct {
                         frame_max_layer_w[sp] = @max(frame_max_layer_w[sp], lw);
                         frame_max_layer_h[sp] = @max(frame_max_layer_h[sp], lh);
                     }
-                    if (lw <= 0 or lh <= 0 or !self.layer_pool[sp].ensure(gl, lw, lh, active_f16)) {
+                    if (lw <= 0 or lh <= 0 or !backing.layer_pool[sp].ensure(gl, lw, lh, active_f16)) {
                         skipped_layers += 1;
                         continue;
                     }
-                    const lp = self.layer_pool[sp];
+                    const lp = backing.layer_pool[sp];
                     sp += 1;
                     stack[sp] = .{
                         .fbo = lp.fbo,
@@ -1866,8 +1889,8 @@ pub const NativeGles2D = struct {
                         frame_max_blur_h = @max(frame_max_blur_h, child.logic_h);
                     }
                     if ((sig_x > 0.05 or sig_y > 0.05) and child.logic_w > 0 and child.logic_h > 0 and
-                        self.blur_ping.ensure(gl, child.logic_w, child.logic_h, active_f16) and
-                        self.blur_pong.ensure(gl, child.logic_w, child.logic_h, active_f16))
+                        backing.blur_ping.ensure(gl, child.logic_w, child.logic_h, active_f16) and
+                        backing.blur_pong.ensure(gl, child.logic_w, child.logic_h, active_f16))
                     {
                         const lw = child.logic_w;
                         const lh = child.logic_h;
@@ -1878,13 +1901,13 @@ pub const NativeGles2D = struct {
 
                         gl.disable(GlProcs.GL_BLEND);
                         gl.disable(GlProcs.GL_SCISSOR_TEST);
-                        bva(self.empty_vao);
+                        bva(backing.empty_vao);
                         gl.useProgram(pblur.prog);
 
-                        gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, self.blur_ping.fbo);
-                        gl.viewport(0, 0, self.blur_ping.w, self.blur_ping.h);
+                        gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, backing.blur_ping.fbo);
+                        gl.viewport(0, 0, backing.blur_ping.w, backing.blur_ping.h);
                         gl.uniform2f(pblur.u_dst_size, f_lw, f_lh);
-                        gl.uniform2f(pblur.u_target_tex_size, @floatFromInt(self.blur_ping.w), @floatFromInt(self.blur_ping.h));
+                        gl.uniform2f(pblur.u_target_tex_size, @floatFromInt(backing.blur_ping.w), @floatFromInt(backing.blur_ping.h));
                         gl.uniform2f(pblur.u_inv_src_size, 1.0 / @as(f32, @floatFromInt(child.tex_w)), 1.0 / @as(f32, @floatFromInt(child.tex_h)));
                         gl.uniform2f(pblur.u_src_offset, 0.0, 0.0);
                         gl.uniform2f(pblur.u_src_min, 0.5, 0.5);
@@ -1895,28 +1918,28 @@ pub const NativeGles2D = struct {
                         self.bindTex0AndSampling(gl, child.tex, false);
                         gl.drawArrays(GlProcs.GL_TRIANGLES, 0, 6);
 
-                        gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, self.blur_pong.fbo);
-                        gl.viewport(0, 0, self.blur_pong.w, self.blur_pong.h);
+                        gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, backing.blur_pong.fbo);
+                        gl.viewport(0, 0, backing.blur_pong.w, backing.blur_pong.h);
                         gl.uniform2f(pblur.u_dst_size, f_lw, f_lh);
-                        gl.uniform2f(pblur.u_target_tex_size, @floatFromInt(self.blur_pong.w), @floatFromInt(self.blur_pong.h));
-                        gl.uniform2f(pblur.u_inv_src_size, 1.0 / @as(f32, @floatFromInt(self.blur_ping.w)), 1.0 / @as(f32, @floatFromInt(self.blur_ping.h)));
+                        gl.uniform2f(pblur.u_target_tex_size, @floatFromInt(backing.blur_pong.w), @floatFromInt(backing.blur_pong.h));
+                        gl.uniform2f(pblur.u_inv_src_size, 1.0 / @as(f32, @floatFromInt(backing.blur_ping.w)), 1.0 / @as(f32, @floatFromInt(backing.blur_ping.h)));
                         gl.uniform2f(pblur.u_src_offset, 0.0, 0.0);
                         gl.uniform2f(pblur.u_src_min, 0.5, 0.5);
                         gl.uniform2f(pblur.u_src_max, f_lw - 0.5, f_lh - 0.5);
                         gl.uniform2f(pblur.u_dir, 0.0, 1.0);
                         u1f(pblur.u_sigma, sig_y);
                         gl.uniform1i(pblur.u_radius, rad_y);
-                        self.bindTex0AndSampling(gl, self.blur_ping.tex, false);
+                        self.bindTex0AndSampling(gl, backing.blur_ping.tex, false);
                         gl.drawArrays(GlProcs.GL_TRIANGLES, 0, 6);
 
                         gl.enable(GlProcs.GL_SCISSOR_TEST);
                         gl.enable(GlProcs.GL_BLEND);
-                        bva(self.vao);
+                        bva(backing.vao);
                         gl.useProgram(p2d.prog);
 
-                        comp_tex = self.blur_pong.tex;
-                        comp_tex_w = self.blur_pong.w;
-                        comp_tex_h = self.blur_pong.h;
+                        comp_tex = backing.blur_pong.tex;
+                        comp_tex_w = backing.blur_pong.w;
+                        comp_tex_h = backing.blur_pong.h;
                     }
 
                     const pop_bkind: n2d.BlendKind = @fromBackingInt(cmd.blend);
@@ -1929,18 +1952,18 @@ pub const NativeGles2D = struct {
                     }
                     if (is_prog_blend and cmd.aux_prim_vert_count >= 6 and verts.len > 0 and
                         child.logic_w > 0 and child.logic_h > 0 and
-                        self.blur_ping.ensure(gl, child.logic_w, child.logic_h, active_f16) and
-                        self.blur_pong.ensure(gl, child.logic_w, child.logic_h, active_f16))
+                        backing.blur_ping.ensure(gl, child.logic_w, child.logic_h, active_f16) and
+                        backing.blur_pong.ensure(gl, child.logic_w, child.logic_h, active_f16))
                     {
                         const lw = child.logic_w;
                         const lh = child.logic_h;
                         const f_lw: f32 = @floatFromInt(lw);
                         const f_lh: f32 = @floatFromInt(lh);
-                        const blur_used = (comp_tex == self.blur_pong.tex);
-                        const src_res_fbo = if (blur_used) child.fbo else self.blur_pong.fbo;
-                        const src_res_tex = if (blur_used) child.tex else self.blur_pong.tex;
-                        const src_res_w = if (blur_used) child.tex_w else self.blur_pong.w;
-                        const src_res_h = if (blur_used) child.tex_h else self.blur_pong.h;
+                        const blur_used = (comp_tex == backing.blur_pong.tex);
+                        const src_res_fbo = if (blur_used) child.fbo else backing.blur_pong.fbo;
+                        const src_res_tex = if (blur_used) child.tex else backing.blur_pong.tex;
+                        const src_res_w = if (blur_used) child.tex_w else backing.blur_pong.w;
+                        const src_res_h = if (blur_used) child.tex_h else backing.blur_pong.h;
 
                         // Step A: resolve aux_prim (color filter + opacity + GPU clip) into src_res_fbo
                         gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, src_res_fbo);
@@ -1951,7 +1974,7 @@ pub const NativeGles2D = struct {
                         gl.enable(GlProcs.GL_SCISSOR_TEST);
                         gl.scissor(0, src_res_h - lh, lw, lh);
                         gl.enable(GlProcs.GL_BLEND);
-                        bva(self.vao);
+                        bva(backing.vao);
                         gl.useProgram(p2d.prog);
                         gl.uniform2f(p2d.u_target_origin, @floatFromInt(cmd.rect_px[0]), @floatFromInt(cmd.rect_px[1]));
                         gl.uniform2f(p2d.u_target_size, @floatFromInt(src_res_w), @floatFromInt(src_res_h));
@@ -1968,12 +1991,12 @@ pub const NativeGles2D = struct {
                         const sy = cmd.rect_px[1] - parent.origin_y;
                         gl.disable(GlProcs.GL_BLEND);
                         gl.disable(GlProcs.GL_SCISSOR_TEST);
-                        bva(self.empty_vao);
+                        bva(backing.empty_vao);
                         gl.useProgram(pblur.prog);
-                        gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, self.blur_ping.fbo);
-                        gl.viewport(0, 0, self.blur_ping.w, self.blur_ping.h);
+                        gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, backing.blur_ping.fbo);
+                        gl.viewport(0, 0, backing.blur_ping.w, backing.blur_ping.h);
                         gl.uniform2f(pblur.u_dst_size, f_lw, f_lh);
-                        gl.uniform2f(pblur.u_target_tex_size, @floatFromInt(self.blur_ping.w), @floatFromInt(self.blur_ping.h));
+                        gl.uniform2f(pblur.u_target_tex_size, @floatFromInt(backing.blur_ping.w), @floatFromInt(backing.blur_ping.h));
                         gl.uniform2f(pblur.u_inv_src_size, 1.0 / @as(f32, @floatFromInt(parent.tex_w)), 1.0 / @as(f32, @floatFromInt(parent.tex_h)));
                         gl.uniform2f(pblur.u_src_offset, @floatFromInt(sx), @floatFromInt(sy));
                         gl.uniform2f(pblur.u_src_min, 0.5, 0.5);
@@ -2000,7 +2023,7 @@ pub const NativeGles2D = struct {
                             );
                             gl.uniform2f(pblend.u_parent_tex_size, @floatFromInt(parent.tex_w), @floatFromInt(parent.tex_h));
                             gl.uniform2f(pblend.u_inv_src_size, 1.0 / @as(f32, @floatFromInt(src_res_w)), 1.0 / @as(f32, @floatFromInt(src_res_h)));
-                            gl.uniform2f(pblend.u_inv_dst_size, 1.0 / @as(f32, @floatFromInt(self.blur_ping.w)), 1.0 / @as(f32, @floatFromInt(self.blur_ping.h)));
+                            gl.uniform2f(pblend.u_inv_dst_size, 1.0 / @as(f32, @floatFromInt(backing.blur_ping.w)), 1.0 / @as(f32, @floatFromInt(backing.blur_ping.h)));
                             const bmode: i32 = switch (pop_bkind) {
                                 .overlay => 0,
                                 .darken => 1,
@@ -2012,7 +2035,7 @@ pub const NativeGles2D = struct {
                             if (pblend.u_linear_mode >= 0) gl.uniform1i(pblend.u_linear_mode, lin_mode);
                             self.bindTex0AndSampling(gl, src_res_tex, false);
                             gl.activeTexture(GlProcs.GL_TEXTURE1);
-                            gl.bindTexture(GlProcs.GL_TEXTURE_2D, self.blur_ping.tex);
+                            gl.bindTexture(GlProcs.GL_TEXTURE_2D, backing.blur_ping.tex);
                             if (gl.bindSampler) |bs| {
                                 if (self.linear_sampler != 0) bs(1, self.linear_sampler);
                             } else {
@@ -2028,7 +2051,7 @@ pub const NativeGles2D = struct {
                             gl.activeTexture(GlProcs.GL_TEXTURE0);
                         }
                         gl.enable(GlProcs.GL_BLEND);
-                        bva(self.vao);
+                        bva(backing.vao);
                         gl.useProgram(p2d.prog);
                     } else {
                         gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, parent.fbo);
@@ -2058,7 +2081,7 @@ pub const NativeGles2D = struct {
                     if (sw <= 0 or sh <= 0) continue;
                     frame_max_blur_w = @max(frame_max_blur_w, sw);
                     frame_max_blur_h = @max(frame_max_blur_h, sh);
-                    if (!self.blur_ping.ensure(gl, sw, sh, active_f16) or !self.blur_pong.ensure(gl, sw, sh, active_f16)) continue;
+                    if (!backing.blur_ping.ensure(gl, sw, sh, active_f16) or !backing.blur_pong.ensure(gl, sw, sh, active_f16)) continue;
 
                     const sigma = if (std.math.isNan(cmd.params[1])) @as(f32, 0.0) else std.math.clamp(cmd.params[1], 0.0, 16.0);
                     const radius: i32 = if (sigma > 0.1) @intFromFloat(@ceil(sigma * 3.0)) else 0;
@@ -2069,14 +2092,14 @@ pub const NativeGles2D = struct {
 
                     gl.disable(GlProcs.GL_BLEND);
                     gl.disable(GlProcs.GL_SCISSOR_TEST);
-                    bva(self.empty_vao);
+                    bva(backing.empty_vao);
                     gl.useProgram(pblur.prog);
 
                     // Pass 1: Horizontal Gaussian blur from cur.tex[sx..sx+sw, sy..sy+sh] -> blur_ping[0..sw, 0..sh]
-                    gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, self.blur_ping.fbo);
-                    gl.viewport(0, 0, self.blur_ping.w, self.blur_ping.h);
+                    gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, backing.blur_ping.fbo);
+                    gl.viewport(0, 0, backing.blur_ping.w, backing.blur_ping.h);
                     gl.uniform2f(pblur.u_dst_size, f_sw, f_sh);
-                    gl.uniform2f(pblur.u_target_tex_size, @floatFromInt(self.blur_ping.w), @floatFromInt(self.blur_ping.h));
+                    gl.uniform2f(pblur.u_target_tex_size, @floatFromInt(backing.blur_ping.w), @floatFromInt(backing.blur_ping.h));
                     gl.uniform2f(pblur.u_inv_src_size, 1.0 / @as(f32, @floatFromInt(cur.tex_w)), 1.0 / @as(f32, @floatFromInt(cur.tex_h)));
                     gl.uniform2f(pblur.u_src_offset, f_sx, f_sy);
                     gl.uniform2f(pblur.u_src_min, f_sx + 0.5, f_sy + 0.5);
@@ -2088,18 +2111,18 @@ pub const NativeGles2D = struct {
                     gl.drawArrays(GlProcs.GL_TRIANGLES, 0, 6);
 
                     // Pass 2: Vertical Gaussian blur from blur_ping[0..sw, 0..sh] -> blur_pong[0..sw, 0..sh]
-                    gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, self.blur_pong.fbo);
-                    gl.viewport(0, 0, self.blur_pong.w, self.blur_pong.h);
+                    gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, backing.blur_pong.fbo);
+                    gl.viewport(0, 0, backing.blur_pong.w, backing.blur_pong.h);
                     gl.uniform2f(pblur.u_dst_size, f_sw, f_sh);
-                    gl.uniform2f(pblur.u_target_tex_size, @floatFromInt(self.blur_pong.w), @floatFromInt(self.blur_pong.h));
-                    gl.uniform2f(pblur.u_inv_src_size, 1.0 / @as(f32, @floatFromInt(self.blur_ping.w)), 1.0 / @as(f32, @floatFromInt(self.blur_ping.h)));
+                    gl.uniform2f(pblur.u_target_tex_size, @floatFromInt(backing.blur_pong.w), @floatFromInt(backing.blur_pong.h));
+                    gl.uniform2f(pblur.u_inv_src_size, 1.0 / @as(f32, @floatFromInt(backing.blur_ping.w)), 1.0 / @as(f32, @floatFromInt(backing.blur_ping.h)));
                     gl.uniform2f(pblur.u_src_offset, 0.0, 0.0);
                     gl.uniform2f(pblur.u_src_min, 0.5, 0.5);
                     gl.uniform2f(pblur.u_src_max, f_sw - 0.5, f_sh - 0.5);
                     gl.uniform2f(pblur.u_dir, 0.0, 1.0);
                     u1f(pblur.u_sigma, sigma);
                     gl.uniform1i(pblur.u_radius, radius);
-                    self.bindTex0AndSampling(gl, self.blur_ping.tex, false);
+                    self.bindTex0AndSampling(gl, backing.blur_ping.tex, false);
                     gl.drawArrays(GlProcs.GL_TRIANGLES, 0, 6);
 
                     // Re-open cur.fbo and composite rounded-clipped blurred backdrop (+ optional tint).
@@ -2107,7 +2130,7 @@ pub const NativeGles2D = struct {
                     gl.viewport(0, 0, cur.tex_w, cur.tex_h);
                     gl.enable(GlProcs.GL_SCISSOR_TEST);
                     gl.enable(GlProcs.GL_BLEND);
-                    bva(self.vao);
+                    bva(backing.vao);
                     gl.useProgram(p2d.prog);
 
                     if (cmd.aux_prim_vert_count >= 6 and verts.len > 0) {
@@ -2118,10 +2141,10 @@ pub const NativeGles2D = struct {
                             gl.uniform2f(p2d.u_target_size, @floatFromInt(cur.tex_w), @floatFromInt(cur.tex_h));
                             gl.uniform2f(
                                 p2d.u_tex_uv_scale,
-                                f_sw / @as(f32, @floatFromInt(self.blur_pong.w)),
-                                f_sh / @as(f32, @floatFromInt(self.blur_pong.h)),
+                                f_sw / @as(f32, @floatFromInt(backing.blur_pong.w)),
+                                f_sh / @as(f32, @floatFromInt(backing.blur_pong.h)),
                             );
-                            self.bindTex0AndSampling(gl, self.blur_pong.tex, false);
+                            self.bindTex0AndSampling(gl, backing.blur_pong.tex, false);
                             gl.drawArrays(GlProcs.GL_TRIANGLES, @intCast(cmd.aux_prim_first_vert), 6);
 
                             if (cmd.aux_prim_vert_count >= 12) {
@@ -2164,10 +2187,10 @@ pub const NativeGles2D = struct {
             backing.destroyTile(gl);
         }
         for (0..MAX_LAYER_STACK) |li| {
-            self.layer_pool[li].noteFrameUsage(gl, frame_max_layer_w[li], frame_max_layer_h[li]);
+            backing.layer_pool[li].noteFrameUsage(gl, frame_max_layer_w[li], frame_max_layer_h[li]);
         }
-        self.blur_ping.noteFrameUsage(gl, frame_max_blur_w, frame_max_blur_h);
-        self.blur_pong.noteFrameUsage(gl, frame_max_blur_w, frame_max_blur_h);
+        backing.blur_ping.noteFrameUsage(gl, frame_max_blur_w, frame_max_blur_h);
+        backing.blur_pong.noteFrameUsage(gl, frame_max_blur_w, frame_max_blur_h);
 
         if (self.checkDeviceHealth(gl, .{}) != null) {
             backing.valid = false;
@@ -2245,4 +2268,400 @@ fn drawGles2DBatch(
             gl.drawArrays(GlProcs.GL_TRIANGLES, first_vert, vert_count);
         },
     }
+}
+
+test "NativeGles2D and GlesVideoCompositor isolate per-context VAOs and FBOs across shared contexts" {
+    const Mock = struct {
+        const max_ids = 128;
+
+        var current_ctx: u8 = 1;
+        var vao_owner: [max_ids]u8 = @splat(0);
+        var fbo_owner: [max_ids]u8 = @splat(0);
+        var bound_vao: [3]u32 = @splat(0);
+        var bound_draw_fbo: [3]u32 = @splat(0);
+        var bound_read_fbo: [3]u32 = @splat(0);
+        var next_vao: u32 = 1;
+        var next_fbo: u32 = 1;
+        var next_tex: u32 = 1;
+        var next_buf: u32 = 1;
+        var next_prog: u32 = 1;
+        var next_shader: u32 = 1;
+        var next_sampler: u32 = 1;
+        var cross_ctx_vao_violations: u32 = 0;
+        var cross_ctx_fbo_violations: u32 = 0;
+        var draw_calls: u32 = 0;
+
+        fn reset() void {
+            current_ctx = 1;
+            vao_owner = @splat(0);
+            fbo_owner = @splat(0);
+            bound_vao = @splat(0);
+            bound_draw_fbo = @splat(0);
+            bound_read_fbo = @splat(0);
+            next_vao = 1;
+            next_fbo = 1;
+            next_tex = 1;
+            next_buf = 1;
+            next_prog = 1;
+            next_shader = 1;
+            next_sampler = 1;
+            cross_ctx_vao_violations = 0;
+            cross_ctx_fbo_violations = 0;
+            draw_calls = 0;
+        }
+
+        fn liveCount(table: *const [max_ids]u8) u32 {
+            var n: u32 = 0;
+            for (table) |owner| {
+                if (owner != 0) n += 1;
+            }
+            return n;
+        }
+
+        fn getError() callconv(.c) u32 {
+            return GlProcs.GL_NO_ERROR;
+        }
+        fn getString(name: u32) callconv(.c) ?[*:0]const u8 {
+            return if (name == GlProcs.GL_VERSION) "OpenGL ES 3.0 Mock" else "";
+        }
+        fn getIntegerv(name: u32, params: [*]i32) callconv(.c) void {
+            switch (name) {
+                GlProcs.GL_VERTEX_ARRAY_BINDING => params[0] = @intCast(bound_vao[current_ctx]),
+                GlProcs.GL_DRAW_FRAMEBUFFER_BINDING => params[0] = @intCast(bound_draw_fbo[current_ctx]),
+                GlProcs.GL_READ_FRAMEBUFFER_BINDING => params[0] = @intCast(bound_read_fbo[current_ctx]),
+                GlProcs.GL_COLOR_WRITEMASK => {
+                    params[0] = 1;
+                    params[1] = 1;
+                    params[2] = 1;
+                    params[3] = 1;
+                },
+                GlProcs.GL_VIEWPORT, GlProcs.GL_SCISSOR_BOX => {
+                    params[0] = 0;
+                    params[1] = 0;
+                    params[2] = 64;
+                    params[3] = 64;
+                },
+                else => params[0] = 0,
+            }
+        }
+        fn isEnabled(_: u32) callconv(.c) u8 {
+            return 0;
+        }
+        fn enable(_: u32) callconv(.c) void {}
+        fn disable(_: u32) callconv(.c) void {}
+        fn viewport(_: i32, _: i32, _: i32, _: i32) callconv(.c) void {}
+        fn scissor(_: i32, _: i32, _: i32, _: i32) callconv(.c) void {}
+        fn clearColor(_: f32, _: f32, _: f32, _: f32) callconv(.c) void {}
+        fn clear(_: u32) callconv(.c) void {}
+        fn colorMask(_: u8, _: u8, _: u8, _: u8) callconv(.c) void {}
+        fn flush() callconv(.c) void {}
+        fn blendFuncSeparate(_: u32, _: u32, _: u32, _: u32) callconv(.c) void {}
+        fn blendEquation(_: u32) callconv(.c) void {}
+        fn pixelStorei(_: u32, _: i32) callconv(.c) void {}
+        fn genBuffers(_: i32, out: *u32) callconv(.c) void {
+            out.* = next_buf;
+            next_buf += 1;
+        }
+        fn deleteBuffers(_: i32, _: *const u32) callconv(.c) void {}
+        fn bindBuffer(_: u32, _: u32) callconv(.c) void {}
+        fn bufferData(_: u32, _: isize, _: ?*const anyopaque, _: u32) callconv(.c) void {}
+        fn genSamplers(_: i32, out: *u32) callconv(.c) void {
+            out.* = next_sampler;
+            next_sampler += 1;
+        }
+        fn deleteSamplers(_: i32, _: *const u32) callconv(.c) void {}
+        fn samplerParameteri(_: u32, _: u32, _: i32) callconv(.c) void {}
+        fn bindSampler(_: u32, _: u32) callconv(.c) void {}
+        fn activeTexture(_: u32) callconv(.c) void {}
+        fn genTextures(_: i32, out: *u32) callconv(.c) void {
+            out.* = next_tex;
+            next_tex += 1;
+        }
+        fn bindTexture(_: u32, _: u32) callconv(.c) void {}
+        fn deleteTextures(_: i32, _: *const u32) callconv(.c) void {}
+        fn texImage2D(_: u32, _: i32, _: i32, _: i32, _: i32, _: i32, _: u32, _: u32, _: ?*const anyopaque) callconv(.c) void {}
+        fn texSubImage2D(_: u32, _: i32, _: i32, _: i32, _: i32, _: i32, _: u32, _: u32, _: ?*const anyopaque) callconv(.c) void {}
+        fn texParameteri(_: u32, _: u32, _: i32) callconv(.c) void {}
+        fn genFramebuffers(_: i32, out: *u32) callconv(.c) void {
+            const id = next_fbo;
+            next_fbo += 1;
+            if (id < max_ids) fbo_owner[id] = current_ctx;
+            out.* = id;
+        }
+        fn bindFramebuffer(target: u32, id: u32) callconv(.c) void {
+            if (id != 0 and (id >= max_ids or fbo_owner[id] != current_ctx)) {
+                cross_ctx_fbo_violations += 1;
+            }
+            if (target == GlProcs.GL_FRAMEBUFFER or target == GlProcs.GL_DRAW_FRAMEBUFFER) {
+                bound_draw_fbo[current_ctx] = id;
+            }
+            if (target == GlProcs.GL_FRAMEBUFFER or target == GlProcs.GL_READ_FRAMEBUFFER) {
+                bound_read_fbo[current_ctx] = id;
+            }
+        }
+        fn deleteFramebuffers(_: i32, id_ptr: *const u32) callconv(.c) void {
+            const id = id_ptr.*;
+            if (id == 0) return;
+            if (id >= max_ids or fbo_owner[id] != current_ctx) {
+                cross_ctx_fbo_violations += 1;
+                return;
+            }
+            fbo_owner[id] = 0;
+        }
+        fn checkFramebufferStatus(_: u32) callconv(.c) u32 {
+            return GlProcs.GL_FRAMEBUFFER_COMPLETE;
+        }
+        fn framebufferTexture2D(_: u32, _: u32, _: u32, _: u32, _: i32) callconv(.c) void {}
+        fn framebufferRenderbuffer(_: u32, _: u32, _: u32, _: u32) callconv(.c) void {}
+        fn blitFramebuffer(_: i32, _: i32, _: i32, _: i32, _: i32, _: i32, _: i32, _: i32, _: u32, _: u32) callconv(.c) void {}
+        fn genRenderbuffers(_: i32, out: *u32) callconv(.c) void {
+            out.* = 1;
+        }
+        fn bindRenderbuffer(_: u32, _: u32) callconv(.c) void {}
+        fn deleteRenderbuffers(_: i32, _: *const u32) callconv(.c) void {}
+        fn renderbufferStorage(_: u32, _: u32, _: i32, _: i32) callconv(.c) void {}
+        fn createShader(_: u32) callconv(.c) u32 {
+            const id = next_shader;
+            next_shader += 1;
+            return id;
+        }
+        fn deleteShader(_: u32) callconv(.c) void {}
+        fn shaderSource(_: u32, _: i32, _: [*]const [*:0]const u8, _: ?[*]const i32) callconv(.c) void {}
+        fn compileShader(_: u32) callconv(.c) void {}
+        fn getShaderiv(_: u32, pname: u32, out: *i32) callconv(.c) void {
+            out.* = if (pname == GlProcs.GL_COMPILE_STATUS) 1 else 0;
+        }
+        fn createProgram() callconv(.c) u32 {
+            const id = next_prog;
+            next_prog += 1;
+            return id;
+        }
+        fn deleteProgram(_: u32) callconv(.c) void {}
+        fn attachShader(_: u32, _: u32) callconv(.c) void {}
+        fn linkProgram(_: u32) callconv(.c) void {}
+        fn getProgramiv(_: u32, pname: u32, out: *i32) callconv(.c) void {
+            out.* = if (pname == GlProcs.GL_LINK_STATUS) 1 else 0;
+        }
+        fn useProgram(_: u32) callconv(.c) void {}
+        fn getUniformLocation(_: u32, _: [*:0]const u8) callconv(.c) i32 {
+            return 0;
+        }
+        fn uniform1i(_: i32, _: i32) callconv(.c) void {}
+        fn uniform1f(_: i32, _: f32) callconv(.c) void {}
+        fn uniform2f(_: i32, _: f32, _: f32) callconv(.c) void {}
+        fn uniform4f(_: i32, _: f32, _: f32, _: f32, _: f32) callconv(.c) void {}
+        fn genVertexArrays(_: i32, out: *u32) callconv(.c) void {
+            const id = next_vao;
+            next_vao += 1;
+            if (id < max_ids) vao_owner[id] = current_ctx;
+            out.* = id;
+        }
+        fn bindVertexArray(id: u32) callconv(.c) void {
+            if (id != 0 and (id >= max_ids or vao_owner[id] != current_ctx)) {
+                cross_ctx_vao_violations += 1;
+            }
+            bound_vao[current_ctx] = id;
+        }
+        fn deleteVertexArrays(_: i32, id_ptr: *const u32) callconv(.c) void {
+            const id = id_ptr.*;
+            if (id == 0) return;
+            if (id >= max_ids or vao_owner[id] != current_ctx) {
+                cross_ctx_vao_violations += 1;
+                return;
+            }
+            vao_owner[id] = 0;
+        }
+        fn enableVertexAttribArray(_: u32) callconv(.c) void {}
+        fn vertexAttribPointer(_: u32, _: i32, _: u32, _: u8, _: i32, _: ?*const anyopaque) callconv(.c) void {}
+        fn vertexAttribIPointer(_: u32, _: i32, _: u32, _: i32, _: ?*const anyopaque) callconv(.c) void {}
+        fn drawArrays(_: u32, _: i32, _: i32) callconv(.c) void {
+            draw_calls += 1;
+        }
+    };
+
+    Mock.reset();
+    const gl = GlProcs{
+        .getError = Mock.getError,
+        .getString = Mock.getString,
+        .getStringi = null,
+        .getIntegerv = Mock.getIntegerv,
+        .isEnabled = Mock.isEnabled,
+        .enable = Mock.enable,
+        .disable = Mock.disable,
+        .viewport = Mock.viewport,
+        .scissor = Mock.scissor,
+        .clearColor = Mock.clearColor,
+        .clear = Mock.clear,
+        .colorMask = Mock.colorMask,
+        .flush = Mock.flush,
+        .blendFuncSeparate = Mock.blendFuncSeparate,
+        .blendEquation = Mock.blendEquation,
+        .pixelStorei = Mock.pixelStorei,
+        .genBuffers = Mock.genBuffers,
+        .deleteBuffers = Mock.deleteBuffers,
+        .bindBuffer = Mock.bindBuffer,
+        .bufferData = Mock.bufferData,
+        .genSamplers = Mock.genSamplers,
+        .deleteSamplers = Mock.deleteSamplers,
+        .samplerParameteri = Mock.samplerParameteri,
+        .bindSampler = Mock.bindSampler,
+        .activeTexture = Mock.activeTexture,
+        .genTextures = Mock.genTextures,
+        .bindTexture = Mock.bindTexture,
+        .deleteTextures = Mock.deleteTextures,
+        .texImage2D = Mock.texImage2D,
+        .texSubImage2D = Mock.texSubImage2D,
+        .texParameteri = Mock.texParameteri,
+        .genFramebuffers = Mock.genFramebuffers,
+        .bindFramebuffer = Mock.bindFramebuffer,
+        .deleteFramebuffers = Mock.deleteFramebuffers,
+        .checkFramebufferStatus = Mock.checkFramebufferStatus,
+        .framebufferTexture2D = Mock.framebufferTexture2D,
+        .framebufferRenderbuffer = Mock.framebufferRenderbuffer,
+        .blitFramebuffer = Mock.blitFramebuffer,
+        .genRenderbuffers = Mock.genRenderbuffers,
+        .bindRenderbuffer = Mock.bindRenderbuffer,
+        .deleteRenderbuffers = Mock.deleteRenderbuffers,
+        .renderbufferStorage = Mock.renderbufferStorage,
+        .renderbufferStorageMultisample = null,
+        .createShader = Mock.createShader,
+        .deleteShader = Mock.deleteShader,
+        .shaderSource = Mock.shaderSource,
+        .compileShader = Mock.compileShader,
+        .getShaderiv = Mock.getShaderiv,
+        .createProgram = Mock.createProgram,
+        .deleteProgram = Mock.deleteProgram,
+        .attachShader = Mock.attachShader,
+        .linkProgram = Mock.linkProgram,
+        .getProgramiv = Mock.getProgramiv,
+        .useProgram = Mock.useProgram,
+        .getUniformLocation = Mock.getUniformLocation,
+        .uniform1i = Mock.uniform1i,
+        .uniform1f = Mock.uniform1f,
+        .uniform2f = Mock.uniform2f,
+        .uniform4f = Mock.uniform4f,
+        .genVertexArrays = Mock.genVertexArrays,
+        .bindVertexArray = Mock.bindVertexArray,
+        .deleteVertexArrays = Mock.deleteVertexArrays,
+        .enableVertexAttribArray = Mock.enableVertexAttribArray,
+        .vertexAttribPointer = Mock.vertexAttribPointer,
+        .vertexAttribIPointer = Mock.vertexAttribIPointer,
+        .drawArrays = Mock.drawArrays,
+        .eglImageTargetTexture2DOES = null,
+    };
+
+    var renderer: NativeGles2D = .{};
+    var video: gles_comp.GlesVideoCompositor = .{};
+    var backing1: NativeGlBacking = .{};
+    var backing2: NativeGlBacking = .{};
+
+    const verts = [_]n2d.GpuVertex{
+        .{ .pos = .{ 0, 0 }, .uv = .{ 0, 0 }, .color = .{ 1, 1, 1, 1 }, .prim_idx = 0 },
+        .{ .pos = .{ 16, 0 }, .uv = .{ 1, 0 }, .color = .{ 1, 1, 1, 1 }, .prim_idx = 0 },
+        .{ .pos = .{ 0, 16 }, .uv = .{ 0, 1 }, .color = .{ 1, 1, 1, 1 }, .prim_idx = 0 },
+        .{ .pos = .{ 0, 16 }, .uv = .{ 0, 1 }, .color = .{ 1, 1, 1, 1 }, .prim_idx = 0 },
+        .{ .pos = .{ 16, 0 }, .uv = .{ 1, 0 }, .color = .{ 1, 1, 1, 1 }, .prim_idx = 0 },
+        .{ .pos = .{ 16, 16 }, .uv = .{ 1, 1 }, .color = .{ 1, 1, 1, 1 }, .prim_idx = 0 },
+    };
+    const cmds = [_]n2d.GpuCmdC{
+        .{ .kind = @backingInt(n2d.CmdKind.draw_batch), .vertex_count = 6, .scissor = .{ 0, 0, 64, 64 } },
+        .{ .kind = @backingInt(n2d.CmdKind.push_layer), .rect_px = .{ 0, 0, 16, 16 } },
+        .{ .kind = @backingInt(n2d.CmdKind.draw_batch), .vertex_count = 6, .scissor = .{ 0, 0, 16, 16 } },
+        .{ .kind = @backingInt(n2d.CmdKind.pop_layer), .rect_px = .{ 0, 0, 16, 16 }, .params = .{ 1.5, 1.5, 0, 0 }, .scissor = .{ 0, 0, 64, 64 }, .aux_prim_vert_count = 6 },
+        .{ .kind = @backingInt(n2d.CmdKind.backdrop_blur), .rect_px = .{ 0, 0, 16, 16 }, .params = .{ 0, 2.0, 0, 0 }, .scissor = .{ 0, 0, 64, 64 } },
+    };
+    const empty_rgba: [4]u8 = @splat(0);
+
+    // Context 1 (primary window)
+    Mock.current_ctx = 1;
+    try std.testing.expect(renderer.renderWithPipeline(
+        std.testing.allocator,
+        gl,
+        &backing1,
+        false,
+        64,
+        64,
+        0,
+        0,
+        &.{},
+        &verts,
+        &.{},
+        &.{},
+        &cmds,
+        &empty_rgba,
+        1,
+        1,
+        0,
+        0,
+        &empty_rgba,
+        1,
+        1,
+        0,
+        0,
+        &empty_rgba,
+        1,
+        1,
+        0,
+        &.{},
+        .srgb,
+    ));
+    try std.testing.expect(video.presentBackingOnlyWithPipelineVao(gl, backing1.backing_tex, false, .srgb, 0, 64, 64, backing1.empty_vao));
+    try std.testing.expectEqual(@as(u8, 1), Mock.vao_owner[backing1.vao]);
+    try std.testing.expectEqual(@as(u8, 1), Mock.vao_owner[backing1.empty_vao]);
+    try std.testing.expectEqual(@as(u8, 1), Mock.fbo_owner[backing1.backing_fbo]);
+
+    // Context 2 (secondary window sharing VBO/programs/textures, NOT VAOs/FBOs)
+    Mock.current_ctx = 2;
+    try std.testing.expect(renderer.renderWithPipeline(
+        std.testing.allocator,
+        gl,
+        &backing2,
+        false,
+        64,
+        64,
+        0,
+        0,
+        &.{},
+        &verts,
+        &.{},
+        &.{},
+        &cmds,
+        &empty_rgba,
+        1,
+        1,
+        0,
+        0,
+        &empty_rgba,
+        1,
+        1,
+        0,
+        0,
+        &empty_rgba,
+        1,
+        1,
+        0,
+        &.{},
+        .srgb,
+    ));
+    try std.testing.expect(video.presentBackingOnlyWithPipelineVao(gl, backing2.backing_tex, false, .srgb, 0, 64, 64, backing2.empty_vao));
+    try std.testing.expect(video.presentBackingOnlyWithPipeline(gl, backing2.backing_tex, false, .srgb, 0, 64, 64));
+    try std.testing.expectEqual(@as(u8, 2), Mock.vao_owner[backing2.vao]);
+    try std.testing.expectEqual(@as(u8, 2), Mock.vao_owner[backing2.empty_vao]);
+    try std.testing.expectEqual(@as(u8, 2), Mock.fbo_owner[backing2.backing_fbo]);
+    try std.testing.expect(backing1.vao != backing2.vao);
+    try std.testing.expect(backing1.empty_vao != backing2.empty_vao);
+    try std.testing.expect(backing1.backing_fbo != backing2.backing_fbo);
+
+    // Tear down each backing on its owning context, then shared engine resources on context 1.
+    Mock.current_ctx = 2;
+    backing2.destroyAll(gl);
+    Mock.current_ctx = 1;
+    backing1.destroyAll(gl);
+    video.destroy(gl);
+    renderer.destroy(gl);
+
+    try std.testing.expectEqual(@as(u32, 0), Mock.cross_ctx_vao_violations);
+    try std.testing.expectEqual(@as(u32, 0), Mock.cross_ctx_fbo_violations);
+    try std.testing.expectEqual(@as(u32, 0), Mock.liveCount(&Mock.vao_owner));
+    try std.testing.expectEqual(@as(u32, 0), Mock.liveCount(&Mock.fbo_owner));
 }

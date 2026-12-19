@@ -1125,12 +1125,39 @@ pub const GlStateGuard = struct {
     }
 };
 
+const ScopedEmptyVao = struct {
+    gl: GlProcs,
+    temp_vao: u32 = 0,
+
+    fn bind(gl: GlProcs, provided_vao: u32) ScopedEmptyVao {
+        var scope: ScopedEmptyVao = .{ .gl = gl };
+        if (provided_vao != 0) {
+            if (gl.bindVertexArray) |bva| bva(provided_vao);
+        } else if (gl.isGlesContext()) {
+            // GLES 3.0 allows attributeless gl_VertexID draws with the default VAO 0.
+            if (gl.bindVertexArray) |bva| bva(0);
+        } else if (gl.genVertexArrays) |gva| {
+            if (gl.bindVertexArray) |bva| {
+                gva(1, &scope.temp_vao);
+                bva(scope.temp_vao);
+            }
+        }
+        return scope;
+    }
+
+    fn deinit(self: *ScopedEmptyVao) void {
+        if (self.temp_vao != 0) {
+            if (self.gl.bindVertexArray) |bva| bva(0);
+            if (self.gl.deleteVertexArrays) |dva| dva(1, &self.temp_vao);
+            self.temp_vao = 0;
+        }
+    }
+};
+
 pub const GlesVideoCompositor = struct {
     planar: ?ProgramUniforms = null,
     external_oes: ?ProgramUniforms = null,
     oes_checked: bool = false,
-    empty_vao: u32 = 0,
-    linear_comp_fbo: u32 = 0,
     linear_comp_tex: u32 = 0,
     linear_comp_w: i32 = 0,
     linear_comp_h: i32 = 0,
@@ -1139,25 +1166,15 @@ pub const GlesVideoCompositor = struct {
         if (gl_opt) |gl| {
             if (self.planar) |p| gl.deleteProgram(p.prog);
             if (self.external_oes) |p| gl.deleteProgram(p.prog);
-            if (self.empty_vao != 0) {
-                if (gl.deleteVertexArrays) |dva| dva(1, &self.empty_vao);
-            }
-            if (self.linear_comp_fbo != 0) gl.deleteFramebuffers(1, &self.linear_comp_fbo);
             if (self.linear_comp_tex != 0) gl.deleteTextures(1, &self.linear_comp_tex);
         }
         self.* = .{};
     }
 
-    fn ensureLinearCompTarget(self: *GlesVideoCompositor, gl: GlProcs, w: i32, h: i32) bool {
+    fn ensureLinearCompTex(self: *GlesVideoCompositor, gl: GlProcs, w: i32, h: i32) bool {
         if (w <= 0 or h <= 0) return false;
-        if (self.linear_comp_fbo != 0 and self.linear_comp_tex != 0 and
-            self.linear_comp_w == w and self.linear_comp_h == h)
-        {
+        if (self.linear_comp_tex != 0 and self.linear_comp_w == w and self.linear_comp_h == h) {
             return true;
-        }
-        if (self.linear_comp_fbo != 0) {
-            gl.deleteFramebuffers(1, &self.linear_comp_fbo);
-            self.linear_comp_fbo = 0;
         }
         if (self.linear_comp_tex != 0) {
             gl.deleteTextures(1, &self.linear_comp_tex);
@@ -1180,24 +1197,6 @@ pub const GlesVideoCompositor = struct {
             null,
         );
         gl.bindTexture(GlProcs.GL_TEXTURE_2D, 0);
-
-        gl.genFramebuffers(1, &self.linear_comp_fbo);
-        if (self.linear_comp_fbo == 0) {
-            gl.deleteTextures(1, &self.linear_comp_tex);
-            self.linear_comp_tex = 0;
-            return false;
-        }
-        gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, self.linear_comp_fbo);
-        gl.framebufferTexture2D(GlProcs.GL_FRAMEBUFFER, GlProcs.GL_COLOR_ATTACHMENT0, GlProcs.GL_TEXTURE_2D, self.linear_comp_tex, 0);
-        const ok = gl.checkFramebufferStatus(GlProcs.GL_FRAMEBUFFER) == GlProcs.GL_FRAMEBUFFER_COMPLETE;
-        gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, 0);
-        if (!ok) {
-            gl.deleteFramebuffers(1, &self.linear_comp_fbo);
-            gl.deleteTextures(1, &self.linear_comp_tex);
-            self.linear_comp_fbo = 0;
-            self.linear_comp_tex = 0;
-            return false;
-        }
         self.linear_comp_w = w;
         self.linear_comp_h = h;
         return true;
@@ -1212,9 +1211,6 @@ pub const GlesVideoCompositor = struct {
                 (compileProgram(gl, kQuadVertexGlsl330, kPlanarFragmentGlsl330) orelse
                     compileProgram(gl, kQuadVertexEssl300, kPlanarFragmentEssl300));
             if (self.planar == null) return false;
-        }
-        if (self.empty_vao == 0) {
-            if (gl.genVertexArrays) |gva| gva(1, &self.empty_vao);
         }
         return true;
     }
@@ -1278,11 +1274,28 @@ pub const GlesVideoCompositor = struct {
         full_w: i32,
         full_h: i32,
     ) bool {
+        return self.presentBackingOnlyWithPipelineVao(gl, backing_gl_tex, backing_is_linear, pipeline, target_fbo, full_w, full_h, 0);
+    }
+
+    pub fn presentBackingOnlyWithPipelineVao(
+        self: *GlesVideoCompositor,
+        gl: GlProcs,
+        backing_gl_tex: u32,
+        backing_is_linear: bool,
+        pipeline: geom.ColorPipeline,
+        target_fbo: u32,
+        full_w: i32,
+        full_h: i32,
+        empty_vao: u32,
+    ) bool {
         if (backing_gl_tex == 0 or full_w <= 0 or full_h <= 0) return false;
         if (!self.ensureReady(gl)) return false;
 
         const guard = GlStateGuard.capture(gl);
         defer guard.restore(gl);
+
+        var empty_vao_scope = ScopedEmptyVao.bind(gl, empty_vao);
+        defer empty_vao_scope.deinit();
 
         gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, target_fbo);
         gl.viewport(0, 0, full_w, full_h);
@@ -1292,7 +1305,6 @@ pub const GlesVideoCompositor = struct {
         gl.disable(GlProcs.GL_STENCIL_TEST);
         gl.disable(GlProcs.GL_CULL_FACE);
         gl.disable(GlProcs.GL_BLEND);
-        if (gl.bindVertexArray) |bva| bva(self.empty_vao);
 
         drawBackingOverlay(
             gl,
@@ -1357,16 +1369,71 @@ pub const GlesVideoCompositor = struct {
         full_w: i32,
         full_h: i32,
     ) bool {
+        return self.compositePresentWithPipelineVao(
+            gl,
+            egl,
+            egl_display,
+            reg,
+            window_id,
+            present_seq,
+            slots,
+            paint_scale,
+            pipeline,
+            backing_gl_tex,
+            backing_is_linear,
+            target_fbo,
+            full_w,
+            full_h,
+            0,
+        );
+    }
+
+    pub fn compositePresentWithPipelineVao(
+        self: *GlesVideoCompositor,
+        gl: GlProcs,
+        egl: EglProcs,
+        egl_display: ?*anyopaque,
+        reg: *ext.ExternalTextureRegistry,
+        window_id: u32,
+        present_seq: u64,
+        slots: []const compositor.PlannedExternalSlot,
+        paint_scale: f32,
+        pipeline: geom.ColorPipeline,
+        backing_gl_tex: u32,
+        backing_is_linear: bool,
+        target_fbo: u32,
+        full_w: i32,
+        full_h: i32,
+        empty_vao: u32,
+    ) bool {
         if (backing_gl_tex == 0 or full_w <= 0 or full_h <= 0) return false;
         if (!self.ensureReady(gl)) return false;
 
         const guard = GlStateGuard.capture(gl);
         defer guard.restore(gl);
 
-        const use_linear_comp = backing_is_linear and pipeline.transfer != .linear and
-            self.ensureLinearCompTarget(gl, full_w, full_h);
+        var empty_vao_scope = ScopedEmptyVao.bind(gl, empty_vao);
+        defer empty_vao_scope.deinit();
 
-        const comp_fbo: u32 = if (use_linear_comp) self.linear_comp_fbo else target_fbo;
+        var linear_fbo: u32 = 0;
+        defer if (linear_fbo != 0) gl.deleteFramebuffers(1, &linear_fbo);
+
+        var use_linear_comp = false;
+        if (backing_is_linear and pipeline.transfer != .linear and self.ensureLinearCompTex(gl, full_w, full_h)) {
+            gl.genFramebuffers(1, &linear_fbo);
+            if (linear_fbo != 0) {
+                gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, linear_fbo);
+                gl.framebufferTexture2D(GlProcs.GL_FRAMEBUFFER, GlProcs.GL_COLOR_ATTACHMENT0, GlProcs.GL_TEXTURE_2D, self.linear_comp_tex, 0);
+                if (gl.checkFramebufferStatus(GlProcs.GL_FRAMEBUFFER) == GlProcs.GL_FRAMEBUFFER_COMPLETE) {
+                    use_linear_comp = true;
+                } else {
+                    gl.deleteFramebuffers(1, &linear_fbo);
+                    linear_fbo = 0;
+                }
+            }
+        }
+
+        const comp_fbo: u32 = if (use_linear_comp) linear_fbo else target_fbo;
         var quad_pipeline = pipeline;
         if (use_linear_comp) {
             quad_pipeline.transfer = .linear;
@@ -1382,7 +1449,6 @@ pub const GlesVideoCompositor = struct {
         gl.enable(GlProcs.GL_BLEND);
         gl.blendEquation(GlProcs.GL_FUNC_ADD);
         gl.blendFuncSeparate(GlProcs.GL_ONE, GlProcs.GL_ONE_MINUS_SRC_ALPHA, GlProcs.GL_ONE, GlProcs.GL_ONE_MINUS_SRC_ALPHA);
-        if (gl.bindVertexArray) |bva| bva(self.empty_vao);
 
         gl.clearColor(0, 0, 0, 0);
         gl.clear(GlProcs.GL_COLOR_BUFFER_BIT);
@@ -1495,7 +1561,8 @@ pub const GlesVideoCompositor = struct {
         gl.colorMask(1, 1, 1, 1);
         gl.clearColor(0, 0, 0, 0);
         gl.clear(GlProcs.GL_COLOR_BUFFER_BIT);
-        if (gl.bindVertexArray) |bva| bva(self.empty_vao);
+        var empty_vao_scope = ScopedEmptyVao.bind(gl, 0);
+        defer empty_vao_scope.deinit();
         if (gl.bindSampler) |bs| {
             bs(0, 0);
             bs(1, 0);

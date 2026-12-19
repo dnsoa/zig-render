@@ -1866,7 +1866,7 @@ pub const Engine = struct {
             .gles => |*g| {
                 const reg = ext_reg orelse return false;
                 if (!plan.hasAnyUnderlayQuads()) return false;
-                return g.video.compositePresentWithPipeline(
+                return g.video.compositePresentWithPipelineVao(
                     g.gl_procs,
                     g.egl_procs,
                     g.egl_display,
@@ -1881,6 +1881,7 @@ pub const Engine = struct {
                     target.gl_fbo,
                     phys_w,
                     phys_h,
+                    slot.backing.gles.empty_vao,
                 );
             },
             .d3d11 => |*dr| {
@@ -2072,7 +2073,7 @@ pub const Engine = struct {
                 self.glyph_atlas.clearDirty();
 
                 if (ext_reg != null and plan.hasAnyUnderlayQuads()) {
-                    return g.video.compositePresentWithPipeline(
+                    return g.video.compositePresentWithPipelineVao(
                         g.gl_procs,
                         g.egl_procs,
                         g.egl_display,
@@ -2087,9 +2088,10 @@ pub const Engine = struct {
                         target.gl_fbo,
                         phys_w,
                         phys_h,
+                        glb.empty_vao,
                     );
                 }
-                return g.video.presentBackingOnlyWithPipeline(
+                return g.video.presentBackingOnlyWithPipelineVao(
                     g.gl_procs,
                     glb.backing_tex,
                     glb.backing_is_f16,
@@ -2097,6 +2099,7 @@ pub const Engine = struct {
                     target.gl_fbo,
                     phys_w,
                     phys_h,
+                    glb.empty_vao,
                 );
             },
             .d3d11 => |*dr| {
