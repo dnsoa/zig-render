@@ -1714,6 +1714,7 @@ pub const FrameCompiler = struct {
         }
         // Isolate top-level DL state mutations (clipPath, blendMode, filters, CTM) from sibling DLs.
         var dl_frame = cur_st;
+        const dl_base_ctm = dl_frame.ctm;
         dl_frame.has_layer = false;
         try self.states.append(self.gpa, dl_frame);
         const save_floor = self.states.items.len;
@@ -1750,6 +1751,9 @@ pub const FrameCompiler = struct {
                 },
                 .concat => |m| {
                     self.curState().ctm = self.curState().ctm.concat(m);
+                },
+                .set_transform => |m| {
+                    self.curState().ctm = dl_base_ctm.concat(m);
                 },
                 .clip_rect => |cr| {
                     try self.applyClipRRect(.{ .rect = cr });
@@ -1794,10 +1798,11 @@ pub const FrameCompiler = struct {
                         try self.emitLinearGradient(lg.rrect, lg.start, lg.end, inner.grad_stops[lg.stops_off..end_idx], grad_atlas);
                     }
                 },
-                .fill_radial_gradient => |rg| {
+                .fill_radial_gradient => |rg_idx| {
+                    const rg = inner.aux.radial_grads[rg_idx];
                     const end_idx = @min(@as(usize, rg.stops_off) + @as(usize, rg.stops_len), inner.grad_stops.len);
                     if (end_idx > rg.stops_off + 1) {
-                        try self.emitRadialGradient(rg.rrect, rg.center, rg.radius, inner.grad_stops[rg.stops_off..end_idx], grad_atlas);
+                        try self.emitRadialGradient(rg, inner.grad_stops[rg.stops_off..end_idx], grad_atlas);
                     }
                 },
                 .fill_sweep_gradient => |sg| {
@@ -2209,20 +2214,20 @@ pub const FrameCompiler = struct {
 
     fn emitRadialGradient(
         self: *FrameCompiler,
-        rr: geom.RRect,
-        center: geom.Point,
-        radius: f32,
+        rg: canvas.RecordedRadialGrad,
         stops: []const geom.GradientStop,
         grad_atlas: *GradientAtlas,
     ) !void {
         const cur = self.curState().*;
         const eff_blend = BlendKind.fromBlendMode(cur.blend_mode);
-        if (!rr.rect.isValid() or radius <= 0) return;
+        const rr = rg.rrect;
+        if (!rr.rect.isValid() or (!rg.is_conical and rg.radius <= 0)) return;
         if (cur.opacity <= 0.001 and eff_blend.isNoopOnZeroColor()) return;
         var grew: ?u32 = null;
         const v_coord = (try grad_atlas.addRampForPipeline(stops, self.color_pipeline, cur.color_filter, &grew)) orelse return;
         if (grew) |oh| self.rescaleGradPrimsOnGrow(oh, grad_atlas.height);
 
+        const ry = if (rg.radius_y > 0.0) rg.radius_y else rg.radius;
         const pxs = localPxScale(cur.ctm);
         const quad = rr.rect.expand(1.5 * pxs);
         var scope = try self.beginDrawPasses(quad, null);
@@ -2241,8 +2246,14 @@ pub const FrameCompiler = struct {
                         @max(0.0, rr.radii.bottom_right),
                         @max(0.0, rr.radii.bottom_left),
                     },
-                    .p0 = .{ center.x, center.y, radius, 0 },
+                    .p0 = .{ rg.center.x, rg.center.y, rg.radius, ry },
                     .p1 = .{ cur.opacity, v_coord, 0, 0 },
+                    .aux_rect = .{
+                        rg.start_center.x,
+                        rg.start_center.y,
+                        rg.start_radius,
+                        if (rg.is_conical) @as(f32, 1.0) else @as(f32, 0.0),
+                    },
                 },
                 pass_blend,
                 .grad_atlas,
@@ -2860,6 +2871,13 @@ pub const FrameCompiler = struct {
         }
     }
 
+    inline fn isInsideWinding(w: i32, fill_rule: geom.FillRule) bool {
+        return switch (fill_rule) {
+            .non_zero => w != 0,
+            .even_odd => (w & 1) != 0,
+        };
+    }
+
     fn emitCurrentContoursBatch(
         self: *FrameCompiler,
         bb: geom.Rect,
@@ -2867,6 +2885,7 @@ pub const FrameCompiler = struct {
         scissor: [4]i32,
         clip_idx: i32,
         blend: BlendKind,
+        fill_rule: geom.FillRule,
     ) !void {
         if (self.contours.items.len == 0 or bb.w <= 0.01 or bb.h <= 0.01) return;
         const vis = intersectScissor(scissor, rectToScissor(bb.expand(2.0), scissor));
@@ -2903,11 +2922,12 @@ pub const FrameCompiler = struct {
             var w_acc: i32 = 0;
             var left_e: ActiveSpanEdge = undefined;
             for (self.active_edges.items) |ae| {
-                const prev = w_acc;
+                const was_in = isInsideWinding(w_acc, fill_rule);
                 w_acc += ae.winding;
-                if (prev == 0 and w_acc != 0) {
+                const now_in = isInsideWinding(w_acc, fill_rule);
+                if (!was_in and now_in) {
                     left_e = ae;
-                } else if (prev != 0 and w_acc == 0) {
+                } else if (was_in and !now_in) {
                     const right_e = ae;
                     const slope_l = (left_e.xb - left_e.xt) / h;
                     const slope_r = (right_e.xb - right_e.xt) / h;
@@ -3018,6 +3038,7 @@ pub const FrameCompiler = struct {
         self: *FrameCompiler,
         layer_rect_px: [4]i32,
         bb: geom.Rect,
+        fill_rule: geom.FillRule,
     ) !void {
         if (layer_rect_px[2] <= 0 or layer_rect_px[3] <= 0) return;
         const lx0: f32 = @floatFromInt(layer_rect_px[0]);
@@ -3075,11 +3096,12 @@ pub const FrameCompiler = struct {
             var w_acc: i32 = 0;
             var left_e: ActiveSpanEdge = undefined;
             for (self.active_edges.items) |ae| {
-                const prev = w_acc;
+                const was_in = isInsideWinding(w_acc, fill_rule);
                 w_acc += ae.winding;
-                if (prev == 0 and w_acc != 0) {
+                const now_in = isInsideWinding(w_acc, fill_rule);
+                if (!was_in and now_in) {
                     left_e = ae;
-                } else if (prev != 0 and w_acc == 0) {
+                } else if (was_in and !now_in) {
                     const right_e = ae;
                     const slope_l = (left_e.xb - left_e.xt) / h;
                     const slope_r = (right_e.xb - right_e.xt) / h;
@@ -3134,10 +3156,10 @@ pub const FrameCompiler = struct {
         if (layer_rect_px[2] <= 0 or layer_rect_px[3] <= 0) return;
         const pi = path.inner orelse {
             self.contours.clearRetainingCapacity();
-            return self.emitCurrentContoursComplementDstOut(layer_rect_px, .{});
+            return self.emitCurrentContoursComplementDstOut(layer_rect_px, .{}, .non_zero);
         };
         const bb = try self.flattenPathToScreenContours(pi.ops, path_ctm);
-        return self.emitCurrentContoursComplementDstOut(layer_rect_px, bb);
+        return self.emitCurrentContoursComplementDstOut(layer_rect_px, bb, pi.fill_rule);
     }
 
     fn computePathOpsLocalBounds(ops: []const canvas.PathOp) geom.Rect {
@@ -3224,10 +3246,11 @@ pub const FrameCompiler = struct {
         }
     }
 
-    fn hashPathFillKey(content_hash: u64, ctm: geom.Mat2D) u64 {
+    fn hashPathFillKey(content_hash: u64, fill_rule: geom.FillRule, ctm: geom.Mat2D) u64 {
         var h = std.hash.Wyhash.init(0x5A52_5046);
         const lin = [4]u32{ @bitCast(ctm.a), @bitCast(ctm.b), @bitCast(ctm.c), @bitCast(ctm.d) };
         h.update(std.mem.asBytes(&content_hash));
+        h.update(&.{@backingInt(fill_rule)});
         h.update(std.mem.asBytes(&lin));
         return h.final();
     }
@@ -3316,7 +3339,7 @@ pub const FrameCompiler = struct {
         var scope = try self.beginDrawPasses(base_b.expand(2.0), null);
         while (try self.nextDrawPass(&scope)) |pass_blend| {
             const st = self.curState().*;
-            const cache_key = if (pi.content_hash != 0) hashPathFillKey(pi.content_hash, st.ctm) else 0;
+            const cache_key = if (pi.content_hash != 0) hashPathFillKey(pi.content_hash, pi.fill_rule, st.ctm) else 0;
             if (cache_key != 0) {
                 if (self.path_tess_cache.get(cache_key)) |cached| {
                     try self.emitCachedPathMesh(cached, st.ctm, pm, st.scissor, st.clip_idx, pass_blend);
@@ -3325,7 +3348,7 @@ pub const FrameCompiler = struct {
             }
             const bb = try self.flattenPathToScreenContours(pi.ops, st.ctm);
             const v_before = self.verts.items.len;
-            try self.emitCurrentContoursBatch(bb, pm, st.scissor, st.clip_idx, pass_blend);
+            try self.emitCurrentContoursBatch(bb, pm, st.scissor, st.clip_idx, pass_blend, pi.fill_rule);
             const v_after = self.verts.items.len;
             if (cache_key != 0 and v_after > v_before) {
                 const sc_y0: f32 = @floatFromInt(st.scissor[1]);
@@ -3341,6 +3364,7 @@ pub const FrameCompiler = struct {
         self: *FrameCompiler,
         ops: []const canvas.PathOp,
         local_bounds: geom.Rect,
+        fill_rule: geom.FillRule,
         grad: canvas.RecordedGradient,
         stops: []const geom.GradientStop,
         grad_atlas: *GradientAtlas,
@@ -3368,8 +3392,17 @@ pub const FrameCompiler = struct {
         };
         const grad_p0: [4]f32 = switch (grad) {
             .linear => |lg| .{ lg.start.x, lg.start.y, lg.end.x, lg.end.y },
-            .radial => |rg| .{ rg.center.x, rg.center.y, rg.radius, 0 },
+            .radial => |rg| .{ rg.center.x, rg.center.y, rg.radius, if (rg.radius_y > 0.0) rg.radius_y else rg.radius },
             .sweep => |sg| .{ sg.center.x, sg.center.y, sg.start_deg / 360.0, 360.0 / (sg.end_deg - sg.start_deg) },
+        };
+        const grad_aux_rect: [4]f32 = switch (grad) {
+            .radial => |rg| .{
+                rg.start_center.x,
+                rg.start_center.y,
+                rg.start_radius,
+                if (rg.is_conical) @as(f32, 1.0) else @as(f32, 0.0),
+            },
+            else => .{ 0, 0, 0, 0 },
         };
 
         var scope = try self.beginDrawPasses(local_bounds, null);
@@ -3381,13 +3414,14 @@ pub const FrameCompiler = struct {
                 try self.flattenPathToScreenContours(ops, st.ctm);
             if (self.contours.items.len == 0 or bb.w <= 0.01 or bb.h <= 0.01) continue;
 
+            const eff_rule: geom.FillRule = if (is_stroke) .non_zero else fill_rule;
             if (pass_blend == .clear or pass_blend == .mask_over or pass_blend == .src_in_p1) {
-                try self.emitCurrentContoursBatch(bb, .{ 0, 0, 0, 1 }, st.scissor, st.clip_idx, pass_blend);
+                try self.emitCurrentContoursBatch(bb, .{ 0, 0, 0, 1 }, st.scissor, st.clip_idx, pass_blend, eff_rule);
                 continue;
             }
             if (self.layer_depth >= MAX_LAYER_DEPTH) {
                 const fallback_pm = resolvePaintPremul(stops[0].color, st.opacity, st.color_filter, self.color_pipeline);
-                try self.emitCurrentContoursBatch(bb, fallback_pm, st.scissor, st.clip_idx, pass_blend);
+                try self.emitCurrentContoursBatch(bb, fallback_pm, st.scissor, st.clip_idx, pass_blend, eff_rule);
                 continue;
             }
 
@@ -3395,9 +3429,9 @@ pub const FrameCompiler = struct {
             if (layer_px[2] <= 0 or layer_px[3] <= 0) continue;
 
             if (pass_blend == .source) {
-                try self.emitCurrentContoursBatch(bb, .{ 0, 0, 0, 1 }, st.scissor, st.clip_idx, .clear);
+                try self.emitCurrentContoursBatch(bb, .{ 0, 0, 0, 1 }, st.scissor, st.clip_idx, .clear, eff_rule);
             } else if (pass_blend == .src_in) {
-                try self.emitCurrentContoursBatch(bb, .{ 0, 0, 0, 1 }, st.scissor, st.clip_idx, .src_in_p1);
+                try self.emitCurrentContoursBatch(bb, .{ 0, 0, 0, 1 }, st.scissor, st.clip_idx, .src_in_p1, eff_rule);
             }
 
             const saved_target = self.active_target_bounds;
@@ -3420,6 +3454,7 @@ pub const FrameCompiler = struct {
                 .rect = .{ quad.x, quad.y, quad.w, quad.h },
                 .p0 = grad_p0,
                 .p1 = .{ st.opacity, v_coord, 0, 0 },
+                .aux_rect = grad_aux_rect,
             };
             const grad_blend: BlendKind = switch (pass_blend) {
                 .dst_in, .dst_in_mask => blk: {
@@ -3433,7 +3468,7 @@ pub const FrameCompiler = struct {
                 else => .src_over,
             };
             try self.emitLocalQuadBatch(quad, grad_prim, grad_blend, .grad_atlas, null, 0, .linear);
-            try self.emitCurrentContoursComplementDstOut(layer_px, bb);
+            try self.emitCurrentContoursComplementDstOut(layer_px, bb, eff_rule);
 
             self.curState().* = saved_st;
             if (self.layer_depth > 0) self.layer_depth -= 1;
@@ -3460,7 +3495,7 @@ pub const FrameCompiler = struct {
         const pi = path.inner orelse return;
         if (pi.ops.len < 2) return;
         const base_b = if (pi.bounds.isValid()) pi.bounds else computePathOpsLocalBounds(pi.ops);
-        return self.emitPathGradientImpl(pi.ops, base_b.expand(2.0), grad, stops, grad_atlas, false, 0, .round, .round, 4.0, &.{}, 0);
+        return self.emitPathGradientImpl(pi.ops, base_b.expand(2.0), pi.fill_rule, grad, stops, grad_atlas, false, 0, .round, .round, 4.0, &.{}, 0);
     }
 
     fn emitStrokePathGradient(
@@ -3488,6 +3523,7 @@ pub const FrameCompiler = struct {
         return self.emitPathGradientImpl(
             pi.ops,
             base_b.expand(local_pad),
+            .non_zero,
             grad,
             stops,
             grad_atlas,
@@ -3904,7 +3940,7 @@ pub const FrameCompiler = struct {
                 dash_offset,
             );
             const v_before = self.verts.items.len;
-            try self.emitCurrentContoursBatch(bb, pm, st.scissor, st.clip_idx, pass_blend);
+            try self.emitCurrentContoursBatch(bb, pm, st.scissor, st.clip_idx, pass_blend, .non_zero);
             const v_after = self.verts.items.len;
             if (cache_key != 0 and v_after > v_before) {
                 const sc_y0: f32 = @floatFromInt(st.scissor[1]);
@@ -4179,7 +4215,7 @@ pub const FrameCompiler = struct {
                 try self.deco_ops.append(self.gpa, .{ .line_to = .{ .x = x1, .y = cy } });
                 const dash = [_]f32{ @max(3.0, t * 3.0), @max(2.0, t * 2.0) };
                 const bb = try self.buildStrokeOutlineScreenContours(self.deco_ops.items, st.ctm, t, .butt, .miter, 4.0, &dash, 0.0);
-                try self.emitCurrentContoursBatch(bb, pm, st.scissor, st.clip_idx, pass_blend);
+                try self.emitCurrentContoursBatch(bb, pm, st.scissor, st.clip_idx, pass_blend, .non_zero);
             },
             .dotted => {
                 self.deco_ops.clearRetainingCapacity();
@@ -4190,7 +4226,7 @@ pub const FrameCompiler = struct {
                 try self.deco_ops.append(self.gpa, .{ .line_to = .{ .x = ex, .y = cy } });
                 const dot_dash = [_]f32{ 0.0, @max(3.0, t * 2.5) };
                 const bb = try self.buildStrokeOutlineScreenContours(self.deco_ops.items, st.ctm, t, .round, .round, 4.0, &dot_dash, 0.0);
-                try self.emitCurrentContoursBatch(bb, pm, st.scissor, st.clip_idx, pass_blend);
+                try self.emitCurrentContoursBatch(bb, pm, st.scissor, st.clip_idx, pass_blend, .non_zero);
             },
             .wavy => {
                 const wl = 6.0 * @max(1.0, t);
@@ -4221,7 +4257,7 @@ pub const FrameCompiler = struct {
                     sign = -sign;
                 }
                 const bb = try self.buildStrokeOutlineScreenContours(self.deco_ops.items, st.ctm, t, .round, .round, 4.0, &.{}, 0.0);
-                try self.emitCurrentContoursBatch(bb, pm, st.scissor, st.clip_idx, pass_blend);
+                try self.emitCurrentContoursBatch(bb, pm, st.scissor, st.clip_idx, pass_blend, .non_zero);
             },
         }
     }
@@ -4689,4 +4725,10 @@ test "PathTessCache: reuses fill/stroke tessellation across frames with translat
         var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
         oom_cache.put(failing.allocator(), 0xABCD + fail_idx, fc.verts.items[0..@min(fc.verts.items.len, 12)], 0, 0, vp);
     }
+}
+
+test "Issue #45: PathTessCache distinguishes non_zero vs even_odd fill rules for identical path ops" {
+    const k_nz = FrameCompiler.hashPathFillKey(0x12345678, .non_zero, geom.Mat2D.identity());
+    const k_eo = FrameCompiler.hashPathFillKey(0x12345678, .even_odd, geom.Mat2D.identity());
+    try std.testing.expect(k_nz != k_eo);
 }

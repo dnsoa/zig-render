@@ -255,10 +255,44 @@ void main() {
         }
     } else if (pr.kind == 4) {
         float cov = clamp(0.5 - zrRRectSdf(v_uv, pr.rect, pr.radii) / sc, 0.0, 1.0);
-        geom_cov = cov;
         if (cov > 0.0) {
-            float t = clamp(length(v_uv - pr.p0.xy) / max(pr.p0.z, 1e-6), 0.0, 1.0);
-            out_col = texture(u_tex0, vec2((t * 255.0 + 0.5) / 256.0, pr.p1.y)) * (pr.p1.x * cov);
+            float t = 0.0;
+            bool valid = false;
+            if (pr.aux_rect.w < 0.5) {
+                float rx = max(pr.p0.z, 1e-6);
+                float ry = max((pr.p0.w > 0.0) ? pr.p0.w : pr.p0.z, 1e-6);
+                t = clamp(length((v_uv - pr.p0.xy) / vec2(rx, ry)), 0.0, 1.0);
+                valid = true;
+            } else {
+                vec2 cd = pr.p0.xy - pr.aux_rect.xy;
+                float r0 = pr.aux_rect.z;
+                float dr = pr.p0.z - r0;
+                vec2 pd = v_uv - pr.aux_rect.xy;
+                float a = dot(cd, cd) - dr * dr;
+                float b = dot(pd, cd) + r0 * dr;
+                float c = dot(pd, pd) - r0 * r0;
+                if (abs(a) < 1e-6) {
+                    if (abs(b) > 1e-6) {
+                        float tc = c / (2.0 * b);
+                        if (r0 + tc * dr >= 0.0) { t = clamp(tc, 0.0, 1.0); valid = true; }
+                    }
+                } else {
+                    float disc = b * b - a * c;
+                    if (disc >= 0.0) {
+                        float s = sqrt(disc);
+                        float t1 = (b + s) / a;
+                        float t2 = (b - s) / a;
+                        float tmax = max(t1, t2);
+                        float tmin = min(t1, t2);
+                        if (r0 + tmax * dr >= 0.0) { t = clamp(tmax, 0.0, 1.0); valid = true; }
+                        else if (r0 + tmin * dr >= 0.0) { t = clamp(tmin, 0.0, 1.0); valid = true; }
+                    }
+                }
+            }
+            if (valid) {
+                geom_cov = cov;
+                out_col = texture(u_tex0, vec2((t * 255.0 + 0.5) / 256.0, pr.p1.y)) * (pr.p1.x * cov);
+            }
         }
     } else if (pr.kind == 5) {
         float cov = zrBoxShadowCov(v_uv, pr.px_scale, pr.flags, pr.rect, pr.radii, pr.p0.x, pr.aux_rect, pr.aux_radii);

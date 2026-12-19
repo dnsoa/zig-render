@@ -338,10 +338,26 @@ pub const LinearGradient = struct {
     stops: []const GradientStop,
 };
 
+pub const FillRule = enum(u8) {
+    non_zero = 0,
+    even_odd = 1,
+};
+
 pub const RadialGradient = struct {
     center: Point,
     radius: f32,
+    radius_y: f32 = 0.0,
+    start_center: ?Point = null,
+    start_radius: f32 = 0.0,
     stops: []const GradientStop,
+
+    pub fn isConical(self: RadialGradient) bool {
+        if (self.start_radius > 0.0) return true;
+        if (self.start_center) |sc| {
+            return @abs(sc.x - self.center.x) > 1e-4 or @abs(sc.y - self.center.y) > 1e-4;
+        }
+        return false;
+    }
 };
 
 pub const SweepGradient = struct {
