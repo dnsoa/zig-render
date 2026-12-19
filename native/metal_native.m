@@ -2869,8 +2869,9 @@ int zrCtRasterizeGlyph(void* ct_font_ptr,
 
   CGContextSetAllowsAntialiasing(ctx, true);
   CGContextSetShouldAntialias(ctx, true);
-  CGContextSetAllowsFontSmoothing(ctx, false);
-  CGContextSetShouldSmoothFonts(ctx, false);
+  BOOL smooth = (is_col == 0);
+  CGContextSetAllowsFontSmoothing(ctx, smooth);
+  CGContextSetShouldSmoothFonts(ctx, smooth);
   CGContextSetAllowsFontSubpixelPositioning(ctx, true);
   CGContextSetShouldSubpixelPositionFonts(ctx, true);
   CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);

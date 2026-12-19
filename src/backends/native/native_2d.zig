@@ -4320,6 +4320,9 @@ pub const FrameCompiler = struct {
             const st = self.curState().*;
             const raster_sc = std.math.clamp(st.ctm.maxAxisScale(), 0.5, 4.0);
             const inv_sc = 1.0 / raster_sc;
+            const snap_1to1 = @abs(st.ctm.b) < 1e-4 and @abs(st.ctm.c) < 1e-4 and
+                @abs(st.ctm.a - raster_sc) < 1e-3 and @abs(st.ctm.d - raster_sc) < 1e-3;
+            const glyph_sampling: geom.Sampling = if (snap_1to1) .nearest else .linear;
 
             for (np.decorations) |d| {
                 if (d.kind == .underline or d.kind == .overline) {
@@ -4353,10 +4356,26 @@ pub const FrameCompiler = struct {
                         const gw = @as(f32, @floatFromInt(entry.px_w)) * inv_sc;
                         const gh = @as(f32, @floatFromInt(entry.px_h)) * inv_sc;
 
-                        const p0 = st.ctm.mapPoint(gx, gy);
-                        const p1 = st.ctm.mapPoint(gx + gw, gy);
-                        const p2 = st.ctm.mapPoint(gx + gw, gy + gh);
-                        const p3 = st.ctm.mapPoint(gx, gy + gh);
+                        var p0: geom.Point = undefined;
+                        var p1: geom.Point = undefined;
+                        var p2: geom.Point = undefined;
+                        var p3: geom.Point = undefined;
+                        if (snap_1to1) {
+                            const raw_p0 = st.ctm.mapPoint(gx, gy);
+                            const sx = @round(raw_p0.x);
+                            const sy = @round(raw_p0.y);
+                            const pw: f32 = @floatFromInt(entry.px_w);
+                            const ph: f32 = @floatFromInt(entry.px_h);
+                            p0 = .{ .x = sx, .y = sy };
+                            p1 = .{ .x = sx + pw, .y = sy };
+                            p2 = .{ .x = sx + pw, .y = sy + ph };
+                            p3 = .{ .x = sx, .y = sy + ph };
+                        } else {
+                            p0 = st.ctm.mapPoint(gx, gy);
+                            p1 = st.ctm.mapPoint(gx + gw, gy);
+                            p2 = st.ctm.mapPoint(gx + gw, gy + gh);
+                            p3 = st.ctm.mapPoint(gx, gy + gh);
+                        }
 
                         const g_min_x = @min(@min(p0.x, p1.x), @min(p2.x, p3.x));
                         const g_max_x = @max(@max(p0.x, p1.x), @max(p2.x, p3.x));
@@ -4397,7 +4416,7 @@ pub const FrameCompiler = struct {
 
                         const cur_v: u32 = @intCast(self.verts.items.len);
                         if (cur_v > batch_first_v) {
-                            try self.appendBatchVerts(pass_blend, .glyph_atlas, null, 0, .linear, st.scissor, batch_first_v, cur_v - batch_first_v);
+                            try self.appendBatchVerts(pass_blend, .glyph_atlas, null, 0, glyph_sampling, st.scissor, batch_first_v, cur_v - batch_first_v);
                         }
 
                         try self.owned_transient_bufs.append(self.gpa, tg.rgba);
@@ -4424,10 +4443,26 @@ pub const FrameCompiler = struct {
                         const gw = @as(f32, @floatFromInt(tg.width)) * inv_sc;
                         const gh = @as(f32, @floatFromInt(tg.height)) * inv_sc;
 
-                        const p0 = st.ctm.mapPoint(gx, gy);
-                        const p1 = st.ctm.mapPoint(gx + gw, gy);
-                        const p2 = st.ctm.mapPoint(gx + gw, gy + gh);
-                        const p3 = st.ctm.mapPoint(gx, gy + gh);
+                        var p0: geom.Point = undefined;
+                        var p1: geom.Point = undefined;
+                        var p2: geom.Point = undefined;
+                        var p3: geom.Point = undefined;
+                        if (snap_1to1) {
+                            const raw_p0 = st.ctm.mapPoint(gx, gy);
+                            const sx = @round(raw_p0.x);
+                            const sy = @round(raw_p0.y);
+                            const pw: f32 = @floatFromInt(tg.width);
+                            const ph: f32 = @floatFromInt(tg.height);
+                            p0 = .{ .x = sx, .y = sy };
+                            p1 = .{ .x = sx + pw, .y = sy };
+                            p2 = .{ .x = sx + pw, .y = sy + ph };
+                            p3 = .{ .x = sx, .y = sy + ph };
+                        } else {
+                            p0 = st.ctm.mapPoint(gx, gy);
+                            p1 = st.ctm.mapPoint(gx + gw, gy);
+                            p2 = st.ctm.mapPoint(gx + gw, gy + gh);
+                            p3 = st.ctm.mapPoint(gx, gy + gh);
+                        }
 
                         const vcol = if (tg.is_color)
                             [4]f32{ 1, 1, 1, std.math.clamp(g.color.a * st.opacity, 0.0, 1.0) }
@@ -4436,7 +4471,7 @@ pub const FrameCompiler = struct {
 
                         const ov_first_v: u32 = @intCast(self.verts.items.len);
                         try self.emitQuadScreenVerts(p0, p1, p2, p3, .{ 0, 0 }, .{ 1, 0 }, .{ 1, 1 }, .{ 0, 1 }, vcol, prim_idx);
-                        try self.appendBatchVerts(pass_blend, .transient, null, trans_idx, .linear, st.scissor, ov_first_v, 6);
+                        try self.appendBatchVerts(pass_blend, .transient, null, trans_idx, glyph_sampling, st.scissor, ov_first_v, 6);
                         batch_first_v = @intCast(self.verts.items.len);
                     },
                 }
@@ -4444,7 +4479,7 @@ pub const FrameCompiler = struct {
 
             const emitted: u32 = @as(u32, @intCast(self.verts.items.len)) - batch_first_v;
             if (emitted > 0) {
-                try self.appendBatchVerts(pass_blend, .glyph_atlas, null, 0, .linear, st.scissor, batch_first_v, emitted);
+                try self.appendBatchVerts(pass_blend, .glyph_atlas, null, 0, glyph_sampling, st.scissor, batch_first_v, emitted);
             }
 
             for (np.decorations) |d| {
@@ -4731,4 +4766,145 @@ test "Issue #45: PathTessCache distinguishes non_zero vs even_odd fill rules for
     const k_nz = FrameCompiler.hashPathFillKey(0x12345678, .non_zero, geom.Mat2D.identity());
     const k_eo = FrameCompiler.hashPathFillKey(0x12345678, .even_odd, geom.Mat2D.identity());
     try std.testing.expect(k_nz != k_eo);
+}
+
+test "FrameCompiler snaps 1:1 axis-aligned glyphs to integer pixels with nearest sampling" {
+    const gpa = std.testing.allocator;
+    const ttf_bytes = try nfont.ttf.buildMinimalTestTtf(gpa);
+    defer gpa.free(ttf_bytes);
+    const font = try nfont.ttf.TtfFont.parse(ttf_bytes);
+
+    var glyphs = [_]nfont.PositionedGlyph{.{
+        .source = .{ .ttf = .{ .bytes = ttf_bytes, .font = font, .oblique = 0.0 } },
+        .glyph_id = 1,
+        .is_color = false,
+        .line_idx = 0,
+        .utf8_start = 0,
+        .utf8_end = 1,
+        .x = 0.0,
+        .baseline_y = 14.0,
+        .advance = 10.0,
+        .font_size = 16.0,
+        .color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
+    }};
+    var np = nfont.NativeParagraph{
+        .gpa = gpa,
+        .glyphs = &glyphs,
+        .line_lefts = &.{},
+        .retained_ct_fonts = &.{},
+        .retained_dw_faces = &.{},
+        .retained_dw_blobs = &.{},
+        .retained_shared_ttfs = &.{},
+    };
+    var para_inner = canvas.Paragraph.Inner{
+        .gpa = gpa,
+        .refs = .init(100),
+        .text = @constCast("A"),
+        .metrics = .{
+            .width = 16,
+            .max_intrinsic_width = 16,
+            .height = 20,
+            .alphabetic_baseline = 14,
+            .longest_line_width = 16,
+            .line_count = 1,
+        },
+        .lines = &.{},
+        .avg_advance = 10,
+        .native_para = @ptrCast(&np),
+    };
+    const para = canvas.Paragraph{ .inner = &para_inner };
+
+    var fc = FrameCompiler.init(gpa);
+    defer fc.deinit();
+    var glyph_atlas = nfont.GlyphAtlas.init(gpa);
+    defer glyph_atlas.deinit();
+    var grad_atlas = GradientAtlas.init(gpa);
+    defer grad_atlas.deinit();
+
+    const DummyHooks = struct {
+        fn ensureTex(_: *anyopaque, _: canvas.Texture) ?*anyopaque {
+            return null;
+        }
+        fn stageExt(_: *anyopaque, _: ext.ExternalFrame) ?[]const u8 {
+            return null;
+        }
+    };
+    var dummy: u8 = 0;
+    const hooks = BackendHooks{
+        .ctx = @ptrCast(&dummy),
+        .ensureTexture = DummyHooks.ensureTex,
+        .stageExternalRgba = DummyHooks.stageExt,
+    };
+    const vp = geom.Rect{ .x = 0, .y = 0, .w = 200, .h = 100 };
+    const tile = compositor.TileRects{
+        .render_x = 0,
+        .render_y = 0,
+        .render_w = 200,
+        .render_h = 100,
+        .copy_x = 0,
+        .copy_y = 0,
+        .copy_w = 200,
+        .copy_h = 100,
+    };
+
+    // Case 1: Axis-aligned 1:1 CTM with fractional translation -> snapped integer coords + nearest sampling.
+    var rec1 = canvas.Recorder.init(gpa, vp);
+    defer rec1.deinit();
+    try rec1.drawParagraph(para, .{ .x = 10.3, .y = 20.7 });
+    var dl1 = try rec1.finish();
+    defer dl1.release();
+
+    var tree: compositor.LayerTree = .{};
+    defer tree.deinit(gpa);
+    const root1 = try tree.addRoot(gpa);
+    _ = try tree.addDisplayList(gpa, root1, 1, .{ .dl = dl1, .local_bounds = vp, .dl_gen = 1 });
+    var tracker: compositor.DamageTracker = .{};
+    defer tracker.deinit(gpa);
+    const d1 = try tracker.compute(gpa, &tree, vp);
+    var plan: compositor.CompositePlan = .{};
+    defer plan.deinit(gpa);
+    try plan.buildInto(gpa, &tree, d1, vp, 1.0);
+
+    fc.reset();
+    try fc.compileTile(&plan, tile, 1, 1, null, &glyph_atlas, &grad_atlas, hooks);
+    try std.testing.expect(fc.verts.items.len >= 6);
+    for (fc.verts.items) |v| {
+        try std.testing.expectEqual(@round(v.pos[0]), v.pos[0]);
+        try std.testing.expectEqual(@round(v.pos[1]), v.pos[1]);
+    }
+    var saw_glyph_batch = false;
+    for (fc.cmds.items) |cmd| {
+        if (cmd.tex_kind == @backingInt(TexKind.glyph_atlas)) {
+            saw_glyph_batch = true;
+            try std.testing.expectEqual(@as(i32, 1), cmd.sampling_nearest);
+        }
+    }
+    try std.testing.expect(saw_glyph_batch);
+
+    // Case 2: Rotated CTM -> linear sampling.
+    var rec2 = canvas.Recorder.init(gpa, vp);
+    defer rec2.deinit();
+    try rec2.save();
+    try rec2.rotateDeg(15.0);
+    try rec2.drawParagraph(para, .{ .x = 20.3, .y = 10.7 });
+    try rec2.restore();
+    var dl2 = try rec2.finish();
+    defer dl2.release();
+
+    tree.clear();
+    const root2 = try tree.addRoot(gpa);
+    _ = try tree.addDisplayList(gpa, root2, 1, .{ .dl = dl2, .local_bounds = vp, .dl_gen = 2 });
+    const d2 = try tracker.compute(gpa, &tree, vp);
+    try plan.buildInto(gpa, &tree, d2, vp, 1.0);
+
+    fc.reset();
+    try fc.compileTile(&plan, tile, 1, 2, null, &glyph_atlas, &grad_atlas, hooks);
+    var saw_rot_batch = false;
+    for (fc.cmds.items) |cmd| {
+        if (cmd.tex_kind == @backingInt(TexKind.glyph_atlas)) {
+            saw_rot_batch = true;
+            try std.testing.expectEqual(@as(i32, 0), cmd.sampling_nearest);
+        }
+    }
+    try std.testing.expect(saw_rot_batch);
 }

@@ -18,6 +18,7 @@ pub const FT_FACE_FLAG_COLOR: FT_Long = 1 << 14;
 pub const FT_LOAD_DEFAULT: i32 = 0x0;
 pub const FT_LOAD_NO_SCALE: i32 = 1 << 0;
 pub const FT_LOAD_RENDER: i32 = 1 << 2;
+pub const FT_LOAD_TARGET_LIGHT: i32 = 1 << 16;
 pub const FT_LOAD_COLOR: i32 = 1 << 20;
 
 pub const FT_PIXEL_MODE_GRAY: u8 = 2;
@@ -718,7 +719,7 @@ pub fn rasterizeFaceInstance(
     }
     defer if (apply_oblique) ft_c.FT_Set_Transform(raw, null, null);
 
-    const load_flags: i32 = FT_LOAD_RENDER | (if (want_color or face.has_color) FT_LOAD_COLOR else 0);
+    const load_flags: i32 = FT_LOAD_RENDER | (if (want_color or face.has_color) FT_LOAD_COLOR else FT_LOAD_TARGET_LIGHT);
     if (ft_c.FT_Load_Glyph(raw, glyph_id, load_flags) != 0) return null;
 
     const slot = raw.glyph orelse return null;
