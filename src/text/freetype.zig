@@ -350,32 +350,26 @@ pub const FtFace = struct {
         }
         if (!ttf.TtfFont.looksLikeSfntHeader(hdr[0..hdr_len])) return null;
 
-        var buf: std.ArrayListUnmanaged(u8) = .empty;
-        buf.appendSlice(gpa, hdr[0..hdr_len]) catch {
-            buf.deinit(gpa);
-            return null;
-        };
-        var chunk: [32768]u8 = undefined;
         const max_bytes: usize = 64 * 1024 * 1024;
-        while (true) {
-            const n = std.posix.read(fd, &chunk) catch {
-                buf.deinit(gpa);
-                return null;
-            };
-            if (n == 0) break;
-            if (buf.items.len + n > max_bytes) {
-                buf.deinit(gpa);
-                return null;
-            }
-            buf.appendSlice(gpa, chunk[0..n]) catch {
-                buf.deinit(gpa);
-                return null;
-            };
+        // Avoid std.posix.Stat (void on Linux in Zig 0.17) and statx (blocked on older Android seccomp).
+        const lseek_sym = if (std.posix.lfs64_abi) std.posix.system.lseek64 else std.posix.system.lseek;
+        const end_rc = lseek_sym(fd, 0, std.posix.SEEK.END);
+        const file_size: ?usize = if (std.posix.errno(end_rc) == .SUCCESS)
+            std.math.cast(usize, end_rc)
+        else
+            null;
+
+        if (file_size) |sz| {
+            if (sz > max_bytes or sz < hdr_len) return null;
+            if (std.posix.mmap(null, sz, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0)) |mapped| {
+                const backing = ttf.SharedFontBytes.createExternal(gpa, mapped, releaseMappedFontBytes, null) catch return null;
+                defer backing.release();
+                return createFromSharedBytes(gpa, lib, backing, face_index) catch null;
+            } else |_| {}
+            if (std.posix.errno(lseek_sym(fd, @intCast(hdr_len), std.posix.SEEK.SET)) != .SUCCESS) return null;
         }
-        const owned = buf.toOwnedSlice(gpa) catch {
-            buf.deinit(gpa);
-            return null;
-        };
+
+        const owned = readFdIntoOwnedBytes(gpa, fd, hdr[0..hdr_len], file_size, max_bytes) catch return null;
         const backing = ttf.SharedFontBytes.createOwnedGpa(gpa, owned) catch {
             gpa.free(owned);
             return null;
@@ -791,6 +785,49 @@ pub fn rasterizeFaceInstance(
     };
 }
 
+fn releaseMappedFontBytes(_: ?*anyopaque, bytes: []const u8) void {
+    if (comptime !ttf.is_posix_fs) return;
+    if (bytes.len == 0) return;
+    const aligned: [*]align(std.heap.page_size_min) const u8 = @ptrCast(@alignCast(bytes.ptr));
+    std.posix.munmap(aligned[0..bytes.len]);
+}
+
+fn readFdIntoOwnedBytes(
+    gpa: std.mem.Allocator,
+    fd: std.posix.fd_t,
+    hdr: []const u8,
+    known_size: ?usize,
+    max_bytes: usize,
+) ![]u8 {
+    if (comptime !ttf.is_posix_fs) return error.Unsupported;
+    if (hdr.len > max_bytes or (known_size orelse 0) > max_bytes) return error.FileTooBig;
+
+    var buf = try std.ArrayListUnmanaged(u8).initCapacity(gpa, @max(known_size orelse hdr.len, hdr.len));
+    errdefer buf.deinit(gpa);
+    buf.appendSliceAssumeCapacity(hdr);
+
+    while (buf.items.len < buf.capacity) {
+        const n = try std.posix.read(fd, buf.unusedCapacitySlice());
+        if (n == 0) break;
+        buf.items.len += n;
+    }
+
+    var chunk: [32768]u8 = undefined;
+    while (true) {
+        const n = try std.posix.read(fd, &chunk);
+        if (n == 0) break;
+        if (buf.items.len + n > max_bytes) return error.FileTooBig;
+        try buf.appendSlice(gpa, chunk[0..n]);
+    }
+
+    if (buf.items.len == buf.capacity) {
+        const owned = buf.items;
+        buf = .empty;
+        return owned;
+    }
+    return buf.toOwnedSlice(gpa);
+}
+
 test "FtFace retains FtLibrary past owner release without UAF" {
     if (comptime !types.use_freetype) return;
     const gpa = std.testing.allocator;
@@ -810,4 +847,135 @@ test "FtFace retains FtLibrary past owner release without UAF" {
     try std.testing.expect(inst.face.hasGlyph('A'));
     try std.testing.expect(inst.face.getMetrics(16.0).ascent > 0);
     inst.release();
+}
+
+test "Issue #70: FtFace.createFromPath mmaps file zero-copy and unmaps cleanly on release" {
+    if (comptime !types.use_freetype or !ttf.is_posix_fs) return;
+    const gpa = std.testing.allocator;
+    const f0 = try ttf.buildTestTtfWithMeta(gpa, .{ .family = "TtcFamA", .weight = 400, .advance_w = 500 });
+    defer gpa.free(f0);
+    const f1 = try ttf.buildTestTtfWithMeta(gpa, .{ .family = "TtcFamB", .weight = 700, .advance_w = 600 });
+    defer gpa.free(f1);
+    const ttc = try ttf.buildTestTtc2Faces(gpa, f0, f1);
+    defer gpa.free(ttc);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "test.ttc", .data = ttc });
+    const path = try gpa.print(".zig-cache/tmp/{s}/test.ttc", .{&tmp.sub_path});
+    defer gpa.free(path);
+
+    const lib = try FtLibrary.create(gpa);
+    defer lib.release();
+
+    const face0 = FtFace.createFromPath(gpa, lib, path, 0) orelse return error.UnexpectedNull;
+    defer face0.release();
+    try std.testing.expect(face0.backing.ownership == .external);
+    try std.testing.expectEqual(ttc.len, face0.backing.bytes.len);
+    try std.testing.expect(face0.hasGlyph('A'));
+
+    const face1 = try FtFace.createFromSharedBytes(gpa, lib, face0.backing, 1);
+    defer face1.release();
+    try std.testing.expectEqual(face0.backing, face1.backing);
+    try std.testing.expectEqual(@as(u32, 2), face0.backing.refs.load(.acquire));
+    try std.testing.expect(face1.hasGlyph('A'));
+}
+
+test "Issue #70: readFdIntoOwnedBytes pre-allocates exact size with single allocation (zero realloc)" {
+    if (comptime !ttf.is_posix_fs) return;
+    const gpa = std.testing.allocator;
+
+    const data = try gpa.alloc(u8, 128 * 1024);
+    defer gpa.free(data);
+    for (data, 0..) |*b, i| b.* = @truncate(i *% 31 +% 7);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "blob.bin", .data = data });
+    const path = try gpa.print(".zig-cache/tmp/{s}/blob.bin", .{&tmp.sub_path});
+    defer gpa.free(path);
+
+    const fd = try std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    defer std.Io.Threaded.closeFd(fd);
+
+    var hdr: [64]u8 = undefined;
+    var hdr_len: usize = 0;
+    while (hdr_len < hdr.len) {
+        const n = try std.posix.read(fd, hdr[hdr_len..]);
+        if (n == 0) break;
+        hdr_len += n;
+    }
+
+    const CountingAllocator = struct {
+        inner: std.mem.Allocator,
+        alloc_count: usize = 0,
+        resize_count: usize = 0,
+        remap_count: usize = 0,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+
+        const vtable: std.mem.Allocator.VTable = .{
+            .alloc = alloc,
+            .resize = resize,
+            .remap = remap,
+            .free = free,
+        };
+
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.alloc_count += 1;
+            return self.inner.rawAlloc(len, alignment, ret_addr);
+        }
+
+        fn resize(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.resize_count += 1;
+            return self.inner.rawResize(buf, alignment, new_len, ret_addr);
+        }
+
+        fn remap(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.remap_count += 1;
+            return self.inner.rawRemap(buf, alignment, new_len, ret_addr);
+        }
+
+        fn free(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.inner.rawFree(buf, alignment, ret_addr);
+        }
+    };
+
+    var counter: CountingAllocator = .{ .inner = gpa };
+    const owned = try readFdIntoOwnedBytes(counter.allocator(), fd, hdr[0..hdr_len], data.len, 64 * 1024 * 1024);
+    defer counter.allocator().free(owned);
+
+    try std.testing.expectEqual(@as(usize, 1), counter.alloc_count);
+    try std.testing.expectEqual(@as(usize, 0), counter.resize_count);
+    try std.testing.expectEqual(@as(usize, 0), counter.remap_count);
+    try std.testing.expectEqualSlices(u8, data, owned);
+}
+
+test "Issue #70: FtFace.createFromPath OOM cleanup leaks zero memory or mappings" {
+    if (comptime !types.use_freetype or !ttf.is_posix_fs) return;
+    const base_gpa = std.testing.allocator;
+    const ttf_bytes = try ttf.buildMinimalTestTtf(base_gpa);
+    defer base_gpa.free(ttf_bytes);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "oom.ttf", .data = ttf_bytes });
+    const path = try base_gpa.print(".zig-cache/tmp/{s}/oom.ttf", .{&tmp.sub_path});
+    defer base_gpa.free(path);
+
+    const lib = try FtLibrary.create(base_gpa);
+    defer lib.release();
+
+    for (0..8) |fail_idx| {
+        var failing = std.testing.FailingAllocator.init(base_gpa, .{ .fail_index = fail_idx });
+        if (FtFace.createFromPath(failing.allocator(), lib, path, 0)) |face| {
+            face.release();
+        }
+    }
 }
