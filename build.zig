@@ -482,6 +482,11 @@ pub fn build(b: *std.Build) !void {
         "impeller-sdk-path",
         "Optional local Impeller SDK directory containing include/ and lib/ (e.g. for iOS Simulator)",
     );
+    const compare_impeller = b.option(
+        bool,
+        "compare",
+        "Build and run Impeller vs Native visual parity & performance comparison (default: false)",
+    ) orelse false;
     const with_angle = b.option(
         bool,
         "with-angle",
@@ -745,6 +750,17 @@ pub fn build(b: *std.Build) !void {
     test_step.dependOn(&run_core_iso_test.step);
     check_step.dependOn(&core_iso_test.step);
 
+    const cmp_fmt_mod = b.createModule(.{
+        .root_source_file = b.path("src/tests/compare_format.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const cmp_fmt_test = b.addTest(.{
+        .name = "compare-format-tests",
+        .root_module = cmp_fmt_mod,
+    });
+    test_step.dependOn(&b.addRunArtifact(cmp_fmt_test).step);
+
     for ([_][]const u8{
         "aarch64-macos",
         "x86_64-linux-gnu",
@@ -917,4 +933,117 @@ pub fn build(b: *std.Build) !void {
     verify_step.dependOn(&run_tests.step);
     verify_step.dependOn(check_step);
     verify_step.dependOn(&run_example.step);
+
+    const compare_step = b.step("compare", "Run Impeller vs Native visual parity and performance comparison (requires -Dcompare=true)");
+    if (!compare_impeller) {
+        compare_step.dependOn(&b.addFail("pass -Dcompare=true (e.g. `zig build compare -Dcompare=true -Doptimize=ReleaseFast`) to run Impeller vs Native comparison").step);
+    } else {
+        var missing_imp = false;
+        var cmp_imp_inc: ?std.Build.LazyPath = null;
+        var cmp_imp_lib: ?std.Build.LazyPath = null;
+        if (impeller_sdk_override) |sdk_root| {
+            cmp_imp_inc = sdk_root.path(b, "include");
+            cmp_imp_lib = sdk_root.path(b, "lib");
+        } else {
+            const dep_name = impellerDepName(target.result) orelse
+                std.debug.panic("-Dcompare=true requires -Dimpeller-sdk-path=... on target '{s}'", .{
+                    target.result.zigTriple(b.allocator) catch "unknown",
+                });
+            if (b.dependencyLazy(dep_name, .{})) |d| {
+                cmp_imp_inc = d.path("include");
+                cmp_imp_lib = d.path("lib");
+            } else |_| {
+                missing_imp = true;
+            }
+        }
+        if (missing_imp) return error.LazyDependencyNeeded;
+
+        const imp_inc = cmp_imp_inc.?;
+        const imp_lib = cmp_imp_lib.?;
+        var imp_dyn_lib = imp_lib;
+        if (target.result.os.tag == .macos and builtin.os.tag == .macos and !static_impeller) {
+            const patch_cmd = b.addSystemCommand(&.{
+                "/bin/sh",
+                "-c",
+                "cp \"$1\" \"$2\" && chmod u+w \"$2\" && install_name_tool -id @rpath/libimpeller.dylib \"$2\" && (codesign --force --sign - --timestamp=none \"$2\" >/dev/null 2>&1 || true)",
+                "patch-impeller-dylib-cmp",
+            });
+            patch_cmd.addFileArg(imp_lib.path(b, "libimpeller.dylib"));
+            imp_dyn_lib = patch_cmd.addOutputFileArg("libimpeller.dylib").dirname();
+        }
+
+        const tc_cmp = b.addTranslateC(.{
+            .root_source_file = imp_inc.path(b, "impeller.h"),
+            .target = target,
+            .optimize = optimize,
+        });
+        tc_cmp.addIncludePath(imp_inc);
+        if (target.result.abi == .android) {
+            tc_cmp.defineCMacro("_Nonnull", "");
+            tc_cmp.defineCMacro("_Nullable", "");
+            tc_cmp.defineCMacro("_Null_unspecified", "");
+        }
+        const c_imp_cmp_mod = tc_cmp.addModule("c_imp_cmp");
+
+        const cmp_imp_zr_mod = b.createModule(.{
+            .root_source_file = b.path("src/lib.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        cmp_imp_zr_mod.addImport("build_options", createBuildOptionsModule(b, .impeller, native_drivers, false, false));
+        configureImpellerModule(b, &sdk_cache, cmp_imp_zr_mod, imp_inc, imp_lib, imp_dyn_lib, c_imp_cmp_mod, target, static_impeller);
+
+        const nat_text_flags = resolveTextFlags(.native, target.result, text_shaper);
+        const cmp_nat_zr_mod = b.createModule(.{
+            .root_source_file = b.path("src/lib.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        cmp_nat_zr_mod.addImport("build_options", createBuildOptionsModule(b, .native, native_drivers, nat_text_flags.use_harfbuzz, nat_text_flags.use_freetype));
+        const cmp_nat_text_libs = try buildTextShaperLibs(b, &sdk_cache, target, optimize, nat_text_flags.use_harfbuzz, nat_text_flags.use_freetype, text_lib_sources);
+        cmp_nat_text_libs.applyTo(cmp_nat_zr_mod, nat_text_flags.use_freetype);
+        configureNativeModule(b, &sdk_cache, cmp_nat_zr_mod, target, native_drivers);
+
+        const imp_runner_mod = b.createModule(.{
+            .root_source_file = b.path("src/tests/impeller_vs_native_runner.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        imp_runner_mod.addImport("zig_render", cmp_imp_zr_mod);
+        imp_runner_mod.addImport("compare_format", cmp_fmt_mod);
+        const imp_runner = b.addExecutable(.{ .name = "zr-compare-impeller", .root_module = imp_runner_mod });
+
+        const nat_runner_mod = b.createModule(.{
+            .root_source_file = b.path("src/tests/impeller_vs_native_runner.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        nat_runner_mod.addImport("zig_render", cmp_nat_zr_mod);
+        nat_runner_mod.addImport("compare_format", cmp_fmt_mod);
+        const nat_runner = b.addExecutable(.{ .name = "zr-compare-native", .root_module = nat_runner_mod });
+
+        const verify_mod = b.createModule(.{
+            .root_source_file = b.path("src/tests/impeller_vs_native_verify.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        verify_mod.addImport("compare_format", cmp_fmt_mod);
+        const cmp_verify = b.addExecutable(.{ .name = "zr-compare-verify", .root_module = verify_mod });
+
+        const run_imp = b.addRunArtifact(imp_runner);
+        run_imp.has_side_effects = true;
+        run_imp.addArg("--out");
+        const imp_cap = run_imp.addOutputFileArg("impeller_capture.bin");
+
+        const run_nat = b.addRunArtifact(nat_runner);
+        run_nat.has_side_effects = true;
+        run_nat.addArg("--out");
+        const nat_cap = run_nat.addOutputFileArg("native_capture.bin");
+
+        const run_cmp_verify = b.addRunArtifact(cmp_verify);
+        run_cmp_verify.has_side_effects = true;
+        run_cmp_verify.addFileArg(imp_cap);
+        run_cmp_verify.addFileArg(nat_cap);
+        compare_step.dependOn(&run_cmp_verify.step);
+    }
 }
