@@ -6385,6 +6385,181 @@ test "Native Metal GPU: partial-present downsampled backdrop blur matches full-f
     try std.testing.expect(max_diff <= 1);
 }
 
+test "T8c: GLES bottom-left scissor flip and Engine takePendingSwapDamage consume-once semantics" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const W: i32 = 320;
+    const H: i32 = 200;
+    const angle = (try AngleTestContext.initPbuffer(gpa, W, H)) orelse return;
+    defer angle.deinit();
+
+    const gl = gles_comp.GlProcs.load(AngleTestContext.resolveProc, angle) orelse return;
+    var vc: gles_comp.GlesVideoCompositor = .{};
+    defer vc.destroy(gl);
+
+    const red_px = try gpa.alloc(u8, @intCast(W * H * 4));
+    defer gpa.free(red_px);
+    const blue_px = try gpa.alloc(u8, @intCast(W * H * 4));
+    defer gpa.free(blue_px);
+    var pi: usize = 0;
+    while (pi < red_px.len) : (pi += 4) {
+        red_px[pi] = 255;
+        red_px[pi + 1] = 0;
+        red_px[pi + 2] = 0;
+        red_px[pi + 3] = 255;
+        blue_px[pi] = 0;
+        blue_px[pi + 1] = 0;
+        blue_px[pi + 2] = 255;
+        blue_px[pi + 3] = 255;
+    }
+
+    const red_tex = ngles.NativeGles2D.uploadRgbaTexture(gl, red_px.ptr, @intCast(W), @intCast(H)) orelse return error.TestUnexpectedResult;
+    defer gl.deleteTextures(1, &red_tex);
+    const blue_tex = ngles.NativeGles2D.uploadRgbaTexture(gl, blue_px.ptr, @intCast(W), @intCast(H)) orelse return error.TestUnexpectedResult;
+    defer gl.deleteTextures(1, &blue_tex);
+
+    try std.testing.expect(vc.presentBackingOnlyWithDamageVao(gl, red_tex, false, .{}, 0, W, H, 0, &.{}));
+    const dmg_top = [_][4]i32{.{ 40, 20, 60, 40 }};
+    try std.testing.expect(vc.presentBackingOnlyWithDamageVao(gl, blue_tex, false, .{}, 0, W, H, 0, &dmg_top));
+
+    const rb = try gpa.alloc(u8, @intCast(W * H * 4));
+    defer gpa.free(rb);
+    try angle.readTopDownRgba(rb);
+    // Top-left damaged rect (40, 20, 60, 40) updated to blue.
+    try expectColorNear(pixelAt(rb, @intCast(W), 70, 40), .{ 0, 0, 255, 255 }, 2);
+    // Mirrored bottom rect (40, 140, 60, 40) and untouched corner remain red.
+    try expectColorNear(pixelAt(rb, @intCast(W), 70, 160), .{ 255, 0, 0, 255 }, 2);
+    try expectColorNear(pixelAt(rb, @intCast(W), 10, 10), .{ 255, 0, 0, 255 }, 2);
+
+    // Engine.presentPlanDetailed on gl_fbo=0: verify consume-once & seq matching & error clear.
+    var engine = try Engine.init(gpa, io, angle.backendDesc());
+    defer engine.deinit();
+
+    const vp = geom.Rect{ .x = 0, .y = 0, .w = @floatFromInt(W), .h = @floatFromInt(H) };
+    const buildDl = struct {
+        fn run(alloc: std.mem.Allocator, rect_col: geom.Color, v: geom.Rect) !canvas.DisplayList {
+            var rec = canvas.Recorder.init(alloc, v);
+            defer rec.deinit();
+            try rec.fillRect(v, geom.Color.rgba(0.1, 0.1, 0.1, 1.0));
+            try rec.fillRect(.{ .x = 20, .y = 20, .w = 40, .h = 40 }, rect_col);
+            return rec.finish();
+        }
+    }.run;
+
+    var dl1 = try buildDl(gpa, geom.Color.rgba(1, 0, 0, 1), vp);
+    defer dl1.release();
+    var dl2 = try buildDl(gpa, geom.Color.rgba(0, 1, 0, 1), vp);
+    defer dl2.release();
+    var dl3 = try buildDl(gpa, geom.Color.rgba(0, 0, 1, 1), vp);
+    defer dl3.release();
+
+    var ops = [_]compositor.PlanPaintOp{.{ .display_list = 0 }};
+    var dls1 = [_]canvas.DisplayList{dl1};
+    var dls2 = [_]canvas.DisplayList{dl2};
+    var dls3 = [_]canvas.DisplayList{dl3};
+    var out_rects: [compositor.MAX_DAMAGE_RECTS][4]i32 = undefined;
+
+    const seed_plan = compositor.CompositePlan{
+        .viewport = vp,
+        .paint_scale = 1.0,
+        .ui_dirty = true,
+        .full_repaint = true,
+        .retained_dls = &dls1,
+        .paint_ops = &ops,
+    };
+    const o1 = try engine.presentPlanDetailed(1, .{ .gl_fbo = 0 }, W, H, 1, &seed_plan, null, 0);
+    try std.testing.expectEqual(scheduler.PresentOutcome.seed, o1);
+    try std.testing.expect(engine.takePendingSwapDamage(1, 1, &out_rects) == null);
+
+    var d2: compositor.DamageList = .{};
+    d2.add(.{ .x = 20, .y = 20, .w = 40, .h = 40 });
+    const p2 = compositor.CompositePlan{
+        .viewport = vp,
+        .paint_scale = 1.0,
+        .damage = d2,
+        .ui_dirty = true,
+        .full_repaint = false,
+        .retained_dls = &dls2,
+        .paint_ops = &ops,
+    };
+    const o2 = try engine.presentPlanDetailed(1, .{ .gl_fbo = 0 }, W, H, 2, &p2, null, 0);
+    try std.testing.expectEqual(scheduler.PresentOutcome.partial_tile, o2);
+    // Mismatched seq returns null AND consumes pending damage.
+    try std.testing.expect(engine.takePendingSwapDamage(1, 999, &out_rects) == null);
+    try std.testing.expect(engine.takePendingSwapDamage(1, 2, &out_rects) == null);
+
+    const p3 = compositor.CompositePlan{
+        .viewport = vp,
+        .paint_scale = 1.0,
+        .damage = d2,
+        .ui_dirty = true,
+        .full_repaint = false,
+        .retained_dls = &dls3,
+        .paint_ops = &ops,
+    };
+    const o3 = try engine.presentPlanDetailed(1, .{ .gl_fbo = 0 }, W, H, 3, &p3, null, 0);
+    try std.testing.expectEqual(scheduler.PresentOutcome.partial_tile, o3);
+    const taken = engine.takePendingSwapDamage(1, 3, &out_rects).?;
+    try std.testing.expect(taken.count >= 1);
+    try std.testing.expectEqual(H, taken.phys_h);
+    // Consume-once: second call returns null.
+    try std.testing.expect(engine.takePendingSwapDamage(1, 3, &out_rects) == null);
+
+    // Full repaint clears any prior pending damage.
+    _ = try engine.presentPlanDetailed(1, .{ .gl_fbo = 0 }, W, H, 4, &p2, null, 0);
+    const o5 = try engine.presentPlanDetailed(1, .{ .gl_fbo = 0 }, W, H, 5, &seed_plan, null, 0);
+    try std.testing.expectEqual(scheduler.PresentOutcome.seed, o5);
+    try std.testing.expect(engine.takePendingSwapDamage(1, 4, &out_rects) == null);
+    try std.testing.expect(engine.takePendingSwapDamage(1, 5, &out_rects) == null);
+    try std.testing.expect(engine.partialPresentFrames() >= 2);
+}
+
+test "T8c: D3D11 no-underlay skip Clear + blend_opaque matches Software reference" {
+    if (comptime !is_windows_d3d11) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const W: u32 = 160;
+    const H: u32 = 120;
+    const vp = geom.Rect{ .x = 0, .y = 0, .w = @floatFromInt(W), .h = @floatFromInt(H) };
+
+    var rec = canvas.Recorder.init(gpa, vp);
+    defer rec.deinit();
+    try rec.fillRect(.{ .x = 16, .y = 16, .w = 64, .h = 64 }, geom.Color.rgba(0.2, 0.6, 0.9, 0.5));
+    try rec.fillRect(.{ .x = 80, .y = 40, .w = 64, .h = 64 }, geom.Color.rgba(0.9, 0.3, 0.2, 1.0));
+    var dl = try rec.finish();
+    defer dl.release();
+
+    var dls = [_]canvas.DisplayList{dl};
+    var ops = [_]compositor.PlanPaintOp{.{ .display_list = 0 }};
+    const plan = compositor.CompositePlan{
+        .viewport = vp,
+        .paint_scale = 1.0,
+        .ui_dirty = true,
+        .full_repaint = true,
+        .retained_dls = &dls,
+        .paint_ops = &ops,
+    };
+
+    const sw_buf = try gpa.alloc(u8, W * H * 4);
+    defer gpa.free(sw_buf);
+    const d3d_buf = try gpa.alloc(u8, W * H * 4);
+    defer gpa.free(d3d_buf);
+
+    var sw_eng = try Engine.init(gpa, io, .software);
+    defer sw_eng.deinit();
+    try sw_eng.renderOffscreenRgba(&plan, W, H, .rgba8_premul, sw_buf, null);
+
+    var d3d_eng = try Engine.init(gpa, io, .{ .d3d11 = .{ .prefer_warp = true } });
+    defer d3d_eng.deinit();
+    try d3d_eng.renderOffscreenRgba(&plan, W, H, .rgba8_premul, d3d_buf, null);
+
+    try expectColorNear(pixelAt(d3d_buf, W, 4, 4), pixelAt(sw_buf, W, 4, 4), 1);
+    try expectColorNear(pixelAt(d3d_buf, W, 40, 40), pixelAt(sw_buf, W, 40, 40), 2);
+    try expectColorNear(pixelAt(d3d_buf, W, 100, 70), pixelAt(sw_buf, W, 100, 70), 2);
+}
+
 test {
     _ = @import("complex_text_e2e_test.zig");
 }

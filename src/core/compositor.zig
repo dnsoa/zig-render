@@ -1789,6 +1789,178 @@ pub fn computePartialPlanForComposite(
     );
 }
 
+/// Extracted consume-once EGL swap damage metadata for the last presented frame.
+pub const PendingSwapDamage = struct {
+    count: usize,
+    phys_h: i32,
+};
+
+/// Zero-heap-allocation 4-frame physical damage history ring for `EGL_EXT_buffer_age`
+/// Pass 3 scissor updates and `EGL_KHR_swap_buffers_with_damage` submission.
+pub const SwapchainDamageRing = struct {
+    pub const HISTORY_LEN: usize = 4;
+
+    const FrameDamage = struct {
+        rects: [MAX_DAMAGE_RECTS][4]i32 = undefined,
+        len: usize = 0,
+        full: bool = true,
+    };
+
+    history: [HISTORY_LEN]FrameDamage = @splat(.{}),
+    head: usize = 0,
+    valid_len: usize = 0,
+    phys_w: i32 = 0,
+    phys_h: i32 = 0,
+
+    pub fn reset(self: *SwapchainDamageRing) void {
+        self.head = 0;
+        self.valid_len = 0;
+        self.phys_w = 0;
+        self.phys_h = 0;
+    }
+
+    /// Convert top-left physical rect `(x, y, w, h)` to EGL bottom-left origin `(x, phys_h - (y + h), w, h)`.
+    pub fn toEglBottomLeftRect(rect: [4]i32, phys_h: i32) [4]i32 {
+        return .{ rect[0], phys_h - (rect[1] + rect[3]), rect[2], rect[3] };
+    }
+
+    fn clampRect(rect: [4]i32, phys_w: i32, phys_h: i32) ?[4]i32 {
+        const x0 = @max(@as(i32, 0), rect[0]);
+        const y0 = @max(@as(i32, 0), rect[1]);
+        const x1 = @min(phys_w, rect[0] +| rect[2]);
+        const y1 = @min(phys_h, rect[1] +| rect[3]);
+        if (x1 <= x0 or y1 <= y0) return null;
+        return .{ x0, y0, x1 - x0, y1 - y0 };
+    }
+
+    fn rectArea(r: [4]i32) u64 {
+        if (r[2] <= 0 or r[3] <= 0) return 0;
+        return @as(u64, @intCast(r[2])) * @as(u64, @intCast(r[3]));
+    }
+
+    fn mergeInto(out: *[MAX_DAMAGE_RECTS][4]i32, count: *usize, rect: [4]i32) void {
+        var cur = rect;
+        // Repeatedly coalesce any intersecting or edge-adjacent rect so union stays compact.
+        while (true) {
+            var merged = false;
+            var i: usize = 0;
+            while (i < count.*) {
+                const b = out[i];
+                const ax1 = cur[0] +| cur[2];
+                const ay1 = cur[1] +| cur[3];
+                const bx1 = b[0] +| b[2];
+                const by1 = b[1] +| b[3];
+                if (cur[0] <= bx1 and b[0] <= ax1 and cur[1] <= by1 and b[1] <= ay1) {
+                    const nx0 = @min(cur[0], b[0]);
+                    const ny0 = @min(cur[1], b[1]);
+                    const nx1 = @max(ax1, bx1);
+                    const ny1 = @max(ay1, by1);
+                    cur = .{ nx0, ny0, nx1 - nx0, ny1 - ny0 };
+                    count.* -= 1;
+                    out[i] = out[count.*];
+                    merged = true;
+                    break;
+                }
+                i += 1;
+            }
+            if (!merged) break;
+        }
+        if (count.* < MAX_DAMAGE_RECTS) {
+            out[count.*] = cur;
+            count.* += 1;
+            return;
+        }
+        // Full capacity: fold into the slot producing the smallest bounding-box area increase.
+        var best_idx: usize = 0;
+        var best_waste: u64 = std.math.maxInt(u64);
+        var best_rect: [4]i32 = cur;
+        for (0..count.*) |i| {
+            const b = out[i];
+            const nx0 = @min(cur[0], b[0]);
+            const ny0 = @min(cur[1], b[1]);
+            const nx1 = @max(cur[0] +| cur[2], b[0] +| b[2]);
+            const ny1 = @max(cur[1] +| cur[3], b[1] +| b[3]);
+            const u = [4]i32{ nx0, ny0, nx1 - nx0, ny1 - ny0 };
+            const waste = rectArea(u) -| (rectArea(b) +| rectArea(cur));
+            if (waste < best_waste) {
+                best_waste = waste;
+                best_idx = i;
+                best_rect = u;
+            }
+        }
+        out[best_idx] = best_rect;
+    }
+
+    pub fn recordFrame(self: *SwapchainDamageRing, phys_w: i32, phys_h: i32, rects: []const [4]i32, is_full: bool) void {
+        if (phys_w <= 0 or phys_h <= 0) {
+            self.reset();
+            return;
+        }
+        if (self.phys_w != phys_w or self.phys_h != phys_h) {
+            self.reset();
+            self.phys_w = phys_w;
+            self.phys_h = phys_h;
+        }
+        self.head = (self.head + 1) % HISTORY_LEN;
+        if (self.valid_len < HISTORY_LEN) self.valid_len += 1;
+        if (is_full or rects.len > MAX_DAMAGE_RECTS) {
+            self.history[self.head] = .{ .len = 0, .full = true };
+            return;
+        }
+        var entry: FrameDamage = .{ .len = 0, .full = false };
+        for (rects) |r| {
+            if (clampRect(r, phys_w, phys_h)) |c| {
+                entry.rects[entry.len] = c;
+                entry.len += 1;
+            }
+        }
+        self.history[self.head] = entry;
+    }
+
+    /// Compute the merged top-left physical damage rects required to update a backbuffer of `age`.
+    /// Returns `null` when the caller must fall back to a full-screen present (unknown/stale age,
+    /// resize, full-frame history entry, empty result, or merged area >= 50% of the window).
+    pub fn unionForAge(
+        self: *const SwapchainDamageRing,
+        age: i32,
+        current_rects: []const [4]i32,
+        phys_w: i32,
+        phys_h: i32,
+        out: *[MAX_DAMAGE_RECTS][4]i32,
+    ) ?usize {
+        if (phys_w <= 0 or phys_h <= 0) return null;
+        if (age < 1 or age > @as(i32, @intCast(HISTORY_LEN))) return null;
+        if (self.valid_len == 0 or self.phys_w != phys_w or self.phys_h != phys_h) return null;
+        const prior_frames: usize = @intCast(age - 1);
+        if (@as(usize, @intCast(age)) > self.valid_len) return null;
+
+        var count: usize = 0;
+        var step: usize = 0;
+        while (step < prior_frames) : (step += 1) {
+            const idx = (self.head + HISTORY_LEN - step) % HISTORY_LEN;
+            const fd = self.history[idx];
+            if (fd.full) return null;
+            for (fd.rects[0..fd.len]) |r| {
+                mergeInto(out, &count, r);
+            }
+        }
+        for (current_rects) |r| {
+            if (clampRect(r, phys_w, phys_h)) |c| {
+                mergeInto(out, &count, c);
+            }
+        }
+        if (count == 0) return null;
+
+        const window_area: u64 = @as(u64, @intCast(phys_w)) * @as(u64, @intCast(phys_h));
+        var sum_area: u64 = 0;
+        for (out[0..count]) |r| {
+            sum_area +|= rectArea(r);
+        }
+        if (sum_area *| 2 >= window_area) return null;
+        return count;
+    }
+};
+
 test "DamageTracker & CompositePlan: pure ExternalTexture swap skips UI raster, BackdropFilter triggers inline fallback" {
     const gpa = std.testing.allocator;
     const viewport = geom.Rect{ .x = 0, .y = 0, .w = 1280, .h = 800 };
@@ -2445,4 +2617,60 @@ test "T8b: DamageTracker detects LayerTree.background changes and isolates 8 sca
         .atlas => |at| try std.testing.expectEqual(@as(usize, 8), at.slice().len),
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "T8c: SwapchainDamageRing age 0..5, full invalidation, resize reset, 50% cutoff, and EGL y-flip" {
+    var ring: SwapchainDamageRing = .{};
+    var out: [MAX_DAMAGE_RECTS][4]i32 = undefined;
+
+    // EGL bottom-left coordinate flip: y' = phys_h - (y + h).
+    try std.testing.expectEqual([4]i32{ 40, 660, 60, 40 }, SwapchainDamageRing.toEglBottomLeftRect(.{ 40, 20, 60, 40 }, 720));
+
+    // Empty ring rejects any age.
+    const r0 = [_][4]i32{.{ 10, 20, 40, 40 }};
+    try std.testing.expect(ring.unionForAge(1, &r0, 400, 300, &out) == null);
+
+    // Seed frame 1 (full), then frames 2, 3, 4 (partial).
+    ring.recordFrame(400, 300, &.{}, true);
+    const f2 = [_][4]i32{.{ 10, 10, 40, 40 }};
+    ring.recordFrame(400, 300, &f2, false);
+    const f3 = [_][4]i32{.{ 100, 10, 40, 40 }};
+    ring.recordFrame(400, 300, &f3, false);
+    const f4 = [_][4]i32{.{ 200, 10, 40, 40 }};
+    ring.recordFrame(400, 300, &f4, false);
+
+    // Invalid ages 0 and 5 always return null.
+    const cur = [_][4]i32{.{ 300, 10, 40, 40 }};
+    try std.testing.expect(ring.unionForAge(0, &cur, 400, 300, &out) == null);
+    try std.testing.expect(ring.unionForAge(5, &cur, 400, 300, &out) == null);
+
+    // age = 1 uses only current frame rect.
+    const n1 = ring.unionForAge(1, &cur, 400, 300, &out).?;
+    try std.testing.expectEqual(@as(usize, 1), n1);
+    try std.testing.expectEqual([4]i32{ 300, 10, 40, 40 }, out[0]);
+
+    // age = 3 unions f4 + f3 + cur.
+    const n3 = ring.unionForAge(3, &cur, 400, 300, &out).?;
+    try std.testing.expectEqual(@as(usize, 3), n3);
+
+    // age = 4 includes f2 + f3 + f4 + cur (does NOT inspect f1 which was full).
+    const n4 = ring.unionForAge(4, &cur, 400, 300, &out).?;
+    try std.testing.expectEqual(@as(usize, 4), n4);
+
+    // Resize mismatch forces full fallback.
+    try std.testing.expect(ring.unionForAge(1, &cur, 800, 600, &out) == null);
+
+    // >= 50% area threshold forces full fallback.
+    const half = [_][4]i32{.{ 0, 0, 200, 300 }};
+    try std.testing.expect(ring.unionForAge(1, &half, 400, 300, &out) == null);
+
+    // Full frame invalidates older history ages (age >= 2).
+    ring.recordFrame(400, 300, &.{}, true);
+    try std.testing.expect(ring.unionForAge(2, &cur, 400, 300, &out) == null);
+    // age = 1 still trusts the freshly full-drawn front buffer.
+    try std.testing.expectEqual(@as(?usize, 1), ring.unionForAge(1, &cur, 400, 300, &out));
+
+    // resize recordFrame resets prior history.
+    ring.recordFrame(640, 480, &cur, false);
+    try std.testing.expect(ring.unionForAge(2, &cur, 640, 480, &out) == null);
 }

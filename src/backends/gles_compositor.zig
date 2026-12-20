@@ -344,9 +344,13 @@ pub const EglProcs = struct {
     pub const EGL_DRM_RENDER_NODE_FILE_EXT: i32 = 0x3377;
     pub const EGL_SYNC_NATIVE_FENCE_ANDROID: u32 = 0x3F6;
     pub const EGL_SYNC_NATIVE_FENCE_FD_ANDROID: i32 = 0x3F5;
+    pub const EGL_DRAW: i32 = 0x3059;
+    pub const EGL_BUFFER_AGE_EXT: i32 = 0x313D;
 
     getError: ?*const fn () callconv(.c) i32 = null,
     getCurrentDisplay: ?*const fn () callconv(.c) ?*anyopaque = null,
+    getCurrentSurface: ?*const fn (i32) callconv(.c) ?*anyopaque = null,
+    querySurface: ?*const fn (?*anyopaque, ?*anyopaque, i32, *i32) callconv(.c) u32 = null,
     queryString: ?*const fn (?*anyopaque, i32) callconv(.c) ?[*:0]const u8 = null,
     createImageKHR: ?*const fn (?*anyopaque, ?*anyopaque, u32, ?*anyopaque, [*]const i32) callconv(.c) ?*anyopaque = null,
     destroyImageKHR: ?*const fn (?*anyopaque, *anyopaque) callconv(.c) u32 = null,
@@ -367,6 +371,8 @@ pub const EglProcs = struct {
         return .{
             .getError = loadFn(*const fn () callconv(.c) i32, loader, ctx, "eglGetError"),
             .getCurrentDisplay = loadFn(*const fn () callconv(.c) ?*anyopaque, loader, ctx, "eglGetCurrentDisplay"),
+            .getCurrentSurface = loadFn(*const fn (i32) callconv(.c) ?*anyopaque, loader, ctx, "eglGetCurrentSurface"),
+            .querySurface = loadFn(*const fn (?*anyopaque, ?*anyopaque, i32, *i32) callconv(.c) u32, loader, ctx, "eglQuerySurface"),
             .queryString = loadFn(*const fn (?*anyopaque, i32) callconv(.c) ?[*:0]const u8, loader, ctx, "eglQueryString"),
             .createImageKHR = loadFn(*const fn (?*anyopaque, ?*anyopaque, u32, ?*anyopaque, [*]const i32) callconv(.c) ?*anyopaque, loader, ctx, "eglCreateImageKHR"),
             .destroyImageKHR = loadFn(*const fn (?*anyopaque, *anyopaque) callconv(.c) u32, loader, ctx, "eglDestroyImageKHR"),
@@ -385,6 +391,17 @@ pub const EglProcs = struct {
         const dpy = egl_display orelse (if (self.getCurrentDisplay) |gcd| gcd() else null) orelse return false;
         const all_cstr = qs(dpy, EGL_EXTENSIONS) orelse return false;
         return hasToken(std.mem.span(all_cstr), needle);
+    }
+
+    pub fn queryCurrentBufferAge(self: EglProcs, egl_display: ?*anyopaque) ?i32 {
+        const gcs = self.getCurrentSurface orelse return null;
+        const qs = self.querySurface orelse return null;
+        const dpy = egl_display orelse (if (self.getCurrentDisplay) |gcd| gcd() else null) orelse return null;
+        if (!self.hasExtension(dpy, "EGL_EXT_buffer_age")) return null;
+        const surf = gcs(EGL_DRAW) orelse return null;
+        var age: i32 = 0;
+        if (qs(dpy, surf, EGL_BUFFER_AGE_EXT, &age) == 0 or age < 0) return null;
+        return age;
     }
 
     pub fn queryAngleD3D11Device(self: EglProcs, egl_display: ?*anyopaque) ?*anyopaque {
@@ -1434,7 +1451,7 @@ pub const GlesVideoCompositor = struct {
         return self.external_oes;
     }
 
-    fn drawBackingOverlay(
+    fn setupBackingOverlay(
         gl: GlProcs,
         p: ProgramUniforms,
         tex_id: u32,
@@ -1458,6 +1475,18 @@ pub const GlesVideoCompositor = struct {
         if (p.u_tex1 >= 0) gl.uniform1i(p.u_tex1, 0);
         gl.activeTexture(GlProcs.GL_TEXTURE0);
         gl.bindTexture(GlProcs.GL_TEXTURE_2D, tex_id);
+    }
+
+    fn drawBackingOverlay(
+        gl: GlProcs,
+        p: ProgramUniforms,
+        tex_id: u32,
+        fw: f32,
+        fh: f32,
+        backing_is_linear: bool,
+        pipeline: geom.ColorPipeline,
+    ) void {
+        setupBackingOverlay(gl, p, tex_id, fw, fh, backing_is_linear, pipeline);
         gl.drawArrays(GlProcs.GL_TRIANGLES, 0, 6);
     }
 
@@ -1497,6 +1526,31 @@ pub const GlesVideoCompositor = struct {
         full_h: i32,
         empty_vao: u32,
     ) bool {
+        return self.presentBackingOnlyWithDamageVao(
+            gl,
+            backing_gl_tex,
+            backing_is_linear,
+            pipeline,
+            target_fbo,
+            full_w,
+            full_h,
+            empty_vao,
+            &.{},
+        );
+    }
+
+    pub fn presentBackingOnlyWithDamageVao(
+        self: *GlesVideoCompositor,
+        gl: GlProcs,
+        backing_gl_tex: u32,
+        backing_is_linear: bool,
+        pipeline: geom.ColorPipeline,
+        target_fbo: u32,
+        full_w: i32,
+        full_h: i32,
+        empty_vao: u32,
+        damage_rects: []const [4]i32,
+    ) bool {
         if (backing_gl_tex == 0 or full_w <= 0 or full_h <= 0) return false;
         if (!self.ensureReady(gl)) return false;
 
@@ -1515,7 +1569,7 @@ pub const GlesVideoCompositor = struct {
         gl.disable(GlProcs.GL_CULL_FACE);
         gl.disable(GlProcs.GL_BLEND);
 
-        drawBackingOverlay(
+        setupBackingOverlay(
             gl,
             self.planar.?,
             backing_gl_tex,
@@ -1524,6 +1578,17 @@ pub const GlesVideoCompositor = struct {
             backing_is_linear,
             pipeline,
         );
+        if (damage_rects.len == 0) {
+            gl.drawArrays(GlProcs.GL_TRIANGLES, 0, 6);
+            return true;
+        }
+        gl.enable(GlProcs.GL_SCISSOR_TEST);
+        for (damage_rects) |r| {
+            const bl = compositor.SwapchainDamageRing.toEglBottomLeftRect(r, full_h);
+            if (bl[2] <= 0 or bl[3] <= 0) continue;
+            gl.scissor(bl[0], bl[1], bl[2], bl[3]);
+            gl.drawArrays(GlProcs.GL_TRIANGLES, 0, 6);
+        }
         return true;
     }
 

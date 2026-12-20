@@ -136,6 +136,8 @@ pub const CompositePlan = compositor.CompositePlan;
 pub const TileRects = compositor.TileRects;
 pub const AtlasPlan = compositor.AtlasPlan;
 pub const PartialPlan = compositor.PartialPlan;
+pub const PendingSwapDamage = compositor.PendingSwapDamage;
+pub const SwapchainDamageRing = compositor.SwapchainDamageRing;
 pub const computePartialPlan = compositor.computePartialPlan;
 pub const computePartialPlanForComposite = compositor.computePartialPlanForComposite;
 
@@ -360,6 +362,14 @@ pub const HeadlessEngine = struct {
             .format = format,
         } };
         _ = try self.presentPlanDetailed(off_wid, target, @intCast(phys_w), @intCast(phys_h), 1, plan, ext_reg, 0);
+    }
+
+    pub fn takePendingSwapDamage(_: *HeadlessEngine, _: u32, _: u64, _: *[MAX_DAMAGE_RECTS][4]i32) ?PendingSwapDamage {
+        return null;
+    }
+
+    pub fn partialPresentFrames(self: *const HeadlessEngine) u64 {
+        return self.partial_tile_frames;
     }
 };
 

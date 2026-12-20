@@ -3724,9 +3724,19 @@ pub const NativeD3d112D = struct {
             var comp_pipe = pipeline;
             if (need_linear_comp) comp_pipe.transfer = .linear;
 
+            var has_underlay_slots = false;
+            for (slots) |slot| {
+                if (slot.hasUnderlayQuads()) {
+                    has_underlay_slots = true;
+                    break;
+                }
+            }
+
             ctxOmSetRenderTarget(ctx, comp_rtv, null);
-            const clear_zero = [4]f32{ 0, 0, 0, 0 };
-            ctxClearRtv(ctx, comp_rtv, &clear_zero);
+            if (has_underlay_slots) {
+                const clear_zero = [4]f32{ 0, 0, 0, 0 };
+                ctxClearRtv(ctx, comp_rtv, &clear_zero);
+            }
 
             const vp = D3D11_VIEWPORT{
                 .TopLeftX = 0,
@@ -3737,7 +3747,8 @@ pub const NativeD3d112D = struct {
             ctxRsSetViewport(ctx, &vp);
             ctxRsSetState(ctx, self.rs_scissor_off);
             const bf = [4]f32{ 1, 1, 1, 1 };
-            ctxOmSetBlendState(ctx, self.blend_src_over, &bf, 0xFFFFFFFF);
+            // Without underlay quads, opaque blit matches Clear(0) + SrcOver for all 0 <= A <= 1.
+            ctxOmSetBlendState(ctx, if (has_underlay_slots) self.blend_src_over else self.blend_opaque, &bf, 0xFFFFFFFF);
             ctxOmSetDepthStencilState(ctx, null, 0);
             ctxIaSetInputLayout(ctx, null);
             ctxIaSetTopology(ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
