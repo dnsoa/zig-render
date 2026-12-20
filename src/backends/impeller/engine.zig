@@ -2845,6 +2845,14 @@ pub const Engine = struct {
         return .noop;
     }
 
+    pub fn takePendingSwapDamage(_: *Engine, _: u32, _: u64, _: *[compositor.MAX_DAMAGE_RECTS][4]i32) ?compositor.PendingSwapDamage {
+        return null;
+    }
+
+    pub fn partialPresentFrames(self: *const Engine) u64 {
+        return self.partial_tile_frames;
+    }
+
     pub fn presentPacket(
         self: *Engine,
         pkt: *const scheduler.FramePacket,

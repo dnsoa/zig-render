@@ -351,6 +351,12 @@ const WindowSlot = struct {
     last_phys_h: i32 = 0,
     last_color_pipeline: geom.ColorPipeline = .{},
     has_last_pipeline: bool = false,
+    swap_damage_ring: compositor.SwapchainDamageRing = .{},
+    pending_swap_damage: bool = false,
+    pending_swap_seq: u64 = 0,
+    pending_swap_phys_h: i32 = 0,
+    pending_swap_rects: [compositor.MAX_DAMAGE_RECTS][4]i32 = undefined,
+    pending_swap_count: usize = 0,
 };
 
 const StagedSubCacheEntry = struct {
@@ -988,6 +994,36 @@ pub const Engine = struct {
         return self.presentDriverLocked(slot, target, phys_w, phys_h, frame_seq, swap_interval, plan, ext_reg);
     }
 
+    /// Consume-once extraction of the physical top-left swap damage rects recorded for `frame_seq`.
+    /// Always clears `pending_swap_damage` on read so stale damage is never replayed across frames.
+    pub fn takePendingSwapDamage(
+        self: *Engine,
+        window_id: u32,
+        frame_seq: u64,
+        out: *[compositor.MAX_DAMAGE_RECTS][4]i32,
+    ) ?compositor.PendingSwapDamage {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        for (self.slots.items) |*slot| {
+            if (slot.window_id != window_id) continue;
+            const active = slot.pending_swap_damage;
+            const seq = slot.pending_swap_seq;
+            const count = slot.pending_swap_count;
+            const phys_h = slot.pending_swap_phys_h;
+            slot.pending_swap_damage = false;
+            slot.pending_swap_count = 0;
+            if (!active or seq != frame_seq or count == 0 or phys_h <= 0) return null;
+            @memcpy(out[0..count], slot.pending_swap_rects[0..count]);
+            return .{ .count = count, .phys_h = phys_h };
+        }
+        return null;
+    }
+
+    pub fn partialPresentFrames(self: *const Engine) u64 {
+        return self.partial_tile_frames;
+    }
+
     const OFFSCREEN_WINDOW_ID: u32 = 0xFFFF_FFFE;
 
     /// Unified cross-backend offscreen render & CPU readback (top-left `Y-down` origin).
@@ -1605,6 +1641,9 @@ pub const Engine = struct {
             .vulkan => |*vkb| vkb.valid = false,
             .software => |*swb| swb.valid = false,
         }
+        slot.swap_damage_ring.reset();
+        slot.pending_swap_damage = false;
+        slot.pending_swap_count = 0;
     }
 
     fn presentDriverLocked(
@@ -1618,6 +1657,8 @@ pub const Engine = struct {
         plan: *const compositor.CompositePlan,
         ext_reg: ?*ext.ExternalTextureRegistry,
     ) scheduler.PresentError!scheduler.PresentOutcome {
+        slot.pending_swap_damage = false;
+        slot.pending_swap_count = 0;
         try self.validateTargetForDriver(target);
 
         const pool: ?*anyopaque = if (comptime enable_metal)
@@ -1877,7 +1918,7 @@ pub const Engine = struct {
             .gles => |*g| {
                 const reg = ext_reg orelse return false;
                 if (!plan.hasAnyUnderlayQuads()) return false;
-                return g.video.compositePresentWithPipelineVao(
+                const ok = g.video.compositePresentWithPipelineVao(
                     g.gl_procs,
                     g.egl_procs,
                     g.egl_display,
@@ -1894,6 +1935,10 @@ pub const Engine = struct {
                     phys_h,
                     slot.backing.gles.empty_vao,
                 );
+                if (ok and target == .gl_fbo and target.gl_fbo == 0) {
+                    slot.swap_damage_ring.recordFrame(phys_w, phys_h, &.{}, true);
+                }
+                return ok;
             },
             .d3d11 => |*dr| {
                 const reg = ext_reg orelse return false;
@@ -2084,7 +2129,7 @@ pub const Engine = struct {
                 self.glyph_atlas.clearDirty();
 
                 if (ext_reg != null and plan.hasAnyUnderlayQuads()) {
-                    return g.video.compositePresentWithPipelineVao(
+                    const ok = g.video.compositePresentWithPipelineVao(
                         g.gl_procs,
                         g.egl_procs,
                         g.egl_display,
@@ -2101,8 +2146,64 @@ pub const Engine = struct {
                         phys_h,
                         glb.empty_vao,
                     );
+                    if (ok and target == .gl_fbo and target.gl_fbo == 0) {
+                        slot.swap_damage_ring.recordFrame(phys_w, phys_h, &.{}, true);
+                    }
+                    return ok;
                 }
-                return g.video.presentBackingOnlyWithPipelineVao(
+                if (target == .gl_fbo and target.gl_fbo == 0) {
+                    if (is_tile and tiles.len > 0) {
+                        var cur_rects: [compositor.MAX_DAMAGE_RECTS][4]i32 = undefined;
+                        const cur_count = @min(tiles.len, compositor.MAX_DAMAGE_RECTS);
+                        for (tiles[0..cur_count], 0..) |tile, i| {
+                            cur_rects[i] = .{ tile.copy_x, tile.copy_y, tile.copy_w, tile.copy_h };
+                        }
+                        var pass3_rects: [compositor.MAX_DAMAGE_RECTS][4]i32 = undefined;
+                        const dmg_slice: []const [4]i32 = if (g.egl_procs.queryCurrentBufferAge(g.egl_display)) |age|
+                            if (slot.swap_damage_ring.unionForAge(age, cur_rects[0..cur_count], phys_w, phys_h, &pass3_rects)) |n|
+                                pass3_rects[0..n]
+                            else
+                                &.{}
+                        else
+                            &.{};
+                        const ok = g.video.presentBackingOnlyWithDamageVao(
+                            g.gl_procs,
+                            glb.backing_tex,
+                            glb.backing_is_f16,
+                            pipe,
+                            target.gl_fbo,
+                            phys_w,
+                            phys_h,
+                            glb.empty_vao,
+                            dmg_slice,
+                        );
+                        if (ok) {
+                            slot.swap_damage_ring.recordFrame(phys_w, phys_h, cur_rects[0..cur_count], false);
+                            slot.pending_swap_damage = true;
+                            slot.pending_swap_seq = frame_seq;
+                            slot.pending_swap_phys_h = phys_h;
+                            slot.pending_swap_count = cur_count;
+                            @memcpy(slot.pending_swap_rects[0..cur_count], cur_rects[0..cur_count]);
+                        }
+                        return ok;
+                    }
+                    const ok = g.video.presentBackingOnlyWithDamageVao(
+                        g.gl_procs,
+                        glb.backing_tex,
+                        glb.backing_is_f16,
+                        pipe,
+                        target.gl_fbo,
+                        phys_w,
+                        phys_h,
+                        glb.empty_vao,
+                        &.{},
+                    );
+                    if (ok) {
+                        slot.swap_damage_ring.recordFrame(phys_w, phys_h, &.{}, true);
+                    }
+                    return ok;
+                }
+                return g.video.presentBackingOnlyWithDamageVao(
                     g.gl_procs,
                     glb.backing_tex,
                     glb.backing_is_f16,
@@ -2111,6 +2212,7 @@ pub const Engine = struct {
                     phys_w,
                     phys_h,
                     glb.empty_vao,
+                    &.{},
                 );
             },
             .d3d11 => |*dr| {
