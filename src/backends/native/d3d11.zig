@@ -189,6 +189,37 @@ fn comQueryInterface(obj: *ComObj, iid: *const GUID, out: *?*anyopaque) i32 {
     return fn_ptr(obj, iid, out);
 }
 
+pub const DXGI_ADAPTER_DESC = extern struct {
+    Description: [128]u16,
+    VendorId: u32,
+    DeviceId: u32,
+    SubSysId: u32,
+    Revision: u32,
+    DedicatedVideoMemory: usize,
+    DedicatedSystemMemory: usize,
+    SharedSystemMemory: usize,
+    AdapterLuid: [8]u8,
+};
+
+pub fn queryAdapterLuid(dev: *ComObj) ?[8]u8 {
+    if (comptime builtin.target.os.tag != .windows) return null;
+    var dxgi_dev_raw: ?*anyopaque = null;
+    if (comQueryInterface(dev, &IID_IDXGIDevice, &dxgi_dev_raw) < 0 or dxgi_dev_raw == null) return null;
+    const dxgi_dev: *ComObj = @ptrCast(@alignCast(dxgi_dev_raw.?));
+    defer comRelease(dxgi_dev);
+
+    // IDXGIDevice::GetAdapter is vtable slot 7; IDXGIAdapter::GetDesc is slot 8.
+    const get_adapter: *const fn (*ComObj, *?*ComObj) callconv(win_cc) i32 = @ptrCast(@alignCast(dxgi_dev.vtbl[7]));
+    var adapter: ?*ComObj = null;
+    if (get_adapter(dxgi_dev, &adapter) < 0 or adapter == null) return null;
+    defer comRelease(adapter);
+
+    const get_desc: *const fn (*ComObj, *DXGI_ADAPTER_DESC) callconv(win_cc) i32 = @ptrCast(@alignCast(adapter.?.vtbl[8]));
+    var desc: DXGI_ADAPTER_DESC = undefined;
+    if (get_desc(adapter.?, &desc) < 0) return null;
+    return desc.AdapterLuid;
+}
+
 pub const DXGI_SAMPLE_DESC = extern struct {
     Count: u32 = 1,
     Quality: u32 = 0,
@@ -2055,6 +2086,20 @@ pub const NativeD3d112D = struct {
     linear_comp: RenderTex = .{},
     cpu_vid_p0: CpuVidTex = .{},
     cpu_vid_p1: CpuVidTex = .{},
+    adapter_luid: ?[8]u8 = null,
+    dxgi_cache: ext.ImportCache(CachedDxgi) = .{},
+
+    const CachedDxgi = struct {
+        opened: OpenedDxgi,
+        kind: enum { nv12, p010, rgba },
+        srvs: [2]?*ComObj = .{ null, null },
+
+        fn close(self: CachedDxgi) void {
+            comRelease(self.srvs[0]);
+            comRelease(self.srvs[1]);
+            self.opened.close();
+        }
+    };
 
     const CpuVidTex = struct {
         tex: ?*ComObj = null,
@@ -2103,7 +2148,7 @@ pub const NativeD3d112D = struct {
             const dev: *ComObj = @ptrCast(@alignCast(hd));
             const ctx = devGetImmediateContext(dev) orelse return error.D3d11ContextInitFailed;
             comAddRef(dev);
-            return .{ .dev = dev, .ctx = ctx };
+            return .{ .dev = dev, .ctx = ctx, .adapter_luid = queryAdapterLuid(dev) };
         }
 
         const create_fn = g_d3d11_create_device orelse return error.D3d11DllUnavailable;
@@ -2144,7 +2189,11 @@ pub const NativeD3d112D = struct {
             comRelease(dev);
             return error.D3d11DeviceCreateFailed;
         }
-        return .{ .dev = dev, .ctx = ctx };
+        return .{ .dev = dev, .ctx = ctx, .adapter_luid = queryAdapterLuid(dev.?) };
+    }
+
+    pub fn adapterLuid(self: *const NativeD3d112D) ?[8]u8 {
+        return self.adapter_luid;
     }
 
     pub fn rawDevice(self: *const NativeD3d112D) ?*anyopaque {
@@ -2169,6 +2218,9 @@ pub const NativeD3d112D = struct {
     }
 
     pub fn destroy(self: *NativeD3d112D) void {
+        var evicted: ext.ImportCache(CachedDxgi).Evicted = .{};
+        self.dxgi_cache.dropAll(&evicted);
+        for (evicted.slice()) |h| h.close();
         for (&self.layer_pool) |*l| l.destroy();
         self.blur_ping.destroy();
         self.blur_pong.destroy();
@@ -3702,7 +3754,7 @@ pub const NativeD3d112D = struct {
                 if (!slot.hasUnderlayQuads()) continue;
                 const acq = reg.acquireForPresent(slot.cmd.stream, window_id, present_seq) orelse continue;
                 for (slot.underlayClips()) |uclip| {
-                    self.drawExternalQuad(dev, ctx, acq.frame, slot, uclip, comp_pipe, scale, fw, fh);
+                    self.drawExternalQuad(dev, ctx, acq.frame, slot, uclip, comp_pipe, scale, fw, fh, reg);
                 }
             }
 
@@ -3759,6 +3811,7 @@ pub const NativeD3d112D = struct {
 
             ctxOmSetRenderTarget(ctx, null, null);
         }
+        self.sweepDxgiCache(reg);
         const ok = presentSwapchainIfNeeded(sc_obj, swap_interval, &self.last_hr);
         if (!ok) self.recordDeviceRemovedIfHealthy();
         return ok;
@@ -3775,6 +3828,7 @@ pub const NativeD3d112D = struct {
         scale: f32,
         fw: f32,
         fh: f32,
+        reg: *ext.ExternalTextureRegistry,
     ) void {
         if (frame.width == 0 or frame.height == 0) return;
         var vc = VideoCbuf{
@@ -3816,75 +3870,27 @@ pub const NativeD3d112D = struct {
 
         switch (frame.buffer) {
             .dxgi_shared => |dx| {
-                const opened = OpenedDxgi.open(dev, dx.handle, dx.keyed_mutex) orelse return;
-                defer opened.close();
-                if (!opened.acquire()) return;
+                const res = self.resolveDxgiCached(dev, reg, slot.cmd.stream, frame, dx) orelse return;
+                defer if (!res.cached) res.handle.close();
+                if (!res.handle.opened.acquire()) return;
                 defer {
                     ctxFlush(ctx);
-                    opened.releaseSync();
+                    res.handle.opened.releaseSync();
                 }
 
-                const tdesc = tex2dGetDesc(opened.tex);
-                if (dx.format == .p010 or tdesc.Format == DXGI_FORMAT_P010) {
-                    const y_desc = D3D11_SHADER_RESOURCE_VIEW_DESC{
-                        .Format = DXGI_FORMAT_R16_UNORM,
-                        .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
-                        .u0 = 0,
-                        .u1 = 1,
-                    };
-                    const uv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC{
-                        .Format = DXGI_FORMAT_R16G16_UNORM,
-                        .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
-                        .u0 = 0,
-                        .u1 = 1,
-                    };
-                    const y_srv = devCreateSrv(dev, opened.tex, &y_desc) orelse return;
-                    defer comRelease(y_srv);
-                    const uv_srv = devCreateSrv(dev, opened.tex, &uv_desc) orelse return;
-                    defer comRelease(uv_srv);
-
-                    vc.mode = 3;
-                    vc.p010_scale = 65535.0 / 64.0;
-                    _ = writeConstBuf(ctx, self.cb_vid.?, VideoCbuf, &vc);
-                    const srvs = [2]?*ComObj{ y_srv, uv_srv };
-                    ctxPsSetSrvs(ctx, 0, &srvs);
-                    ctxDraw(ctx, 6, 0);
-                    ctxPsSetSrvs(ctx, 0, &unbind);
-                } else if (dx.format == .nv12 or tdesc.Format == DXGI_FORMAT_NV12) {
-                    const y_desc = D3D11_SHADER_RESOURCE_VIEW_DESC{
-                        .Format = DXGI_FORMAT_R8_UNORM,
-                        .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
-                        .u0 = 0,
-                        .u1 = 1,
-                    };
-                    const uv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC{
-                        .Format = DXGI_FORMAT_R8G8_UNORM,
-                        .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
-                        .u0 = 0,
-                        .u1 = 1,
-                    };
-                    const y_srv = devCreateSrv(dev, opened.tex, &y_desc) orelse return;
-                    defer comRelease(y_srv);
-                    const uv_srv = devCreateSrv(dev, opened.tex, &uv_desc) orelse return;
-                    defer comRelease(uv_srv);
-
-                    vc.mode = 0;
-                    _ = writeConstBuf(ctx, self.cb_vid.?, VideoCbuf, &vc);
-                    const srvs = [2]?*ComObj{ y_srv, uv_srv };
-                    ctxPsSetSrvs(ctx, 0, &srvs);
-                    ctxDraw(ctx, 6, 0);
-                    ctxPsSetSrvs(ctx, 0, &unbind);
-                } else {
-                    const srv = devCreateSrv(dev, opened.tex, null) orelse return;
-                    defer comRelease(srv);
-
-                    vc.mode = 1;
-                    _ = writeConstBuf(ctx, self.cb_vid.?, VideoCbuf, &vc);
-                    const srvs = [2]?*ComObj{ srv, null };
-                    ctxPsSetSrvs(ctx, 0, &srvs);
-                    ctxDraw(ctx, 6, 0);
-                    ctxPsSetSrvs(ctx, 0, &unbind);
+                switch (res.handle.kind) {
+                    .p010 => {
+                        vc.mode = 3;
+                        vc.p010_scale = 65535.0 / 64.0;
+                    },
+                    .nv12 => vc.mode = 0,
+                    .rgba => vc.mode = 1,
                 }
+                _ = writeConstBuf(ctx, self.cb_vid.?, VideoCbuf, &vc);
+                const srvs = [2]?*ComObj{ res.handle.srvs[0], res.handle.srvs[1] };
+                ctxPsSetSrvs(ctx, 0, &srvs);
+                ctxDraw(ctx, 6, 0);
+                ctxPsSetSrvs(ctx, 0, &unbind);
             },
             .cpu => |cpu| {
                 switch (cpu.format) {
@@ -3966,8 +3972,115 @@ pub const NativeD3d112D = struct {
         }
     }
 
+    fn releaseDxgiEvicted(evicted: *ext.ImportCache(CachedDxgi).Evicted) void {
+        for (evicted.slice()) |h| h.close();
+        evicted.len = 0;
+    }
+
+    fn sweepDxgiCache(self: *NativeD3d112D, reg: *ext.ExternalTextureRegistry) void {
+        var evicted: ext.ImportCache(CachedDxgi).Evicted = .{};
+        self.dxgi_cache.sweep(reg, 0, ext.nowNs(reg), &evicted);
+        releaseDxgiEvicted(&evicted);
+    }
+
+    /// Opens a shared DXGI texture with its shader resource views, reusing the per-`buffer_key`
+    /// cache so steady-state playback performs `AcquireSync -> Draw -> ReleaseSync` only.
+    fn resolveDxgiCached(
+        self: *NativeD3d112D,
+        dev: *ComObj,
+        reg: ?*ext.ExternalTextureRegistry,
+        stream: ext.ExternalStreamId,
+        frame: ext.ExternalFrame,
+        dx: @FieldType(ext.PlatformBuffer, "dxgi_shared"),
+    ) ?struct { handle: CachedDxgi, cached: bool } {
+        const desc = ext.ImportDesc{ .width = frame.width, .height = frame.height, .format = dx.format };
+        const key: ?ext.ImportKey = if (reg != null) blk: {
+            var evicted: ext.ImportCache(CachedDxgi).Evicted = .{};
+            const k = self.dxgi_cache.beginFrame(stream, frame, 0, &evicted);
+            releaseDxgiEvicted(&evicted);
+            break :blk k;
+        } else null;
+
+        if (reg) |r| {
+            if (key) |k| {
+                if (self.dxgi_cache.lookup(k, desc, ext.nowNs(r))) |e| {
+                    if (e.handle.srvs[0] == null and !ensureDxgiSrvs(dev, &e.handle)) return null;
+                    return .{ .handle = e.handle, .cached = true };
+                }
+            }
+        }
+
+        const opened = OpenedDxgi.open(dev, dx.handle, dx.keyed_mutex) orelse return null;
+        const tdesc = tex2dGetDesc(opened.tex);
+        var handle = CachedDxgi{
+            .opened = opened,
+            .kind = if (dx.format == .p010 or tdesc.Format == DXGI_FORMAT_P010)
+                .p010
+            else if (dx.format == .nv12 or tdesc.Format == DXGI_FORMAT_NV12)
+                .nv12
+            else
+                .rgba,
+        };
+        if (!ensureDxgiSrvs(dev, &handle)) {
+            handle.close();
+            return null;
+        }
+        if (reg) |r| {
+            if (key) |k| {
+                var evicted: ext.ImportCache(CachedDxgi).Evicted = .{};
+                self.dxgi_cache.insert(.{ .key = k, .desc = desc, .last_hit_ns = ext.nowNs(r), .handle = handle }, &evicted);
+                releaseDxgiEvicted(&evicted);
+                return .{ .handle = handle, .cached = true };
+            }
+        }
+        return .{ .handle = handle, .cached = false };
+    }
+
+    fn ensureDxgiSrvs(dev: *ComObj, handle: *CachedDxgi) bool {
+        if (handle.srvs[0] != null) return true;
+        const y_desc = D3D11_SHADER_RESOURCE_VIEW_DESC{
+            .Format = if (handle.kind == .p010) DXGI_FORMAT_R16_UNORM else DXGI_FORMAT_R8_UNORM,
+            .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
+            .u0 = 0,
+            .u1 = 1,
+        };
+        const uv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC{
+            .Format = if (handle.kind == .p010) DXGI_FORMAT_R16G16_UNORM else DXGI_FORMAT_R8G8_UNORM,
+            .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
+            .u0 = 0,
+            .u1 = 1,
+        };
+        if (handle.kind == .rgba) {
+            handle.srvs[0] = devCreateSrv(dev, handle.opened.tex, null) orelse return false;
+            return true;
+        }
+        handle.srvs[0] = devCreateSrv(dev, handle.opened.tex, &y_desc) orelse return false;
+        handle.srvs[1] = devCreateSrv(dev, handle.opened.tex, &uv_desc) orelse {
+            comRelease(handle.srvs[0]);
+            handle.srvs[0] = null;
+            return false;
+        };
+        return true;
+    }
+
     pub fn stageDxgiSharedSubRect(
         self: *NativeD3d112D,
+        dx: @FieldType(ext.PlatformBuffer, "dxgi_shared"),
+        cs: geom.ColorSpace,
+        pipeline: geom.ColorPipeline,
+        w: u32,
+        h: u32,
+        sub: color_mod.SubRect,
+        want_f16: bool,
+        dst_bytes: []u8,
+    ) bool {
+        return self.stageDxgiSharedSubRectFor(null, .invalid, dx, cs, pipeline, w, h, sub, want_f16, dst_bytes);
+    }
+
+    pub fn stageDxgiSharedSubRectFor(
+        self: *NativeD3d112D,
+        reg: ?*ext.ExternalTextureRegistry,
+        stream: ext.ExternalStreamId,
         dx: @FieldType(ext.PlatformBuffer, "dxgi_shared"),
         cs: geom.ColorSpace,
         pipeline: geom.ColorPipeline,
@@ -3982,8 +4095,10 @@ pub const NativeD3d112D = struct {
         const dev = self.dev orelse return false;
         const ctx = self.ctx orelse return false;
 
-        const opened = OpenedDxgi.open(dev, dx.handle, dx.keyed_mutex) orelse return false;
-        defer opened.close();
+        const frame: ext.ExternalFrame = .{ .width = w, .height = h, .buffer = .{ .dxgi_shared = dx } };
+        const res = self.resolveDxgiCached(dev, reg, stream, frame, dx) orelse return false;
+        defer if (!res.cached) res.handle.close();
+        const opened = res.handle.opened;
         if (!opened.acquire()) return false;
         defer {
             ctxFlush(ctx);

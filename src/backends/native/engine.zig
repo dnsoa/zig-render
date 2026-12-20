@@ -630,6 +630,17 @@ pub const Engine = struct {
         return self.caps;
     }
 
+    pub fn importInfo(self: *const Engine) ext.ImportInfo {
+        var info = ext.ImportInfo{ .caps = self.caps };
+        switch (self.driver) {
+            .d3d11 => |*dr| info.adapter_luid = dr.adapterLuid(),
+            .vulkan => |*v| info = v.renderer.importInfo(),
+            .gles => |*g| info = gles_comp.queryImportInfo(g.egl_procs, g.egl_display, self.caps),
+            else => {},
+        }
+        return info;
+    }
+
     /// Destroy cached backing/tile surfaces for `window_id`.
     /// Under `.gles`, call on the thread where the EGL/GL context is current.
     pub fn destroyWindow(self: *Engine, window_id: u32) void {

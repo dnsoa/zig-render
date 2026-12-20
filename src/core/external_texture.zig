@@ -8,6 +8,7 @@
 //! `(window_id, retire_after_seq)` until the GPU finishes scanning out.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const geom = @import("geom.zig");
 
 /// Generational stream handle (low 32 bits: slot index, high 32 bits: non-zero generation).
@@ -79,6 +80,7 @@ pub const PlatformBuffer = union(enum) {
         plane_count: u8,
         format: BufferFormat,
         buffer_key: u64 = 0,
+        fence_fd: i32 = -1,
     },
     /// Android NDK `AHardwareBuffer*`.
     ahardware_buffer: struct {
@@ -105,7 +107,194 @@ pub const ImportCaps = packed struct(u8) {
 pub const ImportInfo = struct {
     caps: ImportCaps = .{},
     adapter_luid: ?[8]u8 = null,
+    /// Linux `st_rdev` of the rendering DRM render node (`makedev(major, minor)`).
+    drm_render_node_dev: ?u64 = null,
 };
+
+pub const IMPORT_CACHE_SLOTS: usize = 32;
+pub const IMPORT_MAX_KEYS_PER_STREAM: usize = 4;
+pub const IMPORT_TTL_NS: u64 = 500 * std.time.ns_per_ms;
+
+pub const ImportKey = struct { stream: ExternalStreamId, buffer_key: u64 };
+
+pub const ImportDesc = struct {
+    width: u32,
+    height: u32,
+    format: BufferFormat,
+    epoch: u64 = 0,
+    tag: u64 = 0,
+};
+
+pub fn bufferKey(buf: PlatformBuffer) u64 {
+    return switch (buf) {
+        .iosurface => |b| b.buffer_key,
+        .dxgi_shared => |b| b.buffer_key,
+        .dmabuf => |b| b.buffer_key,
+        .ahardware_buffer => |b| b.buffer_key,
+        .cpu => 0,
+    };
+}
+
+pub fn nowNs(reg: *const ExternalTextureRegistry) u64 {
+    return @intCast(std.Io.Clock.awake.now(reg.io).nanoseconds);
+}
+
+/// Linux kernel `new_encode_dev`: matches `st_rdev` as reported by `statx` consumers.
+pub fn makedev(major: u32, minor: u32) u64 {
+    const lo: u64 = @as(u64, @intCast(minor & 0xff)) | (@as(u64, @intCast(major)) << 8);
+    const hi: u64 = @as(u64, @intCast(minor & 0xffffff00)) << 12;
+    return lo | hi;
+}
+
+/// Consumers only borrow `dmabuf.fence_fd`; import entry points take ownership, so always hand them a `dup`.
+pub fn dupBorrowedFd(fd: i32) ?i32 {
+    if (comptime builtin.target.os.tag != .linux) return null;
+    if (fd < 0) return null;
+    const rc = std.os.linux.dup(@intCast(fd));
+    if (@as(isize, @bitCast(rc)) < 0) return null;
+    return @intCast(rc);
+}
+
+pub fn closeFd(fd: i32) void {
+    if (comptime builtin.target.os.tag == .linux) {
+        if (fd >= 0) _ = std.os.linux.close(@intCast(fd));
+    }
+}
+
+/// Consumer-side cache of imported hardware handles keyed by `(stream_id, buffer_key)` with
+/// wall-clock TTL, per-stream key cap, downgrade flush, and stream-liveness/device-epoch eviction.
+pub fn ImportCache(comptime H: type) type {
+    return struct {
+        const Self = @This();
+
+        pub const Entry = struct { key: ImportKey, desc: ImportDesc, last_hit_ns: u64, handle: H };
+
+        pub const Evicted = struct {
+            items: [IMPORT_CACHE_SLOTS]H = undefined,
+            len: usize = 0,
+
+            pub fn slice(self: *const Evicted) []const H {
+                return self.items[0..self.len];
+            }
+        };
+
+        slots: [IMPORT_CACHE_SLOTS]?Entry = @splat(null),
+        evictions: u64 = 0,
+
+        pub fn count(self: *const Self) usize {
+            var n: usize = 0;
+            for (self.slots) |s| {
+                if (s != null) n += 1;
+            }
+            return n;
+        }
+
+        pub fn lookup(self: *Self, key: ImportKey, desc: ImportDesc, now_ns: u64) ?*Entry {
+            for (&self.slots) |*s| {
+                if (s.* == null) continue;
+                const e = &s.*.?;
+                if (@backingInt(e.key.stream) != @backingInt(key.stream) or e.key.buffer_key != key.buffer_key) continue;
+                if (e.desc.width != desc.width or e.desc.height != desc.height or e.desc.format != desc.format or
+                    e.desc.epoch != desc.epoch or e.desc.tag != desc.tag) continue;
+                e.last_hit_ns = now_ns;
+                return e;
+            }
+            return null;
+        }
+
+        pub fn insert(self: *Self, entry: Entry, evicted: *Evicted) void {
+            while (self.streamCount(entry.key.stream) >= IMPORT_MAX_KEYS_PER_STREAM) {
+                self.evictAt(self.lruIndex(entry.key.stream).?, evicted);
+            }
+            var free: ?usize = null;
+            for (self.slots, 0..) |s, i| {
+                if (s == null) {
+                    free = i;
+                    break;
+                }
+            }
+            if (free == null) free = self.lruIndex(null).?;
+            if (self.slots[free.?] != null) self.evictAt(free.?, evicted);
+            self.slots[free.?] = entry;
+        }
+
+        pub fn dropStream(self: *Self, stream: ExternalStreamId, evicted: *Evicted) void {
+            for (self.slots, 0..) |s, i| {
+                if (s != null and @backingInt(s.?.key.stream) == @backingInt(stream)) self.evictAt(i, evicted);
+            }
+        }
+
+        pub fn dropAll(self: *Self, evicted: *Evicted) void {
+            for (self.slots, 0..) |s, i| {
+                if (s != null) self.evictAt(i, evicted);
+            }
+        }
+
+        /// Rules A and C: TTL expiry and dead stream / stale device epoch.
+        pub fn sweep(self: *Self, reg: *ExternalTextureRegistry, epoch: u64, now_ns: u64, evicted: *Evicted) void {
+            for (self.slots, 0..) |s, i| {
+                const e = s orelse continue;
+                if (e.desc.epoch != epoch or now_ns -| e.last_hit_ns > IMPORT_TTL_NS or
+                    !reg.isStreamAlive(e.key.stream))
+                {
+                    self.evictAt(i, evicted);
+                }
+            }
+        }
+
+        /// Rule B: `.cpu` / `buffer_key == 0` frames and geometry changes flush the whole stream.
+        pub fn beginFrame(self: *Self, stream: ExternalStreamId, frame: ExternalFrame, epoch: u64, evicted: *Evicted) ?ImportKey {
+            const bk = bufferKey(frame.buffer);
+            if (frame.buffer == .cpu or bk == 0 or stream == .invalid) {
+                self.dropStream(stream, evicted);
+                return null;
+            }
+            const fmt: BufferFormat = switch (frame.buffer) {
+                .iosurface => |b| b.format,
+                .dxgi_shared => |b| b.format,
+                .dmabuf => |b| b.format,
+                .ahardware_buffer => |b| b.format,
+                .cpu => |b| b.format,
+            };
+            for (self.slots) |s| {
+                const e = s orelse continue;
+                if (@backingInt(e.key.stream) != @backingInt(stream)) continue;
+                if (e.desc.width != frame.width or e.desc.height != frame.height or e.desc.format != fmt or e.desc.epoch != epoch) {
+                    self.dropStream(stream, evicted);
+                    break;
+                }
+            }
+            return .{ .stream = stream, .buffer_key = bk };
+        }
+
+        fn streamCount(self: *const Self, stream: ExternalStreamId) usize {
+            var n: usize = 0;
+            for (self.slots) |s| {
+                if (s != null and @backingInt(s.?.key.stream) == @backingInt(stream)) n += 1;
+            }
+            return n;
+        }
+
+        fn lruIndex(self: *const Self, stream: ?ExternalStreamId) ?usize {
+            var best: ?usize = null;
+            for (self.slots, 0..) |s, i| {
+                const e = s orelse continue;
+                if (stream) |st| {
+                    if (@backingInt(e.key.stream) != @backingInt(st)) continue;
+                }
+                if (best == null or e.last_hit_ns < self.slots[best.?].?.last_hit_ns) best = i;
+            }
+            return best;
+        }
+
+        fn evictAt(self: *Self, idx: usize, evicted: *Evicted) void {
+            evicted.items[evicted.len] = self.slots[idx].?.handle;
+            evicted.len += 1;
+            self.slots[idx] = null;
+            self.evictions += 1;
+        }
+    };
+}
 
 pub const ReleaseFn = *const fn (ctx: ?*anyopaque) callconv(.c) void;
 
@@ -159,6 +348,7 @@ pub const ExternalTextureRegistry = struct {
         active_seq: u64 = 0,
         active_single_window: u32 = 0,
         active_multi_window: bool = false,
+        dmabuf_rejected: std.atomic.Value(bool) = .init(false),
         retiring: [MAX_RETIRING_PER_SLOT]RetiringFrame = undefined,
         retiring_len: u8 = 0,
     };
@@ -228,6 +418,7 @@ pub const ExternalTextureRegistry = struct {
             s.active_seq = 0;
             s.active_single_window = 0;
             s.active_multi_window = false;
+            s.dmabuf_rejected.store(false, .release);
             s.retiring_len = 0;
             return ExternalStreamId.pack(idx, s.generation);
         }
@@ -246,6 +437,22 @@ pub const ExternalTextureRegistry = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         return self.resolveConstLocked(id) != null;
+    }
+
+    /// Flags that the active backend rejected a `.dmabuf` import for `id` so the producer
+    /// can downgrade to shared memory without interrupting playback.
+    pub fn markDmabufRejected(self: *ExternalTextureRegistry, id: ExternalStreamId) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const s = self.resolveMutLocked(id) orelse return;
+        s.dmabuf_rejected.store(true, .release);
+    }
+
+    pub fn isDmabufRejected(self: *ExternalTextureRegistry, id: ExternalStreamId) bool {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const s = self.resolveConstLocked(id) orelse return false;
+        return s.dmabuf_rejected.load(.acquire);
     }
 
     pub fn unregister(self: *ExternalTextureRegistry, id: ExternalStreamId) void {
@@ -1161,4 +1368,227 @@ test "ExternalTextureRegistry unregister pins active when acquireForPresent used
 
     reg.onFramePresented(1, 0);
     try std.testing.expect(probe.released);
+}
+
+test "ImportCache steady state: 4 rotating keys import exactly once, TTL flush, downgrade flush, unregister flush" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var reg = ExternalTextureRegistry.init(gpa, io);
+    defer reg.deinit();
+    const stream = try reg.register();
+
+    const Harness = struct {
+        cache: ImportCache(u64) = .{},
+        imports: u64 = 0,
+        freed: [64]u64 = @splat(0),
+        freed_len: usize = 0,
+
+        fn present(h: *@This(), r: *ExternalTextureRegistry, st: ExternalStreamId, frame: ExternalFrame, now_ns: u64) u64 {
+            var evicted: ImportCache(u64).Evicted = .{};
+            const key = h.cache.beginFrame(st, frame, 7, &evicted);
+            h.release(&evicted);
+            const handle: u64 = blk: {
+                const k = key orelse {
+                    h.imports += 1;
+                    break :blk h.imports;
+                };
+                const desc = ImportDesc{ .width = frame.width, .height = frame.height, .format = .nv12, .epoch = 7 };
+                if (h.cache.lookup(k, desc, now_ns)) |e| break :blk e.handle;
+                h.imports += 1;
+                h.cache.insert(.{ .key = k, .desc = desc, .last_hit_ns = now_ns, .handle = h.imports }, &evicted);
+                break :blk h.imports;
+            };
+            h.release(&evicted);
+            h.cache.sweep(r, 7, now_ns, &evicted);
+            h.release(&evicted);
+            return handle;
+        }
+
+        fn release(h: *@This(), evicted: *ImportCache(u64).Evicted) void {
+            for (evicted.slice()) |hdl| {
+                h.freed[h.freed_len] = hdl;
+                h.freed_len += 1;
+            }
+            evicted.len = 0;
+        }
+    };
+    var h = Harness{};
+    const dmFrame = struct {
+        fn make(key: u64, w: u32) ExternalFrame {
+            return .{ .width = w, .height = w / 2, .buffer = .{ .dmabuf = .{
+                .fourcc = 0,
+                .modifier = 0,
+                .plane_count = 1,
+                .format = .nv12,
+                .buffer_key = key,
+            } } };
+        }
+    }.make;
+
+    // 1. Steady state: frames 1..4 import, frames 5.. onwards are pure hits.
+    var f: u64 = 0;
+    var t: u64 = 1_000;
+    while (f < 40) : (f += 1) {
+        const key = 1 + f % 4;
+        const got = h.present(&reg, stream, dmFrame(key, 1920), t);
+        try std.testing.expectEqual(key, got);
+        t += 41_666_667;
+    }
+    try std.testing.expectEqual(@as(u64, 4), h.imports);
+    try std.testing.expectEqual(@as(u64, 0), h.cache.evictions);
+    try std.testing.expectEqual(@as(usize, 0), h.freed_len);
+
+    // 2. 24fps video (new slot every 41.67ms) under 120Hz unrelated UI presents (8.33ms sweeps, 20 per ring).
+    h.imports = 0;
+    const start_t = t;
+    var presents: usize = 0;
+    while (presents < 200) : (presents += 1) {
+        // One 41.67ms video slot spans five 8.33ms UI presents, so each 20-present ring cycles all 4 slots.
+        const slot = 1 + (presents / 5) % 4;
+        _ = h.present(&reg, stream, dmFrame(slot, 1920), t);
+        t = start_t + (presents + 1) * 8_333_333;
+    }
+    try std.testing.expectEqual(@as(u64, 0), h.imports);
+    try std.testing.expectEqual(@as(u64, 0), h.cache.evictions);
+    try std.testing.expectEqual(@as(u64, 4), h.cache.count());
+
+    // 3. Resolution change flushes all 4 cached keys of the stream on the spot.
+    _ = h.present(&reg, stream, dmFrame(1, 1280), t);
+    try std.testing.expectEqual(@as(u64, 4), h.freed_len);
+    try std.testing.expectEqual(@as(u64, 1), h.cache.count());
+
+    // buffer_key == 0 (frozen compact frame) flushes the stream too.
+    const cpu_px = [_]u8{ 0, 0, 0, 255 };
+    _ = h.present(&reg, stream, .{ .width = 1, .height = 1, .buffer = .{ .cpu = .{ .planes = .{ &cpu_px, &.{} }, .strides = .{ 4, 0 } } } }, t);
+    try std.testing.expectEqual(@as(usize, 5), h.freed_len);
+    try std.testing.expectEqual(@as(u64, 0), h.cache.count());
+
+    // 4. TTL: a key idle for > 500ms is evicted; unregister evicts immediately.
+    _ = h.present(&reg, stream, dmFrame(7, 1920), t);
+    var evicted: ImportCache(u64).Evicted = .{};
+    h.cache.sweep(&reg, 7, t + 501 * std.time.ns_per_ms, &evicted);
+    try std.testing.expectEqual(@as(usize, 1), evicted.len);
+    try std.testing.expectEqual(@as(u64, 0), h.cache.count());
+
+    _ = h.present(&reg, stream, dmFrame(8, 1920), t);
+    evicted = .{};
+    reg.unregister(stream);
+    h.cache.sweep(&reg, 7, t, &evicted);
+    try std.testing.expectEqual(@as(usize, 1), evicted.len);
+
+    // Rule C: stale device epoch evicts even when the stream is alive.
+    const s2 = try reg.register();
+    _ = h.present(&reg, s2, dmFrame(9, 1920), t);
+    evicted = .{};
+    h.cache.sweep(&reg, 8, t, &evicted);
+    try std.testing.expectEqual(@as(usize, 1), evicted.len);
+
+    // Rule B is per-stream: another stream's downgrade leaves siblings intact.
+    const s3 = try reg.register();
+    const s4 = try reg.register();
+    _ = h.present(&reg, s3, dmFrame(1, 1920), t);
+    _ = h.present(&reg, s4, dmFrame(1, 1920), t);
+    _ = h.present(&reg, s4, dmFrame(0, 1920), t);
+    try std.testing.expectEqual(@as(u64, 1), h.cache.count());
+}
+
+test "ImportCache per-stream cap of 4 keys and global 32-slot LRU" {
+    const io = std.testing.io;
+    var reg = ExternalTextureRegistry.init(std.testing.allocator, io);
+    defer reg.deinit();
+    const a = try reg.register();
+    const b = try reg.register();
+
+    var cache = ImportCache(u32){};
+    var evicted = ImportCache(u32).Evicted{};
+    var desc = ImportDesc{ .width = 1, .height = 1, .format = .rgba8, .epoch = 1 };
+    var k: u64 = 0;
+    while (k < 5) : (k += 1) {
+        cache.insert(.{ .key = .{ .stream = a, .buffer_key = k + 1 }, .desc = desc, .last_hit_ns = k, .handle = @as(u32, 1 << 31) | @as(u32, @intCast(k + 1)) }, &evicted);
+    }
+    try std.testing.expectEqual(@as(usize, 1), evicted.len);
+    try std.testing.expectEqual(@as(u32, 1 << 31 | 1), evicted.slice()[0]);
+    try std.testing.expectEqual(@as(u64, 4), cache.count());
+
+    evicted = .{};
+    desc.tag = 0;
+    k = 0;
+    while (k < 28) : (k += 1) {
+        cache.insert(.{ .key = .{ .stream = b, .buffer_key = k + 100 }, .desc = desc, .last_hit_ns = 100 + k, .handle = @intCast(k + 100) }, &evicted);
+    }
+    // 28 more keys on stream b stay capped at 4 live; stream a untouched by the per-stream cap.
+    try std.testing.expectEqual(@as(u64, 8), cache.count());
+    try std.testing.expectEqual(@as(usize, 24), evicted.len);
+
+    // Global 32-slot bound: 7 more full streams (36 new keys) push stream a's oldest entries out via LRU.
+    evicted = .{};
+    var s: u64 = 0;
+    while (s < 7) : (s += 1) {
+        const st = try reg.register();
+        k = 0;
+        while (k < 4) : (k += 1) {
+            cache.insert(.{ .key = .{ .stream = st, .buffer_key = k + 1 }, .desc = desc, .last_hit_ns = 1000 + s * 10 + k, .handle = @intCast(200 + s * 4 + k) }, &evicted);
+        }
+    }
+    try std.testing.expectEqual(@as(u64, 32), cache.count());
+    try std.testing.expectEqual(@as(usize, 4), evicted.len);
+    for (evicted.slice()) |hdl| try std.testing.expectEqual(@as(u32, 1), hdl >> 31);
+
+    // Mismatched tag/format/epoch never hits.
+    desc.tag = 5;
+    evicted = .{};
+    cache.dropAll(&evicted);
+    try std.testing.expectEqual(@as(usize, 32), evicted.len);
+    try std.testing.expectEqual(@as(u64, 0), cache.count());
+    try std.testing.expect(cache.lookup(.{ .stream = a, .buffer_key = 2 }, desc, 0) == null);
+}
+
+test "ExternalTextureRegistry dmabuf_rejected flag is generation-isolated and resets on register" {
+    const io = std.testing.io;
+    var reg = ExternalTextureRegistry.init(std.testing.allocator, io);
+    defer reg.deinit();
+
+    const id1 = try reg.register();
+    try std.testing.expect(!reg.isDmabufRejected(id1));
+    reg.markDmabufRejected(id1);
+    try std.testing.expect(reg.isDmabufRejected(id1));
+    reg.markDmabufRejected(.invalid);
+    try std.testing.expect(!reg.isDmabufRejected(.invalid));
+
+    reg.unregister(id1);
+    try std.testing.expect(!reg.isDmabufRejected(id1));
+
+    const id2 = try reg.register();
+    try std.testing.expectEqual(id1.unpack().?.index, id2.unpack().?.index);
+    try std.testing.expect(!reg.isDmabufRejected(id2));
+    try std.testing.expect(!reg.isDmabufRejected(id1));
+    reg.markDmabufRejected(id2);
+    try std.testing.expect(reg.isDmabufRejected(id2));
+}
+
+test "dupBorrowedFd duplicates without closing the producer-owned fence_fd" {
+    if (comptime builtin.target.os.tag != .linux) return error.SkipZigTest;
+    const fd: i32 = @intCast(std.os.linux.eventfd(0, 0));
+    try std.testing.expect(fd >= 0);
+    defer std.os.linux.close(@intCast(fd));
+
+    const dup_fd = dupBorrowedFd(fd) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(dup_fd != fd);
+    try std.testing.expect(dupBorrowedFd(-1) == null);
+    closeFd(dup_fd);
+    // Original fd stays valid and usable after the consumer-side dup was closed.
+    const val: u64 = 7;
+    const w = std.os.linux.write(@intCast(fd), @ptrCast(&val), 8);
+    try std.testing.expectEqual(@as(usize, 8), w);
+
+    try std.testing.expectEqual(@as(u64, 0x10_e201), makedev(0xe2, 0x101));
+    try std.testing.expectEqual(@as(u64, (226 << 8) | 0), makedev(226, 0));
+}
+
+test "dmabuf fence_fd and ImportInfo drm_render_node_dev default for source compatibility" {
+    const pb_dma: PlatformBuffer = .{ .dmabuf = .{ .fourcc = 0, .modifier = 0, .plane_count = 1, .format = .nv12 } };
+    try std.testing.expectEqual(@as(i32, -1), pb_dma.dmabuf.fence_fd);
+    const info: ImportInfo = .{};
+    try std.testing.expectEqual(@as(?u64, null), info.drm_render_node_dev);
 }

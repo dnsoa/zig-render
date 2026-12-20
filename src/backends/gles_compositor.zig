@@ -340,6 +340,11 @@ pub const EglProcs = struct {
     pub const EGL_BAD_SURFACE: i32 = 0x300D;
     pub const EGL_CONTEXT_LOST: i32 = 0x300E;
 
+    // EGL_EXT_device_drm + EGL_ANDROID_native_fence_sync / EGL_KHR_wait_sync
+    pub const EGL_DRM_RENDER_NODE_FILE_EXT: i32 = 0x3377;
+    pub const EGL_SYNC_NATIVE_FENCE_ANDROID: u32 = 0x3F6;
+    pub const EGL_SYNC_NATIVE_FENCE_FD_ANDROID: i32 = 0x3F5;
+
     getError: ?*const fn () callconv(.c) i32 = null,
     getCurrentDisplay: ?*const fn () callconv(.c) ?*anyopaque = null,
     queryString: ?*const fn (?*anyopaque, i32) callconv(.c) ?[*:0]const u8 = null,
@@ -348,6 +353,10 @@ pub const EglProcs = struct {
     getNativeClientBufferANDROID: ?*const fn (*anyopaque) callconv(.c) ?*anyopaque = null,
     queryDisplayAttribEXT: ?*const fn (?*anyopaque, i32, *isize) callconv(.c) u32 = null,
     queryDeviceAttribEXT: ?*const fn (?*anyopaque, i32, *isize) callconv(.c) u32 = null,
+    queryDeviceStringEXT: ?*const fn (?*anyopaque, i32) callconv(.c) ?[*:0]const u8 = null,
+    createSyncKHR: ?*const fn (?*anyopaque, u32, ?[*]const i32) callconv(.c) ?*anyopaque = null,
+    destroySyncKHR: ?*const fn (?*anyopaque, *anyopaque) callconv(.c) u32 = null,
+    waitSyncKHR: ?*const fn (?*anyopaque, *anyopaque, u32) callconv(.c) u32 = null,
 
     fn loadFn(comptime T: type, loader: ProcAddressFn, ctx: ?*anyopaque, name: [*:0]const u8) ?T {
         const ptr = loader(name, ctx) orelse return null;
@@ -364,6 +373,10 @@ pub const EglProcs = struct {
             .getNativeClientBufferANDROID = loadFn(*const fn (*anyopaque) callconv(.c) ?*anyopaque, loader, ctx, "eglGetNativeClientBufferANDROID"),
             .queryDisplayAttribEXT = loadFn(*const fn (?*anyopaque, i32, *isize) callconv(.c) u32, loader, ctx, "eglQueryDisplayAttribEXT"),
             .queryDeviceAttribEXT = loadFn(*const fn (?*anyopaque, i32, *isize) callconv(.c) u32, loader, ctx, "eglQueryDeviceAttribEXT"),
+            .queryDeviceStringEXT = loadFn(*const fn (?*anyopaque, i32) callconv(.c) ?[*:0]const u8, loader, ctx, "eglQueryDeviceStringEXT"),
+            .createSyncKHR = loadFn(*const fn (?*anyopaque, u32, ?[*]const i32) callconv(.c) ?*anyopaque, loader, ctx, "eglCreateSyncKHR"),
+            .destroySyncKHR = loadFn(*const fn (?*anyopaque, *anyopaque) callconv(.c) u32, loader, ctx, "eglDestroySyncKHR"),
+            .waitSyncKHR = loadFn(*const fn (?*anyopaque, *anyopaque, u32) callconv(.c) u32, loader, ctx, "eglWaitSyncKHR"),
         };
     }
 
@@ -386,9 +399,43 @@ pub const EglProcs = struct {
         }
         return @ptrFromInt(@as(usize, @bitCast(d3d_dev)));
     }
+
+    fn queryDrmRenderNodeDev(self: EglProcs, egl_display: ?*anyopaque) ?u64 {
+        if (comptime builtin.target.os.tag != .linux) return null;
+        const qda = self.queryDisplayAttribEXT orelse return null;
+        const qds = self.queryDeviceStringEXT orelse return null;
+        const dpy = egl_display orelse (if (self.getCurrentDisplay) |gcd| gcd() else null) orelse return null;
+        var egl_dev: isize = 0;
+        if (qda(dpy, EGL_DEVICE_EXT, &egl_dev) == 0 or egl_dev == 0) return null;
+        if (!self.hasExtension(dpy, "EGL_EXT_device_drm")) return null;
+        const dev: *anyopaque = @ptrFromInt(@as(usize, @bitCast(egl_dev)));
+        const path = qds(dev, EGL_DRM_RENDER_NODE_FILE_EXT) orelse return null;
+        var st: std.os.linux.Statx = undefined;
+        const rc = std.os.linux.statx(std.os.linux.AT.FDCWD, path, 0, 0, &st);
+        if (@as(isize, @bitCast(rc)) < 0) return null;
+        return ext.makedev(st.rdev_major, st.rdev_minor);
+    }
 };
 
-pub fn hasToken(haystack: []const u8, needle: []const u8) bool {
+/// Rendering-device identity for producer-side same-GPU checks: Windows ANGLE D3D11 adapter LUID,
+/// Linux DRM render node `st_rdev`.
+pub fn queryImportInfo(egl: EglProcs, egl_display: ?*anyopaque, caps: ext.ImportCaps) ext.ImportInfo {
+    var info = ext.ImportInfo{ .caps = caps };
+    if (comptime builtin.target.os.tag == .windows) {
+        if (egl.queryAngleD3D11Device(egl_display)) |d3d_dev| {
+            info.adapter_luid = win_d3d11.queryAdapterLuid(d3d_dev);
+        }
+    } else {
+        info.drm_render_node_dev = egl.queryDrmRenderNodeDev(egl_display);
+    }
+    return info;
+}
+
+pub fn rejectDmabuf(reg: ?*ext.ExternalTextureRegistry, stream: ext.ExternalStreamId) void {
+    if (reg) |r| r.markDmabufRejected(stream);
+}
+
+fn hasToken(haystack: []const u8, needle: []const u8) bool {
     var it = std.mem.tokenizeAny(u8, haystack, " \t\r\n");
     while (it.next()) |tok| {
         if (std.mem.eql(u8, tok, needle)) return true;
@@ -536,6 +583,14 @@ const win_d3d11 = struct {
     //   IDXGIKeyedMutexVtbl[2] = Release
     //   IDXGIKeyedMutexVtbl[8] = AcquireSync
     //   IDXGIKeyedMutexVtbl[9] = ReleaseSync
+    //   IDXGIDeviceVtbl[7]   = GetAdapter
+    //   IDXGIAdapterVtbl[8]  = GetDesc
+    const IID_IDXGIDevice = GUID{
+        .Data1 = 0x54ec77fa,
+        .Data2 = 0x1377,
+        .Data3 = 0x44e6,
+        .Data4 = .{ 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c },
+    };
     const IID_ID3D11Device1 = GUID{
         .Data1 = 0xa04bfb29,
         .Data2 = 0x08ef,
@@ -592,6 +647,43 @@ const win_d3d11 = struct {
             _ = rel_tex(self.tex);
         }
     };
+
+    const DXGI_ADAPTER_DESC = extern struct {
+        Description: [128]u16,
+        VendorId: u32,
+        DeviceId: u32,
+        SubSysId: u32,
+        Revision: u32,
+        DedicatedVideoMemory: usize,
+        DedicatedSystemMemory: usize,
+        SharedSystemMemory: usize,
+        AdapterLuid: [8]u8,
+    };
+
+    fn queryAdapterLuid(raw_d3d11_dev: *anyopaque) ?[8]u8 {
+        if (comptime builtin.target.os.tag != .windows) return null;
+        const dev: *ComObj = @ptrCast(@alignCast(raw_d3d11_dev));
+        const qi: QueryInterfaceFn = @ptrCast(@alignCast(dev.vtbl[0]));
+        var dxgi_dev_raw: ?*anyopaque = null;
+        if (qi(dev, &IID_IDXGIDevice, &dxgi_dev_raw) < 0 or dxgi_dev_raw == null) return null;
+        const dxgi_dev: *ComObj = @ptrCast(@alignCast(dxgi_dev_raw.?));
+        defer {
+            const rel: ReleaseFn = @ptrCast(@alignCast(dxgi_dev.vtbl[2]));
+            _ = rel(dxgi_dev);
+        }
+
+        const get_adapter: *const fn (*ComObj, *?*ComObj) callconv(.winapi) i32 = @ptrCast(@alignCast(dxgi_dev.vtbl[7]));
+        var adapter: ?*ComObj = null;
+        if (get_adapter(dxgi_dev, &adapter) < 0 or adapter == null) return null;
+        defer {
+            const rel: ReleaseFn = @ptrCast(@alignCast(adapter.?.vtbl[2]));
+            _ = rel(adapter);
+        }
+        const get_desc: *const fn (*ComObj, *DXGI_ADAPTER_DESC) callconv(.winapi) i32 = @ptrCast(@alignCast(adapter.?.vtbl[8]));
+        var desc: DXGI_ADAPTER_DESC = undefined;
+        if (get_desc(adapter.?, &desc) < 0) return null;
+        return desc.AdapterLuid;
+    }
 
     fn openSharedTexture(raw_d3d11_dev: *anyopaque, nt_handle: *anyopaque, want_keyed_mutex: bool) ?OpenedDxgiTexture {
         if (comptime builtin.target.os.tag != .windows) return null;
@@ -1161,12 +1253,129 @@ pub const GlesVideoCompositor = struct {
     linear_comp_tex: u32 = 0,
     linear_comp_w: i32 = 0,
     linear_comp_h: i32 = 0,
+    ext_cache: ext.ImportCache(GlesImport) = .{},
+    cache_egl: ?EglProcs = null,
+    cache_dpy: ?*anyopaque = null,
+
+    /// One imported hardware frame: an `EGLImage` (plus optional second plane) bound to GL
+    /// textures, optionally holding an opened ANGLE D3D11 shared texture for keyed mutex use.
+    const GlesImport = struct {
+        img0: ?*anyopaque = null,
+        img1: ?*anyopaque = null,
+        tex0: u32 = 0,
+        tex1: u32 = 0,
+        opened: ?win_d3d11.OpenedDxgiTexture = null,
+    };
+
+    fn releaseGlesImport(gl: GlProcs, egl: EglProcs, dpy: *anyopaque, imp: GlesImport) void {
+        if (imp.tex0 != 0) gl.deleteTextures(1, &imp.tex0);
+        if (imp.tex1 != 0) gl.deleteTextures(1, &imp.tex1);
+        if (comptime builtin.target.os.tag == .windows) {
+            if (imp.opened) |o| o.close();
+        }
+        if (egl.destroyImageKHR) |destroy_img| {
+            if (imp.img1) |i| _ = destroy_img(dpy, i);
+            if (imp.img0) |i| _ = destroy_img(dpy, i);
+        }
+    }
+
+    fn releaseGlesEvicted(gl: GlProcs, egl: EglProcs, dpy: *anyopaque, evicted: *ext.ImportCache(GlesImport).Evicted) void {
+        for (evicted.slice()) |imp| releaseGlesImport(gl, egl, dpy, imp);
+        evicted.len = 0;
+    }
+
+    fn extDesc(frame: ext.ExternalFrame, filter: i32) ext.ImportDesc {
+        const fmt: ext.BufferFormat = switch (frame.buffer) {
+            .iosurface => |b| b.format,
+            .dxgi_shared => |b| b.format,
+            .dmabuf => |b| b.format,
+            .ahardware_buffer => |b| b.format,
+            .cpu => |b| b.format,
+        };
+        return .{ .width = frame.width, .height = frame.height, .format = fmt, .tag = @intCast(filter) };
+    }
+
+    /// Rule B lookup for one streamed frame: a cache hit yields the handle, a cacheable miss
+    /// yields the key to insert under, and `null` key + `null` hit means uncacheable.
+    const ExtLookup = struct { key: ?ext.ImportKey = null, hit: ?GlesImport = null };
+
+    fn beginExtFrame(
+        self: *GlesVideoCompositor,
+        gl: GlProcs,
+        egl: EglProcs,
+        dpy: *anyopaque,
+        reg: ?*ext.ExternalTextureRegistry,
+        stream: ext.ExternalStreamId,
+        frame: ext.ExternalFrame,
+        filter: i32,
+    ) ExtLookup {
+        var out = ExtLookup{};
+        const r = reg orelse return out;
+        var evicted: ext.ImportCache(GlesImport).Evicted = .{};
+        out.key = self.ext_cache.beginFrame(stream, frame, 0, &evicted);
+        releaseGlesEvicted(gl, egl, dpy, &evicted);
+        const k = out.key orelse return out;
+        if (self.ext_cache.lookup(k, extDesc(frame, filter), ext.nowNs(r))) |e| {
+            out.hit = e.handle;
+            out.key = null;
+        }
+        return out;
+    }
+
+    fn insertExt(
+        self: *GlesVideoCompositor,
+        gl: GlProcs,
+        egl: EglProcs,
+        dpy: *anyopaque,
+        reg: ?*ext.ExternalTextureRegistry,
+        key: ?ext.ImportKey,
+        desc: ext.ImportDesc,
+        imp: GlesImport,
+    ) bool {
+        const r = reg orelse return false;
+        const k = key orelse return false;
+        self.cache_egl = egl;
+        self.cache_dpy = dpy;
+        var evicted: ext.ImportCache(GlesImport).Evicted = .{};
+        self.ext_cache.insert(.{ .key = k, .desc = desc, .last_hit_ns = ext.nowNs(r), .handle = imp }, &evicted);
+        releaseGlesEvicted(gl, egl, dpy, &evicted);
+        return true;
+    }
+
+    /// Server-side wait on the producer's `sync_file`; `eglCreateSyncKHR` owns the `dup`'d fd.
+    fn waitDmabufFence(gl: GlProcs, egl: EglProcs, dpy: *anyopaque, fence_fd: i32) void {
+        const create_sync = egl.createSyncKHR orelse return;
+        const wait_sync = egl.waitSyncKHR orelse return;
+        const destroy_sync = egl.destroySyncKHR orelse return;
+        if (!egl.hasExtension(dpy, "EGL_ANDROID_native_fence_sync") or !egl.hasExtension(dpy, "EGL_KHR_wait_sync")) return;
+        const dup_fd = ext.dupBorrowedFd(fence_fd) orelse return;
+        var attrs = [_]i32{ EglProcs.EGL_SYNC_NATIVE_FENCE_FD_ANDROID, dup_fd, EglProcs.EGL_NONE };
+        const sync = create_sync(dpy, EglProcs.EGL_SYNC_NATIVE_FENCE_ANDROID, &attrs) orelse {
+            ext.closeFd(dup_fd);
+            return;
+        };
+        _ = wait_sync(dpy, sync, 0);
+        gl.flush();
+        _ = destroy_sync(dpy, sync);
+    }
+
+    fn sweepExtCache(self: *GlesVideoCompositor, gl: GlProcs, egl: EglProcs, dpy: ?*anyopaque, reg: *ext.ExternalTextureRegistry) void {
+        const display = dpy orelse (if (egl.getCurrentDisplay) |gcd| gcd() else null) orelse return;
+        var evicted: ext.ImportCache(GlesImport).Evicted = .{};
+        self.ext_cache.sweep(reg, 0, ext.nowNs(reg), &evicted);
+        releaseGlesEvicted(gl, egl, display, &evicted);
+    }
 
     pub fn destroy(self: *GlesVideoCompositor, gl_opt: ?GlProcs) void {
         if (gl_opt) |gl| {
             if (self.planar) |p| gl.deleteProgram(p.prog);
             if (self.external_oes) |p| gl.deleteProgram(p.prog);
             if (self.linear_comp_tex != 0) gl.deleteTextures(1, &self.linear_comp_tex);
+            if (self.cache_egl != null and self.cache_dpy != null) {
+                var evicted: ext.ImportCache(GlesImport).Evicted = .{};
+                self.ext_cache.dropAll(&evicted);
+                releaseGlesEvicted(gl, self.cache_egl.?, self.cache_dpy.?, &evicted);
+            }
         }
         self.* = .{};
     }
@@ -1460,7 +1669,7 @@ pub const GlesVideoCompositor = struct {
             if (!slot.hasUnderlayQuads()) continue;
             const acq = reg.acquireForPresent(slot.cmd.stream, window_id, present_seq) orelse continue;
             for (slot.underlayClips()) |clip_rr| {
-                self.drawExternalQuadClip(gl, egl, egl_display, acq.frame, slot, clip_rr, quad_pipeline, paint_scale, fw, fh);
+                self.drawExternalQuadClip(gl, egl, egl_display, acq.frame, slot, clip_rr, quad_pipeline, paint_scale, fw, fh, reg);
             }
         }
 
@@ -1473,6 +1682,7 @@ pub const GlesVideoCompositor = struct {
             drawBackingOverlay(gl, self.planar.?, self.linear_comp_tex, fw, fh, true, pipeline);
         }
 
+        self.sweepExtCache(gl, egl, egl_display, reg);
         return true;
     }
 
@@ -1589,7 +1799,7 @@ pub const GlesVideoCompositor = struct {
         };
         var stage_pipe = pipeline;
         if (want_f16) stage_pipe.transfer = .linear;
-        self.drawExternalQuadClip(gl, egl, egl_display, frame, fake_slot, sub_clip, stage_pipe, 1.0, sub_wf, sub_hf);
+        self.drawExternalQuadClip(gl, egl, egl_display, frame, fake_slot, sub_clip, stage_pipe, 1.0, sub_wf, sub_hf, null);
 
         gl.pixelStorei(GlProcs.GL_PACK_ALIGNMENT, 1);
         read_px(0, 0, @intCast(sub.w), @intCast(sub.h), GlProcs.GL_RGBA, pixel_type, dst_bytes.ptr);
@@ -1623,6 +1833,7 @@ pub const GlesVideoCompositor = struct {
         scale: f32,
         fw: f32,
         fh: f32,
+        reg: ?*ext.ExternalTextureRegistry,
     ) void {
         const filter: i32 = if (slot.cmd.sampling == .nearest) GlProcs.GL_NEAREST else GlProcs.GL_LINEAR;
         const dst_x = slot.world_rect.x * scale;
@@ -1647,31 +1858,44 @@ pub const GlesVideoCompositor = struct {
                 const oes_prog = self.ensureExternalOes(gl) orelse return;
                 const dpy = egl_display orelse (if (egl.getCurrentDisplay) |gcd| gcd() else null) orelse return;
                 const create_img = egl.createImageKHR orelse return;
-                const destroy_img = egl.destroyImageKHR orelse return;
                 const img_target = gl.eglImageTargetTexture2DOES orelse return;
                 if (dma.plane_count == 0 or dma.plane_count > 4) return;
 
-                const has_mod = dma.modifier != EglProcs.DRM_FORMAT_MOD_INVALID and
-                    egl.hasExtension(dpy, "EGL_EXT_image_dma_buf_import_modifiers");
-                var attrs: [dmabuf_egl_attrs_len]i32 = undefined;
-                _ = buildDmabufEglAttrs(frame.width, frame.height, dma, frame.color_space, has_mod, &attrs);
+                const lookup = self.beginExtFrame(gl, egl, dpy, reg, slot.cmd.stream, frame, filter);
+                var imp: GlesImport = lookup.hit orelse .{};
+                var cached = lookup.hit != null;
+                if (!cached) {
+                    const has_mod = dma.modifier != EglProcs.DRM_FORMAT_MOD_INVALID and
+                        egl.hasExtension(dpy, "EGL_EXT_image_dma_buf_import_modifiers");
+                    var attrs: [dmabuf_egl_attrs_len]i32 = undefined;
+                    _ = buildDmabufEglAttrs(frame.width, frame.height, dma, frame.color_space, has_mod, &attrs);
 
-                const img = create_img(dpy, EglProcs.EGL_NO_CONTEXT, EglProcs.EGL_LINUX_DMA_BUF_EXT, null, &attrs) orelse return;
-                defer _ = destroy_img(dpy, img);
+                    imp.img0 = create_img(dpy, EglProcs.EGL_NO_CONTEXT, EglProcs.EGL_LINUX_DMA_BUF_EXT, null, &attrs) orelse {
+                        rejectDmabuf(reg, slot.cmd.stream);
+                        return;
+                    };
+                    gl.genTextures(1, &imp.tex0);
+                    if (imp.tex0 == 0) {
+                        releaseGlesImport(gl, egl, dpy, imp);
+                        rejectDmabuf(reg, slot.cmd.stream);
+                        return;
+                    }
 
-                var oes_tex: u32 = 0;
-                gl.genTextures(1, &oes_tex);
-                if (oes_tex == 0) return;
-                defer gl.deleteTextures(1, &oes_tex);
+                    gl.activeTexture(GlProcs.GL_TEXTURE0);
+                    gl.bindTexture(GlProcs.GL_TEXTURE_EXTERNAL_OES, imp.tex0);
+                    gl.texParameteri(GlProcs.GL_TEXTURE_EXTERNAL_OES, GlProcs.GL_TEXTURE_MIN_FILTER, filter);
+                    gl.texParameteri(GlProcs.GL_TEXTURE_EXTERNAL_OES, GlProcs.GL_TEXTURE_MAG_FILTER, filter);
+                    gl.texParameteri(GlProcs.GL_TEXTURE_EXTERNAL_OES, GlProcs.GL_TEXTURE_WRAP_S, GlProcs.GL_CLAMP_TO_EDGE);
+                    gl.texParameteri(GlProcs.GL_TEXTURE_EXTERNAL_OES, GlProcs.GL_TEXTURE_WRAP_T, GlProcs.GL_CLAMP_TO_EDGE);
+                    img_target(GlProcs.GL_TEXTURE_EXTERNAL_OES, imp.img0.?);
+                    cached = self.insertExt(gl, egl, dpy, reg, lookup.key, extDesc(frame, filter), imp);
+                }
+                defer if (!cached) releaseGlesImport(gl, egl, dpy, imp);
+
+                if (dma.fence_fd >= 0) waitDmabufFence(gl, egl, dpy, dma.fence_fd);
 
                 gl.activeTexture(GlProcs.GL_TEXTURE0);
-                gl.bindTexture(GlProcs.GL_TEXTURE_EXTERNAL_OES, oes_tex);
-                gl.texParameteri(GlProcs.GL_TEXTURE_EXTERNAL_OES, GlProcs.GL_TEXTURE_MIN_FILTER, filter);
-                gl.texParameteri(GlProcs.GL_TEXTURE_EXTERNAL_OES, GlProcs.GL_TEXTURE_MAG_FILTER, filter);
-                gl.texParameteri(GlProcs.GL_TEXTURE_EXTERNAL_OES, GlProcs.GL_TEXTURE_WRAP_S, GlProcs.GL_CLAMP_TO_EDGE);
-                gl.texParameteri(GlProcs.GL_TEXTURE_EXTERNAL_OES, GlProcs.GL_TEXTURE_WRAP_T, GlProcs.GL_CLAMP_TO_EDGE);
-                img_target(GlProcs.GL_TEXTURE_EXTERNAL_OES, img);
-
+                gl.bindTexture(GlProcs.GL_TEXTURE_EXTERNAL_OES, imp.tex0);
                 bindOesUniformsAndDraw(gl, oes_prog, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, rot, mir, frame.color_space, pipeline);
                 gl.bindTexture(GlProcs.GL_TEXTURE_EXTERNAL_OES, 0);
             },
@@ -1680,27 +1904,34 @@ pub const GlesVideoCompositor = struct {
                 const dpy = egl_display orelse (if (egl.getCurrentDisplay) |gcd| gcd() else null) orelse return;
                 const get_cb = egl.getNativeClientBufferANDROID orelse return;
                 const create_img = egl.createImageKHR orelse return;
-                const destroy_img = egl.destroyImageKHR orelse return;
                 const img_target = gl.eglImageTargetTexture2DOES orelse return;
 
-                const client_buf = get_cb(ahb.buffer) orelse return;
-                const attrs = [_]i32{EglProcs.EGL_NONE};
-                const img = create_img(dpy, EglProcs.EGL_NO_CONTEXT, EglProcs.EGL_NATIVE_BUFFER_ANDROID, client_buf, &attrs) orelse return;
-                defer _ = destroy_img(dpy, img);
+                const lookup = self.beginExtFrame(gl, egl, dpy, reg, slot.cmd.stream, frame, filter);
+                var imp: GlesImport = lookup.hit orelse .{};
+                var cached = lookup.hit != null;
+                if (!cached) {
+                    const client_buf = get_cb(ahb.buffer) orelse return;
+                    const attrs = [_]i32{EglProcs.EGL_NONE};
+                    imp.img0 = create_img(dpy, EglProcs.EGL_NO_CONTEXT, EglProcs.EGL_NATIVE_BUFFER_ANDROID, client_buf, &attrs) orelse return;
+                    gl.genTextures(1, &imp.tex0);
+                    if (imp.tex0 == 0) {
+                        releaseGlesImport(gl, egl, dpy, imp);
+                        return;
+                    }
 
-                var oes_tex: u32 = 0;
-                gl.genTextures(1, &oes_tex);
-                if (oes_tex == 0) return;
-                defer gl.deleteTextures(1, &oes_tex);
+                    gl.activeTexture(GlProcs.GL_TEXTURE0);
+                    gl.bindTexture(GlProcs.GL_TEXTURE_EXTERNAL_OES, imp.tex0);
+                    gl.texParameteri(GlProcs.GL_TEXTURE_EXTERNAL_OES, GlProcs.GL_TEXTURE_MIN_FILTER, filter);
+                    gl.texParameteri(GlProcs.GL_TEXTURE_EXTERNAL_OES, GlProcs.GL_TEXTURE_MAG_FILTER, filter);
+                    gl.texParameteri(GlProcs.GL_TEXTURE_EXTERNAL_OES, GlProcs.GL_TEXTURE_WRAP_S, GlProcs.GL_CLAMP_TO_EDGE);
+                    gl.texParameteri(GlProcs.GL_TEXTURE_EXTERNAL_OES, GlProcs.GL_TEXTURE_WRAP_T, GlProcs.GL_CLAMP_TO_EDGE);
+                    img_target(GlProcs.GL_TEXTURE_EXTERNAL_OES, imp.img0.?);
+                    cached = self.insertExt(gl, egl, dpy, reg, lookup.key, extDesc(frame, filter), imp);
+                }
+                defer if (!cached) releaseGlesImport(gl, egl, dpy, imp);
 
                 gl.activeTexture(GlProcs.GL_TEXTURE0);
-                gl.bindTexture(GlProcs.GL_TEXTURE_EXTERNAL_OES, oes_tex);
-                gl.texParameteri(GlProcs.GL_TEXTURE_EXTERNAL_OES, GlProcs.GL_TEXTURE_MIN_FILTER, filter);
-                gl.texParameteri(GlProcs.GL_TEXTURE_EXTERNAL_OES, GlProcs.GL_TEXTURE_MAG_FILTER, filter);
-                gl.texParameteri(GlProcs.GL_TEXTURE_EXTERNAL_OES, GlProcs.GL_TEXTURE_WRAP_S, GlProcs.GL_CLAMP_TO_EDGE);
-                gl.texParameteri(GlProcs.GL_TEXTURE_EXTERNAL_OES, GlProcs.GL_TEXTURE_WRAP_T, GlProcs.GL_CLAMP_TO_EDGE);
-                img_target(GlProcs.GL_TEXTURE_EXTERNAL_OES, img);
-
+                gl.bindTexture(GlProcs.GL_TEXTURE_EXTERNAL_OES, imp.tex0);
                 bindOesUniformsAndDraw(gl, oes_prog, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, rot, mir, frame.color_space, pipeline);
                 gl.bindTexture(GlProcs.GL_TEXTURE_EXTERNAL_OES, 0);
             },
@@ -1709,64 +1940,68 @@ pub const GlesVideoCompositor = struct {
                 const dpy = egl_display orelse (if (egl.getCurrentDisplay) |gcd| gcd() else null) orelse return;
                 const d3d_dev = egl.queryAngleD3D11Device(dpy) orelse return;
                 const create_img = egl.createImageKHR orelse return;
-                const destroy_img = egl.destroyImageKHR orelse return;
                 const img_target = gl.eglImageTargetTexture2DOES orelse return;
 
-                const opened = win_d3d11.openSharedTexture(d3d_dev, dxgi.handle, dxgi.keyed_mutex) orelse return;
-                defer opened.close();
+                const biplanar = dxgi.format == .nv12 or dxgi.format == .p010;
+                const lookup = self.beginExtFrame(gl, egl, dpy, reg, slot.cmd.stream, frame, filter);
+                var imp: GlesImport = lookup.hit orelse .{};
+                var cached = lookup.hit != null;
+                if (!cached) {
+                    imp.opened = win_d3d11.openSharedTexture(d3d_dev, dxgi.handle, dxgi.keyed_mutex) orelse return;
+                }
+                defer if (!cached) releaseGlesImport(gl, egl, dpy, imp);
+                const opened = imp.opened.?;
                 if (!opened.acquire()) return;
                 defer {
                     gl.flush();
                     opened.releaseSync();
                 }
 
-                const p = self.planar.?;
-                if (dxgi.format == .nv12 or dxgi.format == .p010) {
-                    const attrs0 = [_]i32{ EglProcs.EGL_D3D11_TEXTURE_PLANE_ANGLE, 0, EglProcs.EGL_NONE };
-                    const attrs1 = [_]i32{ EglProcs.EGL_D3D11_TEXTURE_PLANE_ANGLE, 1, EglProcs.EGL_NONE };
-                    const img0 = create_img(dpy, EglProcs.EGL_NO_CONTEXT, EglProcs.EGL_D3D_TEXTURE_ANGLE, opened.tex, &attrs0) orelse return;
-                    defer _ = destroy_img(dpy, img0);
-                    const img1 = create_img(dpy, EglProcs.EGL_NO_CONTEXT, EglProcs.EGL_D3D_TEXTURE_ANGLE, opened.tex, &attrs1) orelse return;
-                    defer _ = destroy_img(dpy, img1);
+                if (!cached) {
+                    if (biplanar) {
+                        const attrs0 = [_]i32{ EglProcs.EGL_D3D11_TEXTURE_PLANE_ANGLE, 0, EglProcs.EGL_NONE };
+                        const attrs1 = [_]i32{ EglProcs.EGL_D3D11_TEXTURE_PLANE_ANGLE, 1, EglProcs.EGL_NONE };
+                        imp.img0 = create_img(dpy, EglProcs.EGL_NO_CONTEXT, EglProcs.EGL_D3D_TEXTURE_ANGLE, opened.tex, &attrs0) orelse return;
+                        imp.img1 = create_img(dpy, EglProcs.EGL_NO_CONTEXT, EglProcs.EGL_D3D_TEXTURE_ANGLE, opened.tex, &attrs1) orelse return;
+                        gl.genTextures(1, &imp.tex0);
+                        gl.genTextures(1, &imp.tex1);
+                        if (imp.tex0 == 0 or imp.tex1 == 0) return;
 
-                    var t0: u32 = 0;
-                    var t1: u32 = 0;
-                    gl.genTextures(1, &t0);
-                    gl.genTextures(1, &t1);
-                    defer {
-                        if (t0 != 0) gl.deleteTextures(1, &t0);
-                        if (t1 != 0) gl.deleteTextures(1, &t1);
+                        gl.activeTexture(GlProcs.GL_TEXTURE0);
+                        gl.bindTexture(GlProcs.GL_TEXTURE_2D, imp.tex0);
+                        setupTex2DParams(gl, filter);
+                        img_target(GlProcs.GL_TEXTURE_2D, imp.img0.?);
+
+                        gl.activeTexture(GlProcs.GL_TEXTURE1);
+                        gl.bindTexture(GlProcs.GL_TEXTURE_2D, imp.tex1);
+                        setupTex2DParams(gl, filter);
+                        img_target(GlProcs.GL_TEXTURE_2D, imp.img1.?);
+                    } else {
+                        const attrs = [_]i32{EglProcs.EGL_NONE};
+                        imp.img0 = create_img(dpy, EglProcs.EGL_NO_CONTEXT, EglProcs.EGL_D3D_TEXTURE_ANGLE, opened.tex, &attrs) orelse return;
+                        gl.genTextures(1, &imp.tex0);
+                        if (imp.tex0 == 0) return;
+
+                        gl.activeTexture(GlProcs.GL_TEXTURE0);
+                        gl.bindTexture(GlProcs.GL_TEXTURE_2D, imp.tex0);
+                        setupTex2DParams(gl, filter);
+                        img_target(GlProcs.GL_TEXTURE_2D, imp.img0.?);
                     }
-                    if (t0 == 0 or t1 == 0) return;
+                    cached = self.insertExt(gl, egl, dpy, reg, lookup.key, extDesc(frame, filter), imp);
+                }
 
+                const p = self.planar.?;
+                if (biplanar) {
                     gl.activeTexture(GlProcs.GL_TEXTURE0);
-                    gl.bindTexture(GlProcs.GL_TEXTURE_2D, t0);
-                    setupTex2DParams(gl, filter);
-                    img_target(GlProcs.GL_TEXTURE_2D, img0);
-
+                    gl.bindTexture(GlProcs.GL_TEXTURE_2D, imp.tex0);
                     gl.activeTexture(GlProcs.GL_TEXTURE1);
-                    gl.bindTexture(GlProcs.GL_TEXTURE_2D, t1);
-                    setupTex2DParams(gl, filter);
-                    img_target(GlProcs.GL_TEXTURE_2D, img1);
-
+                    gl.bindTexture(GlProcs.GL_TEXTURE_2D, imp.tex1);
                     const mode: i32 = if (dxgi.format == .p010) 3 else 1;
                     const p010_scale: f32 = if (dxgi.format == .p010) (65535.0 / 64.0) else 1.0;
                     bindPlanarUniformsAndDraw(gl, p, mode, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, cm, fr, rot, mir, 0, frame.color_space, pipeline, p010_scale);
                 } else {
-                    const attrs = [_]i32{EglProcs.EGL_NONE};
-                    const img = create_img(dpy, EglProcs.EGL_NO_CONTEXT, EglProcs.EGL_D3D_TEXTURE_ANGLE, opened.tex, &attrs) orelse return;
-                    defer _ = destroy_img(dpy, img);
-
-                    var t0: u32 = 0;
-                    gl.genTextures(1, &t0);
-                    if (t0 == 0) return;
-                    defer gl.deleteTextures(1, &t0);
-
                     gl.activeTexture(GlProcs.GL_TEXTURE0);
-                    gl.bindTexture(GlProcs.GL_TEXTURE_2D, t0);
-                    setupTex2DParams(gl, filter);
-                    img_target(GlProcs.GL_TEXTURE_2D, img);
-
+                    gl.bindTexture(GlProcs.GL_TEXTURE_2D, imp.tex0);
                     bindPlanarUniformsAndDraw(gl, p, 0, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, cm, fr, rot, mir, 0, frame.color_space, pipeline, 1.0);
                 }
             },

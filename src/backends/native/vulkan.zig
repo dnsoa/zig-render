@@ -98,6 +98,12 @@ const VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER: u32 = 45;
 const VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR: u32 = 1000001000;
 const VK_STRUCTURE_TYPE_PRESENT_INFO_KHR: u32 = 1000001001;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: u32 = 1000059000;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2: u32 = 1000059001;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES: u32 = 1000071004;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT: u32 = 1000157000;
+const VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR: u32 = 1000077000;
+const VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT: u32 = 0x00000010;
+const VK_SEMAPHORE_IMPORT_TEMPORARY_BIT: u32 = 0x00000001;
 const VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO: u32 = 1000072001;
 const VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR: u32 = 1000073000;
 const VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR: u32 = 1000074000;
@@ -270,6 +276,14 @@ pub const VkPhysicalDeviceProperties = extern struct { apiVersion: u32, driverVe
 pub const VkPhysicalDeviceSamplerYcbcrConversionFeatures = extern struct { sType: u32 = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES, pNext: ?*anyopaque = null, samplerYcbcrConversion: u32 = 0 };
 
 pub const VkPhysicalDeviceFeatures2 = extern struct { sType: u32 = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, pNext: ?*anyopaque = null, features: [55]u32 = @splat(0) };
+
+pub const VkPhysicalDeviceProperties2 = extern struct { sType: u32 = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, pNext: ?*anyopaque = null, properties: VkPhysicalDeviceProperties };
+
+pub const VkPhysicalDeviceIDProperties = extern struct { sType: u32 = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES, pNext: ?*anyopaque = null, deviceUUID: [16]u8 = @splat(0), driverUUID: [16]u8 = @splat(0), deviceLUID: [8]u8 = @splat(0), deviceNodeMask: u32 = 0, deviceLUIDValid: u32 = 0 };
+
+pub const VkPhysicalDeviceDrmPropertiesEXT = extern struct { sType: u32 = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT, pNext: ?*anyopaque = null, hasPrimary: u32 = 0, hasRender: u32 = 0, primaryMajor: i64 = 0, primaryMinor: i64 = 0, renderMajor: i64 = 0, renderMinor: i64 = 0 };
+
+pub const VkImportSemaphoreFdInfoKHR = extern struct { sType: u32 = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR, pNext: ?*anyopaque = null, semaphore: u64, flags: u32 = 0, handleType: u32, fd: i32 };
 
 pub const VkDeviceQueueCreateInfo = extern struct { sType: u32 = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, pNext: ?*const anyopaque = null, flags: u32 = 0, queueFamilyIndex: u32, queueCount: u32 = 1, pQueuePriorities: [*]const f32 };
 
@@ -627,6 +641,7 @@ const InstanceFns = struct {
     createDevice: *const fn (VkPhysicalDevice, *const VkDeviceCreateInfo, ?*const anyopaque, *?VkDevice) callconv(vk_cc) i32,
     getDeviceProcAddr: PfnGetDeviceProcAddr,
     getPhysicalDeviceFeatures2: ?*const fn (VkPhysicalDevice, *VkPhysicalDeviceFeatures2) callconv(vk_cc) void = null,
+    getPhysicalDeviceProperties2: ?*const fn (VkPhysicalDevice, *VkPhysicalDeviceProperties2) callconv(vk_cc) void = null,
     getPhysicalDeviceSurfaceSupportKHR: ?*const fn (VkPhysicalDevice, u32, u64, *u32) callconv(vk_cc) i32 = null,
     getPhysicalDeviceSurfaceCapabilitiesKHR: ?*const fn (VkPhysicalDevice, u64, *VkSurfaceCapabilitiesKHR) callconv(vk_cc) i32 = null,
     getPhysicalDeviceSurfaceFormatsKHR: ?*const fn (VkPhysicalDevice, u64, *u32, ?[*]VkSurfaceFormatKHR) callconv(vk_cc) i32 = null,
@@ -643,6 +658,10 @@ const InstanceFns = struct {
             .createDevice = @ptrCast(@alignCast(gipa(inst, "vkCreateDevice") orelse return null)),
             .getDeviceProcAddr = @ptrCast(@alignCast(gipa(inst, "vkGetDeviceProcAddr") orelse return null)),
             .getPhysicalDeviceFeatures2 = if (gipa(inst, "vkGetPhysicalDeviceFeatures2") orelse gipa(inst, "vkGetPhysicalDeviceFeatures2KHR")) |p|
+                @ptrCast(@alignCast(p))
+            else
+                null,
+            .getPhysicalDeviceProperties2 = if (gipa(inst, "vkGetPhysicalDeviceProperties2") orelse gipa(inst, "vkGetPhysicalDeviceProperties2KHR")) |p|
                 @ptrCast(@alignCast(p))
             else
                 null,
@@ -754,6 +773,7 @@ pub const DeviceFns = struct {
     getImageMemoryRequirements2: ?*const fn (VkDevice, *const VkImageMemoryRequirementsInfo2, *VkMemoryRequirements2) callconv(vk_cc) void = null,
     bindImageMemory2: ?*const fn (VkDevice, u32, [*]const VkBindImageMemoryInfo) callconv(vk_cc) i32 = null,
     getAndroidHardwareBufferPropertiesANDROID: ?*const fn (VkDevice, *anyopaque, *VkAndroidHardwareBufferPropertiesANDROID) callconv(vk_cc) i32 = null,
+    importSemaphoreFdKHR: ?*const fn (VkDevice, *const VkImportSemaphoreFdInfoKHR, ?*const anyopaque) callconv(vk_cc) i32 = null,
 
     fn load(gdpa: PfnGetDeviceProcAddr, dev: VkDevice) ?DeviceFns {
         const req = struct {
@@ -842,6 +862,7 @@ pub const DeviceFns = struct {
             .bindImageMemory2 = req(*const fn (VkDevice, u32, [*]const VkBindImageMemoryInfo) callconv(vk_cc) i32, gdpa, dev, "vkBindImageMemory2") orelse
                 req(*const fn (VkDevice, u32, [*]const VkBindImageMemoryInfo) callconv(vk_cc) i32, gdpa, dev, "vkBindImageMemory2KHR"),
             .getAndroidHardwareBufferPropertiesANDROID = req(*const fn (VkDevice, *anyopaque, *VkAndroidHardwareBufferPropertiesANDROID) callconv(vk_cc) i32, gdpa, dev, "vkGetAndroidHardwareBufferPropertiesANDROID"),
+            .importSemaphoreFdKHR = req(*const fn (VkDevice, *const VkImportSemaphoreFdInfoKHR, ?*const anyopaque) callconv(vk_cc) i32, gdpa, dev, "vkImportSemaphoreFdKHR"),
         };
     }
 };
@@ -1508,6 +1529,17 @@ pub const NativeVulkan2D = struct {
     has_drm_modifier: bool = false,
     has_win32_keyed_mutex: bool = false,
     has_swapchain: bool = false,
+    adapter_luid: ?[8]u8 = null,
+    drm_render_node_dev: ?u64 = null,
+    has_sync_fd: bool = false,
+    has_foreign_qf: bool = false,
+    ext_cache: ext.ImportCache(TransientImport) = .{},
+    ext_acquired: [compositor.MAX_PRESENT_UNDERLAY_SLOTS]u64 = @splat(0),
+    ext_acquired_len: usize = 0,
+    retired_imports: std.ArrayListUnmanaged(RetiredImport) = .empty,
+    submit_serial: u64 = 0,
+    main_submit_serial: u64 = 0,
+    main_ext_wait_sems: [compositor.MAX_PRESENT_UNDERLAY_SLOTS]u64 = @splat(0),
 
     cmd_pool: u64 = 0,
     main_cb: ?VkCommandBuffer = null,
@@ -1607,6 +1639,10 @@ pub const NativeVulkan2D = struct {
 
     pub const FRAMES_IN_FLIGHT: usize = 2;
 
+    /// Cache eviction hands the import over here until every frame submitted before the
+    /// eviction has completed its fence, so in-flight descriptor sets never dangle.
+    const RetiredImport = struct { imp: TransientImport, serial: u64 };
+
     pub const FrameSlot = struct {
         cb: ?VkCommandBuffer = null,
         fence: u64 = 0,
@@ -1615,6 +1651,8 @@ pub const NativeVulkan2D = struct {
         present_desc_pool: u64 = 0,
         pending_fb: u64 = 0,
         in_flight: bool = false,
+        submit_serial: u64 = 0,
+        ext_wait_sems: [compositor.MAX_PRESENT_UNDERLAY_SLOTS]u64 = @splat(0),
     };
 
     pub const SWAPCHAIN_ACQUIRE_TIMEOUT_NS: u64 = 1_000_000_000;
@@ -1769,6 +1807,17 @@ pub const NativeVulkan2D = struct {
         self.has_win32_keyed_mutex = has_win32 and has_win32_km;
         self.has_swapchain = has_sc;
 
+        if (self.ifns.getPhysicalDeviceProperties2) |getP2| {
+            var drm_props = VkPhysicalDeviceDrmPropertiesEXT{};
+            var id_props = VkPhysicalDeviceIDProperties{ .pNext = &drm_props };
+            var p2 = VkPhysicalDeviceProperties2{ .pNext = &id_props, .properties = undefined };
+            getP2(self.phys.?, &p2);
+            if (id_props.deviceLUIDValid == VK_TRUE) self.adapter_luid = id_props.deviceLUID;
+            if (is_linux and drm_props.hasRender == VK_TRUE and drm_props.renderMajor >= 0 and drm_props.renderMinor >= 0) {
+                self.drm_render_node_dev = ext.makedev(@intCast(drm_props.renderMajor), @intCast(drm_props.renderMinor));
+            }
+        }
+
         self.caps = .{
             .nv12 = true,
             .p010 = true,
@@ -1784,10 +1833,10 @@ pub const NativeVulkan2D = struct {
             self.queue = @ptrCast(rq);
             self.owns_device = false;
         } else {
-            var dev_exts: [16][*:0]const u8 = undefined;
+            var dev_exts: [20][*:0]const u8 = undefined;
             var dev_ext_n: u32 = 0;
             const maybeAdd = struct {
-                fn add(list: []const VkExtensionProperties, out: *[16][*:0]const u8, n: *u32, name: [*:0]const u8) void {
+                fn add(list: []const VkExtensionProperties, out: *[20][*:0]const u8, n: *u32, name: [*:0]const u8) void {
                     if (hasExt(list, std.mem.span(name))) {
                         out[n.*] = name;
                         n.* += 1;
@@ -1809,6 +1858,11 @@ pub const NativeVulkan2D = struct {
                 if (has_drm_mod) {
                     maybeAdd(dext_slice, &dev_exts, &dev_ext_n, "VK_KHR_image_format_list");
                     maybeAdd(dext_slice, &dev_exts, &dev_ext_n, "VK_EXT_image_drm_format_modifier");
+                }
+                maybeAdd(dext_slice, &dev_exts, &dev_ext_n, "VK_EXT_queue_family_foreign");
+                if (hasExt(dext_slice, "VK_KHR_external_semaphore_fd") and hasExt(dext_slice, "VK_KHR_external_semaphore")) {
+                    maybeAdd(dext_slice, &dev_exts, &dev_ext_n, "VK_KHR_external_semaphore");
+                    maybeAdd(dext_slice, &dev_exts, &dev_ext_n, "VK_KHR_external_semaphore_fd");
                 }
             }
             if (is_android and has_ahb) {
@@ -1844,6 +1898,8 @@ pub const NativeVulkan2D = struct {
         }
 
         self.dfns = DeviceFns.load(self.ifns.getDeviceProcAddr, self.dev.?) orelse return error.VulkanDeviceProcsMissing;
+        self.has_sync_fd = is_linux and self.dfns.importSemaphoreFdKHR != null;
+        self.has_foreign_qf = is_linux and self.owns_device;
         if (self.queue == null) {
             self.dfns.getDeviceQueue(self.dev.?, self.queue_family, 0, &self.queue);
             if (self.queue == null) return error.VulkanQueueMissing;
@@ -1937,6 +1993,7 @@ pub const NativeVulkan2D = struct {
         for (0..FRAMES_IN_FLIGHT) |i| {
             self.waitSlotIdle(i);
         }
+        self.drainRetiredImports();
     }
 
     /// Maps the last recorded Vulkan failure code to a structured `PresentError`.
@@ -2071,6 +2128,9 @@ pub const NativeVulkan2D = struct {
             for (&self.frames) |*slot| {
                 if (slot.pending_fb != 0) self.dfns.destroyFramebuffer(dev, slot.pending_fb, null);
                 if (slot.present_desc_pool != 0) self.dfns.destroyDescriptorPool(dev, slot.present_desc_pool, null);
+                for (slot.ext_wait_sems) |s| {
+                    if (s != 0) self.dfns.destroySemaphore(dev, s, null);
+                }
                 if (slot.done_sem != 0) self.dfns.destroySemaphore(dev, slot.done_sem, null);
                 if (slot.acq_sem != 0) self.dfns.destroySemaphore(dev, slot.acq_sem, null);
                 if (slot.fence != 0) self.dfns.destroyFence(dev, slot.fence, null);
@@ -2078,6 +2138,21 @@ pub const NativeVulkan2D = struct {
             }
             if (self.done_sem != 0) self.dfns.destroySemaphore(dev, self.done_sem, null);
             if (self.acq_sem != 0) self.dfns.destroySemaphore(dev, self.acq_sem, null);
+            for (self.main_ext_wait_sems) |s| {
+                if (s != 0) self.dfns.destroySemaphore(dev, s, null);
+            }
+            var evicted: ext.ImportCache(TransientImport).Evicted = .{};
+            self.ext_cache.dropAll(&evicted);
+            for (evicted.slice()) |imp| {
+                var mut = imp;
+                mut.destroy(dev, &self.dfns);
+            }
+            for (self.retired_imports.items) |r| {
+                var mut = r.imp;
+                mut.destroy(dev, &self.dfns);
+            }
+            self.retired_imports.deinit(gpa);
+            self.retired_imports = .empty;
             if (self.aux_fence != 0) self.dfns.destroyFence(dev, self.aux_fence, null);
             if (self.main_fence != 0) self.dfns.destroyFence(dev, self.main_fence, null);
             if (self.cmd_pool != 0) self.dfns.destroyCommandPool(dev, self.cmd_pool, null);
@@ -4147,6 +4222,22 @@ pub const NativeVulkan2D = struct {
         const fslot = &self.frames[slot_idx];
         const use_slot = fslot.cb != null and fslot.fence != 0;
         if (!use_slot) self.waitMainIdle();
+        self.drainRetiredImports();
+        if (reg_opt) |reg| {
+            var evicted: ext.ImportCache(TransientImport).Evicted = .{};
+            self.ext_cache.sweep(reg, 0, ext.nowNs(reg), &evicted);
+            self.retireEvicted(gpa, &evicted);
+        }
+        self.ext_acquired_len = 0;
+        var ext_wait_count: usize = 0;
+        const ectx = ExtCtx{
+            .reg = reg_opt,
+            .wait_sems = if (use_slot) &fslot.ext_wait_sems else &self.main_ext_wait_sems,
+            .wait_count = &ext_wait_count,
+        };
+        if (!backing_only and reg_opt != null and self.has_sync_fd and ectx.wait_sems[0] == 0) {
+            self.ensureExtWaitSems(ectx.wait_sems);
+        }
         const cb = if (use_slot) fslot.cb.? else self.main_cb.?;
         const slot_acq_sem = if (use_slot and fslot.acq_sem != 0) fslot.acq_sem else self.acq_sem;
         const slot_done_sem = if (use_slot and fslot.done_sem != 0) fslot.done_sem else self.done_sem;
@@ -4233,6 +4324,7 @@ pub const NativeVulkan2D = struct {
                     fh,
                     &imports,
                     &vid_staging_blobs,
+                    &ectx,
                 )) |pq| {
                     if (pq.keyed_mem != 0 and keyed_count < keyed_mems.len) {
                         keyed_mems[keyed_count] = pq.keyed_mem;
@@ -4421,6 +4513,7 @@ pub const NativeVulkan2D = struct {
         }
 
         self.dfns.cmdEndRenderPass(cb);
+        self.recordDmabufReleases(cb);
 
         if (need_linear_comp) {
             cmdTransitionImage(&self.dfns, cb, self.linear_comp.image, VK_IMAGE_ASPECT_COLOR_BIT, self.linear_comp.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -4484,6 +4577,19 @@ pub const NativeVulkan2D = struct {
         if (self.dfns.endCommandBuffer(cb) != VK_SUCCESS) return false;
 
         const wait_stage: u32 = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        var wait_sems: [1 + compositor.MAX_PRESENT_UNDERLAY_SLOTS]u64 = undefined;
+        var wait_stages: [1 + compositor.MAX_PRESENT_UNDERLAY_SLOTS]u32 = undefined;
+        var wait_n: u32 = 0;
+        if (rt.wait_sem != 0) {
+            wait_sems[wait_n] = rt.wait_sem;
+            wait_stages[wait_n] = wait_stage;
+            wait_n += 1;
+        }
+        for (ectx.wait_sems[0..ext_wait_count]) |s| {
+            wait_sems[wait_n] = s;
+            wait_stages[wait_n] = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+            wait_n += 1;
+        }
         const km_info = VkWin32KeyedMutexAcquireReleaseInfoKHR{
             .acquireCount = keyed_count,
             .pAcquireSyncs = &keyed_mems,
@@ -4499,9 +4605,9 @@ pub const NativeVulkan2D = struct {
 
         const submit = VkSubmitInfo{
             .pNext = if (keyed_count > 0) &km_info else null,
-            .waitSemaphoreCount = if (rt.wait_sem != 0) 1 else 0,
-            .pWaitSemaphores = if (rt.wait_sem != 0) @ptrCast(&rt.wait_sem) else null,
-            .pWaitDstStageMask = if (rt.wait_sem != 0) @ptrCast(&wait_stage) else null,
+            .waitSemaphoreCount = wait_n,
+            .pWaitSemaphores = if (wait_n > 0) &wait_sems else null,
+            .pWaitDstStageMask = if (wait_n > 0) &wait_stages else null,
             .pCommandBuffers = &cb,
             .signalSemaphoreCount = if (rt.sig_sem != 0) 1 else 0,
             .pSignalSemaphores = if (rt.sig_sem != 0) @ptrCast(&rt.sig_sem) else null,
@@ -4512,6 +4618,7 @@ pub const NativeVulkan2D = struct {
             return false;
         }
         sc_submitted = true;
+        self.submit_serial += 1;
 
         if (rt.swapchain != 0) {
             if (self.dfns.queuePresentKHR) |presentFn| {
@@ -4526,6 +4633,7 @@ pub const NativeVulkan2D = struct {
                     fslot.pending_fb = target_fb;
                     target_fb = 0;
                     fslot.in_flight = true;
+                    fslot.submit_serial = self.submit_serial;
                     self.frame_cursor = (self.frame_cursor + 1) % FRAMES_IN_FLIGHT;
                     return true;
                 }
@@ -4543,6 +4651,7 @@ pub const NativeVulkan2D = struct {
             fslot.pending_fb = target_fb;
             target_fb = 0;
             fslot.in_flight = true;
+            fslot.submit_serial = self.submit_serial;
             self.frame_cursor = (self.frame_cursor + 1) % FRAMES_IN_FLIGHT;
             return true;
         }
@@ -4627,6 +4736,7 @@ pub const NativeVulkan2D = struct {
         fh: f32,
         imports: *std.ArrayListUnmanaged(TransientImport),
         staging_blobs: *std.ArrayListUnmanaged(HostBuffer),
+        ectx: *const ExtCtx,
     ) ?QuadPrepResult {
         if (frame.width == 0 or frame.height == 0) return null;
         const dev = self.dev orelse return null;
@@ -4776,20 +4886,234 @@ pub const NativeVulkan2D = struct {
             .dmabuf => |dm| {
                 if (comptime !is_linux) return null;
                 if (!self.caps.dmabuf or dm.plane_count == 0) return null;
-                return self.importLinuxDmabufQuad(gpa, cb, target_rp, frame, dm, slot.cmd.sampling == .nearest, vp, imports);
+                if (dm.fence_fd >= 0) self.recordExtFenceWait(ectx, dm.fence_fd);
+                return self.cachedExternalQuad(gpa, cb, target_rp, ectx, frame, slot.cmd.stream, dm, dm.modifier, .dmabuf, slot.cmd.sampling == .nearest, vp, imports);
             },
             .ahardware_buffer => |ahb| {
                 if (comptime !is_android) return null;
                 if (!self.caps.ahardware_buffer) return null;
-                return self.importAndroidAhbQuad(gpa, cb, target_rp, frame, ahb.buffer, slot.cmd.sampling == .nearest, vp, imports);
+                return self.cachedExternalQuad(gpa, cb, target_rp, ectx, frame, slot.cmd.stream, ahb.buffer, 0, .ahb, slot.cmd.sampling == .nearest, vp, imports);
             },
             .dxgi_shared => |dx| {
                 if (comptime !is_windows) return null;
                 if (!self.caps.dxgi_shared) return null;
-                return self.importWindowsDxgiQuad(gpa, cb, target_rp, frame, dx, slot.cmd.sampling == .nearest, vp, imports);
+                return self.cachedExternalQuad(gpa, cb, target_rp, ectx, frame, slot.cmd.stream, dx, 0, .dxgi, slot.cmd.sampling == .nearest, vp, imports);
             },
             else => return null,
         }
+    }
+
+    const ExtKind = enum { dmabuf, ahb, dxgi };
+
+    /// Per-frame external-import context: registry for cache bookkeeping and the frame-slot
+    /// semaphores that wait on producer `sync_file` fences.
+    const ExtCtx = struct {
+        reg: ?*ext.ExternalTextureRegistry,
+        wait_sems: []u64,
+        wait_count: *usize,
+    };
+
+    pub fn importInfo(self: *const NativeVulkan2D) ext.ImportInfo {
+        return .{ .caps = self.caps, .adapter_luid = self.adapter_luid, .drm_render_node_dev = self.drm_render_node_dev };
+    }
+
+    fn extCacheTag(target_rp: u64, frame: ext.ExternalFrame, nearest: bool, modifier: u64) u64 {
+        var h = std.hash.Wyhash.init(target_rp);
+        h.update(std.mem.asBytes(&frame.color_space.matrix));
+        h.update(std.mem.asBytes(&frame.color_space.range));
+        h.update(std.mem.asBytes(&nearest));
+        h.update(std.mem.asBytes(&modifier));
+        return h.final();
+    }
+
+    fn extFormat(frame: ext.ExternalFrame) ext.BufferFormat {
+        return switch (frame.buffer) {
+            .iosurface => |b| b.format,
+            .dxgi_shared => |b| b.format,
+            .dmabuf => |b| b.format,
+            .ahardware_buffer => |b| b.format,
+            .cpu => |b| b.format,
+        };
+    }
+
+    fn quadResultFromImport(imp: *const TransientImport, base_push: VideoPush) QuadPrepResult {
+        if (imp.ycbcr_pipe != 0) {
+            return .{
+                .push = base_push,
+                .view0 = imp.views[0],
+                .ycbcr_pipe = imp.ycbcr_pipe,
+                .ycbcr_pl = imp.ycbcr_pl,
+                .ycbcr_dsl = imp.ycbcr_dsl,
+                .keyed_mem = imp.win32_keyed_mem,
+            };
+        }
+        var p = base_push;
+        p.mode = 1;
+        return .{ .push = p, .view0 = imp.views[0], .keyed_mem = imp.win32_keyed_mem };
+    }
+
+    fn retireEvicted(self: *NativeVulkan2D, gpa: std.mem.Allocator, evicted: *ext.ImportCache(TransientImport).Evicted) void {
+        for (evicted.slice()) |imp| {
+            self.retired_imports.append(gpa, .{ .imp = imp, .serial = self.submit_serial + 1 }) catch {
+                if (self.dev) |dev| {
+                    var mut = imp;
+                    mut.destroy(dev, &self.dfns);
+                }
+            };
+        }
+        evicted.len = 0;
+    }
+
+    /// Samples a hardware import through the 32-slot `(stream_id, buffer_key)` cache; on a miss
+    /// the owning import function runs once and its `TransientImport` moves into the cache.
+    fn cachedExternalQuad(
+        self: *NativeVulkan2D,
+        gpa: std.mem.Allocator,
+        cb: VkCommandBuffer,
+        target_rp: u64,
+        ectx: *const ExtCtx,
+        frame: ext.ExternalFrame,
+        stream: ext.ExternalStreamId,
+        payload: anytype,
+        modifier: u64,
+        comptime kind: ExtKind,
+        nearest: bool,
+        base_push: VideoPush,
+        imports: *std.ArrayListUnmanaged(TransientImport),
+    ) ?QuadPrepResult {
+        const desc = ext.ImportDesc{
+            .width = frame.width,
+            .height = frame.height,
+            .format = extFormat(frame),
+            .tag = extCacheTag(target_rp, frame, nearest, modifier),
+        };
+        var evicted: ext.ImportCache(TransientImport).Evicted = .{};
+        var key: ?ext.ImportKey = null;
+        if (ectx.reg) |reg| {
+            key = self.ext_cache.beginFrame(stream, frame, 0, &evicted);
+            self.retireEvicted(gpa, &evicted);
+            if (key) |k| {
+                if (self.ext_cache.lookup(k, desc, ext.nowNs(reg))) |e| {
+                    if (kind == .dmabuf) self.recordDmabufAcquire(cb, e.handle.images[0]);
+                    return quadResultFromImport(&e.handle, base_push);
+                }
+            }
+        }
+
+        var scratch: std.ArrayListUnmanaged(TransientImport) = .empty;
+        defer scratch.deinit(gpa);
+        const res = switch (kind) {
+            .dmabuf => self.importLinuxDmabufQuad(gpa, cb, target_rp, frame, payload, nearest, base_push, &scratch),
+            .ahb => self.importAndroidAhbQuad(gpa, cb, target_rp, frame, payload, nearest, base_push, &scratch),
+            .dxgi => self.importWindowsDxgiQuad(gpa, cb, target_rp, frame, payload, nearest, base_push, &scratch),
+        } orelse {
+            if (kind == .dmabuf) {
+                if (ectx.reg) |reg| reg.markDmabufRejected(stream);
+            }
+            return null;
+        };
+
+        var keep: usize = scratch.items.len;
+        if (ectx.reg) |reg| {
+            if (key) |k| {
+                if (scratch.items.len > 0) {
+                    const imp = scratch.items[0];
+                    scratch.items[0] = scratch.items[scratch.items.len - 1];
+                    keep -= 1;
+                    self.ext_cache.insert(.{ .key = k, .desc = desc, .last_hit_ns = ext.nowNs(reg), .handle = imp }, &evicted);
+                    self.retireEvicted(gpa, &evicted);
+                }
+            }
+        }
+        imports.appendSlice(gpa, scratch.items[0..keep]) catch {
+            for (scratch.items[0..keep]) |*imp| imp.destroy(self.dev.?, &self.dfns);
+            return null;
+        };
+        return res;
+    }
+
+    fn recordExtFenceWait(self: *NativeVulkan2D, ectx: *const ExtCtx, fence_fd: i32) void {
+        const import_fd = self.dfns.importSemaphoreFdKHR orelse return;
+        if (ectx.wait_count.* >= ectx.wait_sems.len or ectx.wait_sems[0] == 0) return;
+        const dup_fd = ext.dupBorrowedFd(fence_fd) orelse return;
+        const info = VkImportSemaphoreFdInfoKHR{
+            .semaphore = ectx.wait_sems[ectx.wait_count.*],
+            .flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+            .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+            .fd = dup_fd,
+        };
+        if (import_fd(self.dev.?, &info, null) != VK_SUCCESS) {
+            ext.closeFd(dup_fd);
+            return;
+        }
+        ectx.wait_count.* += 1;
+    }
+
+    fn ensureExtWaitSems(self: *NativeVulkan2D, sems: []u64) void {
+        if (sems[0] != 0) return;
+        const ci = VkSemaphoreCreateInfo{};
+        for (sems) |*s| {
+            if (self.dfns.createSemaphore(self.dev.?, &ci, null, s) != VK_SUCCESS or s.* == 0) return;
+        }
+    }
+
+    /// Paired `VK_QUEUE_FAMILY_FOREIGN_EXT` acquire for a DMA-BUF image: the external EGL
+    /// writer's pixels live in `GENERAL`, so `UNDEFINED` is never used here.
+    fn recordDmabufAcquire(self: *NativeVulkan2D, cb: VkCommandBuffer, image: u64) void {
+        for (self.ext_acquired[0..self.ext_acquired_len]) |img| {
+            if (img == image) return;
+        }
+        if (self.ext_acquired_len >= self.ext_acquired.len) return;
+        self.ext_acquired[self.ext_acquired_len] = image;
+        self.ext_acquired_len += 1;
+        const foreign: u32 = if (self.has_foreign_qf) VK_QUEUE_FAMILY_FOREIGN_EXT else VK_QUEUE_FAMILY_IGNORED;
+        const barrier = VkImageMemoryBarrier{
+            .srcAccessMask = 0,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .srcQueueFamilyIndex = foreign,
+            .dstQueueFamilyIndex = self.queue_family,
+            .image = image,
+        };
+        self.dfns.cmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, null, 0, null, 1, @ptrCast(&barrier));
+    }
+
+    fn recordDmabufReleases(self: *NativeVulkan2D, cb: VkCommandBuffer) void {
+        const foreign: u32 = if (self.has_foreign_qf) VK_QUEUE_FAMILY_FOREIGN_EXT else VK_QUEUE_FAMILY_IGNORED;
+        for (self.ext_acquired[0..self.ext_acquired_len]) |image| {
+            const barrier = VkImageMemoryBarrier{
+                .srcAccessMask = VK_ACCESS_SHADER_READ_BIT,
+                .dstAccessMask = 0,
+                .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = self.queue_family,
+                .dstQueueFamilyIndex = foreign,
+                .image = image,
+            };
+            self.dfns.cmdPipelineBarrier(cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, null, 0, null, 1, @ptrCast(&barrier));
+        }
+        self.ext_acquired_len = 0;
+    }
+
+    fn drainRetiredImports(self: *NativeVulkan2D) void {
+        if (self.retired_imports.items.len == 0) return;
+        const dev = self.dev orelse return;
+        var min_in_flight: u64 = std.math.maxInt(u64);
+        for (&self.frames) |*s| {
+            if (s.in_flight) min_in_flight = @min(min_in_flight, s.submit_serial);
+        }
+        var write_idx: usize = 0;
+        for (self.retired_imports.items) |r| {
+            if (r.serial < min_in_flight) {
+                var mut = r.imp;
+                mut.destroy(dev, &self.dfns);
+            } else {
+                self.retired_imports.items[write_idx] = r;
+                write_idx += 1;
+            }
+        }
+        self.retired_imports.shrinkRetainingCapacity(write_idx);
     }
 
     fn recordStagedPlaneUpload(
@@ -4993,17 +5317,15 @@ pub const NativeVulkan2D = struct {
                 imp.destroy(dev, &self.dfns);
                 return null;
             };
-            const bp0 = VkBindImagePlaneMemoryInfo{
-                .planeAspect = if (use_drm) VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT else VK_IMAGE_ASPECT_PLANE_0_BIT,
-            };
-            const bp1 = VkBindImagePlaneMemoryInfo{
-                .planeAspect = if (use_drm) VK_IMAGE_ASPECT_MEMORY_PLANE_1_BIT_EXT else VK_IMAGE_ASPECT_PLANE_1_BIT,
-            };
-            const binds = [2]VkBindImageMemoryInfo{
-                .{ .pNext = &bp0, .image = imp.images[0], .memory = imp.mems[0] },
-                .{ .pNext = &bp1, .image = imp.images[0], .memory = imp.mems[1] },
-            };
-            if (bind2(dev, 2, &binds) != VK_SUCCESS) {
+            var plane_aspects: [4]VkBindImagePlaneMemoryInfo = undefined;
+            var binds: [4]VkBindImageMemoryInfo = undefined;
+            for (0..mem_planes) |mi| {
+                plane_aspects[mi] = .{
+                    .planeAspect = if (use_drm) VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT << @intCast(mi) else VK_IMAGE_ASPECT_PLANE_0_BIT << @intCast(mi),
+                };
+                binds[mi] = .{ .pNext = &plane_aspects[mi], .image = imp.images[0], .memory = imp.mems[mi] };
+            }
+            if (bind2(dev, @intCast(mem_planes), &binds) != VK_SUCCESS) {
                 imp.destroy(dev, &self.dfns);
                 return null;
             }
@@ -5014,7 +5336,7 @@ pub const NativeVulkan2D = struct {
             }
         }
 
-        cmdTransitionImage(&self.dfns, cb, imp.images[0], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        self.recordDmabufAcquire(cb, imp.images[0]);
 
         if (is_biplanar_yuv) {
             const conv_ci = VkSamplerYcbcrConversionCreateInfo{
@@ -5387,6 +5709,9 @@ pub const NativeVulkan2D = struct {
             .opacity = 1.0,
             .mode = .present_underlay,
         };
+        self.ext_acquired_len = 0;
+        var stage_wait_count: usize = 0;
+        const stage_ectx = ExtCtx{ .reg = null, .wait_sems = &.{}, .wait_count = &stage_wait_count };
         const pq = self.prepareExternalQuad(
             gpa,
             cb,
@@ -5399,6 +5724,7 @@ pub const NativeVulkan2D = struct {
             f_sh,
             &imports,
             &staging_blobs,
+            &stage_ectx,
         ) orelse {
             _ = self.dfns.endCommandBuffer(cb);
             return false;
