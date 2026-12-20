@@ -34,6 +34,13 @@ fn thresholdFor(scene_name: []const u8) Threshold {
             .min_video_only = 1.0,
         };
     }
+    if (std.mem.eql(u8, scene_name, "texture_quad_fit_modes")) {
+        return .{
+            .max_mae = 1.0,
+            .min_within_16 = 99.0,
+            .bg_rgb = .{ 15, 23, 42 },
+        };
+    }
     return .{ .max_mae = 4.0, .min_within_16 = 96.0, .bg_rgb = .{ 15, 23, 42 } };
 }
 
