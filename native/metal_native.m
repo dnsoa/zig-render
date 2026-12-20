@@ -1947,8 +1947,20 @@ int zrMetalNative2DRenderWithPipeline(
         // large sigmas are band-limited so 2x (sigma >= 3.5) or 4x (sigma >= 8.0, via 2x pre-downsample)
         // cuts GPU tap fetches by 8x–46x and keeps blurPing/blurPong within ZR_WARM_RT_MAX_PIXELS.
         int ds = 1;
-        if (sigma >= 8.0f && sw >= 32 && sh >= 32) ds = 4;
-        else if (sigma >= 3.5f && sw >= 16 && sh >= 16) ds = 2;
+        // Keep downsampling only when the blur region stays aligned to the full-frame
+        // ds-pixel lattice; partial-present clipped tiles otherwise shift phase/sigma
+        // relative to full-frame rendering (#909).
+        int gx = cur.origin_x + sx;
+        int gy = cur.origin_y + sy;
+        if (cur.origin_x == 0 && cur.origin_y == 0 &&
+            (gx % 4) == 0 && (gy % 4) == 0 && (sw % 4) == 0 && (sh % 4) == 0 &&
+            sigma >= 8.0f && sw >= 32 && sh >= 32) {
+          ds = 4;
+        } else if (cur.origin_x == 0 && cur.origin_y == 0 &&
+                   (gx % 2) == 0 && (gy % 2) == 0 && (sw % 2) == 0 && (sh % 2) == 0 &&
+                   sigma >= 3.5f && sw >= 16 && sh >= 16) {
+          ds = 2;
+        }
 
         int hw = (ds == 4) ? ((sw + 1) / 2) : sw;
         int hh = (ds == 4) ? ((sh + 1) / 2) : sh;
