@@ -123,6 +123,8 @@ typedef struct Zr2DUniforms {
   float tex_uv_scale[2];
   float _pad[2];
   float tex_uv_offset[2];
+  float tex_uv_min[2];
+  float tex_uv_max[2];
   float _pad2[2];
 } Zr2DUniforms;
 
@@ -219,6 +221,8 @@ static NSString* const kZrNative2DMslSource = @
     "  float2 tex_uv_scale;\n"
     "  float2 _pad;\n"
     "  float2 tex_uv_offset;\n"
+    "  float2 tex_uv_min;\n"
+    "  float2 tex_uv_max;\n"
     "  float2 _pad2;\n"
     "};\n"
     "\n"
@@ -531,11 +535,18 @@ static NSString* const kZrNative2DMslSource = @
     "        float2 half_texel = prim.p0.zw * 0.5;\n"
     "        float2 norm_uv = clamp((root_px - prim.p0.xy) * prim.p0.zw, half_texel, 1.0 - half_texel);\n"
     "        float2 tuv = norm_uv * u.tex_uv_scale + u.tex_uv_offset;\n"
+    "        if (u.tex_uv_max.x > 0.0 && u.tex_uv_max.y > 0.0) {\n"
+    "          tuv = clamp(tuv, u.tex_uv_min, u.tex_uv_max);\n"
+    "        }\n"
     "        out_col = tex0.sample(samp, tuv) * (prim.color0.a * cov);\n"
     "      }\n"
     "    } else if (base_mode == 1) {\n"
     "      geom_cov = 1.0;\n"
-    "      float4 c = tex0.sample(samp, in.uv * u.tex_uv_scale + u.tex_uv_offset);\n"
+    "      float2 tuv = in.uv * u.tex_uv_scale + u.tex_uv_offset;\n"
+    "      if (u.tex_uv_max.x > 0.0 && u.tex_uv_max.y > 0.0) {\n"
+    "        tuv = clamp(tuv, u.tex_uv_min, u.tex_uv_max);\n"
+    "      }\n"
+    "      float4 c = tex0.sample(samp, tuv);\n"
     "      if ((prim.flags & 128) != 0 && linear_mode > 0) {\n"
     "        float a = clamp(c.a, 0.0, 1.0);\n"
     "        float3 uu = (a > 1e-5) ? zrDecodeSrgbToBacking(clamp(c.rgb / a, float3(0.0), float3(1.0)), linear_mode) : float3(0.0);\n"
@@ -545,7 +556,11 @@ static NSString* const kZrNative2DMslSource = @
     "      out_col = c * prim.color0.a;\n"
     "    } else {\n"
     "      geom_cov = 1.0;\n"
-    "      float4 raw = tex0.sample(samp, in.uv * u.tex_uv_scale + u.tex_uv_offset);\n"
+    "      float2 tuv = in.uv * u.tex_uv_scale + u.tex_uv_offset;\n"
+    "      if (u.tex_uv_max.x > 0.0 && u.tex_uv_max.y > 0.0) {\n"
+    "        tuv = clamp(tuv, u.tex_uv_min, u.tex_uv_max);\n"
+    "      }\n"
+    "      float4 raw = tex0.sample(samp, tuv);\n"
     "      float3 rgb = ((prim.flags & 128) != 0) ? zrDecodeSrgbToBacking(raw.rgb, linear_mode) : raw.rgb;\n"
     "      float4 c = float4(rgb * raw.a, raw.a);\n"
     "      c = zrApplyColorFilter(c, prim.flags, prim.rect, prim.radii, prim.p0, prim.p1, prim.aux_rect, linear_mode);\n"
@@ -1807,6 +1822,10 @@ int zrMetalNative2DRenderWithPipeline(
             au.target_size[1] = (float)ath;
             au.tex_uv_scale[0] = (float)lw / (float)compTexW;
             au.tex_uv_scale[1] = (float)lh / (float)compTexH;
+            au.tex_uv_min[0] = 0.5f / (float)compTexW;
+            au.tex_uv_min[1] = 0.5f / (float)compTexH;
+            au.tex_uv_max[0] = ((float)lw - 0.5f) / (float)compTexW;
+            au.tex_uv_max[1] = ((float)lh - 0.5f) / (float)compTexH;
             au._pad[0] = 0.0f;
             au._pad[1] = (float)linMode;
             [aenc setVertexBytes:&au length:sizeof(au) atIndex:0];
@@ -1927,6 +1946,10 @@ int zrMetalNative2DRenderWithPipeline(
               u.target_size[1] = (float)texH;
               u.tex_uv_scale[0] = (float)child.logic_w / (float)compTexW;
               u.tex_uv_scale[1] = (float)child.logic_h / (float)compTexH;
+              u.tex_uv_min[0] = 0.5f / (float)compTexW;
+              u.tex_uv_min[1] = 0.5f / (float)compTexH;
+              u.tex_uv_max[0] = ((float)child.logic_w - 0.5f) / (float)compTexW;
+              u.tex_uv_max[1] = ((float)child.logic_h - 0.5f) / (float)compTexH;
               u._pad[0] = 0.0f;
               u._pad[1] = (float)linMode;
               [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
@@ -2066,10 +2089,16 @@ int zrMetalNative2DRenderWithPipeline(
             u.target_origin[1] = (float)cur.origin_y;
             u.target_size[0] = (float)texW;
             u.target_size[1] = (float)texH;
+            float invPongW = 1.0f / (float)r.blurPong.width;
+            float invPongH = 1.0f / (float)r.blurPong.height;
             u.tex_uv_scale[0] = (float)sw / ((float)ds * (float)r.blurPong.width);
             u.tex_uv_scale[1] = (float)sh / ((float)ds * (float)r.blurPong.height);
             u.tex_uv_offset[0] = (float)phaseX / ((float)ds * (float)r.blurPong.width);
             u.tex_uv_offset[1] = (float)phaseY / ((float)ds * (float)r.blurPong.height);
+            u.tex_uv_min[0] = 0.5f * invPongW;
+            u.tex_uv_min[1] = 0.5f * invPongH;
+            u.tex_uv_max[0] = ((float)bw - 0.5f) * invPongW;
+            u.tex_uv_max[1] = ((float)bh - 0.5f) * invPongH;
             u._pad[0] = 0.0f;
             u._pad[1] = (float)linMode;
             [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
@@ -2085,6 +2114,10 @@ int zrMetalNative2DRenderWithPipeline(
               u.tex_uv_scale[1] = 1.0f;
               u.tex_uv_offset[0] = 0.0f;
               u.tex_uv_offset[1] = 0.0f;
+              u.tex_uv_min[0] = 0.0f;
+              u.tex_uv_min[1] = 0.0f;
+              u.tex_uv_max[0] = 0.0f;
+              u.tex_uv_max[1] = 0.0f;
               [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
               [enc setFragmentTexture:r.whiteTex atIndex:0];
               [enc drawPrimitives:MTLPrimitiveTypeTriangle
