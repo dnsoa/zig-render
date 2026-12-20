@@ -905,6 +905,28 @@ pub const FrameCompiler = struct {
                         },
                     }
                 },
+                .draw_paint => |col| {
+                    try self.emitDrawPaint(col);
+                },
+                .texture_quad => |tq| {
+                    if (tq.tex_idx >= plan.retained_textures.len) continue;
+                    const tex = plan.retained_textures[tq.tex_idx];
+                    if (tq.bg_color) |bg| {
+                        try self.emitRRectFill(tq.clip_rrect, bg, null);
+                    }
+                    var next = self.curState().*;
+                    next.has_layer = false;
+                    try self.states.append(self.gpa, next);
+                    try self.applyClipRRect(tq.clip_rrect);
+                    const src = geom.Rect{
+                        .x = 0,
+                        .y = 0,
+                        .w = @floatFromInt(tq.tex_width),
+                        .h = @floatFromInt(tq.tex_height),
+                    };
+                    try self.emitDrawTexture(tex, src, tq.dst, tq.tex_width, tq.tex_height, tq.sampling, hooks);
+                    try self.popState();
+                },
             }
         }
 

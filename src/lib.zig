@@ -120,6 +120,8 @@ pub const ExternalTextureRegistry = external_texture.ExternalTextureRegistry;
 
 pub const MAX_DAMAGE_RECTS = compositor.MAX_DAMAGE_RECTS;
 pub const LayerId = compositor.LayerId;
+pub const TextureQuadCmd = compositor.TextureQuadCmd;
+pub const TextureQuadNode = compositor.TextureQuadNode;
 pub const LayerKind = compositor.LayerKind;
 pub const LayerNode = compositor.LayerNode;
 pub const LayerTree = compositor.LayerTree;
