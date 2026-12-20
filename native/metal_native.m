@@ -1947,17 +1947,35 @@ int zrMetalNative2DRenderWithPipeline(
         // large sigmas are band-limited so 2x (sigma >= 3.5) or 4x (sigma >= 8.0, via 2x pre-downsample)
         // cuts GPU tap fetches by 8x–46x and keeps blurPing/blurPong within ZR_WARM_RT_MAX_PIXELS.
         int ds = 1;
-        // Keep downsampling only when the blur region stays aligned to the full-frame
-        // ds-pixel lattice; partial-present clipped tiles otherwise shift phase/sigma
-        // relative to full-frame rendering (#909).
+        // Align downsampling to the FULL-FRAME ds-pixel lattice (not atlas-local coords).
+        // `cur.origin == 0` only excludes nested `push_layer` offscreen targets; when `is_tile`
+        // is set, map atlas-local (gx, gy) back to full-frame via the enclosing copy region.
         int gx = cur.origin_x + sx;
         int gy = cur.origin_y + sy;
-        if (cur.origin_x == 0 && cur.origin_y == 0 &&
-            (gx % 4) == 0 && (gy % 4) == 0 && (sw % 4) == 0 && (sh % 4) == 0 &&
+        BOOL hasFullCoords = (cur.origin_x == 0 && cur.origin_y == 0);
+        int fullX = gx;
+        int fullY = gy;
+        if (hasFullCoords && is_tile) {
+          hasFullCoords = NO;
+          int cx = gx + sw / 2;
+          int cy = gy + sh / 2;
+          for (int ri = 0; ri < region_count && regions != NULL; ++ri) {
+            ZrMetalCopyRegion cr = regions[ri];
+            if (cx >= cr.src_x && cx < cr.src_x + cr.copy_w &&
+                cy >= cr.src_y && cy < cr.src_y + cr.copy_h) {
+              fullX = gx + (cr.dst_x - cr.src_x);
+              fullY = gy + (cr.dst_y - cr.src_y);
+              hasFullCoords = YES;
+              break;
+            }
+          }
+        }
+        if (hasFullCoords &&
+            ((fullX & 3) == 0) && ((fullY & 3) == 0) && ((sw & 3) == 0) && ((sh & 3) == 0) &&
             sigma >= 8.0f && sw >= 32 && sh >= 32) {
           ds = 4;
-        } else if (cur.origin_x == 0 && cur.origin_y == 0 &&
-                   (gx % 2) == 0 && (gy % 2) == 0 && (sw % 2) == 0 && (sh % 2) == 0 &&
+        } else if (hasFullCoords &&
+                   ((fullX & 1) == 0) && ((fullY & 1) == 0) && ((sw & 1) == 0) && ((sh & 1) == 0) &&
                    sigma >= 3.5f && sw >= 16 && sh >= 16) {
           ds = 2;
         }
