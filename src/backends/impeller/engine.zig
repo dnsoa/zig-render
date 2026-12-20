@@ -2568,6 +2568,10 @@ pub const Engine = struct {
         return self.caps;
     }
 
+    pub fn importInfo(self: *const Engine) ext.ImportInfo {
+        return gles_comp.queryImportInfo(self.egl_procs, self.egl_display, self.caps);
+    }
+
     pub fn destroyWindow(self: *Engine, window_id: u32) void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
