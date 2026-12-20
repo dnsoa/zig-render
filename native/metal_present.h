@@ -74,6 +74,9 @@ typedef struct ZrMetalVideoQuad {
   float clip_w;
   float clip_h;
   float radii[4]; // tl, tr, br, bl in physical px
+  uint64_t stream_id;
+  uint64_t buffer_key;
+  uint64_t now_ns;
 } ZrMetalVideoQuad;
 
 @protocol FlutterMetalDrawable <CAMetalDrawable>
@@ -132,5 +135,14 @@ void zrResolveTarget(void* layer_ptr,
                      int full_h,
                      id<MTLDevice>* out_dev,
                      MTLPixelFormat* out_fmt);
+
+typedef int (*ZrMetalStreamAliveFn)(void* ctx, uint64_t stream_id);
+void zrMetalIosurfaceCacheSweep(uint64_t now_ns, ZrMetalStreamAliveFn is_alive_fn, void* ctx);
+void zrMetalIosurfaceCacheEvictStream(uint64_t stream_id);
+void zrMetalIosurfaceCacheReset(void);
+uint64_t zrMetalIosurfaceCacheCreatedCount(void);
+uint32_t zrMetalIosurfaceCacheEntryCount(void);
+int zrIosurfaceIsInUse(void* iosurface_ptr);
+uint64_t zrIosurfaceGetId(void* iosurface_ptr);
 
 #endif // ZR_METAL_PRESENT_H

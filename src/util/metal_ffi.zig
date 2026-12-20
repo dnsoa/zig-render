@@ -62,11 +62,14 @@ pub const ZrMetalVideoQuad = extern struct {
     clip_w: f32 = 0,
     clip_h: f32 = 0,
     radii: [4]f32 = .{ 0, 0, 0, 0 },
+    stream_id: u64 = 0,
+    buffer_key: u64 = 0,
+    now_ns: u64 = 0,
 };
 
 comptime {
     if (@sizeOf(*anyopaque) == 8) {
-        std.debug.assert(@sizeOf(ZrMetalVideoQuad) == 136);
+        std.debug.assert(@sizeOf(ZrMetalVideoQuad) == 160);
     }
 }
 
@@ -184,6 +187,15 @@ pub extern fn zrIosurfaceCreateRgba16f(
     src_stride: u32,
 ) ?*anyopaque;
 pub extern fn zrIosurfaceRelease(iosurface: ?*anyopaque) void;
+pub extern fn zrIosurfaceIsInUse(iosurface: ?*anyopaque) c_int;
+pub extern fn zrIosurfaceGetId(iosurface: ?*anyopaque) u64;
+
+pub const ZrMetalStreamAliveFn = *const fn (ctx: ?*anyopaque, stream_id: u64) callconv(.c) c_int;
+pub extern fn zrMetalIosurfaceCacheSweep(now_ns: u64, is_alive_fn: ?ZrMetalStreamAliveFn, ctx: ?*anyopaque) void;
+pub extern fn zrMetalIosurfaceCacheEvictStream(stream_id: u64) void;
+pub extern fn zrMetalIosurfaceCacheReset() void;
+pub extern fn zrMetalIosurfaceCacheCreatedCount() u64;
+pub extern fn zrMetalIosurfaceCacheEntryCount() u32;
 
 pub fn formatToMetalCode(fmt: ext.BufferFormat) c_int {
     return switch (fmt) {
@@ -251,15 +263,51 @@ pub fn stageIosurfaceSubRect16f(
     return color.stageCpuSubRectToRgba16f(cpu, cs, pipeline, locked.width, locked.height, sub, dst_f16_bytes);
 }
 
-pub fn collectMetalQuadsWithPipeline(
+fn awakeNowNs(io: std.Io) u64 {
+    const ns = std.Io.Clock.awake.now(io).nanoseconds;
+    return if (ns > 0) @intCast(ns) else 1;
+}
+
+fn metalStreamAliveCallback(ctx: ?*anyopaque, stream_id_raw: u64) callconv(.c) c_int {
+    const reg: *ext.ExternalTextureRegistry = @ptrCast(@alignCast(ctx orelse return 0));
+    return if (reg.isStreamAlive(@fromBackingInt(stream_id_raw))) 1 else 0;
+}
+
+pub fn sweepIosurfaceCache(ext_reg: ?*ext.ExternalTextureRegistry, now_ns: u64) void {
+    if (comptime !is_apple_metal) return;
+    if (ext_reg) |reg| {
+        zrMetalIosurfaceCacheSweep(now_ns, &metalStreamAliveCallback, reg);
+    } else {
+        zrMetalIosurfaceCacheSweep(now_ns, null, null);
+    }
+}
+
+pub fn resetIosurfaceCache() void {
+    if (comptime !is_apple_metal) return;
+    zrMetalIosurfaceCacheReset();
+}
+
+pub fn iosurfaceCacheCreatedCount() u64 {
+    if (comptime !is_apple_metal) return 0;
+    return zrMetalIosurfaceCacheCreatedCount();
+}
+
+pub fn iosurfaceCacheEntryCount() u32 {
+    if (comptime !is_apple_metal) return 0;
+    return zrMetalIosurfaceCacheEntryCount();
+}
+
+pub fn collectMetalQuadsWithPipelineAt(
     slots: []const compositor.PlannedExternalSlot,
     paint_scale: f32,
     pipeline: geom.ColorPipeline,
     window_id: u32,
     frame_seq: u64,
     ext_reg: ?*ext.ExternalTextureRegistry,
+    now_ns: u64,
     out_quads: []ZrMetalVideoQuad,
 ) usize {
+    sweepIosurfaceCache(ext_reg, now_ns);
     const reg = ext_reg orelse return 0;
     const scale = if (std.math.isFinite(paint_scale) and paint_scale > 0) paint_scale else 1.0;
     var count: usize = 0;
@@ -270,6 +318,7 @@ pub fn collectMetalQuadsWithPipeline(
         if (count >= out_quads.len) break;
         const acq = reg.acquireForPresent(es.cmd.stream, window_id, frame_seq) orelse continue;
         const frame = acq.frame;
+        const stream_id: u64 = @backingInt(es.cmd.stream);
 
         var base = ZrMetalVideoQuad{
             .tex_w = frame.width,
@@ -289,20 +338,32 @@ pub fn collectMetalQuadsWithPipeline(
             .dst_y = es.world_rect.y * scale,
             .dst_w = es.world_rect.w * scale,
             .dst_h = es.world_rect.h * scale,
+            .stream_id = stream_id,
+            .now_ns = now_ns,
         };
 
         switch (frame.buffer) {
             .iosurface => |ios| {
                 base.iosurface = ios.surface;
                 base.format = formatToMetalCode(ios.format);
+                base.buffer_key = ios.buffer_key;
+                if (comptime is_apple_metal) {
+                    if (ios.buffer_key == 0) {
+                        zrMetalIosurfaceCacheEvictStream(stream_id);
+                    }
+                }
             },
             .cpu => |cpu| {
+                if (comptime is_apple_metal) {
+                    zrMetalIosurfaceCacheEvictStream(stream_id);
+                }
                 if (cpu.planes[0].len == 0) continue;
                 base.cpu_plane0 = cpu.planes[0].ptr;
                 base.cpu_plane1 = if (cpu.planes[1].len > 0) cpu.planes[1].ptr else null;
                 base.stride0 = cpu.strides[0];
                 base.stride1 = cpu.strides[1];
                 base.format = formatToMetalCode(cpu.format);
+                base.buffer_key = 0;
             },
             else => continue,
         }
@@ -325,6 +386,19 @@ pub fn collectMetalQuadsWithPipeline(
         }
     }
     return count;
+}
+
+pub fn collectMetalQuadsWithPipeline(
+    slots: []const compositor.PlannedExternalSlot,
+    paint_scale: f32,
+    pipeline: geom.ColorPipeline,
+    window_id: u32,
+    frame_seq: u64,
+    ext_reg: ?*ext.ExternalTextureRegistry,
+    out_quads: []ZrMetalVideoQuad,
+) usize {
+    const now_ns: u64 = if (ext_reg) |reg| awakeNowNs(reg.io) else 0;
+    return collectMetalQuadsWithPipelineAt(slots, paint_scale, pipeline, window_id, frame_seq, ext_reg, now_ns, out_quads);
 }
 
 pub fn collectMetalQuads(
@@ -440,6 +514,18 @@ pub const TestIosurface = struct {
         const h = zrIosurfaceCreateRgba16f(width, height, rgba16f.ptr, stride) orelse
             return error.IosurfaceCreateFailed;
         return .{ .handle = h };
+    }
+
+    pub fn bufferKey(self: TestIosurface) u64 {
+        if (comptime !is_apple_metal) return 0;
+        const h = self.handle orelse return 0;
+        return zrIosurfaceGetId(h);
+    }
+
+    pub fn isInUse(self: TestIosurface) bool {
+        if (comptime !is_apple_metal) return false;
+        const h = self.handle orelse return false;
+        return zrIosurfaceIsInUse(h) != 0;
     }
 
     pub fn deinit(self: *TestIosurface) void {

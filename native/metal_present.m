@@ -9,8 +9,11 @@
 #import <QuartzCore/QuartzCore.h>
 #import <TargetConditionals.h>
 #import <objc/runtime.h>
+#include <os/lock.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
+#include <time.h>
 #import "metal_present.h"
 
 extern void* objc_autoreleasePoolPush(void);
@@ -37,7 +40,7 @@ typedef struct ZrShaderQuadParams {
 } ZrShaderQuadParams;
 
 _Static_assert(sizeof(ZrShaderQuadParams) == 112, "ZrShaderQuadParams must be 112 bytes");
-_Static_assert(sizeof(ZrMetalVideoQuad) == 136, "ZrMetalVideoQuad must be 136 bytes");
+_Static_assert(sizeof(ZrMetalVideoQuad) == 160, "ZrMetalVideoQuad must be 160 bytes");
 
 static NSString* const kZrCompositorMslSource = @
     "#include <metal_stdlib>\n"
@@ -558,27 +561,378 @@ static id<MTLTexture> zrEnsureCpuTex(id<MTLDevice> dev,
   return tex;
 }
 
+#define ZR_IOSURFACE_CACHE_CAP 32
+#define ZR_IOSURFACE_CACHE_MAX_PER_STREAM 4
+#define ZR_IOSURFACE_CACHE_IDLE_TTL_NS 500000000ULL
+
+typedef struct ZrIosurfaceCacheMeta {
+  BOOL occupied;
+  uint64_t device_registry_id;
+  uint64_t stream_id;
+  uint64_t buffer_key;
+  uint32_t width;
+  uint32_t height;
+  int format;
+  int32_t mode;
+  uint64_t last_hit_ns;
+  uint64_t last_hit_seq;
+} ZrIosurfaceCacheMeta;
+
+typedef struct ZrPinnedIosurfaces {
+  IOSurfaceRef surfs[ZR_MAX_VIDEO_QUADS];
+  int count;
+} ZrPinnedIosurfaces;
+
+static os_unfair_lock gZrIosCacheLock = OS_UNFAIR_LOCK_INIT;
+static ZrIosurfaceCacheMeta gZrIosCacheMeta[ZR_IOSURFACE_CACHE_CAP];
+static id<MTLTexture> gZrIosCacheTex0[ZR_IOSURFACE_CACHE_CAP];
+static id<MTLTexture> gZrIosCacheTex1[ZR_IOSURFACE_CACHE_CAP];
+static atomic_uint gZrIosCacheCount = 0;
+static atomic_uint_fast64_t gZrIosCacheCreatedCount = 0;
+static uint64_t gZrIosCacheHitSeq = 0;
+
+static dispatch_group_t zrInFlightIosPinGroup(void) {
+  static dispatch_once_t once;
+  static dispatch_group_t group = nil;
+  dispatch_once(&once, ^{
+    group = dispatch_group_create();
+  });
+  return group;
+}
+
+static uint64_t zrMonotonicNowNs(void) {
+  uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+  return ns != 0 ? ns : 1ULL;
+}
+
+// Keep textures alive outside the spin lock while decrementing ARC refs.
+static void zrIosCacheClearSlotLocked(int idx,
+                                      id<MTLTexture> __strong* outRel,
+                                      int* outRelCount,
+                                      int maxRel) {
+  if (!gZrIosCacheMeta[idx].occupied) return;
+  if (gZrIosCacheTex0[idx] != nil && *outRelCount < maxRel) {
+    outRel[(*outRelCount)++] = gZrIosCacheTex0[idx];
+  }
+  if (gZrIosCacheTex1[idx] != nil && gZrIosCacheTex1[idx] != gZrIosCacheTex0[idx] &&
+      *outRelCount < maxRel) {
+    outRel[(*outRelCount)++] = gZrIosCacheTex1[idx];
+  }
+  gZrIosCacheTex0[idx] = nil;
+  gZrIosCacheTex1[idx] = nil;
+  memset(&gZrIosCacheMeta[idx], 0, sizeof(gZrIosCacheMeta[idx]));
+  atomic_fetch_sub_explicit(&gZrIosCacheCount, 1u, memory_order_release);
+}
+
+void zrMetalIosurfaceCacheEvictStream(uint64_t stream_id) {
+  if (stream_id == 0 || atomic_load_explicit(&gZrIosCacheCount, memory_order_acquire) == 0) {
+    return;
+  }
+  @autoreleasepool {
+    id<MTLTexture> toRelease[ZR_IOSURFACE_CACHE_CAP * 2];
+    int relCount = 0;
+    os_unfair_lock_lock(&gZrIosCacheLock);
+    for (int i = 0; i < ZR_IOSURFACE_CACHE_CAP; ++i) {
+      if (gZrIosCacheMeta[i].occupied && gZrIosCacheMeta[i].stream_id == stream_id) {
+        zrIosCacheClearSlotLocked(i, toRelease, &relCount, ZR_IOSURFACE_CACHE_CAP * 2);
+      }
+    }
+    os_unfair_lock_unlock(&gZrIosCacheLock);
+    for (int i = 0; i < relCount; ++i) {
+      toRelease[i] = nil;
+    }
+  }
+}
+
+void zrMetalIosurfaceCacheSweep(uint64_t now_ns, ZrMetalStreamAliveFn is_alive_fn, void* ctx) {
+  if (atomic_load_explicit(&gZrIosCacheCount, memory_order_acquire) == 0) return;
+  uint64_t now = (now_ns != 0) ? now_ns : zrMonotonicNowNs();
+  @autoreleasepool {
+    id<MTLTexture> toRelease[ZR_IOSURFACE_CACHE_CAP * 2];
+    int relCount = 0;
+    uint64_t uniqueStreams[ZR_IOSURFACE_CACHE_CAP];
+    int streamCount = 0;
+
+    os_unfair_lock_lock(&gZrIosCacheLock);
+    for (int i = 0; i < ZR_IOSURFACE_CACHE_CAP; ++i) {
+      if (!gZrIosCacheMeta[i].occupied) continue;
+      uint64_t lastHit = gZrIosCacheMeta[i].last_hit_ns;
+      if (now > lastHit && (now - lastHit) > ZR_IOSURFACE_CACHE_IDLE_TTL_NS) {
+        zrIosCacheClearSlotLocked(i, toRelease, &relCount, ZR_IOSURFACE_CACHE_CAP * 2);
+        continue;
+      }
+      uint64_t sid = gZrIosCacheMeta[i].stream_id;
+      if (is_alive_fn != NULL && sid != 0) {
+        BOOL seen = NO;
+        for (int k = 0; k < streamCount; ++k) {
+          if (uniqueStreams[k] == sid) {
+            seen = YES;
+            break;
+          }
+        }
+        if (!seen && streamCount < ZR_IOSURFACE_CACHE_CAP) {
+          uniqueStreams[streamCount++] = sid;
+        }
+      }
+    }
+    os_unfair_lock_unlock(&gZrIosCacheLock);
+
+    for (int i = 0; i < relCount; ++i) {
+      toRelease[i] = nil;
+    }
+
+    if (is_alive_fn != NULL && streamCount > 0) {
+      uint64_t deadStreams[ZR_IOSURFACE_CACHE_CAP];
+      int deadCount = 0;
+      for (int k = 0; k < streamCount; ++k) {
+        if (is_alive_fn(ctx, uniqueStreams[k]) == 0) {
+          deadStreams[deadCount++] = uniqueStreams[k];
+        }
+      }
+      if (deadCount > 0) {
+        relCount = 0;
+        os_unfair_lock_lock(&gZrIosCacheLock);
+        for (int i = 0; i < ZR_IOSURFACE_CACHE_CAP; ++i) {
+          if (!gZrIosCacheMeta[i].occupied) continue;
+          uint64_t sid = gZrIosCacheMeta[i].stream_id;
+          for (int d = 0; d < deadCount; ++d) {
+            if (sid == deadStreams[d]) {
+              zrIosCacheClearSlotLocked(i, toRelease, &relCount, ZR_IOSURFACE_CACHE_CAP * 2);
+              break;
+            }
+          }
+        }
+        os_unfair_lock_unlock(&gZrIosCacheLock);
+        for (int i = 0; i < relCount; ++i) {
+          toRelease[i] = nil;
+        }
+      }
+    }
+  }
+}
+
+void zrMetalIosurfaceCacheReset(void) {
+  @autoreleasepool {
+    id<MTLTexture> toRelease[ZR_IOSURFACE_CACHE_CAP * 2];
+    int relCount = 0;
+    os_unfair_lock_lock(&gZrIosCacheLock);
+    for (int i = 0; i < ZR_IOSURFACE_CACHE_CAP; ++i) {
+      if (gZrIosCacheMeta[i].occupied) {
+        zrIosCacheClearSlotLocked(i, toRelease, &relCount, ZR_IOSURFACE_CACHE_CAP * 2);
+      }
+    }
+    gZrIosCacheHitSeq = 0;
+    os_unfair_lock_unlock(&gZrIosCacheLock);
+    atomic_store_explicit(&gZrIosCacheCreatedCount, 0, memory_order_release);
+    for (int i = 0; i < relCount; ++i) {
+      toRelease[i] = nil;
+    }
+  }
+}
+
+uint64_t zrMetalIosurfaceCacheCreatedCount(void) {
+  return (uint64_t)atomic_load_explicit(&gZrIosCacheCreatedCount, memory_order_acquire);
+}
+
+uint32_t zrMetalIosurfaceCacheEntryCount(void) {
+  return (uint32_t)atomic_load_explicit(&gZrIosCacheCount, memory_order_acquire);
+}
+
+static BOOL zrIosCacheLookup(uint64_t devId,
+                             uint64_t streamId,
+                             uint64_t bufferKey,
+                             uint32_t w,
+                             uint32_t h,
+                             int format,
+                             uint64_t nowNs,
+                             id<MTLTexture> __strong* outTex0,
+                             id<MTLTexture> __strong* outTex1,
+                             int32_t* outMode) {
+  id<MTLTexture> toRelease[ZR_IOSURFACE_CACHE_CAP * 2];
+  int relCount = 0;
+  id<MTLTexture> hit0 = nil;
+  id<MTLTexture> hit1 = nil;
+  int32_t hitMode = 0;
+
+  os_unfair_lock_lock(&gZrIosCacheLock);
+  for (int i = 0; i < ZR_IOSURFACE_CACHE_CAP; ++i) {
+    if (!gZrIosCacheMeta[i].occupied) continue;
+    ZrIosurfaceCacheMeta* m = &gZrIosCacheMeta[i];
+    if (streamId != 0 && m->stream_id == streamId &&
+        (m->device_registry_id != devId || m->width != w || m->height != h || m->format != format)) {
+      zrIosCacheClearSlotLocked(i, toRelease, &relCount, ZR_IOSURFACE_CACHE_CAP * 2);
+      continue;
+    }
+    if (hit0 == nil && m->device_registry_id == devId && m->stream_id == streamId &&
+        m->buffer_key == bufferKey && m->width == w && m->height == h && m->format == format) {
+      m->last_hit_ns = nowNs;
+      m->last_hit_seq = ++gZrIosCacheHitSeq;
+      hit0 = gZrIosCacheTex0[i];
+      hit1 = gZrIosCacheTex1[i];
+      hitMode = m->mode;
+    }
+  }
+  os_unfair_lock_unlock(&gZrIosCacheLock);
+
+  for (int i = 0; i < relCount; ++i) {
+    toRelease[i] = nil;
+  }
+  if (hit0 != nil && hit1 != nil) {
+    *outTex0 = hit0;
+    *outTex1 = hit1;
+    *outMode = hitMode;
+    return YES;
+  }
+  return NO;
+}
+
+static void zrIosCacheInsert(uint64_t devId,
+                             uint64_t streamId,
+                             uint64_t bufferKey,
+                             uint32_t w,
+                             uint32_t h,
+                             int format,
+                             int32_t mode,
+                             uint64_t nowNs,
+                             id<MTLTexture> tex0,
+                             id<MTLTexture> tex1) {
+  id<MTLTexture> toRelease[4];
+  int relCount = 0;
+
+  os_unfair_lock_lock(&gZrIosCacheLock);
+  int target = -1;
+  int emptySlot = -1;
+  int streamCount = 0;
+  int streamOldest = -1;
+  int globalOldest = -1;
+
+  for (int i = 0; i < ZR_IOSURFACE_CACHE_CAP; ++i) {
+    if (!gZrIosCacheMeta[i].occupied) {
+      if (emptySlot < 0) emptySlot = i;
+      continue;
+    }
+    ZrIosurfaceCacheMeta* m = &gZrIosCacheMeta[i];
+    if (m->device_registry_id == devId && m->stream_id == streamId &&
+        m->buffer_key == bufferKey && m->width == w && m->height == h && m->format == format) {
+      target = i;
+      break;
+    }
+    if (globalOldest < 0 ||
+        m->last_hit_ns < gZrIosCacheMeta[globalOldest].last_hit_ns ||
+        (m->last_hit_ns == gZrIosCacheMeta[globalOldest].last_hit_ns &&
+         m->last_hit_seq < gZrIosCacheMeta[globalOldest].last_hit_seq)) {
+      globalOldest = i;
+    }
+    if (streamId != 0 && m->stream_id == streamId) {
+      streamCount += 1;
+      if (streamOldest < 0 ||
+          m->last_hit_ns < gZrIosCacheMeta[streamOldest].last_hit_ns ||
+          (m->last_hit_ns == gZrIosCacheMeta[streamOldest].last_hit_ns &&
+           m->last_hit_seq < gZrIosCacheMeta[streamOldest].last_hit_seq)) {
+        streamOldest = i;
+      }
+    }
+  }
+
+  if (target < 0) {
+    if (streamId != 0 && streamCount >= ZR_IOSURFACE_CACHE_MAX_PER_STREAM && streamOldest >= 0) {
+      target = streamOldest;
+    } else if (emptySlot >= 0) {
+      target = emptySlot;
+    } else {
+      target = (globalOldest >= 0) ? globalOldest : 0;
+    }
+  }
+
+  if (gZrIosCacheMeta[target].occupied) {
+    zrIosCacheClearSlotLocked(target, toRelease, &relCount, 4);
+  }
+  gZrIosCacheMeta[target] = (ZrIosurfaceCacheMeta){
+      .occupied = YES,
+      .device_registry_id = devId,
+      .stream_id = streamId,
+      .buffer_key = bufferKey,
+      .width = w,
+      .height = h,
+      .format = format,
+      .mode = mode,
+      .last_hit_ns = nowNs,
+      .last_hit_seq = ++gZrIosCacheHitSeq,
+  };
+  gZrIosCacheTex0[target] = tex0;
+  gZrIosCacheTex1[target] = tex1;
+  atomic_fetch_add_explicit(&gZrIosCacheCount, 1u, memory_order_release);
+  os_unfair_lock_unlock(&gZrIosCacheLock);
+
+  for (int i = 0; i < relCount; ++i) {
+    toRelease[i] = nil;
+  }
+}
+
+static void zrPinInFlightIosurfaces(id<MTLCommandBuffer> cb, const ZrPinnedIosurfaces* pinned) {
+  if (cb == nil || pinned == NULL || pinned->count <= 0) return;
+  ZrPinnedIosurfaces captured = *pinned;
+  dispatch_group_t group = zrInFlightIosPinGroup();
+  for (int i = 0; i < captured.count; ++i) {
+    // Retain alongside useCount so completedHandler never touches a released IOSurface.
+    CFRetain(captured.surfs[i]);
+    IOSurfaceIncrementUseCount(captured.surfs[i]);
+  }
+  dispatch_group_enter(group);
+  [cb addCompletedHandler:^(__unused id<MTLCommandBuffer> completedCb) {
+    for (int i = 0; i < captured.count; ++i) {
+      IOSurfaceDecrementUseCount(captured.surfs[i]);
+      CFRelease(captured.surfs[i]);
+    }
+    dispatch_group_leave(group);
+  }];
+}
+
 static BOOL zrBindQuadTextures(id<MTLDevice> dev,
                                const ZrMetalVideoQuad* q,
                                id<MTLTexture> __strong* cache0,
                                id<MTLTexture> __strong* cache1,
-                               id<MTLTexture>* outTex0,
-                               id<MTLTexture>* outTex1,
+                               id<MTLTexture> __strong* outTex0,
+                               id<MTLTexture> __strong* outTex1,
                                int32_t* outMode) {
   if (q->iosurface != NULL) {
     IOSurfaceRef surf = (IOSurfaceRef)q->iosurface;
-    if ((q->format == ZR_FMT_NV12 || q->format == ZR_FMT_P010) && IOSurfaceGetPlaneCount(surf) >= 2) {
-      size_t yW = IOSurfaceGetWidthOfPlane(surf, 0);
-      size_t yH = IOSurfaceGetHeightOfPlane(surf, 0);
-      size_t uvW = IOSurfaceGetWidthOfPlane(surf, 1);
-      size_t uvH = IOSurfaceGetHeightOfPlane(surf, 1);
-      if (yW == 0 || yH == 0 || uvW == 0 || uvH == 0) return NO;
+    BOOL isBiplanar =
+        ((q->format == ZR_FMT_NV12 || q->format == ZR_FMT_P010) && IOSurfaceGetPlaneCount(surf) >= 2);
+    size_t w0 = isBiplanar ? IOSurfaceGetWidthOfPlane(surf, 0) : IOSurfaceGetWidth(surf);
+    size_t h0 = isBiplanar ? IOSurfaceGetHeightOfPlane(surf, 0) : IOSurfaceGetHeight(surf);
+    size_t uvW = isBiplanar ? IOSurfaceGetWidthOfPlane(surf, 1) : 0;
+    size_t uvH = isBiplanar ? IOSurfaceGetHeightOfPlane(surf, 1) : 0;
+    if (w0 == 0 || h0 == 0 || (isBiplanar && (uvW == 0 || uvH == 0))) return NO;
 
+    uint64_t devId = dev.registryID;
+    uint64_t nowNs = (q->now_ns != 0) ? q->now_ns : zrMonotonicNowNs();
+    if (q->buffer_key == 0) {
+      if (q->stream_id != 0) {
+        zrMetalIosurfaceCacheEvictStream(q->stream_id);
+      }
+    } else if (zrIosCacheLookup(devId,
+                                q->stream_id,
+                                q->buffer_key,
+                                (uint32_t)w0,
+                                (uint32_t)h0,
+                                q->format,
+                                nowNs,
+                                outTex0,
+                                outTex1,
+                                outMode)) {
+      return YES;
+    }
+
+    id<MTLTexture> t0 = nil;
+    id<MTLTexture> t1 = nil;
+    int32_t mode = 0;
+    if (isBiplanar) {
       BOOL isP010 = (q->format == ZR_FMT_P010);
       MTLTextureDescriptor* yDesc =
           [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(isP010 ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm)
-                                                             width:yW
-                                                            height:yH
+                                                             width:w0
+                                                            height:h0
                                                          mipmapped:NO];
       yDesc.usage = MTLTextureUsageShaderRead;
       MTLTextureDescriptor* uvDesc =
@@ -588,38 +942,52 @@ static BOOL zrBindQuadTextures(id<MTLDevice> dev,
                                                          mipmapped:NO];
       uvDesc.usage = MTLTextureUsageShaderRead;
 
-      id<MTLTexture> yTex = [dev newTextureWithDescriptor:yDesc iosurface:surf plane:0];
-      id<MTLTexture> uvTex = [dev newTextureWithDescriptor:uvDesc iosurface:surf plane:1];
-      if (yTex == nil || uvTex == nil) return NO;
-      *outTex0 = yTex;
-      *outTex1 = uvTex;
-      *outMode = isP010 ? 3 : 1;
-      return YES;
+      t0 = [dev newTextureWithDescriptor:yDesc iosurface:surf plane:0];
+      t1 = [dev newTextureWithDescriptor:uvDesc iosurface:surf plane:1];
+      if (t0 == nil || t1 == nil) return NO;
+      atomic_fetch_add_explicit(&gZrIosCacheCreatedCount, 2, memory_order_relaxed);
+      mode = isP010 ? 3 : 1;
+    } else {
+      MTLPixelFormat mfmt = MTLPixelFormatBGRA8Unorm;
+      if (q->format == ZR_FMT_RGBA8) {
+        mfmt = MTLPixelFormatRGBA8Unorm;
+      } else if (q->format == ZR_FMT_RGBA16F) {
+        mfmt = MTLPixelFormatRGBA16Float;
+      }
+      MTLTextureDescriptor* desc =
+          [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:mfmt
+                                                             width:w0
+                                                            height:h0
+                                                         mipmapped:NO];
+      desc.usage = MTLTextureUsageShaderRead;
+      t0 = [dev newTextureWithDescriptor:desc iosurface:surf plane:0];
+      if (t0 == nil) return NO;
+      atomic_fetch_add_explicit(&gZrIosCacheCreatedCount, 1, memory_order_relaxed);
+      t1 = t0;
+      mode = 0;
     }
 
-    size_t w = IOSurfaceGetWidth(surf);
-    size_t h = IOSurfaceGetHeight(surf);
-    if (w == 0 || h == 0) return NO;
-    MTLPixelFormat mfmt = MTLPixelFormatBGRA8Unorm;
-    if (q->format == ZR_FMT_RGBA8) {
-      mfmt = MTLPixelFormatRGBA8Unorm;
-    } else if (q->format == ZR_FMT_RGBA16F) {
-      mfmt = MTLPixelFormatRGBA16Float;
+    if (q->buffer_key != 0) {
+      zrIosCacheInsert(devId,
+                       q->stream_id,
+                       q->buffer_key,
+                       (uint32_t)w0,
+                       (uint32_t)h0,
+                       q->format,
+                       mode,
+                       nowNs,
+                       t0,
+                       t1);
     }
-    MTLTextureDescriptor* desc =
-        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:mfmt
-                                                           width:w
-                                                          height:h
-                                                       mipmapped:NO];
-    desc.usage = MTLTextureUsageShaderRead;
-    id<MTLTexture> tex = [dev newTextureWithDescriptor:desc iosurface:surf plane:0];
-    if (tex == nil) return NO;
-    *outTex0 = tex;
-    *outTex1 = tex;
-    *outMode = 0;
+    *outTex0 = t0;
+    *outTex1 = t1;
+    *outMode = mode;
     return YES;
   }
 
+  if (q->stream_id != 0) {
+    zrMetalIosurfaceCacheEvictStream(q->stream_id);
+  }
   if (q->cpu_plane0 == NULL || q->tex_w == 0 || q->tex_h == 0) return NO;
   if (q->format == ZR_FMT_NV12 || q->format == ZR_FMT_P010) {
     if (q->cpu_plane1 == NULL || q->tex_w < 2 || q->tex_h < 2) return NO;
@@ -684,7 +1052,8 @@ static BOOL zrBindQuadTextures(id<MTLDevice> dev,
               forceLinearDst:(BOOL)forceLinearDst
                        uiTex:(id<MTLTexture>)uiTex
                   uiIsLinear:(BOOL)uiIsLinear
-               uiDstTransfer:(int)uiDstTransfer {
+               uiDstTransfer:(int)uiDstTransfer
+                   outPinned:(ZrPinnedIosurfaces*)outPinned {
   [enc setRenderPipelineState:pso];
   MTLViewport vp = {0.0, 0.0, (double)_fullWidth, (double)_fullHeight, 0.0, 1.0};
   [enc setViewport:vp];
@@ -707,6 +1076,19 @@ static BOOL zrBindQuadTextures(id<MTLDevice> dev,
     id<MTLTexture> __strong* c0 = (i < ZR_CPU_VID_SLOTS) ? &_cpuVidTex0[vidRing][i] : NULL;
     id<MTLTexture> __strong* c1 = (i < ZR_CPU_VID_SLOTS) ? &_cpuVidTex1[vidRing][i] : NULL;
     if (!zrBindQuadTextures(dev, q, c0, c1, &t0, &t1, &mode)) continue;
+    if (q->iosurface != NULL && outPinned != NULL) {
+      IOSurfaceRef surf = (IOSurfaceRef)q->iosurface;
+      BOOL seen = NO;
+      for (int k = 0; k < outPinned->count; ++k) {
+        if (outPinned->surfs[k] == surf) {
+          seen = YES;
+          break;
+        }
+      }
+      if (!seen && outPinned->count < ZR_MAX_VIDEO_QUADS) {
+        outPinned->surfs[outPinned->count++] = surf;
+      }
+    }
 
     ZrShaderQuadParams p;
     memset(&p, 0, sizeof(p));
@@ -771,6 +1153,8 @@ static BOOL zrBindQuadTextures(id<MTLDevice> dev,
   if (cb == nil || dstTex == nil || _backingTexture == nil || !_backingValid) return NO;
   if (![self ensurePipelineForDevice:dstTex.device format:dstTex.pixelFormat]) return NO;
 
+  ZrPinnedIosurfaces pinned;
+  pinned.count = 0;
   BOOL hasQuads = (quads != NULL && quadCount > 0);
   BOOL twoStepLinear = hasQuads && (_backingLinearMode != 0) && (_dstTransfer != 1);
 
@@ -793,7 +1177,8 @@ static BOOL zrBindQuadTextures(id<MTLDevice> dev,
                 forceLinearDst:YES
                          uiTex:_backingTexture
                     uiIsLinear:YES
-                 uiDstTransfer:1];
+                 uiDstTransfer:1
+                     outPinned:&pinned];
     [encLin endEncoding];
 
     MTLRenderPassDescriptor* rpOut = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -811,8 +1196,10 @@ static BOOL zrBindQuadTextures(id<MTLDevice> dev,
                 forceLinearDst:NO
                          uiTex:_linearCompTexture
                     uiIsLinear:YES
-                 uiDstTransfer:_dstTransfer];
+                 uiDstTransfer:_dstTransfer
+                     outPinned:NULL];
     [encOut endEncoding];
+    zrPinInFlightIosurfaces(cb, &pinned);
     return YES;
   }
 
@@ -833,8 +1220,10 @@ static BOOL zrBindQuadTextures(id<MTLDevice> dev,
               forceLinearDst:NO
                        uiTex:_backingTexture
                   uiIsLinear:(_backingLinearMode != 0)
-               uiDstTransfer:_dstTransfer];
+               uiDstTransfer:_dstTransfer
+                   outPinned:&pinned];
   [enc endEncoding];
+  zrPinInFlightIosurfaces(cb, &pinned);
   return YES;
 }
 
@@ -1056,6 +1445,8 @@ static BOOL zrWaitOffscreenCompleted(ZrOffscreenMetalDrawable* d, id<MTLTexture>
   id<MTLCommandBuffer> wait_cb = d.waitCommandBuffer;
   if (wait_cb != nil) {
     [wait_cb waitUntilCompleted];
+    // Drain async completedHandler blocks so IOSurfaceDecrementUseCount finishes before readback returns.
+    dispatch_group_wait(zrInFlightIosPinGroup(), dispatch_time(DISPATCH_TIME_NOW, 1000000000LL));
     if (wait_cb.status == MTLCommandBufferStatusError) {
       d.waitCommandBuffer = nil;
       return NO;
@@ -1744,4 +2135,14 @@ void* zrIosurfaceCreateRgba16f(uint32_t width,
 
 void zrIosurfaceRelease(void* iosurface_ptr) {
   if (iosurface_ptr != NULL) CFRelease((CFTypeRef)iosurface_ptr);
+}
+
+int zrIosurfaceIsInUse(void* iosurface_ptr) {
+  if (iosurface_ptr == NULL) return 0;
+  return IOSurfaceIsInUse((IOSurfaceRef)iosurface_ptr) ? 1 : 0;
+}
+
+uint64_t zrIosurfaceGetId(void* iosurface_ptr) {
+  if (iosurface_ptr == NULL) return 0;
+  return (uint64_t)IOSurfaceGetID((IOSurfaceRef)iosurface_ptr);
 }

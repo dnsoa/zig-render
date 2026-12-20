@@ -6287,6 +6287,400 @@ test "Issue #47: Engine.renderOffscreenRgba unified readback parity (premul & st
     }
 }
 
+test "Metal IOSurface 500ms TTL import cache, 24fps+120Hz hit rate, triple eviction, and useCount balance" {
+    if (comptime !is_apple_metal) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    metal_ffi.resetIosurfaceCache();
+    defer metal_ffi.resetIosurfaceCache();
+
+    var engine = try Engine.init(gpa, io, .metal);
+    defer engine.deinit();
+    var offscreen = try OffscreenTarget.initMetal(160, 120);
+    defer offscreen.deinit();
+
+    var ext_reg = ext.ExternalTextureRegistry.init(gpa, io);
+    defer ext_reg.deinit();
+    const stream = try ext_reg.register();
+    var stream_alive = true;
+    defer if (stream_alive) ext_reg.unregister(stream);
+
+    const NoOp = struct {
+        fn release(_: ?*anyopaque) callconv(.c) void {}
+    };
+
+    const yuv_colors = [5][3]u8{
+        .{ 173, 42, 26 },
+        .{ 63, 102, 240 },
+        .{ 32, 240, 118 },
+        .{ 219, 16, 138 },
+        .{ 145, 190, 90 },
+    };
+    var ring: [5]TestIosurface = undefined;
+    var ring_init: usize = 0;
+    defer for (0..ring_init) |k| ring[k].deinit();
+    for (0..5) |k| {
+        const y_plane: [64 * 64]u8 = @splat(yuv_colors[k][0]);
+        var uv_plane: [64 * 32]u8 = undefined;
+        var idx: usize = 0;
+        while (idx < uv_plane.len) : (idx += 2) {
+            uv_plane[idx] = yuv_colors[k][1];
+            uv_plane[idx + 1] = yuv_colors[k][2];
+        }
+        ring[k] = try TestIosurface.initNv12(64, 64, &y_plane, 64, &uv_plane, 64);
+        ring_init += 1;
+        try std.testing.expect(ring[k].bufferKey() != 0);
+    }
+
+    const y_resized: [96 * 64]u8 = @splat(173);
+    var uv_resized: [96 * 32]u8 = undefined;
+    {
+        var idx: usize = 0;
+        while (idx < uv_resized.len) : (idx += 2) {
+            uv_resized[idx] = 42;
+            uv_resized[idx + 1] = 26;
+        }
+    }
+    var surf_resized = try TestIosurface.initNv12(96, 64, &y_resized, 96, &uv_resized, 96);
+    defer surf_resized.deinit();
+
+    const viewport = geom.Rect{ .x = 0, .y = 0, .w = 160, .h = 120 };
+    const video_box = geom.Rect{ .x = 16, .y = 16, .w = 96, .h = 72 };
+    const badge_rect = geom.Rect{ .x = 124, .y = 16, .w = 24, .h = 24 };
+
+    var bg_rec = canvas.Recorder.init(gpa, viewport);
+    defer bg_rec.deinit();
+    try bg_rec.fillRect(viewport, geom.Color.hex(0x0F172A));
+    var bg_dl = try bg_rec.finish();
+    defer bg_dl.release();
+
+    var badge_rec = canvas.Recorder.init(gpa, badge_rect);
+    defer badge_rec.deinit();
+    try badge_rec.fillRect(badge_rect, geom.Color.hex(0x38BDF8));
+    var badge_dl = try badge_rec.finish();
+    defer badge_dl.release();
+
+    const readback = try gpa.alloc(u8, 160 * 120 * 4);
+    defer gpa.free(readback);
+
+    var tree: compositor.LayerTree = .{};
+    defer tree.deinit(gpa);
+    var tracker: compositor.DamageTracker = .{};
+    defer tracker.deinit(gpa);
+
+    var frame_seq: u64 = 1;
+    var badge_gen: u32 = 1;
+
+    for (0..8) |vframe| {
+        const slot_idx = vframe % 4;
+        try std.testing.expect(ext_reg.publish(stream, .{
+            .width = 64,
+            .height = 64,
+            .color_space = .{ .matrix = .bt709, .range = .limited },
+            .buffer = .{ .iosurface = .{
+                .surface = ring[slot_idx].handle.?,
+                .format = .nv12,
+                .buffer_key = ring[slot_idx].bufferKey(),
+            } },
+            .release = NoOp.release,
+        }));
+        for (0..5) |ui_tick| {
+            if (ui_tick > 0) badge_gen += 1;
+            tree.clear();
+            const root = try tree.addRoot(gpa);
+            _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = bg_dl, .local_bounds = viewport, .dl_gen = 1 });
+            const clip = try tree.addClipRRect(gpa, root, 2, .{ .rect = video_box, .radii = geom.CornerRadii.all(8) });
+            _ = try tree.addExternalTexture(gpa, clip, 3, .{
+                .cmd = .{ .stream = stream, .dst = video_box },
+                .frame_gen = ext_reg.frameGen(stream),
+            });
+            _ = try tree.addDisplayList(gpa, root, 4, .{ .dl = badge_dl, .local_bounds = badge_rect, .dl_gen = badge_gen });
+
+            const dmg = try tracker.compute(gpa, &tree, viewport);
+            var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, viewport, 1.0);
+            defer plan.deinit(gpa);
+            try std.testing.expect(engine.presentPlan(90, offscreen.presentTarget(), 160, 120, frame_seq, &plan, &ext_reg));
+            ext_reg.onFramePresented(90, frame_seq);
+            frame_seq += 1;
+        }
+        if (vframe == 3) {
+            try std.testing.expectEqual(@as(u32, 4), metal_ffi.iosurfaceCacheEntryCount());
+            try std.testing.expectEqual(@as(u64, 8), metal_ffi.iosurfaceCacheCreatedCount());
+        }
+    }
+    try std.testing.expectEqual(@as(u64, 8), metal_ffi.iosurfaceCacheCreatedCount());
+    try std.testing.expect(offscreen.readRgba(readback));
+    for (0..4) |k| try std.testing.expect(!ring[k].isInUse());
+
+    metal_ffi.resetIosurfaceCache();
+    const backing2 = engine.slots.items[0].backing.metal;
+    const t_base: u64 = 10_000_000_000;
+    const step_120hz: u64 = 8_333_333;
+    var sim_now: u64 = t_base;
+    var created_after_4: u64 = 0;
+
+    for (0..16) |vframe| {
+        const slot_idx = vframe % 4;
+        try std.testing.expect(ext_reg.publish(stream, .{
+            .width = 64,
+            .height = 64,
+            .color_space = .{ .matrix = .bt709, .range = .limited },
+            .buffer = .{ .iosurface = .{
+                .surface = ring[slot_idx].handle.?,
+                .format = .nv12,
+                .buffer_key = ring[slot_idx].bufferKey(),
+            } },
+            .release = NoOp.release,
+        }));
+        tree.clear();
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = bg_dl, .local_bounds = viewport, .dl_gen = 1 });
+        const clip = try tree.addClipRRect(gpa, root, 2, .{ .rect = video_box, .radii = geom.CornerRadii.all(8) });
+        _ = try tree.addExternalTexture(gpa, clip, 3, .{
+            .cmd = .{ .stream = stream, .dst = video_box },
+            .frame_gen = ext_reg.frameGen(stream),
+        });
+        const dmg = try tracker.compute(gpa, &tree, viewport);
+        var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, viewport, 1.0);
+        defer plan.deinit(gpa);
+
+        for (0..5) |_| {
+            var quads: [metal_ffi.MAX_VIDEO_QUADS]metal_ffi.ZrMetalVideoQuad = undefined;
+            const qn = metal_ffi.collectMetalQuadsWithPipelineAt(
+                plan.external_slots,
+                1.0,
+                .{},
+                90,
+                frame_seq,
+                &ext_reg,
+                sim_now,
+                &quads,
+            );
+            try std.testing.expectEqual(@as(usize, 1), qn);
+            try std.testing.expect(metal_ffi.zrMetalPresentVideoOnly(backing2, null, offscreen.handle, 160, 120, &quads, @intCast(qn)) != 0);
+            ext_reg.onFramePresented(90, frame_seq);
+            frame_seq += 1;
+            sim_now += step_120hz;
+        }
+        if (vframe == 3) {
+            created_after_4 = metal_ffi.iosurfaceCacheCreatedCount();
+            try std.testing.expectEqual(@as(u64, 8), created_after_4);
+            try std.testing.expectEqual(@as(u32, 4), metal_ffi.iosurfaceCacheEntryCount());
+        }
+    }
+    try std.testing.expectEqual(created_after_4, metal_ffi.iosurfaceCacheCreatedCount());
+    try std.testing.expect(sim_now - t_base > 500_000_000);
+
+    metal_ffi.sweepIosurfaceCache(&ext_reg, sim_now + 350_000_000);
+    try std.testing.expectEqual(@as(u32, 4), metal_ffi.iosurfaceCacheEntryCount());
+    metal_ffi.sweepIosurfaceCache(&ext_reg, sim_now + 400_000_000);
+    try std.testing.expectEqual(@as(u32, 3), metal_ffi.iosurfaceCacheEntryCount());
+    metal_ffi.sweepIosurfaceCache(&ext_reg, sim_now + 501_000_000);
+    try std.testing.expectEqual(@as(u32, 0), metal_ffi.iosurfaceCacheEntryCount());
+    try std.testing.expect(offscreen.readRgba(readback));
+    for (0..4) |k| try std.testing.expect(!ring[k].isInUse());
+
+    for (0..5) |k| {
+        try std.testing.expect(ext_reg.publish(stream, .{
+            .width = 64,
+            .height = 64,
+            .color_space = .{ .matrix = .bt709, .range = .limited },
+            .buffer = .{ .iosurface = .{
+                .surface = ring[k].handle.?,
+                .format = .nv12,
+                .buffer_key = ring[k].bufferKey(),
+            } },
+            .release = NoOp.release,
+        }));
+        tree.clear();
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = bg_dl, .local_bounds = viewport, .dl_gen = 1 });
+        _ = try tree.addExternalTexture(gpa, root, 3, .{
+            .cmd = .{ .stream = stream, .dst = video_box },
+            .frame_gen = ext_reg.frameGen(stream),
+        });
+        const dmg = try tracker.compute(gpa, &tree, viewport);
+        var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, viewport, 1.0);
+        defer plan.deinit(gpa);
+        try std.testing.expect(engine.presentPlan(90, offscreen.presentTarget(), 160, 120, frame_seq, &plan, &ext_reg));
+        ext_reg.onFramePresented(90, frame_seq);
+        frame_seq += 1;
+    }
+    try std.testing.expectEqual(@as(u32, 4), metal_ffi.iosurfaceCacheEntryCount());
+
+    try std.testing.expect(ext_reg.publish(stream, .{
+        .width = 96,
+        .height = 64,
+        .color_space = .{ .matrix = .bt709, .range = .limited },
+        .buffer = .{ .iosurface = .{
+            .surface = surf_resized.handle.?,
+            .format = .nv12,
+            .buffer_key = surf_resized.bufferKey(),
+        } },
+        .release = NoOp.release,
+    }));
+    {
+        tree.clear();
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = bg_dl, .local_bounds = viewport, .dl_gen = 1 });
+        _ = try tree.addExternalTexture(gpa, root, 3, .{
+            .cmd = .{ .stream = stream, .dst = video_box },
+            .frame_gen = ext_reg.frameGen(stream),
+        });
+        const dmg = try tracker.compute(gpa, &tree, viewport);
+        var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, viewport, 1.0);
+        defer plan.deinit(gpa);
+        try std.testing.expect(engine.presentPlan(90, offscreen.presentTarget(), 160, 120, frame_seq, &plan, &ext_reg));
+        ext_reg.onFramePresented(90, frame_seq);
+        frame_seq += 1;
+    }
+    try std.testing.expectEqual(@as(u32, 1), metal_ffi.iosurfaceCacheEntryCount());
+    try std.testing.expect(offscreen.readRgba(readback));
+    for (0..5) |k| try std.testing.expect(!ring[k].isInUse());
+    try std.testing.expect(!surf_resized.isInUse());
+
+    try std.testing.expect(ext_reg.publish(stream, .{
+        .width = 64,
+        .height = 64,
+        .color_space = .{ .matrix = .bt709, .range = .limited },
+        .buffer = .{ .iosurface = .{
+            .surface = ring[0].handle.?,
+            .format = .nv12,
+            .buffer_key = 0,
+        } },
+        .release = NoOp.release,
+    }));
+    {
+        tree.clear();
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = bg_dl, .local_bounds = viewport, .dl_gen = 1 });
+        _ = try tree.addExternalTexture(gpa, root, 3, .{
+            .cmd = .{ .stream = stream, .dst = video_box },
+            .frame_gen = ext_reg.frameGen(stream),
+        });
+        const dmg = try tracker.compute(gpa, &tree, viewport);
+        var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, viewport, 1.0);
+        defer plan.deinit(gpa);
+        try std.testing.expect(engine.presentPlan(90, offscreen.presentTarget(), 160, 120, frame_seq, &plan, &ext_reg));
+        ext_reg.onFramePresented(90, frame_seq);
+        frame_seq += 1;
+    }
+    try std.testing.expectEqual(@as(u32, 0), metal_ffi.iosurfaceCacheEntryCount());
+    try std.testing.expect(offscreen.readRgba(readback));
+    try std.testing.expect(!ring[0].isInUse());
+    try std.testing.expect(!surf_resized.isInUse());
+
+    try std.testing.expect(ext_reg.publish(stream, .{
+        .width = 64,
+        .height = 64,
+        .color_space = .{ .matrix = .bt709, .range = .limited },
+        .buffer = .{ .iosurface = .{
+            .surface = ring[1].handle.?,
+            .format = .nv12,
+            .buffer_key = ring[1].bufferKey(),
+        } },
+        .release = NoOp.release,
+    }));
+    {
+        tree.clear();
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = bg_dl, .local_bounds = viewport, .dl_gen = 1 });
+        _ = try tree.addExternalTexture(gpa, root, 3, .{
+            .cmd = .{ .stream = stream, .dst = video_box },
+            .frame_gen = ext_reg.frameGen(stream),
+        });
+        const dmg = try tracker.compute(gpa, &tree, viewport);
+        var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, viewport, 1.0);
+        defer plan.deinit(gpa);
+        try std.testing.expect(engine.presentPlan(90, offscreen.presentTarget(), 160, 120, frame_seq, &plan, &ext_reg));
+        ext_reg.onFramePresented(90, frame_seq);
+        frame_seq += 1;
+    }
+    try std.testing.expectEqual(@as(u32, 1), metal_ffi.iosurfaceCacheEntryCount());
+
+    const cpu_rgba: [16 * 16 * 4]u8 = @splat(0xFF);
+    try std.testing.expect(ext_reg.publish(stream, .{
+        .width = 16,
+        .height = 16,
+        .buffer = .{ .cpu = .{
+            .planes = .{ &cpu_rgba, &.{} },
+            .strides = .{ 16 * 4, 0 },
+            .format = .rgba8,
+        } },
+        .release = NoOp.release,
+    }));
+    {
+        tree.clear();
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = bg_dl, .local_bounds = viewport, .dl_gen = 1 });
+        _ = try tree.addExternalTexture(gpa, root, 3, .{
+            .cmd = .{ .stream = stream, .dst = video_box },
+            .frame_gen = ext_reg.frameGen(stream),
+        });
+        const dmg = try tracker.compute(gpa, &tree, viewport);
+        var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, viewport, 1.0);
+        defer plan.deinit(gpa);
+        try std.testing.expect(engine.presentPlan(90, offscreen.presentTarget(), 160, 120, frame_seq, &plan, &ext_reg));
+        ext_reg.onFramePresented(90, frame_seq);
+        frame_seq += 1;
+    }
+    try std.testing.expectEqual(@as(u32, 0), metal_ffi.iosurfaceCacheEntryCount());
+
+    try std.testing.expect(ext_reg.publish(stream, .{
+        .width = 64,
+        .height = 64,
+        .color_space = .{ .matrix = .bt709, .range = .limited },
+        .buffer = .{ .iosurface = .{
+            .surface = ring[2].handle.?,
+            .format = .nv12,
+            .buffer_key = ring[2].bufferKey(),
+        } },
+        .release = NoOp.release,
+    }));
+    {
+        tree.clear();
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = bg_dl, .local_bounds = viewport, .dl_gen = 1 });
+        _ = try tree.addExternalTexture(gpa, root, 3, .{
+            .cmd = .{ .stream = stream, .dst = video_box },
+            .frame_gen = ext_reg.frameGen(stream),
+        });
+        _ = try tree.addExternalTexture(gpa, root, 5, .{
+            .cmd = .{ .stream = stream, .dst = .{ .x = 116, .y = 60, .w = 32, .h = 32 } },
+            .frame_gen = ext_reg.frameGen(stream),
+        });
+        const dmg = try tracker.compute(gpa, &tree, viewport);
+        var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, viewport, 1.0);
+        defer plan.deinit(gpa);
+        try std.testing.expect(engine.presentPlan(90, offscreen.presentTarget(), 160, 120, frame_seq, &plan, &ext_reg));
+        ext_reg.onFramePresented(90, frame_seq);
+        frame_seq += 1;
+    }
+    try std.testing.expectEqual(@as(u32, 1), metal_ffi.iosurfaceCacheEntryCount());
+
+    ext_reg.unregister(stream);
+    stream_alive = false;
+    {
+        badge_gen += 1;
+        tree.clear();
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = bg_dl, .local_bounds = viewport, .dl_gen = 1 });
+        _ = try tree.addDisplayList(gpa, root, 4, .{ .dl = badge_dl, .local_bounds = badge_rect, .dl_gen = badge_gen });
+        const dmg = try tracker.compute(gpa, &tree, viewport);
+        var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, viewport, 1.0);
+        defer plan.deinit(gpa);
+        try std.testing.expect(engine.presentPlan(90, offscreen.presentTarget(), 160, 120, frame_seq, &plan, &ext_reg));
+        ext_reg.onFramePresented(90, frame_seq);
+        frame_seq += 1;
+    }
+    try std.testing.expectEqual(@as(u32, 0), metal_ffi.iosurfaceCacheEntryCount());
+    try std.testing.expect(offscreen.readRgba(readback));
+    try std.testing.expect(!ring[1].isInUse());
+    try std.testing.expect(!ring[2].isInUse());
+    engine.destroyWindow(90);
+}
+
 test {
     _ = @import("complex_text_e2e_test.zig");
 }

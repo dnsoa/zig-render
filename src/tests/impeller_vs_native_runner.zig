@@ -425,6 +425,135 @@ fn sceneNv12VideoAndHud(gpa: std.mem.Allocator, io: std.Io, engine: *zr.Engine, 
     };
 }
 
+fn sceneNv12CoverNestedClipAndRotation(gpa: std.mem.Allocator, io: std.Io, engine: *zr.Engine, offscreen: *zr.MetalOffscreenTarget) !fmt.SceneCapture {
+    var ext_reg = zr.ExternalTextureRegistry.init(gpa, io);
+    defer ext_reg.deinit();
+    const stream_r90 = try ext_reg.register();
+    defer ext_reg.unregister(stream_r90);
+    const stream_r270 = try ext_reg.register();
+    defer ext_reg.unregister(stream_r270);
+
+    // 4-quadrant BT.709 limited-range NV12 texture so fit=cover crop and .r90/.r270 UV rotation are asymmetric.
+    const tw: usize = 64;
+    const th: usize = 64;
+    var y_plane: [tw * th]u8 = undefined;
+    var uv_plane: [tw * (th / 2)]u8 = undefined;
+    for (0..th) |row| {
+        const bottom = row >= th / 2;
+        for (0..tw) |col| {
+            const right = col >= tw / 2;
+            const y_val: u8 = if (!bottom and !right) 63 else if (!bottom and right) 173 else if (bottom and !right) 32 else 219;
+            y_plane[row * tw + col] = y_val;
+        }
+    }
+    for (0..(th / 2)) |row| {
+        const bottom = row >= th / 4;
+        for (0..(tw / 2)) |col| {
+            const right = col >= tw / 4;
+            const cb: u8 = if (!bottom and !right) 102 else if (!bottom and right) 42 else if (bottom and !right) 240 else 16;
+            const cr: u8 = if (!bottom and !right) 240 else if (!bottom and right) 26 else if (bottom and !right) 118 else 138;
+            const off = row * tw + col * 2;
+            uv_plane[off] = cb;
+            uv_plane[off + 1] = cr;
+        }
+    }
+
+    var surf = try TestIosurface.initNv12(tw, th, &y_plane, tw, &uv_plane, tw);
+    defer surf.deinit();
+    const buf_key = surf.bufferKey();
+
+    if (!ext_reg.publish(stream_r90, .{
+        .width = tw,
+        .height = th,
+        .color_space = .{ .matrix = .bt709, .range = .limited },
+        .buffer = .{ .iosurface = .{ .surface = surf.handle.?, .format = .nv12, .buffer_key = buf_key } },
+        .release = noOpRelease,
+    })) return error.PublishFailed;
+    if (!ext_reg.publish(stream_r270, .{
+        .width = tw,
+        .height = th,
+        .color_space = .{ .matrix = .bt709, .range = .limited },
+        .buffer = .{ .iosurface = .{ .surface = surf.handle.?, .format = .nv12, .buffer_key = buf_key } },
+        .release = noOpRelease,
+    })) return error.PublishFailed;
+
+    const scroll_vp = zr.Rect{ .x = 16, .y = 18, .w = 288, .h = 164 };
+    const card_left = zr.Rect{ .x = 8, .y = 28, .w = 136, .h = 140 };
+    const cover_left = zr.Rect{ .x = -12, .y = 8, .w = 176, .h = 180 };
+    const card_right = zr.Rect{ .x = 176, .y = 28, .w = 136, .h = 140 };
+    const cover_right = zr.Rect{ .x = 156, .y = 8, .w = 176, .h = 180 };
+    const hud_rect = zr.Rect{ .x = 40, .y = 148, .w = 240, .h = 24 };
+
+    var bg_rec = zr.Recorder.init(gpa, SCENE_VP);
+    defer bg_rec.deinit();
+    try bg_rec.fillRect(SCENE_VP, zr.Color.hex(0x0F172A));
+    var bg_dl = try bg_rec.finish();
+    defer bg_dl.release();
+
+    var hud_rec = zr.Recorder.init(gpa, hud_rect);
+    defer hud_rec.deinit();
+    try hud_rec.fillRect(hud_rect, zr.Color.rgba(1.0, 1.0, 1.0, 0.35));
+    var hud_dl = try hud_rec.finish();
+    defer hud_dl.release();
+
+    var tree: zr.LayerTree = .{};
+    defer tree.deinit(gpa);
+    var tracker: zr.DamageTracker = .{};
+    defer tracker.deinit(gpa);
+
+    const root = try tree.addRoot(gpa);
+    _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = bg_dl, .local_bounds = SCENE_VP, .dl_gen = 1 });
+    const outer_clip = try tree.addClipRRect(gpa, root, 2, .{ .rect = scroll_vp, .radii = zr.CornerRadii.all(14) });
+    const inner_left = try tree.addClipRRect(gpa, outer_clip, 3, .{ .rect = card_left, .radii = zr.CornerRadii.all(20) });
+    _ = try tree.addExternalTexture(gpa, inner_left, 4, .{
+        .cmd = .{ .stream = stream_r90, .dst = cover_left, .rotation = .r90 },
+        .frame_gen = ext_reg.frameGen(stream_r90),
+    });
+    const inner_right = try tree.addClipRRect(gpa, outer_clip, 5, .{ .rect = card_right, .radii = zr.CornerRadii.all(20) });
+    _ = try tree.addExternalTexture(gpa, inner_right, 6, .{
+        .cmd = .{ .stream = stream_r270, .dst = cover_right, .rotation = .r270 },
+        .frame_gen = ext_reg.frameGen(stream_r270),
+    });
+    _ = try tree.addDisplayList(gpa, root, 7, .{ .dl = hud_dl, .local_bounds = hud_rect, .dl_gen = 1 });
+
+    const dmg = try tracker.compute(gpa, &tree, SCENE_VP);
+    var plan = try zr.CompositePlan.build(gpa, &tree, dmg, SCENE_VP, 1.0);
+    defer plan.deinit(gpa);
+
+    const rgba = try gpa.alloc(u8, SCENE_W * SCENE_H * 4);
+    errdefer gpa.free(rgba);
+    if (!engine.presentPlan(7, offscreen.presentTarget(), @intCast(SCENE_W), @intCast(SCENE_H), 1, &plan, &ext_reg)) {
+        return error.PresentFailed;
+    }
+    ext_reg.onFramePresented(7, 1);
+    if (!offscreen.readRgba(rgba)) return error.ReadbackFailed;
+    engine.destroyWindow(7);
+
+    const px = struct {
+        fn at(buf: []const u8, x: u32, y: u32) [4]u8 {
+            const off = (@as(usize, y) * SCENE_W + @as(usize, x)) * 4;
+            return .{ buf[off], buf[off + 1], buf[off + 2], buf[off + 3] };
+        }
+    };
+    const bg = px.at(rgba, 10, 90);
+    if (bg[0] > 32 or bg[1] > 40 or bg[2] > 60) return error.UnexpectedCoverClipPixel;
+    const r90_tl = px.at(rgba, 40, 56);
+    if (r90_tl[2] < 200 or r90_tl[0] > 40 or r90_tl[1] > 40) return error.UnexpectedRotation90Pixel;
+    const r90_tr = px.at(rgba, 112, 56);
+    if (r90_tr[0] < 200 or r90_tr[1] > 40 or r90_tr[2] > 40) return error.UnexpectedRotation90Pixel;
+    const r270_tl = px.at(rgba, 200, 56);
+    if (r270_tl[1] < 200 or r270_tl[0] > 40 or r270_tl[2] > 40) return error.UnexpectedRotation270Pixel;
+    const r270_tr = px.at(rgba, 272, 56);
+    if (r270_tr[0] < 200 or r270_tr[1] < 200 or r270_tr[2] > 40) return error.UnexpectedRotation270Pixel;
+
+    return .{
+        .name = "nv12_cover_nested_clip_rot",
+        .width = SCENE_W,
+        .height = SCENE_H,
+        .rgba = rgba,
+    };
+}
+
 fn bench200Cards(gpa: std.mem.Allocator, io: std.Io, engine: *zr.Engine) !fmt.BenchCapture {
     const W: u32 = 1280;
     const H: u32 = 720;
@@ -805,6 +934,7 @@ pub fn main(init: std.process.Init) !void {
     try scenes.append(gpa, try sceneShadowAndBackdropBlur(gpa, &engine, &offscreen));
     try scenes.append(gpa, try sceneRichTextParagraph(gpa, &engine, &offscreen));
     try scenes.append(gpa, try sceneNv12VideoAndHud(gpa, io, &engine, &offscreen));
+    try scenes.append(gpa, try sceneNv12CoverNestedClipAndRotation(gpa, io, &engine, &offscreen));
 
     const benches = [_]fmt.BenchCapture{
         try bench200Cards(gpa, io, &engine),
