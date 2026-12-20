@@ -205,6 +205,105 @@ fn scenePathsAndStrokes(gpa: std.mem.Allocator, engine: *zr.Engine, offscreen: *
     return .{ .name = "paths_and_strokes", .width = SCENE_W, .height = SCENE_H, .rgba = rgba };
 }
 
+fn sceneTextureQuadFitModes(gpa: std.mem.Allocator, engine: *zr.Engine, offscreen: *zr.MetalOffscreenTarget) !fmt.SceneCapture {
+    // 16x8 (2:1) 4-quadrant RGBA texture exercising .fill, .cover, and .contain + rounded clip + tree.background.
+    const tw: u32 = 16;
+    const th: u32 = 8;
+    var px: [tw * th * 4]u8 = undefined;
+    var y: u32 = 0;
+    while (y < th) : (y += 1) {
+        var x: u32 = 0;
+        while (x < tw) : (x += 1) {
+            const off: usize = (y * tw + x) * 4;
+            const col: [4]u8 = if (y < th / 2 and x < tw / 2)
+                .{ 239, 68, 68, 255 }
+            else if (y < th / 2)
+                .{ 16, 185, 129, 255 }
+            else if (x < tw / 2)
+                .{ 59, 130, 246, 255 }
+            else
+                .{ 245, 158, 11, 255 };
+            px[off..][0..4].* = col;
+        }
+    }
+
+    var tex = engine.createTextureRgba(&px, tw, th) orelse return error.TextureCreateFailed;
+    defer tex.release();
+
+    var tree: zr.LayerTree = .{};
+    defer tree.deinit(gpa);
+    tree.background = zr.Color.hex(0x0F172A);
+    var tracker: zr.DamageTracker = .{};
+    defer tracker.deinit(gpa);
+
+    const root = try tree.addRoot(gpa);
+
+    // 1. .fill: dst == clip_rrect.rect (84x120) with uniform 12px radius.
+    const o1 = try tree.addOffset(gpa, root, 10, .{ .x = 16, .y = 40 });
+    _ = try tree.addTextureQuad(gpa, o1, 11, .{
+        .cmd = .{
+            .texture = tex,
+            .tex_width = tw,
+            .tex_height = th,
+            .dst = .{ .x = 0, .y = 0, .w = 84, .h = 120 },
+            .clip_rrect = .{ .rect = .{ .x = 0, .y = 0, .w = 84, .h = 120 }, .radii = zr.CornerRadii.all(12) },
+            .sampling = .nearest,
+        },
+        .tex_gen = 1,
+    });
+
+    // 2. .cover: 2:1 texture fitted to cover 84x120 -> dst is 240x120 centered at x = -78, clipped to outer rrect.
+    const o2 = try tree.addOffset(gpa, root, 20, .{ .x = 118, .y = 40 });
+    _ = try tree.addTextureQuad(gpa, o2, 21, .{
+        .cmd = .{
+            .texture = tex,
+            .tex_width = tw,
+            .tex_height = th,
+            .dst = .{ .x = -78, .y = 0, .w = 240, .h = 120 },
+            .clip_rrect = .{ .rect = .{ .x = 0, .y = 0, .w = 84, .h = 120 }, .radii = zr.CornerRadii.all(14) },
+            .sampling = .nearest,
+        },
+        .tex_gen = 1,
+    });
+
+    // 3. .contain: 2:1 texture fitted inside 84x120 -> dst is 84x42 centered vertically, with rounded bg_color.
+    const o3 = try tree.addOffset(gpa, root, 30, .{ .x = 220, .y = 40 });
+    _ = try tree.addTextureQuad(gpa, o3, 31, .{
+        .cmd = .{
+            .texture = tex,
+            .tex_width = tw,
+            .tex_height = th,
+            .dst = .{ .x = 0, .y = 39, .w = 84, .h = 42 },
+            .clip_rrect = .{
+                .rect = .{ .x = 0, .y = 0, .w = 84, .h = 120 },
+                .radii = .{ .top_left = 6, .top_right = 18, .bottom_right = 10, .bottom_left = 14 },
+            },
+            .bg_color = zr.Color.hex(0x1E293B),
+            .sampling = .nearest,
+        },
+        .tex_gen = 1,
+    });
+
+    const dmg = try tracker.compute(gpa, &tree, SCENE_VP);
+    var plan = try zr.CompositePlan.build(gpa, &tree, dmg, SCENE_VP, 1.0);
+    defer plan.deinit(gpa);
+
+    const rgba = try gpa.alloc(u8, SCENE_W * SCENE_H * 4);
+    errdefer gpa.free(rgba);
+    if (!engine.presentPlan(7, offscreen.presentTarget(), @intCast(SCENE_W), @intCast(SCENE_H), 1, &plan, null)) {
+        return error.PresentFailed;
+    }
+    if (!offscreen.readRgba(rgba)) return error.ReadbackFailed;
+    engine.destroyWindow(7);
+
+    return .{
+        .name = "texture_quad_fit_modes",
+        .width = SCENE_W,
+        .height = SCENE_H,
+        .rgba = rgba,
+    };
+}
+
 fn sceneShadowAndBackdropBlur(gpa: std.mem.Allocator, engine: *zr.Engine, offscreen: *zr.MetalOffscreenTarget) !fmt.SceneCapture {
     var bg_rec = zr.Recorder.init(gpa, SCENE_VP);
     defer bg_rec.deinit();
@@ -425,84 +524,96 @@ fn sceneNv12VideoAndHud(gpa: std.mem.Allocator, io: std.Io, engine: *zr.Engine, 
     };
 }
 
-fn sceneTextureQuadFitModes(gpa: std.mem.Allocator, engine: *zr.Engine, offscreen: *zr.MetalOffscreenTarget) !fmt.SceneCapture {
-    // 16x8 (2:1) 4-quadrant RGBA texture exercising .fill, .cover, and .contain + rounded clip + tree.background.
-    const tw: u32 = 16;
-    const th: u32 = 8;
-    var px: [tw * th * 4]u8 = undefined;
-    var y: u32 = 0;
-    while (y < th) : (y += 1) {
-        var x: u32 = 0;
-        while (x < tw) : (x += 1) {
-            const off: usize = (y * tw + x) * 4;
-            const col: [4]u8 = if (y < th / 2 and x < tw / 2)
-                .{ 239, 68, 68, 255 }
-            else if (y < th / 2)
-                .{ 16, 185, 129, 255 }
-            else if (x < tw / 2)
-                .{ 59, 130, 246, 255 }
-            else
-                .{ 245, 158, 11, 255 };
-            px[off..][0..4].* = col;
+fn sceneNv12CoverNestedClipAndRotation(gpa: std.mem.Allocator, io: std.Io, engine: *zr.Engine, offscreen: *zr.MetalOffscreenTarget) !fmt.SceneCapture {
+    var ext_reg = zr.ExternalTextureRegistry.init(gpa, io);
+    defer ext_reg.deinit();
+    const stream_r90 = try ext_reg.register();
+    defer ext_reg.unregister(stream_r90);
+    const stream_r270 = try ext_reg.register();
+    defer ext_reg.unregister(stream_r270);
+
+    // 4-quadrant BT.709 limited-range NV12 texture so fit=cover crop and .r90/.r270 UV rotation are asymmetric.
+    const tw: usize = 64;
+    const th: usize = 64;
+    var y_plane: [tw * th]u8 = undefined;
+    var uv_plane: [tw * (th / 2)]u8 = undefined;
+    for (0..th) |row| {
+        const bottom = row >= th / 2;
+        for (0..tw) |col| {
+            const right = col >= tw / 2;
+            const y_val: u8 = if (!bottom and !right) 63 else if (!bottom and right) 173 else if (bottom and !right) 32 else 219;
+            y_plane[row * tw + col] = y_val;
+        }
+    }
+    for (0..(th / 2)) |row| {
+        const bottom = row >= th / 4;
+        for (0..(tw / 2)) |col| {
+            const right = col >= tw / 4;
+            const cb: u8 = if (!bottom and !right) 102 else if (!bottom and right) 42 else if (bottom and !right) 240 else 16;
+            const cr: u8 = if (!bottom and !right) 240 else if (!bottom and right) 26 else if (bottom and !right) 118 else 138;
+            const off = row * tw + col * 2;
+            uv_plane[off] = cb;
+            uv_plane[off + 1] = cr;
         }
     }
 
-    var tex = engine.createTextureRgba(&px, tw, th) orelse return error.TextureCreateFailed;
-    defer tex.release();
+    var surf = try TestIosurface.initNv12(tw, th, &y_plane, tw, &uv_plane, tw);
+    defer surf.deinit();
+    const buf_key = surf.bufferKey();
+
+    if (!ext_reg.publish(stream_r90, .{
+        .width = tw,
+        .height = th,
+        .color_space = .{ .matrix = .bt709, .range = .limited },
+        .buffer = .{ .iosurface = .{ .surface = surf.handle.?, .format = .nv12, .buffer_key = buf_key } },
+        .release = noOpRelease,
+    })) return error.PublishFailed;
+    if (!ext_reg.publish(stream_r270, .{
+        .width = tw,
+        .height = th,
+        .color_space = .{ .matrix = .bt709, .range = .limited },
+        .buffer = .{ .iosurface = .{ .surface = surf.handle.?, .format = .nv12, .buffer_key = buf_key } },
+        .release = noOpRelease,
+    })) return error.PublishFailed;
+
+    const scroll_vp = zr.Rect{ .x = 16, .y = 18, .w = 288, .h = 164 };
+    const card_left = zr.Rect{ .x = 8, .y = 28, .w = 136, .h = 140 };
+    const cover_left = zr.Rect{ .x = -12, .y = 8, .w = 176, .h = 180 };
+    const card_right = zr.Rect{ .x = 176, .y = 28, .w = 136, .h = 140 };
+    const cover_right = zr.Rect{ .x = 156, .y = 8, .w = 176, .h = 180 };
+    const hud_rect = zr.Rect{ .x = 40, .y = 148, .w = 240, .h = 24 };
+
+    var bg_rec = zr.Recorder.init(gpa, SCENE_VP);
+    defer bg_rec.deinit();
+    try bg_rec.fillRect(SCENE_VP, zr.Color.hex(0x0F172A));
+    var bg_dl = try bg_rec.finish();
+    defer bg_dl.release();
+
+    var hud_rec = zr.Recorder.init(gpa, hud_rect);
+    defer hud_rec.deinit();
+    try hud_rec.fillRect(hud_rect, zr.Color.rgba(1.0, 1.0, 1.0, 0.35));
+    var hud_dl = try hud_rec.finish();
+    defer hud_dl.release();
 
     var tree: zr.LayerTree = .{};
     defer tree.deinit(gpa);
-    tree.background = zr.Color.hex(0x0F172A);
     var tracker: zr.DamageTracker = .{};
     defer tracker.deinit(gpa);
 
     const root = try tree.addRoot(gpa);
-
-    // 1. .fill: dst == clip_rrect.rect (84x120) with uniform 12px radius.
-    const o1 = try tree.addOffset(gpa, root, 10, .{ .x = 16, .y = 40 });
-    _ = try tree.addTextureQuad(gpa, o1, 11, .{
-        .cmd = .{
-            .texture = tex,
-            .tex_width = tw,
-            .tex_height = th,
-            .dst = .{ .x = 0, .y = 0, .w = 84, .h = 120 },
-            .clip_rrect = .{ .rect = .{ .x = 0, .y = 0, .w = 84, .h = 120 }, .radii = zr.CornerRadii.all(12) },
-            .sampling = .nearest,
-        },
-        .tex_gen = 1,
+    _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = bg_dl, .local_bounds = SCENE_VP, .dl_gen = 1 });
+    const outer_clip = try tree.addClipRRect(gpa, root, 2, .{ .rect = scroll_vp, .radii = zr.CornerRadii.all(14) });
+    const inner_left = try tree.addClipRRect(gpa, outer_clip, 3, .{ .rect = card_left, .radii = zr.CornerRadii.all(20) });
+    _ = try tree.addExternalTexture(gpa, inner_left, 4, .{
+        .cmd = .{ .stream = stream_r90, .dst = cover_left, .rotation = .r90 },
+        .frame_gen = ext_reg.frameGen(stream_r90),
     });
-
-    // 2. .cover: 2:1 texture fitted to cover 84x120 -> dst is 240x120 centered at x = -78, clipped to outer rrect.
-    const o2 = try tree.addOffset(gpa, root, 20, .{ .x = 118, .y = 40 });
-    _ = try tree.addTextureQuad(gpa, o2, 21, .{
-        .cmd = .{
-            .texture = tex,
-            .tex_width = tw,
-            .tex_height = th,
-            .dst = .{ .x = -78, .y = 0, .w = 240, .h = 120 },
-            .clip_rrect = .{ .rect = .{ .x = 0, .y = 0, .w = 84, .h = 120 }, .radii = zr.CornerRadii.all(14) },
-            .sampling = .nearest,
-        },
-        .tex_gen = 1,
+    const inner_right = try tree.addClipRRect(gpa, outer_clip, 5, .{ .rect = card_right, .radii = zr.CornerRadii.all(20) });
+    _ = try tree.addExternalTexture(gpa, inner_right, 6, .{
+        .cmd = .{ .stream = stream_r270, .dst = cover_right, .rotation = .r270 },
+        .frame_gen = ext_reg.frameGen(stream_r270),
     });
-
-    // 3. .contain: 2:1 texture fitted inside 84x120 -> dst is 84x42 centered vertically, with rounded bg_color.
-    const o3 = try tree.addOffset(gpa, root, 30, .{ .x = 220, .y = 40 });
-    _ = try tree.addTextureQuad(gpa, o3, 31, .{
-        .cmd = .{
-            .texture = tex,
-            .tex_width = tw,
-            .tex_height = th,
-            .dst = .{ .x = 0, .y = 39, .w = 84, .h = 42 },
-            .clip_rrect = .{
-                .rect = .{ .x = 0, .y = 0, .w = 84, .h = 120 },
-                .radii = .{ .top_left = 6, .top_right = 18, .bottom_right = 10, .bottom_left = 14 },
-            },
-            .bg_color = zr.Color.hex(0x1E293B),
-            .sampling = .nearest,
-        },
-        .tex_gen = 1,
-    });
+    _ = try tree.addDisplayList(gpa, root, 7, .{ .dl = hud_dl, .local_bounds = hud_rect, .dl_gen = 1 });
 
     const dmg = try tracker.compute(gpa, &tree, SCENE_VP);
     var plan = try zr.CompositePlan.build(gpa, &tree, dmg, SCENE_VP, 1.0);
@@ -510,14 +621,32 @@ fn sceneTextureQuadFitModes(gpa: std.mem.Allocator, engine: *zr.Engine, offscree
 
     const rgba = try gpa.alloc(u8, SCENE_W * SCENE_H * 4);
     errdefer gpa.free(rgba);
-    if (!engine.presentPlan(7, offscreen.presentTarget(), @intCast(SCENE_W), @intCast(SCENE_H), 1, &plan, null)) {
+    if (!engine.presentPlan(7, offscreen.presentTarget(), @intCast(SCENE_W), @intCast(SCENE_H), 1, &plan, &ext_reg)) {
         return error.PresentFailed;
     }
+    ext_reg.onFramePresented(7, 1);
     if (!offscreen.readRgba(rgba)) return error.ReadbackFailed;
     engine.destroyWindow(7);
 
+    const px = struct {
+        fn at(buf: []const u8, x: u32, y: u32) [4]u8 {
+            const off = (@as(usize, y) * SCENE_W + @as(usize, x)) * 4;
+            return .{ buf[off], buf[off + 1], buf[off + 2], buf[off + 3] };
+        }
+    };
+    const bg = px.at(rgba, 10, 90);
+    if (bg[0] > 32 or bg[1] > 40 or bg[2] > 60) return error.UnexpectedCoverClipPixel;
+    const r90_tl = px.at(rgba, 40, 56);
+    if (r90_tl[2] < 200 or r90_tl[0] > 40 or r90_tl[1] > 40) return error.UnexpectedRotation90Pixel;
+    const r90_tr = px.at(rgba, 112, 56);
+    if (r90_tr[0] < 200 or r90_tr[1] > 40 or r90_tr[2] > 40) return error.UnexpectedRotation90Pixel;
+    const r270_tl = px.at(rgba, 200, 56);
+    if (r270_tl[1] < 200 or r270_tl[0] > 40 or r270_tl[2] > 40) return error.UnexpectedRotation270Pixel;
+    const r270_tr = px.at(rgba, 272, 56);
+    if (r270_tr[0] < 200 or r270_tr[1] < 200 or r270_tr[2] > 40) return error.UnexpectedRotation270Pixel;
+
     return .{
-        .name = "texture_quad_fit_modes",
+        .name = "nv12_cover_nested_clip_rot",
         .width = SCENE_W,
         .height = SCENE_H,
         .rgba = rgba,
@@ -904,6 +1033,7 @@ pub fn main(init: std.process.Init) !void {
     try scenes.append(gpa, try sceneShadowAndBackdropBlur(gpa, &engine, &offscreen));
     try scenes.append(gpa, try sceneRichTextParagraph(gpa, &engine, &offscreen));
     try scenes.append(gpa, try sceneNv12VideoAndHud(gpa, io, &engine, &offscreen));
+    try scenes.append(gpa, try sceneNv12CoverNestedClipAndRotation(gpa, io, &engine, &offscreen));
     try scenes.append(gpa, try sceneTextureQuadFitModes(gpa, &engine, &offscreen));
 
     const benches = [_]fmt.BenchCapture{
