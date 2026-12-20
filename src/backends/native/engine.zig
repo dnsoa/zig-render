@@ -1583,6 +1583,7 @@ pub const Engine = struct {
                             m.streaming_pool.recordAlloc();
                         }
                     }
+                    const spool = m.streaming_pool;
                     self.mu.unlock(self.io);
                     on_release(release_ctx);
                     const valid_tex = mtl_tex orelse return null;
@@ -1592,7 +1593,7 @@ pub const Engine = struct {
                             .{ .tex = valid_tex, .w = w, .h = h },
                             expected,
                             epoch,
-                            m.streaming_pool,
+                            spool,
                         ) orelse {
                             zrMetalTexRelease(valid_tex);
                             return null;
