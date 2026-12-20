@@ -419,9 +419,13 @@ pub const ExternalTextureRegistry = struct {
 
                 if (s.zombie) {
                     if (s.active) |act| {
-                        // Host frame_seq is globally monotonic across windows, so any presented
-                        // seq >= active_seq proves no queued GPU command still samples `act`.
-                        if (completed_seq >= s.active_seq) {
+                        // Single-window zombies match the per-window retiring contract; multi-window
+                        // zombies require a strictly newer global seq so same-seq siblings finish first.
+                        const can_release = if (s.active_multi_window)
+                            completed_seq > s.active_seq
+                        else
+                            s.active_single_window == window_id and completed_seq >= s.active_seq;
+                        if (can_release) {
                             pushReleaseFrame(self.gpa, &stack_buf, &stack_len, &extra, act);
                             s.active = null;
                             s.active_gen = 0;
@@ -963,8 +967,12 @@ test "ExternalTextureRegistry multi-window shared zombie retirement and single-w
     reg.onFramePresented(1, 10);
     try std.testing.expectEqual(@as(u32, 0), probe.released_mask);
 
-    // seq 11 >= active_seq 11 -> released and slot returned to free_list.
+    // Same seq 11 on a multi-window stream stays pinned until a strictly newer seq completes.
     reg.onFramePresented(2, 11);
+    try std.testing.expectEqual(@as(u32, 0), probe.released_mask);
+
+    // seq 12 > active_seq 11 -> released and slot returned to free_list.
+    reg.onFramePresented(2, 12);
     try std.testing.expectEqual(@as(u32, 1 << 0), probe.released_mask);
 
     // Case 2: single-window exclusive stream -> releaseWindowInFlight reclaims immediately.
@@ -979,6 +987,10 @@ test "ExternalTextureRegistry multi-window shared zombie retirement and single-w
     }));
     _ = reg.acquireForPresent(id_single, 7, 20).?;
     reg.unregister(id_single);
+
+    // Another window presenting the same seq must not release a single-window zombie active frame.
+    reg.onFramePresented(8, 20);
+    try std.testing.expectEqual(@as(u32, 1 << 0), probe.released_mask);
 
     reg.releaseWindowInFlight(8);
     try std.testing.expectEqual(@as(u32, 1 << 0), probe.released_mask);
