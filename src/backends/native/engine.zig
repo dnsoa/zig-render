@@ -76,6 +76,14 @@ extern fn zrMetalNative2DUploadRgba(
 ) ?*anyopaque;
 extern fn zrMetalTexMatchesRendererDevice(renderer: ?*anyopaque, tex: ?*anyopaque) c_int;
 extern fn zrMetalTexRelease(tex: ?*anyopaque) void;
+extern fn zrMetalTexUpdateRgba(
+    tex: ?*anyopaque,
+    rgba: [*]const u8,
+    width: u32,
+    height: u32,
+) c_int;
+extern fn zrMetalNative2DSubmitSerial(renderer: ?*anyopaque) u64;
+extern fn zrMetalNative2DCompletedSerial(renderer: ?*anyopaque) u64;
 extern fn zrMetalNative2DRender(
     renderer: ?*anyopaque,
     backing: ?*anyopaque,
@@ -186,16 +194,213 @@ fn destroyVkTexItem(ctx: VkDestroyCtx, item: *nvk.VkOwnedTex) void {
     }
 }
 
+pub const MAX_POOLED_TEXTURES: usize = 16;
+pub const MAX_POOLED_BYTES: usize = 32 << 20;
+pub const MAX_SINGLE_POOLED_BYTES: usize = 16 << 20;
+pub const STREAMING_POOL_IDLE_FRAMES: u32 = 120;
+
+pub const StreamingPoolStats = struct {
+    pooled_textures: usize = 0,
+    pooled_bytes: usize = 0,
+    allocated_textures: u64 = 0,
+    reused_textures: u64 = 0,
+    evicted_textures: u64 = 0,
+};
+
+pub const MetalStreamTex = struct {
+    tex: *anyopaque,
+    w: u32,
+    h: u32,
+};
+
+pub const GlStreamTex = struct {
+    tex_id: u32,
+    w: u32,
+    h: u32,
+};
+
+fn metalStreamKey(t: MetalStreamTex) usize {
+    return @intFromPtr(t.tex);
+}
+
+fn glStreamKey(t: GlStreamTex) u32 {
+    return t.tex_id;
+}
+
+pub fn StreamingTexPool(
+    comptime T: type,
+    comptime Key: type,
+    comptime keyOf: fn (T) Key,
+) type {
+    return struct {
+        const Self = @This();
+
+        pub const Tracked = struct {
+            handle: T,
+            w: u32,
+            h: u32,
+            byte_len: usize,
+            device_epoch: u64,
+            retire_serial: u64 = 0,
+        };
+
+        pub const Entry = struct {
+            handle: T,
+            w: u32,
+            h: u32,
+            byte_len: usize,
+            device_epoch: u64,
+            retire_serial: u64 = 0,
+            gl_sync: ?*anyopaque = null,
+            idle_frames: u32 = 0,
+        };
+
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        refs: std.atomic.Value(u32) = .init(1),
+        mu: std.Io.Mutex = .init,
+        alive: bool = true,
+        metal_renderer: ?*anyopaque = null,
+        live: std.ArrayListUnmanaged(Tracked) = .empty,
+        retired: std.ArrayListUnmanaged(Tracked) = .empty,
+        pooled: [MAX_POOLED_TEXTURES]Entry = undefined,
+        pooled_len: usize = 0,
+        pooled_bytes: usize = 0,
+        allocated_textures: u64 = 0,
+        reused_textures: u64 = 0,
+        evicted_textures: u64 = 0,
+
+        pub fn create(gpa: std.mem.Allocator, io: std.Io) !*Self {
+            const p = try gpa.create(Self);
+            p.* = .{ .gpa = gpa, .io = io };
+            return p;
+        }
+
+        pub fn retain(self: *Self) *Self {
+            _ = self.refs.fetchAdd(1, .monotonic);
+            return self;
+        }
+
+        pub fn dropRef(self: *Self) void {
+            if (self.refs.fetchSub(1, .acq_rel) == 1) {
+                const gpa = self.gpa;
+                self.live.deinit(gpa);
+                self.retired.deinit(gpa);
+                gpa.destroy(self);
+            }
+        }
+
+        pub fn trackOwned(self: *Self, item: Tracked) bool {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            if (!self.alive) return false;
+            self.retired.ensureTotalCapacity(self.gpa, self.live.items.len + self.retired.items.len + 1) catch return false;
+            self.live.append(self.gpa, item) catch return false;
+            return true;
+        }
+
+        /// Move a tracked streaming texture from `live` to `retired`.
+        /// Returns `false` if the pool has already shut down.
+        pub fn retireOwned(self: *Self, key: Key) bool {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            if (!self.alive) return false;
+            for (self.live.items, 0..) |item, idx| {
+                if (keyOf(item.handle) == key) {
+                    var removed = self.live.swapRemove(idx);
+                    if (comptime enable_metal) {
+                        if (self.metal_renderer) |mr| {
+                            removed.retire_serial = zrMetalNative2DSubmitSerial(mr);
+                        }
+                    }
+                    self.retired.appendAssumeCapacity(removed);
+                    return true;
+                }
+            }
+            return true;
+        }
+
+        pub fn recordAlloc(self: *Self) void {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            self.allocated_textures += 1;
+        }
+
+        pub fn stats(self: *Self) StreamingPoolStats {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            var retired_bytes: usize = 0;
+            for (self.retired.items) |it| retired_bytes += it.byte_len;
+            return .{
+                .pooled_textures = self.pooled_len + self.retired.items.len,
+                .pooled_bytes = self.pooled_bytes + retired_bytes,
+                .allocated_textures = self.allocated_textures,
+                .reused_textures = self.reused_textures,
+                .evicted_textures = self.evicted_textures,
+            };
+        }
+
+        fn removePooledAtLocked(self: *Self, idx: usize) Entry {
+            const removed = self.pooled[idx];
+            var i = idx;
+            while (i + 1 < self.pooled_len) : (i += 1) {
+                self.pooled[i] = self.pooled[i + 1];
+            }
+            self.pooled_len -= 1;
+            self.pooled_bytes -= removed.byte_len;
+            return removed;
+        }
+
+        fn drainRetiredBatch(self: *Self, out: []Tracked) usize {
+            self.mu.lockUncancelable(self.io);
+            defer self.mu.unlock(self.io);
+            var n: usize = 0;
+            while (n < out.len and self.retired.items.len > 0) {
+                out[n] = self.retired.pop().?;
+                n += 1;
+            }
+            return n;
+        }
+    };
+}
+
+pub const MetalStreamingPool = StreamingTexPool(MetalStreamTex, usize, metalStreamKey);
+pub const GlStreamingPool = StreamingTexPool(GlStreamTex, u32, glStreamKey);
+pub const VkStreamingPool = StreamingTexPool(nvk.VkOwnedTex, u64, vkTexKey);
+
+fn destroyMetalTexHandle(t: *MetalStreamTex) void {
+    if (comptime enable_metal) zrMetalTexRelease(t.tex);
+}
+
+fn destroyGlStreamEntry(gl_opt: ?gles_comp.GlProcs, entry: *GlStreamingPool.Entry) void {
+    if (gl_opt) |gl| {
+        if (entry.gl_sync) |sync| {
+            if (gl.deleteSync) |delSync| delSync(sync);
+            entry.gl_sync = null;
+        }
+        if (entry.handle.tex_id != 0) gl.deleteTextures(1, &entry.handle.tex_id);
+    }
+    entry.handle.tex_id = 0;
+}
+
 pub const NativeTexHandle = struct {
     gpa: std.mem.Allocator,
     device_epoch: u64 = 0,
     vk_view_cache: u64 = 0,
     kind: union(enum) {
         metal: *anyopaque,
+        metal_streaming: struct {
+            tex: *anyopaque,
+            pool: *MetalStreamingPool,
+        },
         gl_borrowed: u32,
         gl_owned: struct {
             tex_id: u32,
             graveyard: *GlTexGraveyard,
+        },
+        gl_streaming: struct {
+            tex_id: u32,
+            pool: *GlStreamingPool,
         },
         d3d11_srv: *nd3d.ComObj,
         vk_borrowed: u64,
@@ -203,11 +408,41 @@ pub const NativeTexHandle = struct {
             view: u64,
             graveyard: *VkTexGraveyard,
         },
+        vk_streaming: struct {
+            view: u64,
+            pool: *VkStreamingPool,
+        },
     },
 
     pub fn createMetal(gpa: std.mem.Allocator, mtl_tex: *anyopaque) ?*NativeTexHandle {
         const h = gpa.create(NativeTexHandle) catch return null;
         h.* = .{ .gpa = gpa, .kind = .{ .metal = mtl_tex } };
+        return h;
+    }
+
+    pub fn createMetalStreaming(
+        gpa: std.mem.Allocator,
+        tex: MetalStreamTex,
+        byte_len: usize,
+        epoch: u64,
+        pool: *MetalStreamingPool,
+    ) ?*NativeTexHandle {
+        const h = gpa.create(NativeTexHandle) catch return null;
+        if (!pool.trackOwned(.{
+            .handle = tex,
+            .w = tex.w,
+            .h = tex.h,
+            .byte_len = byte_len,
+            .device_epoch = epoch,
+        })) {
+            gpa.destroy(h);
+            return null;
+        }
+        h.* = .{
+            .gpa = gpa,
+            .device_epoch = epoch,
+            .kind = .{ .metal_streaming = .{ .tex = tex.tex, .pool = pool.retain() } },
+        };
         return h;
     }
 
@@ -226,6 +461,32 @@ pub const NativeTexHandle = struct {
         h.* = .{
             .gpa = gpa,
             .kind = .{ .gl_owned = .{ .tex_id = tex_id, .graveyard = graveyard.retain() } },
+        };
+        return h;
+    }
+
+    pub fn createGlStreaming(
+        gpa: std.mem.Allocator,
+        tex: GlStreamTex,
+        byte_len: usize,
+        epoch: u64,
+        pool: *GlStreamingPool,
+    ) ?*NativeTexHandle {
+        const h = gpa.create(NativeTexHandle) catch return null;
+        if (!pool.trackOwned(.{
+            .handle = tex,
+            .w = tex.w,
+            .h = tex.h,
+            .byte_len = byte_len,
+            .device_epoch = epoch,
+        })) {
+            gpa.destroy(h);
+            return null;
+        }
+        h.* = .{
+            .gpa = gpa,
+            .device_epoch = epoch,
+            .kind = .{ .gl_streaming = .{ .tex_id = tex.tex_id, .pool = pool.retain() } },
         };
         return h;
     }
@@ -261,22 +522,63 @@ pub const NativeTexHandle = struct {
         return h;
     }
 
+    pub fn createVkStreaming(
+        gpa: std.mem.Allocator,
+        tex: nvk.VkOwnedTex,
+        byte_len: usize,
+        epoch: u64,
+        pool: *VkStreamingPool,
+    ) ?*NativeTexHandle {
+        const h = gpa.create(NativeTexHandle) catch return null;
+        if (!pool.trackOwned(.{
+            .handle = tex,
+            .w = tex.w,
+            .h = tex.h,
+            .byte_len = byte_len,
+            .device_epoch = epoch,
+        })) {
+            gpa.destroy(h);
+            return null;
+        }
+        h.* = .{
+            .gpa = gpa,
+            .device_epoch = epoch,
+            .vk_view_cache = tex.view,
+            .kind = .{ .vk_streaming = .{ .view = tex.view, .pool = pool.retain() } },
+        };
+        return h;
+    }
+
     pub fn destroy(self: *NativeTexHandle) void {
         const gpa = self.gpa;
         switch (self.kind) {
             .metal => |m| {
                 if (comptime enable_metal) zrMetalTexRelease(m);
             },
+            .metal_streaming => |ms| {
+                if (!ms.pool.retireOwned(@intFromPtr(ms.tex))) {
+                    if (comptime enable_metal) zrMetalTexRelease(ms.tex);
+                }
+                ms.pool.dropRef();
+            },
             .gl_borrowed => {},
             .gl_owned => |g| {
                 g.graveyard.retireOwned(g.tex_id);
                 g.graveyard.dropRef();
+            },
+            .gl_streaming => |gs| {
+                _ = gs.pool.retireOwned(gs.tex_id);
+                gs.pool.dropRef();
             },
             .d3d11_srv => |srv| nd3d.comRelease(srv),
             .vk_borrowed => {},
             .vk_owned => |v| {
                 v.graveyard.retireOwned(v.view);
                 v.graveyard.dropRef();
+            },
+            .vk_streaming => |vs| {
+                _ = vs.pool.retireOwned(vs.view);
+                vs.pool.dropRef();
             },
         }
         gpa.destroy(self);
@@ -294,7 +596,10 @@ pub fn textureRelease(raw: ?*anyopaque) void {
 
 const DriverState = union(enum) {
     headless,
-    metal: *anyopaque,
+    metal: struct {
+        renderer: *anyopaque,
+        streaming_pool: *MetalStreamingPool,
+    },
     gles: struct {
         gl_procs: gles_comp.GlProcs,
         egl_procs: gles_comp.EglProcs,
@@ -302,11 +607,13 @@ const DriverState = union(enum) {
         renderer: ngles.NativeGles2D = .{},
         video: gles_comp.GlesVideoCompositor = .{},
         graveyard: *GlTexGraveyard,
+        streaming_pool: *GlStreamingPool,
     },
     d3d11: nd3d.NativeD3d112D,
     vulkan: struct {
         renderer: nvk.NativeVulkan2D,
         graveyard: *VkTexGraveyard,
+        streaming_pool: *VkStreamingPool,
     },
     software: nsw.NativeSoftware2D,
 };
@@ -423,7 +730,13 @@ pub const Engine = struct {
             .metal => {
                 if (comptime !enable_metal) return error.UnsupportedBackend;
                 const mr = zrMetalNative2DCreate() orelse return error.MetalRendererInitFailed;
-                driver = .{ .metal = mr };
+                errdefer zrMetalNative2DDestroy(mr);
+                const spool = try MetalStreamingPool.create(gpa, io);
+                spool.metal_renderer = mr;
+                driver = .{ .metal = .{
+                    .renderer = mr,
+                    .streaming_pool = spool,
+                } };
                 caps = .{ .iosurface = true, .nv12 = true, .p010 = true, .rgba16f = true };
             },
             .gles => |g| {
@@ -440,12 +753,15 @@ pub const Engine = struct {
                 const egl_ctx = if (g.egl_get_proc_address != null) g.egl_proc_ctx else g.proc_ctx;
                 const egl = gles_comp.EglProcs.load(egl_loader, egl_ctx);
                 const graveyard = try GlTexGraveyard.create(gpa, io);
+                errdefer graveyard.shutdownAndDestroyAll(@as(?gles_comp.GlProcs, null), destroyGlTexItem);
+                const spool = try GlStreamingPool.create(gpa, io);
                 caps = gles_comp.detectImportCaps(gl, egl, g.egl_display);
                 driver = .{ .gles = .{
                     .gl_procs = gl,
                     .egl_procs = egl,
                     .egl_display = g.egl_display,
                     .graveyard = graveyard,
+                    .streaming_pool = spool,
                 } };
             },
             .d3d11 => |d| {
@@ -459,14 +775,88 @@ pub const Engine = struct {
                 var vr = try nvk.NativeVulkan2D.initDevice(gpa, v);
                 errdefer vr.destroy(gpa);
                 const graveyard = try VkTexGraveyard.create(gpa, io);
+                errdefer graveyard.shutdownAndDestroyAll(VkDestroyCtx{ .dev = null, .fns = null }, destroyVkTexItem);
+                const spool = try VkStreamingPool.create(gpa, io);
                 caps = vr.caps;
                 driver = .{ .vulkan = .{
                     .renderer = vr,
                     .graveyard = graveyard,
+                    .streaming_pool = spool,
                 } };
             },
         }
         return .{ .driver = driver, .caps = caps };
+    }
+
+    fn shutdownMetalPool(pool: *MetalStreamingPool) void {
+        var pooled_local: [MAX_POOLED_TEXTURES]MetalStreamingPool.Entry = undefined;
+        var pooled_n: usize = 0;
+        pool.mu.lockUncancelable(pool.io);
+        pool.alive = false;
+        pool.metal_renderer = null;
+        var live_local = pool.live;
+        pool.live = .empty;
+        var retired_local = pool.retired;
+        pool.retired = .empty;
+        pooled_n = pool.pooled_len;
+        @memcpy(pooled_local[0..pooled_n], pool.pooled[0..pooled_n]);
+        pool.pooled_len = 0;
+        pool.pooled_bytes = 0;
+        pool.mu.unlock(pool.io);
+
+        // Live Metal handles remain owned by any outliving `canvas.Texture` (which releases
+        // them via `zrMetalTexRelease` once `retireOwned` sees `alive == false`).
+        live_local.deinit(pool.gpa);
+        for (retired_local.items) |*item| destroyMetalTexHandle(&item.handle);
+        retired_local.deinit(pool.gpa);
+        for (pooled_local[0..pooled_n]) |*e| destroyMetalTexHandle(&e.handle);
+        pool.dropRef();
+    }
+
+    fn shutdownGlPool(pool: *GlStreamingPool, gl_opt: ?gles_comp.GlProcs) void {
+        var pooled_local: [MAX_POOLED_TEXTURES]GlStreamingPool.Entry = undefined;
+        var pooled_n: usize = 0;
+        pool.mu.lockUncancelable(pool.io);
+        pool.alive = false;
+        var live_local = pool.live;
+        pool.live = .empty;
+        var retired_local = pool.retired;
+        pool.retired = .empty;
+        pooled_n = pool.pooled_len;
+        @memcpy(pooled_local[0..pooled_n], pool.pooled[0..pooled_n]);
+        pool.pooled_len = 0;
+        pool.pooled_bytes = 0;
+        pool.mu.unlock(pool.io);
+
+        for (live_local.items) |*item| destroyGlTexItem(gl_opt, &item.handle.tex_id);
+        for (retired_local.items) |*item| destroyGlTexItem(gl_opt, &item.handle.tex_id);
+        for (pooled_local[0..pooled_n]) |*e| destroyGlStreamEntry(gl_opt, e);
+        live_local.deinit(pool.gpa);
+        retired_local.deinit(pool.gpa);
+        pool.dropRef();
+    }
+
+    fn shutdownVkPool(pool: *VkStreamingPool, ctx: VkDestroyCtx) void {
+        var pooled_local: [MAX_POOLED_TEXTURES]VkStreamingPool.Entry = undefined;
+        var pooled_n: usize = 0;
+        pool.mu.lockUncancelable(pool.io);
+        pool.alive = false;
+        var live_local = pool.live;
+        pool.live = .empty;
+        var retired_local = pool.retired;
+        pool.retired = .empty;
+        pooled_n = pool.pooled_len;
+        @memcpy(pooled_local[0..pooled_n], pool.pooled[0..pooled_n]);
+        pool.pooled_len = 0;
+        pool.pooled_bytes = 0;
+        pool.mu.unlock(pool.io);
+
+        for (live_local.items) |*item| destroyVkTexItem(ctx, &item.handle);
+        for (retired_local.items) |*item| destroyVkTexItem(ctx, &item.handle);
+        for (pooled_local[0..pooled_n]) |*e| destroyVkTexItem(ctx, &e.handle);
+        live_local.deinit(pool.gpa);
+        retired_local.deinit(pool.gpa);
+        pool.dropRef();
     }
 
     fn teardownDriverLocked(self: *Engine, gl_context_lost: bool) void {
@@ -495,13 +885,15 @@ pub const Engine = struct {
 
         switch (self.driver) {
             .headless => {},
-            .metal => |mr| {
-                if (comptime enable_metal) zrMetalNative2DDestroy(mr);
+            .metal => |*m| {
+                shutdownMetalPool(m.streaming_pool);
+                if (comptime enable_metal) zrMetalNative2DDestroy(m.renderer);
             },
             .gles => |*g| {
                 const gl_opt: ?gles_comp.GlProcs = if (gl_context_lost) null else g.gl_procs;
                 g.renderer.destroy(gl_opt);
                 g.video.destroy(gl_opt);
+                shutdownGlPool(g.streaming_pool, gl_opt);
                 g.graveyard.shutdownAndDestroyAll(gl_opt, destroyGlTexItem);
             },
             .d3d11 => |*d| d.destroy(),
@@ -510,6 +902,7 @@ pub const Engine = struct {
                     .dev = v.renderer.dev,
                     .fns = if (v.renderer.dev != null) &v.renderer.dfns else null,
                 };
+                shutdownVkPool(v.streaming_pool, ctx);
                 v.graveyard.shutdownAndDestroyAll(ctx, destroyVkTexItem);
                 v.renderer.destroy(self.gpa);
             },
@@ -566,8 +959,394 @@ pub const Engine = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         if (self.driver == .metal) {
-            if (comptime enable_metal) zrMetalNative2DMarkDeviceLost(self.driver.metal);
+            if (comptime enable_metal) zrMetalNative2DMarkDeviceLost(self.driver.metal.renderer);
         }
+    }
+
+    pub fn streamingPoolStats(self: *Engine) StreamingPoolStats {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return switch (self.driver) {
+            .metal => |*m| m.streaming_pool.stats(),
+            .gles => |*g| g.streaming_pool.stats(),
+            .vulkan => |*v| v.streaming_pool.stats(),
+            .headless, .d3d11, .software => .{},
+        };
+    }
+
+    /// Evict all pooled streaming GPU textures under memory pressure or explicit cleanup.
+    /// Under `.gles`, call on the thread where the EGL/GL context is current.
+    pub fn trimMemory(self: *Engine) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        switch (self.driver) {
+            .metal => |*m| self.evictAllMetalStreamingLocked(m.streaming_pool),
+            .gles => |*g| self.evictAllGlStreamingLocked(g.gl_procs, g.streaming_pool),
+            .vulkan => |*v| self.evictAllVkStreamingLocked(&v.renderer, v.streaming_pool),
+            .headless, .d3d11, .software => {},
+        }
+    }
+
+    // ---- Bounded Streaming-Only Texture Reuse Pool --------------------------
+
+    fn ingestMetalRetiredLocked(self: *Engine, pool: *MetalStreamingPool) void {
+        var batch: [32]MetalStreamingPool.Tracked = undefined;
+        while (true) {
+            const n = pool.drainRetiredBatch(&batch);
+            if (n == 0) break;
+            for (batch[0..n]) |*item| {
+                if (item.device_epoch != self.device_epoch or item.byte_len > MAX_SINGLE_POOLED_BYTES) {
+                    destroyMetalTexHandle(&item.handle);
+                    continue;
+                }
+                var evicted: [MAX_POOLED_TEXTURES]MetalStreamTex = undefined;
+                var ev_n: usize = 0;
+                pool.mu.lockUncancelable(pool.io);
+                while (pool.pooled_len >= MAX_POOLED_TEXTURES or
+                    (pool.pooled_len > 0 and pool.pooled_bytes + item.byte_len > MAX_POOLED_BYTES))
+                {
+                    const old = pool.removePooledAtLocked(0);
+                    pool.evicted_textures += 1;
+                    evicted[ev_n] = old.handle;
+                    ev_n += 1;
+                }
+                if (pool.pooled_len < MAX_POOLED_TEXTURES and pool.pooled_bytes + item.byte_len <= MAX_POOLED_BYTES) {
+                    pool.pooled[pool.pooled_len] = .{
+                        .handle = item.handle,
+                        .w = item.w,
+                        .h = item.h,
+                        .byte_len = item.byte_len,
+                        .device_epoch = item.device_epoch,
+                        .retire_serial = item.retire_serial,
+                        .idle_frames = 0,
+                    };
+                    pool.pooled_len += 1;
+                    pool.pooled_bytes += item.byte_len;
+                    pool.mu.unlock(pool.io);
+                } else {
+                    pool.mu.unlock(pool.io);
+                    destroyMetalTexHandle(&item.handle);
+                }
+                for (evicted[0..ev_n]) |*ev| destroyMetalTexHandle(ev);
+            }
+        }
+    }
+
+    fn tickMetalStreamingLocked(self: *Engine, pool: *MetalStreamingPool) void {
+        self.ingestMetalRetiredLocked(pool);
+        var evicted: [MAX_POOLED_TEXTURES]MetalStreamTex = undefined;
+        var ev_n: usize = 0;
+        pool.mu.lockUncancelable(pool.io);
+        var i: usize = 0;
+        while (i < pool.pooled_len) {
+            pool.pooled[i].idle_frames +|= 1;
+            if (pool.pooled[i].idle_frames >= STREAMING_POOL_IDLE_FRAMES or
+                pool.pooled[i].device_epoch != self.device_epoch)
+            {
+                const old = pool.removePooledAtLocked(i);
+                pool.evicted_textures += 1;
+                evicted[ev_n] = old.handle;
+                ev_n += 1;
+            } else {
+                i += 1;
+            }
+        }
+        pool.mu.unlock(pool.io);
+        for (evicted[0..ev_n]) |*ev| destroyMetalTexHandle(ev);
+    }
+
+    fn acquireMetalStreamingLocked(self: *Engine, mr: *anyopaque, pool: *MetalStreamingPool, w: u32, h: u32) ?MetalStreamTex {
+        if (comptime !enable_metal) return null;
+        self.ingestMetalRetiredLocked(pool);
+        const completed = zrMetalNative2DCompletedSerial(mr);
+        pool.mu.lockUncancelable(pool.io);
+        defer pool.mu.unlock(pool.io);
+        for (0..pool.pooled_len) |i| {
+            const e = pool.pooled[i];
+            if (e.w == w and e.h == h and e.device_epoch == self.device_epoch and e.retire_serial <= completed) {
+                const hit = pool.removePooledAtLocked(i);
+                pool.reused_textures += 1;
+                return hit.handle;
+            }
+        }
+        return null;
+    }
+
+    fn evictAllMetalStreamingLocked(self: *Engine, pool: *MetalStreamingPool) void {
+        _ = self;
+        var batch: [32]MetalStreamingPool.Tracked = undefined;
+        while (true) {
+            const n = pool.drainRetiredBatch(&batch);
+            if (n == 0) break;
+            for (batch[0..n]) |*item| destroyMetalTexHandle(&item.handle);
+        }
+        var evicted: [MAX_POOLED_TEXTURES]MetalStreamTex = undefined;
+        var ev_n: usize = 0;
+        pool.mu.lockUncancelable(pool.io);
+        ev_n = pool.pooled_len;
+        for (0..ev_n) |i| evicted[i] = pool.pooled[i].handle;
+        pool.evicted_textures += ev_n;
+        pool.pooled_len = 0;
+        pool.pooled_bytes = 0;
+        pool.mu.unlock(pool.io);
+        for (evicted[0..ev_n]) |*ev| destroyMetalTexHandle(ev);
+    }
+
+    fn ingestGlRetiredLocked(self: *Engine, gl: gles_comp.GlProcs, pool: *GlStreamingPool) void {
+        const can_sync = gl.fenceSync != null and gl.clientWaitSync != null and gl.deleteSync != null;
+        var batch: [32]GlStreamingPool.Tracked = undefined;
+        var inserted_any_sync = false;
+        while (true) {
+            const n = pool.drainRetiredBatch(&batch);
+            if (n == 0) break;
+            for (batch[0..n]) |*item| {
+                if (!can_sync or item.device_epoch != self.device_epoch or item.byte_len > MAX_SINGLE_POOLED_BYTES) {
+                    destroyGlTexItem(gl, &item.handle.tex_id);
+                    continue;
+                }
+                const sync = gl.fenceSync.?(gles_comp.GlProcs.GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+                if (sync == null) {
+                    destroyGlTexItem(gl, &item.handle.tex_id);
+                    continue;
+                }
+                inserted_any_sync = true;
+                var evicted: [MAX_POOLED_TEXTURES]GlStreamingPool.Entry = undefined;
+                var ev_n: usize = 0;
+                pool.mu.lockUncancelable(pool.io);
+                while (pool.pooled_len >= MAX_POOLED_TEXTURES or
+                    (pool.pooled_len > 0 and pool.pooled_bytes + item.byte_len > MAX_POOLED_BYTES))
+                {
+                    evicted[ev_n] = pool.removePooledAtLocked(0);
+                    pool.evicted_textures += 1;
+                    ev_n += 1;
+                }
+                if (pool.pooled_len < MAX_POOLED_TEXTURES and pool.pooled_bytes + item.byte_len <= MAX_POOLED_BYTES) {
+                    pool.pooled[pool.pooled_len] = .{
+                        .handle = item.handle,
+                        .w = item.w,
+                        .h = item.h,
+                        .byte_len = item.byte_len,
+                        .device_epoch = item.device_epoch,
+                        .gl_sync = sync,
+                        .idle_frames = 0,
+                    };
+                    pool.pooled_len += 1;
+                    pool.pooled_bytes += item.byte_len;
+                    pool.mu.unlock(pool.io);
+                } else {
+                    pool.mu.unlock(pool.io);
+                    gl.deleteSync.?(sync);
+                    destroyGlTexItem(gl, &item.handle.tex_id);
+                }
+                for (evicted[0..ev_n]) |*ev| destroyGlStreamEntry(gl, ev);
+            }
+        }
+        // GLES 3.0 requires flushing the fence sync into the GPU stream so non-blocking polls can observe completion.
+        if (inserted_any_sync) gl.flush();
+    }
+
+    fn tickGlStreamingLocked(self: *Engine, gl: gles_comp.GlProcs, pool: *GlStreamingPool) void {
+        self.ingestGlRetiredLocked(gl, pool);
+        var evicted: [MAX_POOLED_TEXTURES]GlStreamingPool.Entry = undefined;
+        var ev_n: usize = 0;
+        pool.mu.lockUncancelable(pool.io);
+        var i: usize = 0;
+        while (i < pool.pooled_len) {
+            pool.pooled[i].idle_frames +|= 1;
+            if (pool.pooled[i].idle_frames >= STREAMING_POOL_IDLE_FRAMES or
+                pool.pooled[i].device_epoch != self.device_epoch)
+            {
+                evicted[ev_n] = pool.removePooledAtLocked(i);
+                pool.evicted_textures += 1;
+                ev_n += 1;
+            } else {
+                i += 1;
+            }
+        }
+        pool.mu.unlock(pool.io);
+        for (evicted[0..ev_n]) |*ev| destroyGlStreamEntry(gl, ev);
+    }
+
+    fn acquireGlStreamingLocked(self: *Engine, gl: gles_comp.GlProcs, pool: *GlStreamingPool, w: u32, h: u32) ?GlStreamTex {
+        const wait_sync = gl.clientWaitSync orelse return null;
+        const del_sync = gl.deleteSync orelse return null;
+        self.ingestGlRetiredLocked(gl, pool);
+        pool.mu.lockUncancelable(pool.io);
+        var hit: ?GlStreamingPool.Entry = null;
+        for (0..pool.pooled_len) |i| {
+            const e = pool.pooled[i];
+            if (e.w != w or e.h != h or e.device_epoch != self.device_epoch) continue;
+            const sync = e.gl_sync orelse continue;
+            const st = wait_sync(sync, 0, 0);
+            if (st == gles_comp.GlProcs.GL_ALREADY_SIGNALED or st == gles_comp.GlProcs.GL_CONDITION_SATISFIED) {
+                hit = pool.removePooledAtLocked(i);
+                pool.reused_textures += 1;
+                break;
+            }
+        }
+        pool.mu.unlock(pool.io);
+        if (hit) |h_entry| {
+            if (h_entry.gl_sync) |sync| del_sync(sync);
+            return h_entry.handle;
+        }
+        return null;
+    }
+
+    fn evictAllGlStreamingLocked(self: *Engine, gl: gles_comp.GlProcs, pool: *GlStreamingPool) void {
+        _ = self;
+        var batch: [32]GlStreamingPool.Tracked = undefined;
+        while (true) {
+            const n = pool.drainRetiredBatch(&batch);
+            if (n == 0) break;
+            for (batch[0..n]) |*item| destroyGlTexItem(gl, &item.handle.tex_id);
+        }
+        var evicted: [MAX_POOLED_TEXTURES]GlStreamingPool.Entry = undefined;
+        var ev_n: usize = 0;
+        pool.mu.lockUncancelable(pool.io);
+        ev_n = pool.pooled_len;
+        @memcpy(evicted[0..ev_n], pool.pooled[0..ev_n]);
+        pool.evicted_textures += ev_n;
+        pool.pooled_len = 0;
+        pool.pooled_bytes = 0;
+        pool.mu.unlock(pool.io);
+        for (evicted[0..ev_n]) |*ev| destroyGlStreamEntry(gl, ev);
+    }
+
+    fn ingestVkRetiredLocked(self: *Engine, renderer: *nvk.NativeVulkan2D, pool: *VkStreamingPool) void {
+        const vdev = renderer.dev orelse return;
+        const ctx = VkDestroyCtx{ .dev = vdev, .fns = &renderer.dfns };
+        const retire_serial = renderer.main_submit_serial;
+        var completed = renderer.pollMainFenceCompleted();
+        var batch: [32]VkStreamingPool.Tracked = undefined;
+        while (true) {
+            const n = pool.drainRetiredBatch(&batch);
+            if (n == 0) break;
+            for (batch[0..n]) |*item| {
+                if (item.device_epoch != self.device_epoch or item.byte_len > MAX_SINGLE_POOLED_BYTES) {
+                    if (retire_serial > completed) {
+                        renderer.waitMainIdle();
+                        completed = renderer.main_completed_serial;
+                    }
+                    destroyVkTexItem(ctx, &item.handle);
+                    continue;
+                }
+                var evicted: [MAX_POOLED_TEXTURES]VkStreamingPool.Entry = undefined;
+                var ev_n: usize = 0;
+                pool.mu.lockUncancelable(pool.io);
+                while (pool.pooled_len >= MAX_POOLED_TEXTURES or
+                    (pool.pooled_len > 0 and pool.pooled_bytes + item.byte_len > MAX_POOLED_BYTES))
+                {
+                    var ev_idx: usize = 0;
+                    for (0..pool.pooled_len) |idx| {
+                        if (pool.pooled[idx].retire_serial <= completed) {
+                            ev_idx = idx;
+                            break;
+                        }
+                    }
+                    evicted[ev_n] = pool.removePooledAtLocked(ev_idx);
+                    pool.evicted_textures += 1;
+                    ev_n += 1;
+                }
+                if (pool.pooled_len < MAX_POOLED_TEXTURES and pool.pooled_bytes + item.byte_len <= MAX_POOLED_BYTES) {
+                    pool.pooled[pool.pooled_len] = .{
+                        .handle = item.handle,
+                        .w = item.w,
+                        .h = item.h,
+                        .byte_len = item.byte_len,
+                        .device_epoch = item.device_epoch,
+                        .retire_serial = retire_serial,
+                        .idle_frames = 0,
+                    };
+                    pool.pooled_len += 1;
+                    pool.pooled_bytes += item.byte_len;
+                    pool.mu.unlock(pool.io);
+                } else {
+                    pool.mu.unlock(pool.io);
+                    if (retire_serial > completed) {
+                        renderer.waitMainIdle();
+                        completed = renderer.main_completed_serial;
+                    }
+                    destroyVkTexItem(ctx, &item.handle);
+                }
+                for (evicted[0..ev_n]) |*ev| {
+                    if (ev.retire_serial > completed) {
+                        renderer.waitMainIdle();
+                        completed = renderer.main_completed_serial;
+                    }
+                    destroyVkTexItem(ctx, &ev.handle);
+                }
+            }
+        }
+    }
+
+    fn tickVkStreamingLocked(self: *Engine, renderer: *nvk.NativeVulkan2D, pool: *VkStreamingPool) void {
+        const vdev = renderer.dev orelse return;
+        const ctx = VkDestroyCtx{ .dev = vdev, .fns = &renderer.dfns };
+        self.ingestVkRetiredLocked(renderer, pool);
+        var completed = renderer.pollMainFenceCompleted();
+        var evicted: [MAX_POOLED_TEXTURES]VkStreamingPool.Entry = undefined;
+        var ev_n: usize = 0;
+        pool.mu.lockUncancelable(pool.io);
+        var i: usize = 0;
+        while (i < pool.pooled_len) {
+            pool.pooled[i].idle_frames +|= 1;
+            if (pool.pooled[i].idle_frames >= STREAMING_POOL_IDLE_FRAMES or
+                pool.pooled[i].device_epoch != self.device_epoch)
+            {
+                evicted[ev_n] = pool.removePooledAtLocked(i);
+                pool.evicted_textures += 1;
+                ev_n += 1;
+            } else {
+                i += 1;
+            }
+        }
+        pool.mu.unlock(pool.io);
+        for (evicted[0..ev_n]) |*ev| {
+            if (ev.retire_serial > completed) {
+                renderer.waitMainIdle();
+                completed = renderer.main_completed_serial;
+            }
+            destroyVkTexItem(ctx, &ev.handle);
+        }
+    }
+
+    fn acquireVkStreamingLocked(self: *Engine, renderer: *nvk.NativeVulkan2D, pool: *VkStreamingPool, w: u32, h: u32) ?nvk.VkOwnedTex {
+        self.ingestVkRetiredLocked(renderer, pool);
+        const completed = renderer.pollMainFenceCompleted();
+        pool.mu.lockUncancelable(pool.io);
+        defer pool.mu.unlock(pool.io);
+        for (0..pool.pooled_len) |i| {
+            const e = pool.pooled[i];
+            if (e.w == w and e.h == h and e.device_epoch == self.device_epoch and e.retire_serial <= completed) {
+                const hit = pool.removePooledAtLocked(i);
+                pool.reused_textures += 1;
+                return hit.handle;
+            }
+        }
+        return null;
+    }
+
+    fn evictAllVkStreamingLocked(self: *Engine, renderer: *nvk.NativeVulkan2D, pool: *VkStreamingPool) void {
+        _ = self;
+        const vdev = renderer.dev orelse return;
+        const ctx = VkDestroyCtx{ .dev = vdev, .fns = &renderer.dfns };
+        renderer.waitMainIdle();
+        var batch: [32]VkStreamingPool.Tracked = undefined;
+        while (true) {
+            const n = pool.drainRetiredBatch(&batch);
+            if (n == 0) break;
+            for (batch[0..n]) |*item| destroyVkTexItem(ctx, &item.handle);
+        }
+        var evicted: [MAX_POOLED_TEXTURES]VkStreamingPool.Entry = undefined;
+        var ev_n: usize = 0;
+        pool.mu.lockUncancelable(pool.io);
+        ev_n = pool.pooled_len;
+        @memcpy(evicted[0..ev_n], pool.pooled[0..ev_n]);
+        pool.evicted_textures += ev_n;
+        pool.pooled_len = 0;
+        pool.pooled_bytes = 0;
+        pool.mu.unlock(pool.io);
+        for (evicted[0..ev_n]) |*ev| destroyVkTexItem(ctx, &ev.handle);
     }
 
     /// Invalidate and release cached backing/tile surfaces for `window_id` (e.g. on
@@ -674,11 +1453,11 @@ pub const Engine = struct {
         if (rgba.len != expected) return null;
 
         switch (self.driver) {
-            .metal => |mr| {
+            .metal => |*m| {
                 if (comptime enable_metal) {
                     const cpu_copy = self.gpa.dupe(u8, rgba) catch return null;
                     self.mu.lockUncancelable(self.io);
-                    const mtl_tex = zrMetalNative2DUploadRgba(mr, rgba.ptr, w, h);
+                    const mtl_tex = zrMetalNative2DUploadRgba(m.renderer, rgba.ptr, w, h);
                     self.mu.unlock(self.io);
                     const valid_tex = mtl_tex orelse {
                         self.gpa.free(cpu_copy);
@@ -749,6 +1528,19 @@ pub const Engine = struct {
         on_release: ext.ReleaseFn,
         release_ctx: ?*anyopaque,
     ) ?canvas.Texture {
+        return self.createTextureRgbaOwnedWithUsage(rgba_ptr, len, w, h, on_release, release_ctx, .static);
+    }
+
+    pub fn createTextureRgbaOwnedWithUsage(
+        self: *Engine,
+        rgba_ptr: [*]const u8,
+        len: usize,
+        w: u32,
+        h: u32,
+        on_release: ext.ReleaseFn,
+        release_ctx: ?*anyopaque,
+        usage: canvas.TextureUsage,
+    ) ?canvas.Texture {
         if (self.driver == .headless) {
             return canvas.Texture.createFromRgbaOwned(self.gpa, len, w, h, on_release, release_ctx);
         }
@@ -770,18 +1562,48 @@ pub const Engine = struct {
         }
 
         switch (self.driver) {
-            .metal => |mr| {
+            .metal => |*m| {
                 if (comptime enable_metal) {
+                    const can_stream = usage == .streaming and expected <= MAX_SINGLE_POOLED_BYTES;
                     self.mu.lockUncancelable(self.io);
-                    const mtl_tex = zrMetalNative2DUploadRgba(mr, rgba_ptr, w, h);
+                    const epoch = self.device_epoch;
+                    var mtl_tex: ?*anyopaque = null;
+                    if (can_stream) {
+                        if (self.acquireMetalStreamingLocked(m.renderer, m.streaming_pool, w, h)) |reused| {
+                            if (zrMetalTexUpdateRgba(reused.tex, rgba_ptr, w, h) != 0) {
+                                mtl_tex = reused.tex;
+                            } else {
+                                zrMetalTexRelease(reused.tex);
+                            }
+                        }
+                    }
+                    if (mtl_tex == null) {
+                        mtl_tex = zrMetalNative2DUploadRgba(m.renderer, rgba_ptr, w, h);
+                        if (can_stream and mtl_tex != null) {
+                            m.streaming_pool.recordAlloc();
+                        }
+                    }
+                    const spool = m.streaming_pool;
                     self.mu.unlock(self.io);
                     on_release(release_ctx);
                     const valid_tex = mtl_tex orelse return null;
-                    const handle = NativeTexHandle.createMetal(self.gpa, valid_tex) orelse {
-                        zrMetalTexRelease(valid_tex);
-                        return null;
-                    };
-                    handle.device_epoch = self.device_epoch;
+                    const handle = if (can_stream)
+                        NativeTexHandle.createMetalStreaming(
+                            self.gpa,
+                            .{ .tex = valid_tex, .w = w, .h = h },
+                            expected,
+                            epoch,
+                            spool,
+                        ) orelse {
+                            zrMetalTexRelease(valid_tex);
+                            return null;
+                        }
+                    else
+                        NativeTexHandle.createMetal(self.gpa, valid_tex) orelse {
+                            zrMetalTexRelease(valid_tex);
+                            return null;
+                        };
+                    handle.device_epoch = epoch;
                     const inner = self.gpa.create(canvas.Texture.Inner) catch {
                         handle.destroy();
                         return null;
@@ -789,6 +1611,7 @@ pub const Engine = struct {
                     inner.* = .{
                         .gpa = self.gpa,
                         .byte_len = expected,
+                        .usage = usage,
                         .native_tex_atomic = .init(@ptrCast(handle)),
                         .native_release_atomic = .init(textureRelease),
                     };
@@ -796,6 +1619,7 @@ pub const Engine = struct {
                 }
             },
             .d3d11 => |*dr| {
+                // D3D11 stays on `D3D11_USAGE_IMMUTABLE` until Windows T0 benchmark proves >=15% gain.
                 self.mu.lockUncancelable(self.io);
                 const srv_opt = dr.uploadRgbaSrv(rgba_ptr, w, h);
                 self.mu.unlock(self.io);
@@ -813,12 +1637,19 @@ pub const Engine = struct {
                 inner.* = .{
                     .gpa = self.gpa,
                     .byte_len = expected,
+                    .usage = .static,
                     .native_tex_atomic = .init(@ptrCast(handle)),
                     .native_release_atomic = .init(textureRelease),
                 };
                 return .{ .inner = inner, .w = w, .h = h };
             },
-            .gles, .vulkan, .software => {
+            .gles, .vulkan => {
+                var tex = canvas.Texture.createFromRgbaOwned(self.gpa, len, w, h, on_release, release_ctx) orelse return null;
+                tex.inner.?.usage = usage;
+                tex.inner.?.owned_rgba = rgba_ptr;
+                return tex;
+            },
+            .software => {
                 var tex = canvas.Texture.createFromRgbaOwned(self.gpa, len, w, h, on_release, release_ctx) orelse return null;
                 tex.inner.?.owned_rgba = rgba_ptr;
                 return tex;
@@ -1144,22 +1975,28 @@ pub const Engine = struct {
     fn extractBackendTexPtr(self: *Engine, ti: *canvas.Texture.Inner, tex: canvas.Texture, handle: *NativeTexHandle) ?*anyopaque {
         const stale_epoch = handle.device_epoch != 0 and handle.device_epoch != self.device_epoch;
         switch (self.driver) {
-            .metal => |mr| {
+            .metal => |*m| {
                 if (comptime enable_metal) {
-                    if (handle.kind == .metal) {
-                        const mtl_tex = handle.kind.metal;
-                        if (stale_epoch or zrMetalTexMatchesRendererDevice(mr, mtl_tex) == 0) {
-                            if (ti.cpu_rgba) |rgba| {
-                                if (zrMetalNative2DUploadRgba(mr, rgba.ptr, tex.w, tex.h)) |rebound| {
-                                    zrMetalTexRelease(mtl_tex);
-                                    handle.kind = .{ .metal = rebound };
-                                    handle.device_epoch = self.device_epoch;
-                                    return rebound;
+                    const mtl_tex: ?*anyopaque = switch (handle.kind) {
+                        .metal => |t| t,
+                        .metal_streaming => |ms| ms.tex,
+                        else => null,
+                    };
+                    if (mtl_tex) |valid_mtl| {
+                        if (stale_epoch or zrMetalTexMatchesRendererDevice(m.renderer, valid_mtl) == 0) {
+                            if (handle.kind == .metal) {
+                                if (ti.cpu_rgba) |rgba| {
+                                    if (zrMetalNative2DUploadRgba(m.renderer, rgba.ptr, tex.w, tex.h)) |rebound| {
+                                        zrMetalTexRelease(valid_mtl);
+                                        handle.kind = .{ .metal = rebound };
+                                        handle.device_epoch = self.device_epoch;
+                                        return rebound;
+                                    }
                                 }
                             }
                             return null;
                         }
-                        return mtl_tex;
+                        return valid_mtl;
                     }
                 }
                 return null;
@@ -1177,6 +2014,10 @@ pub const Engine = struct {
                             old_g.graveyard.retireOwned(old_g.tex_id);
                             old_g.graveyard.dropRef();
                         },
+                        .gl_streaming => |old_s| {
+                            _ = old_s.pool.retireOwned(old_s.tex_id);
+                            old_s.pool.dropRef();
+                        },
                         else => {},
                     }
                     handle.kind = .{ .gl_owned = .{ .tex_id = gid, .graveyard = gl_st.graveyard.retain() } };
@@ -1186,6 +2027,7 @@ pub const Engine = struct {
                 return switch (handle.kind) {
                     .gl_borrowed => |gid| if (gid != 0) @ptrFromInt(@as(usize, gid)) else null,
                     .gl_owned => |g| if (g.tex_id != 0) @ptrFromInt(@as(usize, g.tex_id)) else null,
+                    .gl_streaming => |gs| if (gs.tex_id != 0) @ptrFromInt(@as(usize, gs.tex_id)) else null,
                     else => null,
                 };
             },
@@ -1220,6 +2062,10 @@ pub const Engine = struct {
                             old_v.graveyard.retireOwned(old_v.view);
                             old_v.graveyard.dropRef();
                         },
+                        .vk_streaming => |old_vs| {
+                            _ = old_vs.pool.retireOwned(old_vs.view);
+                            old_vs.pool.dropRef();
+                        },
                         else => {},
                     }
                     handle.vk_view_cache = vtex2.view;
@@ -1228,7 +2074,7 @@ pub const Engine = struct {
                     return @ptrCast(&handle.vk_view_cache);
                 }
                 return switch (handle.kind) {
-                    .vk_borrowed, .vk_owned => if (handle.vk_view_cache != 0) @ptrCast(&handle.vk_view_cache) else null,
+                    .vk_borrowed, .vk_owned, .vk_streaming => if (handle.vk_view_cache != 0) @ptrCast(&handle.vk_view_cache) else null,
                     else => null,
                 };
             },
@@ -1246,9 +2092,9 @@ pub const Engine = struct {
 
         const src_ptr: [*]const u8 = if (ti.cpu_rgba) |s| s.ptr else (ti.owned_rgba orelse return null);
         switch (self.driver) {
-            .metal => |mr| {
+            .metal => |*m| {
                 if (comptime enable_metal) {
-                    const mtl_tex = zrMetalNative2DUploadRgba(mr, src_ptr, tex.w, tex.h) orelse return null;
+                    const mtl_tex = zrMetalNative2DUploadRgba(m.renderer, src_ptr, tex.w, tex.h) orelse return null;
                     const h = NativeTexHandle.createMetal(ti.gpa, mtl_tex) orelse {
                         zrMetalTexRelease(mtl_tex);
                         return null;
@@ -1266,11 +2112,42 @@ pub const Engine = struct {
                 }
             },
             .gles => |*g| {
-                const gid = ngles.NativeGles2D.uploadRgbaTexture(g.gl_procs, src_ptr, tex.w, tex.h) orelse return null;
-                const h = NativeTexHandle.createGlOwned(ti.gpa, gid, g.graveyard) orelse {
-                    g.gl_procs.deleteTextures(1, &gid);
-                    return null;
-                };
+                const can_stream = ti.usage == .streaming and
+                    ti.byte_len <= MAX_SINGLE_POOLED_BYTES and
+                    g.gl_procs.fenceSync != null and
+                    g.gl_procs.clientWaitSync != null and
+                    g.gl_procs.deleteSync != null;
+                var gid: u32 = 0;
+                if (can_stream) {
+                    if (self.acquireGlStreamingLocked(g.gl_procs, g.streaming_pool, tex.w, tex.h)) |reused| {
+                        if (ngles.NativeGles2D.updateRgbaTexture(g.gl_procs, reused.tex_id, src_ptr, tex.w, tex.h)) {
+                            gid = reused.tex_id;
+                        } else {
+                            var bad = reused.tex_id;
+                            g.gl_procs.deleteTextures(1, &bad);
+                        }
+                    }
+                }
+                if (gid == 0) {
+                    gid = ngles.NativeGles2D.uploadRgbaTexture(g.gl_procs, src_ptr, tex.w, tex.h) orelse return null;
+                    if (can_stream) g.streaming_pool.recordAlloc();
+                }
+                const h = if (can_stream)
+                    NativeTexHandle.createGlStreaming(
+                        ti.gpa,
+                        .{ .tex_id = gid, .w = tex.w, .h = tex.h },
+                        ti.byte_len,
+                        self.device_epoch,
+                        g.streaming_pool,
+                    ) orelse {
+                        g.gl_procs.deleteTextures(1, &gid);
+                        return null;
+                    }
+                else
+                    NativeTexHandle.createGlOwned(ti.gpa, gid, g.graveyard) orelse {
+                        g.gl_procs.deleteTextures(1, &gid);
+                        return null;
+                    };
                 h.device_epoch = self.device_epoch;
                 if (!ti.publishLazyNativeTex(@ptrCast(h), textureRelease)) {
                     h.destroy();
@@ -1301,11 +2178,39 @@ pub const Engine = struct {
             },
             .vulkan => |*v| {
                 const vdev = v.renderer.dev orelse return null;
-                var vtex = v.renderer.uploadRgbaTexture(src_ptr, tex.w, tex.h) orelse return null;
-                const h = NativeTexHandle.createVkOwned(ti.gpa, vtex, v.graveyard) orelse {
-                    vtex.destroy(vdev, &v.renderer.dfns);
-                    return null;
-                };
+                const can_stream = ti.usage == .streaming and ti.byte_len <= MAX_SINGLE_POOLED_BYTES;
+                var vtex: ?nvk.VkOwnedTex = null;
+                if (can_stream) {
+                    if (self.acquireVkStreamingLocked(&v.renderer, v.streaming_pool, tex.w, tex.h)) |reused| {
+                        var mutable = reused;
+                        if (v.renderer.updateRgbaTexture(&mutable, src_ptr)) {
+                            vtex = mutable;
+                        } else {
+                            mutable.destroy(vdev, &v.renderer.dfns);
+                        }
+                    }
+                }
+                if (vtex == null) {
+                    vtex = v.renderer.uploadRgbaTexture(src_ptr, tex.w, tex.h) orelse return null;
+                    if (can_stream) v.streaming_pool.recordAlloc();
+                }
+                var owned_vtex = vtex.?;
+                const h = if (can_stream)
+                    NativeTexHandle.createVkStreaming(
+                        ti.gpa,
+                        owned_vtex,
+                        ti.byte_len,
+                        self.device_epoch,
+                        v.streaming_pool,
+                    ) orelse {
+                        owned_vtex.destroy(vdev, &v.renderer.dfns);
+                        return null;
+                    }
+                else
+                    NativeTexHandle.createVkOwned(ti.gpa, owned_vtex, v.graveyard) orelse {
+                        owned_vtex.destroy(vdev, &v.renderer.dfns);
+                        return null;
+                    };
                 h.device_epoch = self.device_epoch;
                 if (!ti.publishLazyNativeTex(@ptrCast(h), textureRelease)) {
                     h.destroy();
@@ -1594,11 +2499,12 @@ pub const Engine = struct {
         const want_f16 = pipeline.useLinearBacking();
         const lin_mode: c_int = @intCast(n2d.linearBackingMode(pipeline));
         switch (self.driver) {
-            .metal => |mr| {
+            .metal => |*m| {
                 if (comptime !enable_metal) return error.UnsupportedBackend;
+                self.tickMetalStreamingLocked(m.streaming_pool);
                 const layer_ptr: ?*anyopaque = if (target == .metal_layer) target.metal_layer else null;
                 const test_ptr: ?*anyopaque = if (target == .metal_offscreen) target.metal_offscreen else null;
-                zrMetalNative2DPinTargetDevice(mr, layer_ptr, test_ptr, phys_w, phys_h);
+                zrMetalNative2DPinTargetDevice(m.renderer, layer_ptr, test_ptr, phys_w, phys_h);
                 if (slot.backing == .none) {
                     const mb = metal_ffi.zrMetalBackingCreate() orelse return error.OutOfMemory;
                     slot.backing = .{ .metal = mb };
@@ -1607,6 +2513,7 @@ pub const Engine = struct {
             },
             .gles => |*g| {
                 g.graveyard.drainDead(@as(?gles_comp.GlProcs, g.gl_procs), destroyGlTexItem);
+                self.tickGlStreamingLocked(g.gl_procs, g.streaming_pool);
                 if (slot.backing == .none) slot.backing = .{ .gles = .{} };
                 return slot.backing.gles.isValidForFormat(phys_w, phys_h, want_f16);
             },
@@ -1618,6 +2525,7 @@ pub const Engine = struct {
             .vulkan => |*v| {
                 const vdev = v.renderer.dev orelse return error.DeviceLost;
                 v.graveyard.drainDead(VkDestroyCtx{ .dev = vdev, .fns = &v.renderer.dfns }, destroyVkTexItem);
+                self.tickVkStreamingLocked(&v.renderer, v.streaming_pool);
                 if (slot.backing == .none) slot.backing = .{ .vulkan = .{} };
                 return slot.backing.vulkan.isValidForFormat(phys_w, phys_h, want_f16);
             },
@@ -1682,7 +2590,7 @@ pub const Engine = struct {
 
         if (self.driver == .metal) {
             if (comptime enable_metal) {
-                if (zrMetalNative2DLastStatus(self.driver.metal) == 2) {
+                if (zrMetalNative2DLastStatus(self.driver.metal.renderer) == 2) {
                     self.invalidateBackingLocked(slot, 0, 0);
                     return error.DeviceLost;
                 }
@@ -1871,9 +2779,9 @@ pub const Engine = struct {
                 if (g.renderer.checkDeviceHealth(g.gl_procs, g.egl_procs)) |e| return e;
                 return error.PresentFailed;
             },
-            .metal => |mr| {
+            .metal => |*m| {
                 if (comptime enable_metal) {
-                    const r_st = zrMetalNative2DLastStatus(mr);
+                    const r_st = zrMetalNative2DLastStatus(m.renderer);
                     if (r_st != 0) return mapMetalStatusToPresentError(r_st);
                     if (slot.backing == .metal) {
                         const b_st = metal_ffi.zrMetalBackingLastStatus(slot.backing.metal);
@@ -2026,7 +2934,7 @@ pub const Engine = struct {
         const pipe = plan.color_pipeline;
 
         switch (self.driver) {
-            .metal => |mr| {
+            .metal => |*m| {
                 if (comptime !enable_metal) return false;
                 const layer_ptr: ?*anyopaque = if (target == .metal_layer) target.metal_layer else null;
                 const test_ptr: ?*anyopaque = if (target == .metal_offscreen) target.metal_offscreen else null;
@@ -2045,7 +2953,7 @@ pub const Engine = struct {
                 }
                 const quads_ptr: ?[*]const ZrMetalVideoQuad = if (metal_quad_count > 0) metal_quads else null;
                 const rc = zrMetalNative2DRenderWithPipeline(
-                    mr,
+                    m.renderer,
                     slot.backing.metal,
                     layer_ptr,
                     test_ptr,

@@ -52,6 +52,7 @@ pub const refinePathBounds = ir.refinePathBounds;
 pub const flattenPathOps = ir.flattenPathOps;
 pub const buildDashedPathOps = ir.buildDashedPathOps;
 pub const Path = ir.Path;
+pub const TextureUsage = ir.TextureUsage;
 pub const Texture = ir.Texture;
 pub const RecordedGradient = ir.RecordedGradient;
 pub const RecordedOp = ir.RecordedOp;

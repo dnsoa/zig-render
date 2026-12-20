@@ -2661,6 +2661,8 @@ pub const Engine = struct {
         return .{ .inner = inner, .w = w, .h = h };
     }
 
+    pub fn trimMemory(_: *Engine) void {}
+
     pub fn createTextureRgbaOwned(
         self: *Engine,
         rgba_ptr: [*]const u8,
@@ -2669,6 +2671,19 @@ pub const Engine = struct {
         h: u32,
         on_release: ext.ReleaseFn,
         release_ctx: ?*anyopaque,
+    ) ?canvas.Texture {
+        return self.createTextureRgbaOwnedWithUsage(rgba_ptr, len, w, h, on_release, release_ctx, .static);
+    }
+
+    pub fn createTextureRgbaOwnedWithUsage(
+        self: *Engine,
+        rgba_ptr: [*]const u8,
+        len: usize,
+        w: u32,
+        h: u32,
+        on_release: ext.ReleaseFn,
+        release_ctx: ?*anyopaque,
+        _: canvas.TextureUsage,
     ) ?canvas.Texture {
         if (self.mode == .headless or self.ctx == null) {
             return canvas.Texture.createFromRgbaOwned(self.gpa, len, w, h, on_release, release_ctx);

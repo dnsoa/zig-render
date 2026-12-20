@@ -9,6 +9,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <TargetConditionals.h>
 #include <math.h>
+#include <os/lock.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -739,6 +740,10 @@ typedef struct ZrBlendUniforms {
   dispatch_semaphore_t _inFlightSem;
   int _ringIdx;
   _Atomic int _deviceLost;
+  os_unfair_lock _serialLock;
+  uint64_t _activeSerials[ZR_RING_SLOTS];
+  _Atomic uint64_t _submitSerial;
+  _Atomic uint64_t _completedSerial;
 }
 @property(nonatomic, strong, nullable) id<MTLDevice> device;
 @property(nonatomic, strong, nullable) id<MTLRenderPipelineState> srcOverPso;
@@ -815,6 +820,10 @@ static id<MTLBuffer> zrUploadRingBuffer(id<MTLDevice> dev,
   if (self != nil) {
     _inFlightSem = dispatch_semaphore_create(ZR_RING_SLOTS);
     _ringIdx = 0;
+    _serialLock = OS_UNFAIR_LOCK_INIT;
+    for (int i = 0; i < ZR_RING_SLOTS; ++i) _activeSerials[i] = 0;
+    atomic_store_explicit(&_submitSerial, 0, memory_order_relaxed);
+    atomic_store_explicit(&_completedSerial, 0, memory_order_relaxed);
   }
   return self;
 }
@@ -1232,6 +1241,32 @@ int zrMetalTexMatchesRendererDevice(void* renderer_ptr, void* tex_ptr) {
 
 void zrMetalTexRelease(void* tex_ptr) {
   if (tex_ptr != NULL) CFRelease(tex_ptr);
+}
+
+int zrMetalTexUpdateRgba(void* tex_ptr,
+                         const uint8_t* rgba,
+                         uint32_t width,
+                         uint32_t height) {
+  if (tex_ptr == NULL || rgba == NULL || width == 0 || height == 0) return 0;
+  id<MTLTexture> tex = (__bridge id<MTLTexture>)tex_ptr;
+  if (tex.width != width || tex.height != height) return 0;
+  [tex replaceRegion:MTLRegionMake2D(0, 0, width, height)
+         mipmapLevel:0
+           withBytes:rgba
+         bytesPerRow:(size_t)width * 4u];
+  return 1;
+}
+
+uint64_t zrMetalNative2DSubmitSerial(void* renderer_ptr) {
+  if (renderer_ptr == NULL) return 0;
+  ZrMetalNative2D* r = (__bridge ZrMetalNative2D*)renderer_ptr;
+  return atomic_load_explicit(&r->_submitSerial, memory_order_acquire);
+}
+
+uint64_t zrMetalNative2DCompletedSerial(void* renderer_ptr) {
+  if (renderer_ptr == NULL) return 0;
+  ZrMetalNative2D* r = (__bridge ZrMetalNative2D*)renderer_ptr;
+  return atomic_load_explicit(&r->_completedSerial, memory_order_acquire);
 }
 
 static id<MTLRenderCommandEncoder> zrOpen2DEncoder(id<MTLCommandBuffer> cb,
@@ -2258,16 +2293,47 @@ int zrMetalNative2DRenderWithPipeline(
 #endif
       if (td != nil) td.waitCommandBuffer = cb;
       if (real != nil) [cb presentDrawable:real];
+      uint64_t cbSerial = 0;
+      os_unfair_lock_lock(&r->_serialLock);
+      cbSerial = atomic_load_explicit(&r->_submitSerial, memory_order_relaxed) + 1;
+      atomic_store_explicit(&r->_submitSerial, cbSerial, memory_order_release);
+      for (int i = 0; i < ZR_RING_SLOTS; ++i) {
+        if (r->_activeSerials[i] == 0) {
+          r->_activeSerials[i] = cbSerial;
+          break;
+        }
+      }
+      os_unfair_lock_unlock(&r->_serialLock);
       __weak ZrMetalNative2D* weakR = r;
       dispatch_semaphore_t doneSem = semAcquired ? inFlightSem : nil;
       semAcquired = NO;
       [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-        if (completed.status == MTLCommandBufferStatusError) {
-          ZrMetalNative2D* strongR = weakR;
-          if (strongR != nil) {
+        ZrMetalNative2D* strongR = weakR;
+        if (strongR != nil) {
+          if (completed.status == MTLCommandBufferStatusError) {
             atomic_store(&strongR->_deviceLost, 1);
             strongR.lastStatus = 2;
           }
+          os_unfair_lock_lock(&strongR->_serialLock);
+          for (int i = 0; i < ZR_RING_SLOTS; ++i) {
+            if (strongR->_activeSerials[i] == cbSerial) {
+              strongR->_activeSerials[i] = 0;
+              break;
+            }
+          }
+          uint64_t minActive = UINT64_MAX;
+          for (int i = 0; i < ZR_RING_SLOTS; ++i) {
+            uint64_t s = strongR->_activeSerials[i];
+            if (s != 0 && s < minActive) minActive = s;
+          }
+          uint64_t done = (minActive == UINT64_MAX)
+              ? atomic_load_explicit(&strongR->_submitSerial, memory_order_relaxed)
+              : (minActive - 1);
+          uint64_t prev = atomic_load_explicit(&strongR->_completedSerial, memory_order_relaxed);
+          if (done > prev) {
+            atomic_store_explicit(&strongR->_completedSerial, done, memory_order_release);
+          }
+          os_unfair_lock_unlock(&strongR->_serialLock);
         }
         if (doneSem != nil) dispatch_semaphore_signal(doneSem);
       }];

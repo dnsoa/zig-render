@@ -1367,6 +1367,13 @@ pub const Path = struct {
     }
 };
 
+/// Hint controlling whether an owned RGBA8 texture is eligible for backend
+/// streaming GPU texture-handle reuse (e.g. unsealed animated GIF/WebP frames).
+pub const TextureUsage = enum(u8) {
+    static,
+    streaming,
+};
+
 /// Cross-backend static RGBA8 GPU texture handle (icons, decoded bitmaps, GIF ring slots).
 pub const Texture = struct {
     inner: ?*Inner = null,
@@ -1377,6 +1384,7 @@ pub const Texture = struct {
         gpa: std.mem.Allocator,
         refs: std.atomic.Value(u32) = .init(1),
         byte_len: usize,
+        usage: TextureUsage = .static,
         cpu_rgba: ?[]u8 = null,
         owned_rgba: ?[*]const u8 = null,
         native_tex_atomic: std.atomic.Value(?*anyopaque) = .init(null),

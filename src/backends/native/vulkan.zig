@@ -745,6 +745,7 @@ pub const DeviceFns = struct {
     destroyFence: *const fn (VkDevice, u64, ?*const anyopaque) callconv(vk_cc) void,
     waitForFences: *const fn (VkDevice, u32, [*]const u64, u32, u64) callconv(vk_cc) i32,
     resetFences: *const fn (VkDevice, u32, [*]const u64) callconv(vk_cc) i32,
+    getFenceStatus: ?*const fn (VkDevice, u64) callconv(vk_cc) i32 = null,
     createSemaphore: *const fn (VkDevice, *const VkSemaphoreCreateInfo, ?*const anyopaque, *u64) callconv(vk_cc) i32,
     destroySemaphore: *const fn (VkDevice, u64, ?*const anyopaque) callconv(vk_cc) void,
 
@@ -832,6 +833,7 @@ pub const DeviceFns = struct {
             .destroyFence = req(*const fn (VkDevice, u64, ?*const anyopaque) callconv(vk_cc) void, gdpa, dev, "vkDestroyFence") orelse return null,
             .waitForFences = req(*const fn (VkDevice, u32, [*]const u64, u32, u64) callconv(vk_cc) i32, gdpa, dev, "vkWaitForFences") orelse return null,
             .resetFences = req(*const fn (VkDevice, u32, [*]const u64) callconv(vk_cc) i32, gdpa, dev, "vkResetFences") orelse return null,
+            .getFenceStatus = req(*const fn (VkDevice, u64) callconv(vk_cc) i32, gdpa, dev, "vkGetFenceStatus"),
             .createSemaphore = req(*const fn (VkDevice, *const VkSemaphoreCreateInfo, ?*const anyopaque, *u64) callconv(vk_cc) i32, gdpa, dev, "vkCreateSemaphore") orelse return null,
             .destroySemaphore = req(*const fn (VkDevice, u64, ?*const anyopaque) callconv(vk_cc) void, gdpa, dev, "vkDestroySemaphore") orelse return null,
             .cmdBeginRenderPass = req(*const fn (VkCommandBuffer, *const VkRenderPassBeginInfo, u32) callconv(vk_cc) void, gdpa, dev, "vkCmdBeginRenderPass") orelse return null,
@@ -1539,6 +1541,7 @@ pub const NativeVulkan2D = struct {
     retired_imports: std.ArrayListUnmanaged(RetiredImport) = .empty,
     submit_serial: u64 = 0,
     main_submit_serial: u64 = 0,
+    main_completed_serial: u64 = 0,
     main_ext_wait_sems: [compositor.MAX_PRESENT_UNDERLAY_SLOTS]u64 = @splat(0),
 
     cmd_pool: u64 = 0,
@@ -1979,12 +1982,31 @@ pub const NativeVulkan2D = struct {
         }
     }
 
-    fn waitMainIdle(self: *NativeVulkan2D) void {
+    pub fn waitMainIdle(self: *NativeVulkan2D) void {
         const dev = self.dev orelse return;
         if (self.main_in_flight and self.main_fence != 0) {
             _ = self.dfns.waitForFences(dev, 1, @ptrCast(&self.main_fence), VK_TRUE, ~@as(u64, 0));
             self.main_in_flight = false;
         }
+        self.main_completed_serial = self.main_submit_serial;
+    }
+
+    /// Non-blocking poll of `main_fence` returning the highest completed 2D render serial.
+    pub fn pollMainFenceCompleted(self: *NativeVulkan2D) u64 {
+        if (!self.main_in_flight) {
+            self.main_completed_serial = self.main_submit_serial;
+            return self.main_completed_serial;
+        }
+        const dev = self.dev orelse return self.main_completed_serial;
+        if (self.main_fence != 0) {
+            if (self.dfns.getFenceStatus) |getStatus| {
+                if (getStatus(dev, self.main_fence) == VK_SUCCESS) {
+                    self.main_in_flight = false;
+                    self.main_completed_serial = self.main_submit_serial;
+                }
+            }
+        }
+        return self.main_completed_serial;
     }
 
     /// Wait only for in-flight frame fences (cheaper and finer-grained than `vkDeviceWaitIdle`).
@@ -2511,6 +2533,42 @@ pub const NativeVulkan2D = struct {
         }
         out.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         return out;
+    }
+
+    /// Overwrite an existing RGBA8 `VkOwnedTex` in-place via staging `vkCmdCopyBufferToImage`,
+    /// avoiding per-frame `vkCreateImage` / `vkAllocateMemory` / `vkCreateImageView`.
+    /// Caller must ensure no in-flight frame still references `tex` (confirmed via `main_fence`).
+    pub fn updateRgbaTexture(self: *NativeVulkan2D, tex: *VkOwnedTex, rgba_ptr: [*]const u8) bool {
+        if (tex.image == 0 or tex.view == 0 or tex.w == 0 or tex.h == 0 or tex.format != VK_FORMAT_R8G8B8A8_UNORM) return false;
+        const dev = self.dev orelse return false;
+        const queue = self.queue orelse return false;
+        const cb = self.aux_cb orelse return false;
+
+        const byte_len = @as(usize, tex.w) * @as(usize, tex.h) * 4;
+        if (!self.writeHostBuffer(&self.upload_staging, rgba_ptr[0..byte_len], VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) {
+            return false;
+        }
+
+        _ = self.dfns.resetCommandBuffer(cb, 0);
+        const begin_ci = VkCommandBufferBeginInfo{};
+        if (self.dfns.beginCommandBuffer(cb, &begin_ci) != VK_SUCCESS) return false;
+        cmdTransitionImage(&self.dfns, cb, tex.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        const copy_reg = VkBufferImageCopy{
+            .imageExtent = .{ .width = tex.w, .height = tex.h, .depth = 1 },
+        };
+        self.dfns.cmdCopyBufferToImage(cb, self.upload_staging.buf, tex.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, @ptrCast(&copy_reg));
+        cmdTransitionImage(&self.dfns, cb, tex.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        if (self.dfns.endCommandBuffer(cb) != VK_SUCCESS) return false;
+
+        _ = self.dfns.resetFences(dev, 1, @ptrCast(&self.aux_fence));
+        const submit = VkSubmitInfo{ .pCommandBuffers = &cb };
+        if (self.dfns.queueSubmit(queue, 1, @ptrCast(&submit), self.aux_fence) != VK_SUCCESS or
+            self.dfns.waitForFences(dev, 1, @ptrCast(&self.aux_fence), VK_TRUE, ~@as(u64, 0)) != VK_SUCCESS)
+        {
+            return false;
+        }
+        tex.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        return true;
     }
 
     fn ensurePipelineReady(self: *NativeVulkan2D, gpa: std.mem.Allocator) bool {
@@ -3979,6 +4037,7 @@ pub const NativeVulkan2D = struct {
         _ = self.dfns.resetFences(dev, 1, @ptrCast(&self.main_fence));
         const submit = VkSubmitInfo{ .pCommandBuffers = &cb };
         if (self.dfns.queueSubmit(queue, 1, @ptrCast(&submit), self.main_fence) != VK_SUCCESS) return false;
+        self.main_submit_serial += 1;
         if (self.upload_staging.buf != 0 and self.upload_staging.cap_bytes > VK_WARM_STAGING_BYTES) {
             // `upload_staging` is only referenced by `aux_cb`, which already waited on `aux_fence`.
             self.upload_staging.destroy(dev, &self.dfns);
@@ -4000,6 +4059,7 @@ pub const NativeVulkan2D = struct {
         if (trans_texs.items.len > 0) {
             // Transient textures are destroyed by `defer` on return; wait only when present.
             if (self.dfns.waitForFences(dev, 1, @ptrCast(&self.main_fence), VK_TRUE, ~@as(u64, 0)) != VK_SUCCESS) return false;
+            self.main_completed_serial = self.main_submit_serial;
             self.pending_reclaim = has_oversized;
         } else {
             // Defer oversized buffer/RT reclamation to the next frame's `waitMainIdle()`

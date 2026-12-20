@@ -386,7 +386,7 @@ fn streamingTexChurnTier(
         pixels[pixels.len - 2] = tag;
         pixels[pixels.len - 1] = tag ^ 0xFF;
 
-        var tex = engine.createTextureRgbaOwned(pixels.ptr, pixels.len, tier.w, tier.h, Frame.onRelease, &frame) orelse
+        var tex = engine.createTextureRgbaOwnedWithUsage(pixels.ptr, pixels.len, tier.w, tier.h, Frame.onRelease, &frame, .streaming) orelse
             return error.TextureCreateFailed;
 
         var rec = zr.Recorder.init(gpa, vp);
