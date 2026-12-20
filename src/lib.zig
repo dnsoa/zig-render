@@ -114,6 +114,7 @@ pub const DmabufPlane = external_texture.DmabufPlane;
 pub const CpuPlanes = external_texture.CpuPlanes;
 pub const PlatformBuffer = external_texture.PlatformBuffer;
 pub const ImportCaps = external_texture.ImportCaps;
+pub const ImportInfo = external_texture.ImportInfo;
 pub const ExternalFrame = external_texture.ExternalFrame;
 pub const ExternalTextureRegistry = external_texture.ExternalTextureRegistry;
 
@@ -178,6 +179,10 @@ pub const HeadlessEngine = struct {
 
     pub fn importCaps(self: *const HeadlessEngine) ImportCaps {
         return if (self.sw != null) .{ .nv12 = true, .p010 = true, .rgba16f = true } else .headless;
+    }
+
+    pub fn importInfo(_: *const HeadlessEngine) ImportInfo {
+        return .{};
     }
 
     pub fn destroyWindow(self: *HeadlessEngine, window_id: u32) void {
@@ -488,6 +493,14 @@ test "end-to-end pipeline: ExternalTextureRegistry -> LayerTree -> CompositePlan
     try std.testing.expectEqual(@as(u32, 1), sim.ui_rasters.load(.acquire));
     try std.testing.expectEqual(@as(u32, 2), sim.video_composites.load(.acquire));
     try std.testing.expectEqual(@as(u32, 1), released_frames.load(.acquire));
+}
+
+test "HeadlessEngine exports ImportInfo with default empty capabilities" {
+    var engine = try HeadlessEngine.init(std.testing.allocator, std.testing.io, .headless);
+    defer engine.deinit();
+    const info: ImportInfo = engine.importInfo();
+    try std.testing.expectEqual(ImportCaps.headless, info.caps);
+    try std.testing.expectEqual(@as(?[8]u8, null), info.adapter_luid);
 }
 
 test {
