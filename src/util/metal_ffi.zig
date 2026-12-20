@@ -348,7 +348,9 @@ pub fn collectMetalQuadsWithPipelineAt(
                 base.format = formatToMetalCode(ios.format);
                 base.buffer_key = ios.buffer_key;
                 if (comptime is_apple_metal) {
-                    if (ios.buffer_key == 0) {
+                    const surf_id = zrIosurfaceGetId(ios.surface);
+                    if (ios.buffer_key == 0 or surf_id == 0 or ios.buffer_key != surf_id) {
+                        base.buffer_key = 0;
                         zrMetalIosurfaceCacheEvictStream(stream_id);
                     }
                 }

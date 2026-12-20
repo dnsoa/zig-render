@@ -62,6 +62,7 @@ pub const PlatformBuffer = union(enum) {
     iosurface: struct {
         surface: *anyopaque,
         format: BufferFormat,
+        /// Must equal `IOSurfaceGetID(surface)` for Metal import caching; `0` or mismatch bypasses and evicts.
         buffer_key: u64 = 0,
     },
     /// Windows DXGI NT shared `ID3D11Texture2D` handle (with optional `IDXGIKeyedMutex`).

@@ -907,13 +907,16 @@ static BOOL zrBindQuadTextures(id<MTLDevice> dev,
 
     uint64_t devId = dev.registryID;
     uint64_t nowNs = (q->now_ns != 0) ? q->now_ns : zrMonotonicNowNs();
-    if (q->buffer_key == 0) {
+    uint64_t surfId = (uint64_t)IOSurfaceGetID(surf);
+    // Reject mismatched keys so a cached texture can never alias a different IOSurface than outPinned protects.
+    uint64_t cacheKey = (q->buffer_key != 0 && surfId != 0 && q->buffer_key == surfId) ? surfId : 0;
+    if (cacheKey == 0) {
       if (q->stream_id != 0) {
         zrMetalIosurfaceCacheEvictStream(q->stream_id);
       }
     } else if (zrIosCacheLookup(devId,
                                 q->stream_id,
-                                q->buffer_key,
+                                cacheKey,
                                 (uint32_t)w0,
                                 (uint32_t)h0,
                                 q->format,
@@ -967,10 +970,10 @@ static BOOL zrBindQuadTextures(id<MTLDevice> dev,
       mode = 0;
     }
 
-    if (q->buffer_key != 0) {
+    if (cacheKey != 0) {
       zrIosCacheInsert(devId,
                        q->stream_id,
-                       q->buffer_key,
+                       cacheKey,
                        (uint32_t)w0,
                        (uint32_t)h0,
                        q->format,
