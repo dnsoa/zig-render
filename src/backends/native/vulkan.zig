@@ -5063,7 +5063,10 @@ pub const NativeVulkan2D = struct {
         for (self.ext_acquired[0..self.ext_acquired_len]) |img| {
             if (img == image) return;
         }
-        if (self.ext_acquired_len >= self.ext_acquired.len) return;
+        if (self.ext_acquired_len >= self.ext_acquired.len) {
+            std.log.warn("vulkan: ext_acquired full ({d}), skipping DMA-BUF acquire barrier", .{self.ext_acquired.len});
+            return;
+        }
         self.ext_acquired[self.ext_acquired_len] = image;
         self.ext_acquired_len += 1;
         const foreign: u32 = if (self.has_foreign_qf) VK_QUEUE_FAMILY_FOREIGN_EXT else VK_QUEUE_FAMILY_IGNORED;

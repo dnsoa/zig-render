@@ -203,6 +203,15 @@ pub fn ImportCache(comptime H: type) type {
         }
 
         pub fn insert(self: *Self, entry: Entry, evicted: *Evicted) void {
+            // Replace any existing slot for the same `(stream, buffer_key)` so differing
+            // `desc.tag` values do not duplicate entries and churn the per-stream cap.
+            for (self.slots, 0..) |s, i| {
+                if (s != null and @backingInt(s.?.key.stream) == @backingInt(entry.key.stream) and
+                    s.?.key.buffer_key == entry.key.buffer_key)
+                {
+                    self.evictAt(i, evicted);
+                }
+            }
             while (self.streamCount(entry.key.stream) >= IMPORT_MAX_KEYS_PER_STREAM) {
                 self.evictAt(self.lruIndex(entry.key.stream).?, evicted);
             }
