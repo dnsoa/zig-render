@@ -122,6 +122,8 @@ typedef struct Zr2DUniforms {
   float target_size[2];
   float tex_uv_scale[2];
   float _pad[2];
+  float tex_uv_offset[2];
+  float _pad2[2];
 } Zr2DUniforms;
 
 #define ZR_BLUR_MAX_TAPS 25
@@ -216,6 +218,8 @@ static NSString* const kZrNative2DMslSource = @
     "  float2 target_size;\n"
     "  float2 tex_uv_scale;\n"
     "  float2 _pad;\n"
+    "  float2 tex_uv_offset;\n"
+    "  float2 _pad2;\n"
     "};\n"
     "\n"
     "struct VS2DOut {\n"
@@ -526,12 +530,12 @@ static NSString* const kZrNative2DMslSource = @
     "      if (cov > 0.0) {\n"
     "        float2 half_texel = prim.p0.zw * 0.5;\n"
     "        float2 norm_uv = clamp((root_px - prim.p0.xy) * prim.p0.zw, half_texel, 1.0 - half_texel);\n"
-    "        float2 tuv = norm_uv * u.tex_uv_scale;\n"
+    "        float2 tuv = norm_uv * u.tex_uv_scale + u.tex_uv_offset;\n"
     "        out_col = tex0.sample(samp, tuv) * (prim.color0.a * cov);\n"
     "      }\n"
     "    } else if (base_mode == 1) {\n"
     "      geom_cov = 1.0;\n"
-    "      float4 c = tex0.sample(samp, in.uv * u.tex_uv_scale);\n"
+    "      float4 c = tex0.sample(samp, in.uv * u.tex_uv_scale + u.tex_uv_offset);\n"
     "      if ((prim.flags & 128) != 0 && linear_mode > 0) {\n"
     "        float a = clamp(c.a, 0.0, 1.0);\n"
     "        float3 uu = (a > 1e-5) ? zrDecodeSrgbToBacking(clamp(c.rgb / a, float3(0.0), float3(1.0)), linear_mode) : float3(0.0);\n"
@@ -541,7 +545,7 @@ static NSString* const kZrNative2DMslSource = @
     "      out_col = c * prim.color0.a;\n"
     "    } else {\n"
     "      geom_cov = 1.0;\n"
-    "      float4 raw = tex0.sample(samp, in.uv * u.tex_uv_scale);\n"
+    "      float4 raw = tex0.sample(samp, in.uv * u.tex_uv_scale + u.tex_uv_offset);\n"
     "      float3 rgb = ((prim.flags & 128) != 0) ? zrDecodeSrgbToBacking(raw.rgb, linear_mode) : raw.rgb;\n"
     "      float4 c = float4(rgb * raw.a, raw.a);\n"
     "      c = zrApplyColorFilter(c, prim.flags, prim.rect, prim.radii, prim.p0, prim.p1, prim.aux_rect, linear_mode);\n"
@@ -1651,7 +1655,7 @@ int zrMetalNative2DRenderWithPipeline(
           lastScissor[3] = cmd->scissor[3];
         }
 
-        Zr2DUniforms u;
+        Zr2DUniforms u = {0};
         u.target_origin[0] = (float)cur.origin_x;
         u.target_origin[1] = (float)cur.origin_y;
         u.target_size[0] = (float)texW;
@@ -1796,7 +1800,7 @@ int zrMetalNative2DRenderWithPipeline(
             [aenc setViewport:avp];
             MTLScissorRect asr = {0, 0, (NSUInteger)lw, (NSUInteger)lh};
             [aenc setScissorRect:asr];
-            Zr2DUniforms au;
+            Zr2DUniforms au = {0};
             au.target_origin[0] = (float)cmd->rect_px[0];
             au.target_origin[1] = (float)cmd->rect_px[1];
             au.target_size[0] = (float)atw;
@@ -1916,7 +1920,7 @@ int zrMetalNative2DRenderWithPipeline(
             MTLViewport vp = {0.0, 0.0, (double)texW, (double)texH, 0.0, 1.0};
             [enc setViewport:vp];
             if (zrApplyScissor(enc, cmd->scissor, parent.origin_x, parent.origin_y, parent.logic_w, parent.logic_h)) {
-              Zr2DUniforms u;
+              Zr2DUniforms u = {0};
               u.target_origin[0] = (float)parent.origin_x;
               u.target_origin[1] = (float)parent.origin_y;
               u.target_size[0] = (float)texW;
@@ -1947,13 +1951,45 @@ int zrMetalNative2DRenderWithPipeline(
         // large sigmas are band-limited so 2x (sigma >= 3.5) or 4x (sigma >= 8.0, via 2x pre-downsample)
         // cuts GPU tap fetches by 8x–46x and keeps blurPing/blurPong within ZR_WARM_RT_MAX_PIXELS.
         int ds = 1;
-        if (sigma >= 8.0f && sw >= 32 && sh >= 32) ds = 4;
-        else if (sigma >= 3.5f && sw >= 16 && sh >= 16) ds = 2;
-
-        int hw = (ds == 4) ? ((sw + 1) / 2) : sw;
-        int hh = (ds == 4) ? ((sh + 1) / 2) : sh;
-        int bw = (ds == 1) ? sw : ((sw + ds - 1) / ds);
-        int bh = (ds == 1) ? sh : ((sh + ds - 1) / ds);
+        // Align downsampling to the FULL-FRAME ds-pixel lattice (not atlas-local coords).
+        // `cur.origin == 0` only excludes nested `push_layer` offscreen targets; when `is_tile`
+        // is set, map atlas-local (gx, gy) back to full-frame via the enclosing copy region.
+        int gx = cur.origin_x + sx;
+        int gy = cur.origin_y + sy;
+        BOOL hasFullCoords = (cur.origin_x == 0 && cur.origin_y == 0);
+        int fullX = gx;
+        int fullY = gy;
+        if (hasFullCoords && is_tile) {
+          hasFullCoords = NO;
+          for (int ri = 0; ri < region_count && regions != NULL; ++ri) {
+            ZrMetalCopyRegion cr = regions[ri];
+            if (gx < cr.src_x + cr.copy_w && gx + sw > cr.src_x &&
+                gy < cr.src_y + cr.copy_h && gy + sh > cr.src_y) {
+              fullX = gx + (cr.dst_x - cr.src_x);
+              fullY = gy + (cr.dst_y - cr.src_y);
+              hasFullCoords = YES;
+              break;
+            }
+          }
+        }
+        // Choose ds solely from sigma when full-frame coordinates are known, then snap
+        // downsample cells to the absolute full-frame ds-pixel lattice (R3-H1) so clipped
+        // tiles and full-frame renders share identical cell centers and sigma/ds.
+        if (hasFullCoords) {
+          if (sigma >= 8.0f) {
+            ds = 4;
+          } else if (sigma >= 3.5f) {
+            ds = 2;
+          }
+        }
+        int cellX0 = (ds == 1) ? fullX : (fullX / ds);
+        int cellY0 = (ds == 1) ? fullY : (fullY / ds);
+        int phaseX = (ds == 1) ? 0 : (fullX - cellX0 * ds);
+        int phaseY = (ds == 1) ? 0 : (fullY - cellY0 * ds);
+        int bw = (ds == 1) ? sw : (((fullX + sw + ds - 1) / ds) - cellX0);
+        int bh = (ds == 1) ? sh : (((fullY + sh + ds - 1) / ds) - cellY0);
+        int hw = (ds == 4) ? (bw * 2) : sw;
+        int hh = (ds == 4) ? (bh * 2) : sh;
         int allocW = (ds == 4) ? hw : bw;
         int allocH = (ds == 4) ? hh : bh;
         if (allocW > frameMaxBlurW) frameMaxBlurW = allocW;
@@ -1963,21 +1999,21 @@ int zrMetalNative2DRenderWithPipeline(
         [enc endEncoding];
 
         id<MTLTexture> hSrcTex = cur.tex;
-        float hSrcOffX = (float)sx;
-        float hSrcOffY = (float)sy;
+        float hSrcOffX = (float)(sx - phaseX);
+        float hSrcOffY = (float)(sy - phaseY);
         float hSrcMinX = (float)sx + 0.5f;
         float hSrcMinY = (float)sy + 0.5f;
         float hSrcMaxX = (float)(sx + sw) - 0.5f;
         float hSrcMaxY = (float)(sy + sh) - 0.5f;
-        float hScaleX = (float)sw / (float)bw;
-        float hScaleY = (float)sh / (float)bh;
+        float hScaleX = (float)ds;
+        float hScaleY = (float)ds;
 
         // Pre-downsample pass (2x box/bilinear) for ds == 4 so Pass 1 samples a band-limited 1/2x pyramid.
         if (ds == 4) {
           if (!zrEncodeBlurPass(cb, r, r.blurPong, hw, hh, cur.tex,
-                                (float)sx, (float)sy, (float)sx + 0.5f, (float)sy + 0.5f,
+                                (float)(sx - phaseX), (float)(sy - phaseY), (float)sx + 0.5f, (float)sy + 0.5f,
                                 (float)(sx + sw) - 0.5f, (float)(sy + sh) - 0.5f,
-                                (float)sw / (float)hw, (float)sh / (float)hh,
+                                2.0f, 2.0f,
                                 0.0f, 0.0f, 0.0f, 0)) {
             if (semAcquired) dispatch_semaphore_signal(inFlightSem);
             return 0;
@@ -1989,14 +2025,12 @@ int zrMetalNative2DRenderWithPipeline(
           hSrcMinY = 0.5f;
           hSrcMaxX = (float)hw - 0.5f;
           hSrcMaxY = (float)hh - 0.5f;
-          hScaleX = (float)hw / (float)bw;
-          hScaleY = (float)hh / (float)bh;
+          hScaleX = 2.0f;
+          hScaleY = 2.0f;
         }
 
-        float totalScaleX = (float)sw / (float)bw;
-        float totalScaleY = (float)sh / (float)bh;
-        float sigmaX = sigma / totalScaleX;
-        float sigmaY = sigma / totalScaleY;
+        float sigmaX = sigma / (float)ds;
+        float sigmaY = sigma / (float)ds;
         int radiusX = (sigmaX > 0.1f) ? (int)ceilf(sigmaX * 3.0f) : 0;
         int radiusY = (sigmaY > 0.1f) ? (int)ceilf(sigmaY * 3.0f) : 0;
 
@@ -2027,13 +2061,15 @@ int zrMetalNative2DRenderWithPipeline(
           if (zrApplyScissor(enc, cmd->scissor, cur.origin_x, cur.origin_y, cur.logic_w, cur.logic_h)) {
             [enc setRenderPipelineState:r.srcOverPso];
 
-            Zr2DUniforms u;
+            Zr2DUniforms u = {0};
             u.target_origin[0] = (float)cur.origin_x;
             u.target_origin[1] = (float)cur.origin_y;
             u.target_size[0] = (float)texW;
             u.target_size[1] = (float)texH;
-            u.tex_uv_scale[0] = (float)bw / (float)r.blurPong.width;
-            u.tex_uv_scale[1] = (float)bh / (float)r.blurPong.height;
+            u.tex_uv_scale[0] = (float)sw / ((float)ds * (float)r.blurPong.width);
+            u.tex_uv_scale[1] = (float)sh / ((float)ds * (float)r.blurPong.height);
+            u.tex_uv_offset[0] = (float)phaseX / ((float)ds * (float)r.blurPong.width);
+            u.tex_uv_offset[1] = (float)phaseY / ((float)ds * (float)r.blurPong.height);
             u._pad[0] = 0.0f;
             u._pad[1] = (float)linMode;
             [enc setVertexBytes:&u length:sizeof(u) atIndex:0];
@@ -2047,6 +2083,8 @@ int zrMetalNative2DRenderWithPipeline(
             if (cmd->aux_prim_vert_count >= 12) {
               u.tex_uv_scale[0] = 1.0f;
               u.tex_uv_scale[1] = 1.0f;
+              u.tex_uv_offset[0] = 0.0f;
+              u.tex_uv_offset[1] = 0.0f;
               [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
               [enc setFragmentTexture:r.whiteTex atIndex:0];
               [enc drawPrimitives:MTLPrimitiveTypeTriangle
