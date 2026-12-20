@@ -205,6 +205,105 @@ fn scenePathsAndStrokes(gpa: std.mem.Allocator, engine: *zr.Engine, offscreen: *
     return .{ .name = "paths_and_strokes", .width = SCENE_W, .height = SCENE_H, .rgba = rgba };
 }
 
+fn sceneTextureQuadFitModes(gpa: std.mem.Allocator, engine: *zr.Engine, offscreen: *zr.MetalOffscreenTarget) !fmt.SceneCapture {
+    // 16x8 (2:1) 4-quadrant RGBA texture exercising .fill, .cover, and .contain + rounded clip + tree.background.
+    const tw: u32 = 16;
+    const th: u32 = 8;
+    var px: [tw * th * 4]u8 = undefined;
+    var y: u32 = 0;
+    while (y < th) : (y += 1) {
+        var x: u32 = 0;
+        while (x < tw) : (x += 1) {
+            const off: usize = (y * tw + x) * 4;
+            const col: [4]u8 = if (y < th / 2 and x < tw / 2)
+                .{ 239, 68, 68, 255 }
+            else if (y < th / 2)
+                .{ 16, 185, 129, 255 }
+            else if (x < tw / 2)
+                .{ 59, 130, 246, 255 }
+            else
+                .{ 245, 158, 11, 255 };
+            px[off..][0..4].* = col;
+        }
+    }
+
+    var tex = engine.createTextureRgba(&px, tw, th) orelse return error.TextureCreateFailed;
+    defer tex.release();
+
+    var tree: zr.LayerTree = .{};
+    defer tree.deinit(gpa);
+    tree.background = zr.Color.hex(0x0F172A);
+    var tracker: zr.DamageTracker = .{};
+    defer tracker.deinit(gpa);
+
+    const root = try tree.addRoot(gpa);
+
+    // 1. .fill: dst == clip_rrect.rect (84x120) with uniform 12px radius.
+    const o1 = try tree.addOffset(gpa, root, 10, .{ .x = 16, .y = 40 });
+    _ = try tree.addTextureQuad(gpa, o1, 11, .{
+        .cmd = .{
+            .texture = tex,
+            .tex_width = tw,
+            .tex_height = th,
+            .dst = .{ .x = 0, .y = 0, .w = 84, .h = 120 },
+            .clip_rrect = .{ .rect = .{ .x = 0, .y = 0, .w = 84, .h = 120 }, .radii = zr.CornerRadii.all(12) },
+            .sampling = .nearest,
+        },
+        .tex_gen = 1,
+    });
+
+    // 2. .cover: 2:1 texture fitted to cover 84x120 -> dst is 240x120 centered at x = -78, clipped to outer rrect.
+    const o2 = try tree.addOffset(gpa, root, 20, .{ .x = 118, .y = 40 });
+    _ = try tree.addTextureQuad(gpa, o2, 21, .{
+        .cmd = .{
+            .texture = tex,
+            .tex_width = tw,
+            .tex_height = th,
+            .dst = .{ .x = -78, .y = 0, .w = 240, .h = 120 },
+            .clip_rrect = .{ .rect = .{ .x = 0, .y = 0, .w = 84, .h = 120 }, .radii = zr.CornerRadii.all(14) },
+            .sampling = .nearest,
+        },
+        .tex_gen = 1,
+    });
+
+    // 3. .contain: 2:1 texture fitted inside 84x120 -> dst is 84x42 centered vertically, with rounded bg_color.
+    const o3 = try tree.addOffset(gpa, root, 30, .{ .x = 220, .y = 40 });
+    _ = try tree.addTextureQuad(gpa, o3, 31, .{
+        .cmd = .{
+            .texture = tex,
+            .tex_width = tw,
+            .tex_height = th,
+            .dst = .{ .x = 0, .y = 39, .w = 84, .h = 42 },
+            .clip_rrect = .{
+                .rect = .{ .x = 0, .y = 0, .w = 84, .h = 120 },
+                .radii = .{ .top_left = 6, .top_right = 18, .bottom_right = 10, .bottom_left = 14 },
+            },
+            .bg_color = zr.Color.hex(0x1E293B),
+            .sampling = .nearest,
+        },
+        .tex_gen = 1,
+    });
+
+    const dmg = try tracker.compute(gpa, &tree, SCENE_VP);
+    var plan = try zr.CompositePlan.build(gpa, &tree, dmg, SCENE_VP, 1.0);
+    defer plan.deinit(gpa);
+
+    const rgba = try gpa.alloc(u8, SCENE_W * SCENE_H * 4);
+    errdefer gpa.free(rgba);
+    if (!engine.presentPlan(7, offscreen.presentTarget(), @intCast(SCENE_W), @intCast(SCENE_H), 1, &plan, null)) {
+        return error.PresentFailed;
+    }
+    if (!offscreen.readRgba(rgba)) return error.ReadbackFailed;
+    engine.destroyWindow(7);
+
+    return .{
+        .name = "texture_quad_fit_modes",
+        .width = SCENE_W,
+        .height = SCENE_H,
+        .rgba = rgba,
+    };
+}
+
 fn sceneShadowAndBackdropBlur(gpa: std.mem.Allocator, engine: *zr.Engine, offscreen: *zr.MetalOffscreenTarget) !fmt.SceneCapture {
     var bg_rec = zr.Recorder.init(gpa, SCENE_VP);
     defer bg_rec.deinit();
@@ -935,6 +1034,7 @@ pub fn main(init: std.process.Init) !void {
     try scenes.append(gpa, try sceneRichTextParagraph(gpa, &engine, &offscreen));
     try scenes.append(gpa, try sceneNv12VideoAndHud(gpa, io, &engine, &offscreen));
     try scenes.append(gpa, try sceneNv12CoverNestedClipAndRotation(gpa, io, &engine, &offscreen));
+    try scenes.append(gpa, try sceneTextureQuadFitModes(gpa, &engine, &offscreen));
 
     const benches = [_]fmt.BenchCapture{
         try bench200Cards(gpa, io, &engine),

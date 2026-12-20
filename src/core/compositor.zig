@@ -48,6 +48,23 @@ pub const ExternalTextureNode = struct {
     frame_gen: u64 = 0,
 };
 
+pub const TextureQuadCmd = struct {
+    texture: canvas.Texture,
+    tex_width: u32,
+    tex_height: u32,
+    /// Texture destination rect in local coordinates (`.fill` = outer box, `.contain` / `.cover` = fitted rect).
+    dst: geom.Rect,
+    /// Outer widget clip rounded-rect; `bg_color` (when non-null) fills `clip_rrect` before drawing `texture` clipped to `clip_rrect`.
+    clip_rrect: geom.RRect,
+    bg_color: ?geom.Color = null,
+    sampling: geom.Sampling = .linear,
+};
+
+pub const TextureQuadNode = struct {
+    cmd: TextureQuadCmd,
+    tex_gen: u64 = 0,
+};
+
 pub const LayerKind = union(enum) {
     container,
     offset: geom.Point,
@@ -59,6 +76,7 @@ pub const LayerKind = union(enum) {
     punch_hole: geom.RRect,
     display_list: DisplayListNode,
     external_texture: ExternalTextureNode,
+    texture_quad: TextureQuadNode,
 };
 
 pub const LayerNode = struct {
@@ -73,17 +91,20 @@ pub const LayerTreeStats = struct {
     layer_count: u32 = 0,
     display_list_count: u32 = 0,
     external_texture_count: u32 = 0,
+    texture_quad_count: u32 = 0,
 };
 
 pub const LayerTree = struct {
     nodes: std.ArrayListUnmanaged(LayerNode) = .empty,
     root: u32 = NO_NODE,
     color_pipeline: geom.ColorPipeline = .{},
+    background: ?geom.Color = null,
     stats: LayerTreeStats = .{},
 
     pub fn clear(self: *LayerTree) void {
         self.nodes.clearRetainingCapacity();
         self.root = NO_NODE;
+        self.background = null;
         self.stats = .{};
     }
 
@@ -91,6 +112,7 @@ pub const LayerTree = struct {
         self.nodes.deinit(gpa);
         self.root = NO_NODE;
         self.color_pipeline = .{};
+        self.background = null;
         self.stats = .{};
     }
 
@@ -122,6 +144,7 @@ pub const LayerTree = struct {
         switch (kind) {
             .display_list => self.stats.display_list_count += 1,
             .external_texture => self.stats.external_texture_count += 1,
+            .texture_quad => self.stats.texture_quad_count += 1,
             else => {},
         }
         return idx;
@@ -165,6 +188,10 @@ pub const LayerTree = struct {
 
     pub fn addExternalTexture(self: *LayerTree, gpa: std.mem.Allocator, parent: u32, id: LayerId, node: ExternalTextureNode) !u32 {
         return self.addNode(gpa, parent, id, .{ .external_texture = node });
+    }
+
+    pub fn addTextureQuad(self: *LayerTree, gpa: std.mem.Allocator, parent: u32, id: LayerId, node: TextureQuadNode) !u32 {
+        return self.addNode(gpa, parent, id, .{ .texture_quad = node });
     }
 };
 
@@ -470,6 +497,7 @@ pub const DamageTracker = struct {
     prev_viewport: geom.Rect = .{},
     prev_paint_scale: f32 = 0,
     prev_color_pipeline: geom.ColorPipeline = .{},
+    prev_background: ?geom.Color = null,
     has_baseline: bool = false,
 
     pub fn deinit(self: *DamageTracker, gpa: std.mem.Allocator) void {
@@ -517,9 +545,10 @@ pub const DamageTracker = struct {
             @abs(self.prev_viewport.h - viewport.h) > 0.5;
         const dpi_changed = self.prev_paint_scale <= 0 or @abs(self.prev_paint_scale - scale) > 1e-3;
         const pipeline_changed = !self.prev_color_pipeline.approxEq(tree.color_pipeline);
+        const bg_changed = !approxEqOptColor(self.prev_background, tree.background);
 
         var result: DamageResult = .{};
-        if (resized or dpi_changed or pipeline_changed) {
+        if (resized or dpi_changed or pipeline_changed or bg_changed) {
             result.damage = DamageList.fromSingle(viewport);
             result.ui_dirty = true;
             result.full_repaint = true;
@@ -580,6 +609,7 @@ pub const DamageTracker = struct {
         self.prev_viewport = viewport;
         self.prev_paint_scale = scale;
         self.prev_color_pipeline = tree.color_pipeline;
+        self.prev_background = tree.background;
         self.has_baseline = true;
         return result;
     }
@@ -822,9 +852,58 @@ pub const DamageTracker = struct {
                     .clip_hash = clip_hash,
                 });
             },
+            .texture_quad => |tq| {
+                const world = geom.Rect.intersect(mat.mapRect(tq.cmd.clip_rrect.rect), clip_world);
+                if (!world.isValid()) return;
+                var h = (clip_hash ^ tq.cmd.clip_rrect.radii.hash()) *% 0x100000001b3;
+                h = (h ^ hashTextureQuadGeom(tq.cmd)) *% 0x100000001b3;
+                try self.curr_layers.append(gpa, .{
+                    .id = node.id,
+                    .kind_tag = .ui_leaf,
+                    .world_rect = world,
+                    .content_gen = tq.tex_gen,
+                    .effective_opacity = accum_opacity,
+                    .transform_hash = mat.hash(),
+                    .clip_hash = h,
+                });
+            },
         }
     }
 };
+
+fn approxEqOptColor(a: ?geom.Color, b: ?geom.Color) bool {
+    const ca = a orelse return b == null;
+    const cb = b orelse return false;
+    return @abs(ca.r - cb.r) <= 1e-4 and
+        @abs(ca.g - cb.g) <= 1e-4 and
+        @abs(ca.b - cb.b) <= 1e-4 and
+        @abs(ca.a - cb.a) <= 1e-4;
+}
+
+fn hashTextureQuadGeom(cmd: TextureQuadCmd) u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    const dst_bits = [4]u32{
+        @bitCast(cmd.dst.x),
+        @bitCast(cmd.dst.y),
+        @bitCast(cmd.dst.w),
+        @bitCast(cmd.dst.h),
+    };
+    for (dst_bits) |w| h = (h ^ w) *% 0x100000001b3;
+    h = (h ^ @backingInt(cmd.sampling)) *% 0x100000001b3;
+    if (cmd.bg_color) |bg| {
+        const bg_bits = [4]u32{
+            @bitCast(bg.r),
+            @bitCast(bg.g),
+            @bitCast(bg.b),
+            @bitCast(bg.a),
+        };
+        h = (h ^ 1) *% 0x100000001b3;
+        for (bg_bits) |w| h = (h ^ w) *% 0x100000001b3;
+    } else {
+        h = (h ^ 0) *% 0x100000001b3;
+    }
+    return h;
+}
 
 fn approxEqRect(a: geom.Rect, b: geom.Rect) bool {
     return @abs(a.x - b.x) <= 0.05 and
@@ -990,6 +1069,16 @@ pub const PlanPaintOp = union(enum) {
     punch_hole: geom.RRect,
     display_list: u32,
     external_slot: u32,
+    draw_paint: geom.Color,
+    texture_quad: struct {
+        tex_idx: u32,
+        tex_width: u32,
+        tex_height: u32,
+        dst: geom.Rect,
+        clip_rrect: geom.RRect,
+        bg_color: ?geom.Color = null,
+        sampling: geom.Sampling = .linear,
+    },
 };
 
 /// Raster-thread execution plan compiled from `LayerTree` + `DamageResult`.
@@ -997,6 +1086,7 @@ pub const CompositePlan = struct {
     viewport: geom.Rect = .{},
     paint_scale: f32 = 1.0,
     color_pipeline: geom.ColorPipeline = .{},
+    background: ?geom.Color = null,
     damage: DamageList = .{},
     ui_dirty: bool = true,
     full_repaint: bool = true,
@@ -1005,11 +1095,13 @@ pub const CompositePlan = struct {
     active_backdrop_len: u8 = 0,
     external_slots: []PlannedExternalSlot = &.{},
     retained_dls: []canvas.DisplayList = &.{},
+    retained_textures: []canvas.Texture = &.{},
     paint_ops: []PlanPaintOp = &.{},
 
     // Reusable backing buffers for zero-allocation steady-state `buildInto` calls.
     _slots_buf: std.ArrayListUnmanaged(PlannedExternalSlot) = .empty,
     _dls_buf: std.ArrayListUnmanaged(canvas.DisplayList) = .empty,
+    _textures_buf: std.ArrayListUnmanaged(canvas.Texture) = .empty,
     _ops_buf: std.ArrayListUnmanaged(PlanPaintOp) = .empty,
     _raw_slots: std.ArrayListUnmanaged(RawSlot) = .empty,
     _backdrops: std.ArrayListUnmanaged(UpperBackdrop) = .empty,
@@ -1042,6 +1134,23 @@ pub const CompositePlan = struct {
 
     /// Rebuilds the composite plan in place, reusing internal backing capacities for
     /// zero-allocation steady-state frame planning.
+    /// Releases retained DisplayLists and Textures while keeping internal backing capacities.
+    pub fn releaseRetained(self: *CompositePlan) void {
+        for (self._dls_buf.items) |*d| d.release();
+        for (self._textures_buf.items) |*t| t.release();
+        self._dls_buf.clearRetainingCapacity();
+        self._textures_buf.clearRetainingCapacity();
+        self._ops_buf.clearRetainingCapacity();
+        self._slots_buf.clearRetainingCapacity();
+        self._raw_slots.clearRetainingCapacity();
+        self._backdrops.clearRetainingCapacity();
+        self.background = null;
+        self.external_slots = &.{};
+        self.retained_dls = &.{};
+        self.retained_textures = &.{};
+        self.paint_ops = &.{};
+    }
+
     pub fn buildInto(
         self: *CompositePlan,
         gpa: std.mem.Allocator,
@@ -1050,26 +1159,11 @@ pub const CompositePlan = struct {
         viewport: geom.Rect,
         paint_scale: f32,
     ) !void {
-        for (self._dls_buf.items) |*d| d.release();
-        self._dls_buf.clearRetainingCapacity();
-        self._ops_buf.clearRetainingCapacity();
-        self._slots_buf.clearRetainingCapacity();
-        self._raw_slots.clearRetainingCapacity();
-        self._backdrops.clearRetainingCapacity();
-        self.external_slots = &.{};
-        self.retained_dls = &.{};
-        self.paint_ops = &.{};
+        self.releaseRetained();
+        errdefer self.releaseRetained();
 
-        errdefer {
-            for (self._dls_buf.items) |*d| d.release();
-            self._dls_buf.clearRetainingCapacity();
-            self._ops_buf.clearRetainingCapacity();
-            self._slots_buf.clearRetainingCapacity();
-            self._raw_slots.clearRetainingCapacity();
-            self._backdrops.clearRetainingCapacity();
-            self.external_slots = &.{};
-            self.retained_dls = &.{};
-            self.paint_ops = &.{};
+        if (tree.background) |bg| {
+            try self._ops_buf.append(gpa, .{ .draw_paint = bg });
         }
 
         var paint_order: u32 = 0;
@@ -1085,6 +1179,7 @@ pub const CompositePlan = struct {
                 &self._raw_slots,
                 &self._backdrops,
                 &self._dls_buf,
+                &self._textures_buf,
                 &self._ops_buf,
                 0,
             );
@@ -1194,6 +1289,7 @@ pub const CompositePlan = struct {
         self.viewport = viewport;
         self.paint_scale = paint_scale;
         self.color_pipeline = tree.color_pipeline;
+        self.background = tree.background;
         self.damage = plan_damage;
         // Only mark UI dirty for `.inline_dl` when that inline stream actually changed this frame!
         self.ui_dirty = dmg.ui_dirty or any_dirty_inline;
@@ -1203,12 +1299,14 @@ pub const CompositePlan = struct {
         self.active_backdrop_len = dmg.active_backdrop_len;
         self.external_slots = self._slots_buf.items;
         self.retained_dls = self._dls_buf.items;
+        self.retained_textures = self._textures_buf.items;
         self.paint_ops = self._ops_buf.items;
     }
 
     pub fn deinit(self: *CompositePlan, gpa: std.mem.Allocator) void {
-        for (self._dls_buf.items) |*d| d.release();
+        self.releaseRetained();
         self._dls_buf.deinit(gpa);
+        self._textures_buf.deinit(gpa);
         self._slots_buf.deinit(gpa);
         self._ops_buf.deinit(gpa);
         self._raw_slots.deinit(gpa);
@@ -1239,13 +1337,14 @@ pub const CompositePlan = struct {
         raw_slots: *std.ArrayListUnmanaged(RawSlot),
         backdrops: *std.ArrayListUnmanaged(UpperBackdrop),
         dls: *std.ArrayListUnmanaged(canvas.DisplayList),
+        textures: *std.ArrayListUnmanaged(canvas.Texture),
         ops: *std.ArrayListUnmanaged(PlanPaintOp),
         depth: u32,
     ) std.mem.Allocator.Error!geom.Rect {
         var bounds: geom.Rect = .{};
         var child = first_child;
         while (child != NO_NODE) : (child = tree.nodes.items[child].next_sibling) {
-            const cb = try walkPlan(gpa, tree, child, mat, clip_rr, accum_opacity, paint_order, raw_slots, backdrops, dls, ops, depth + 1);
+            const cb = try walkPlan(gpa, tree, child, mat, clip_rr, accum_opacity, paint_order, raw_slots, backdrops, dls, textures, ops, depth + 1);
             bounds = geom.Rect.unionRect(bounds, cb);
         }
         return bounds;
@@ -1262,6 +1361,7 @@ pub const CompositePlan = struct {
         raw_slots: *std.ArrayListUnmanaged(RawSlot),
         backdrops: *std.ArrayListUnmanaged(UpperBackdrop),
         dls: *std.ArrayListUnmanaged(canvas.DisplayList),
+        textures: *std.ArrayListUnmanaged(canvas.Texture),
         ops: *std.ArrayListUnmanaged(PlanPaintOp),
         depth: u32,
     ) std.mem.Allocator.Error!geom.Rect {
@@ -1269,13 +1369,13 @@ pub const CompositePlan = struct {
         const node = tree.nodes.items[idx];
         switch (node.kind) {
             .container => {
-                return walkChildren(gpa, tree, node.first_child, mat, clip_rr, accum_opacity, paint_order, raw_slots, backdrops, dls, ops, depth);
+                return walkChildren(gpa, tree, node.first_child, mat, clip_rr, accum_opacity, paint_order, raw_slots, backdrops, dls, textures, ops, depth);
             },
             .offset => |pt| {
                 const next_mat = mat.translate(pt.x, pt.y);
                 const mark = ops.items.len;
                 try ops.append(gpa, .{ .save_offset = pt });
-                const sub = try walkChildren(gpa, tree, node.first_child, next_mat, clip_rr, accum_opacity, paint_order, raw_slots, backdrops, dls, ops, depth);
+                const sub = try walkChildren(gpa, tree, node.first_child, next_mat, clip_rr, accum_opacity, paint_order, raw_slots, backdrops, dls, textures, ops, depth);
                 if (ops.items.len == mark + 1) {
                     ops.shrinkRetainingCapacity(mark);
                     return .{};
@@ -1287,7 +1387,7 @@ pub const CompositePlan = struct {
                 const next_mat = mat.applyTransform(tr.xf, tr.pivot_w, tr.pivot_h);
                 const mark = ops.items.len;
                 try ops.append(gpa, .{ .save_transform = tr });
-                const sub = try walkChildren(gpa, tree, node.first_child, next_mat, clip_rr, accum_opacity, paint_order, raw_slots, backdrops, dls, ops, depth);
+                const sub = try walkChildren(gpa, tree, node.first_child, next_mat, clip_rr, accum_opacity, paint_order, raw_slots, backdrops, dls, textures, ops, depth);
                 if (ops.items.len == mark + 1) {
                     ops.shrinkRetainingCapacity(mark);
                     return .{};
@@ -1301,11 +1401,11 @@ pub const CompositePlan = struct {
                 const next_op = accum_opacity * clamped;
                 if (next_op <= 0.001) return .{};
                 if (clamped >= 0.999) {
-                    return walkChildren(gpa, tree, node.first_child, mat, clip_rr, next_op, paint_order, raw_slots, backdrops, dls, ops, depth);
+                    return walkChildren(gpa, tree, node.first_child, mat, clip_rr, next_op, paint_order, raw_slots, backdrops, dls, textures, ops, depth);
                 }
                 const mark = ops.items.len;
                 try ops.append(gpa, .{ .save_opacity = .{ .bounds = .{}, .alpha = clamped } });
-                const sub = try walkChildren(gpa, tree, node.first_child, mat, clip_rr, next_op, paint_order, raw_slots, backdrops, dls, ops, depth);
+                const sub = try walkChildren(gpa, tree, node.first_child, mat, clip_rr, next_op, paint_order, raw_slots, backdrops, dls, textures, ops, depth);
                 if (ops.items.len == mark + 1 or !sub.isValid()) {
                     ops.shrinkRetainingCapacity(mark);
                     return .{};
@@ -1320,7 +1420,7 @@ pub const CompositePlan = struct {
                 const next_clip = geom.RRect{ .rect = next_rect, .radii = clip_rr.radii };
                 const mark = ops.items.len;
                 try ops.append(gpa, .{ .save_clip_rect = cr });
-                const sub = try walkChildren(gpa, tree, node.first_child, mat, next_clip, accum_opacity, paint_order, raw_slots, backdrops, dls, ops, depth);
+                const sub = try walkChildren(gpa, tree, node.first_child, mat, next_clip, accum_opacity, paint_order, raw_slots, backdrops, dls, textures, ops, depth);
                 if (ops.items.len == mark + 1) {
                     ops.shrinkRetainingCapacity(mark);
                     return .{};
@@ -1345,7 +1445,7 @@ pub const CompositePlan = struct {
                 };
                 const mark = ops.items.len;
                 try ops.append(gpa, .{ .save_clip_rrect = rr });
-                const sub = try walkChildren(gpa, tree, node.first_child, mat, next_clip, accum_opacity, paint_order, raw_slots, backdrops, dls, ops, depth);
+                const sub = try walkChildren(gpa, tree, node.first_child, mat, next_clip, accum_opacity, paint_order, raw_slots, backdrops, dls, textures, ops, depth);
                 if (ops.items.len == mark + 1) {
                     ops.shrinkRetainingCapacity(mark);
                     return .{};
@@ -1379,8 +1479,9 @@ pub const CompositePlan = struct {
             .display_list => |dn| {
                 paint_order.* += 1;
                 if (dn.dl.valid()) {
+                    try dls.ensureUnusedCapacity(gpa, 1);
                     const dl_idx: u32 = @intCast(dls.items.len);
-                    try dls.append(gpa, dn.dl.retain());
+                    dls.appendAssumeCapacity(dn.dl.retain());
                     try ops.append(gpa, .{ .display_list = dl_idx });
                     return if (dn.overflow > 0) dn.local_bounds.expand(dn.overflow) else dn.local_bounds;
                 }
@@ -1408,6 +1509,25 @@ pub const CompositePlan = struct {
                 });
                 try ops.append(gpa, .{ .external_slot = slot_idx });
                 return et.cmd.dst;
+            },
+            .texture_quad => |tq| {
+                paint_order.* += 1;
+                if (!tq.cmd.clip_rrect.rect.isValid()) return .{};
+                const visible = geom.Rect.intersect(mat.mapRect(tq.cmd.clip_rrect.rect), clip_rr.rect);
+                if (!visible.isValid() or tq.cmd.texture.inner == null) return .{};
+                try textures.ensureUnusedCapacity(gpa, 1);
+                const tex_idx: u32 = @intCast(textures.items.len);
+                textures.appendAssumeCapacity(tq.cmd.texture.retain());
+                try ops.append(gpa, .{ .texture_quad = .{
+                    .tex_idx = tex_idx,
+                    .tex_width = tq.cmd.tex_width,
+                    .tex_height = tq.cmd.tex_height,
+                    .dst = tq.cmd.dst,
+                    .clip_rrect = tq.cmd.clip_rrect,
+                    .bg_color = tq.cmd.bg_color,
+                    .sampling = tq.cmd.sampling,
+                } });
+                return tq.cmd.clip_rrect.rect;
             },
         }
     }
@@ -2160,4 +2280,169 @@ test "Issue #47: partial-present backdrop-blur padded-tile edge bleed guard (zi#
     };
     try std.testing.expect(computePartialPlanImpl(800, 600, 1.0, &right_dmg, 0, &far_bd) == .atlas);
     try std.testing.expect(computePartialPlanImpl(800, 600, 1.0, &bottom_dmg, 0, &far_bd) == .atlas);
+}
+
+test "T8b: CompositePlan.buildInto retains/releases texture_quad with zero steady-state allocations and OOM safety" {
+    const gpa = std.testing.allocator;
+    const viewport = geom.Rect{ .x = 0, .y = 0, .w = 800, .h = 600 };
+
+    const ReleaseTracker = struct {
+        released: u32 = 0,
+        fn cb(ctx: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.released += 1;
+        }
+    };
+
+    var rel1 = ReleaseTracker{};
+    var rel2 = ReleaseTracker{};
+    var tex1 = canvas.Texture.createFromRgbaOwned(gpa, 4 * 4 * 4, 4, 4, ReleaseTracker.cb, &rel1).?;
+    var tex2 = canvas.Texture.createFromRgbaOwned(gpa, 4 * 4 * 4, 4, 4, ReleaseTracker.cb, &rel2).?;
+
+    var tree: LayerTree = .{};
+    defer tree.deinit(gpa);
+    var tracker: DamageTracker = .{};
+    defer tracker.deinit(gpa);
+    var plan: CompositePlan = .{};
+    defer plan.deinit(gpa);
+
+    const buildTree = struct {
+        fn run(a: std.mem.Allocator, t: *LayerTree, tex: canvas.Texture, gen: u64, bg: ?geom.Color) !void {
+            t.clear();
+            t.background = bg;
+            const root = try t.addRoot(a);
+            _ = try t.addTextureQuad(a, root, 10, .{
+                .cmd = .{
+                    .texture = tex,
+                    .tex_width = 4,
+                    .tex_height = 4,
+                    .dst = .{ .x = 0, .y = 0, .w = 120, .h = 120 },
+                    .clip_rrect = .{ .rect = .{ .x = 0, .y = 0, .w = 120, .h = 120 }, .radii = geom.CornerRadii.all(12) },
+                    .bg_color = geom.Color.hex(0x1E293B),
+                },
+                .tex_gen = gen,
+            });
+        }
+    }.run;
+
+    // Frame 1: warm build retains tex1 and emits draw_paint + texture_quad.
+    try buildTree(gpa, &tree, tex1, 1, geom.Color.hex(0x0F172A));
+    const d1 = try tracker.compute(gpa, &tree, viewport);
+    try plan.buildInto(gpa, &tree, d1, viewport, 1.0);
+    try std.testing.expectEqual(@as(usize, 1), plan.retained_textures.len);
+    try std.testing.expect(plan.background != null);
+    try std.testing.expect(plan.paint_ops.len >= 2);
+    try std.testing.expect(plan.paint_ops[0] == .draw_paint);
+
+    // Caller drops its own reference while plan still holds tex1 -> must stay alive.
+    tex1.release();
+    try std.testing.expectEqual(@as(u32, 0), rel1.released);
+
+    // Frame 2: steady-state rebuild with tex2 must perform ZERO allocations and release tex1.
+    try buildTree(gpa, &tree, tex2, 2, geom.Color.hex(0x0F172A));
+    const d2 = try tracker.compute(gpa, &tree, viewport);
+    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    try plan.buildInto(failing.allocator(), &tree, d2, viewport, 1.0);
+    try std.testing.expect(!failing.has_induced_failure);
+    try std.testing.expectEqual(@as(u32, 1), rel1.released);
+    try std.testing.expectEqual(@as(usize, 1), plan.retained_textures.len);
+
+    // releaseRetained releases tex2 without freeing capacities; caller drop destroys tex2.
+    tex2.release();
+    try std.testing.expectEqual(@as(u32, 0), rel2.released);
+    plan.releaseRetained();
+    try std.testing.expectEqual(@as(u32, 1), rel2.released);
+
+    // OOM injection during fresh buildInto must never leak texture refcounts.
+    var rel3 = ReleaseTracker{};
+    var tex3 = canvas.Texture.createFromRgbaOwned(gpa, 4 * 4 * 4, 4, 4, ReleaseTracker.cb, &rel3).?;
+    defer tex3.release();
+    try buildTree(gpa, &tree, tex3, 3, geom.Color.hex(0x0F172A));
+    const d3 = try tracker.compute(gpa, &tree, viewport);
+    var fail_idx: usize = 0;
+    while (fail_idx < 12) : (fail_idx += 1) {
+        var oom_plan: CompositePlan = .{};
+        defer oom_plan.deinit(gpa);
+        var oom_alloc = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
+        oom_plan.buildInto(oom_alloc.allocator(), &tree, d3, viewport, 1.0) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        break;
+    }
+    try std.testing.expectEqual(@as(u32, 0), rel3.released);
+}
+
+test "T8b: DamageTracker detects LayerTree.background changes and isolates 8 scattered texture_quad partial tiles" {
+    const gpa = std.testing.allocator;
+    const viewport = geom.Rect{ .x = 0, .y = 0, .w = 1280, .h = 960 };
+
+    const px = [_]u8{ 255, 0, 0, 255 };
+    var tex = canvas.Texture.createFromRgba(gpa, &px, 1, 1).?;
+    defer tex.release();
+
+    var tree: LayerTree = .{};
+    defer tree.deinit(gpa);
+    var tracker: DamageTracker = .{};
+    defer tracker.deinit(gpa);
+
+    const coords = [_][2]f32{
+        .{ 20, 20 },  .{ 340, 20 },  .{ 660, 20 },  .{ 980, 20 },
+        .{ 20, 420 }, .{ 340, 420 }, .{ 660, 420 }, .{ 980, 420 },
+    };
+
+    const populate = struct {
+        fn run(a: std.mem.Allocator, t: *LayerTree, texture: canvas.Texture, gen: u64, bg: ?geom.Color) !void {
+            t.clear();
+            t.background = bg;
+            const root = try t.addRoot(a);
+            for (coords, 0..) |pt, idx| {
+                const off = try t.addOffset(a, root, 100 + idx, .{ .x = pt[0], .y = pt[1] });
+                _ = try t.addTextureQuad(a, off, 200 + idx, .{
+                    .cmd = .{
+                        .texture = texture,
+                        .tex_width = 1,
+                        .tex_height = 1,
+                        .dst = .{ .x = 0, .y = 0, .w = 120, .h = 120 },
+                        .clip_rrect = .{ .rect = .{ .x = 0, .y = 0, .w = 120, .h = 120 }, .radii = geom.CornerRadii.all(10) },
+                    },
+                    .tex_gen = gen,
+                });
+            }
+        }
+    }.run;
+
+    // Frame 1: seed with light background.
+    try populate(gpa, &tree, tex, 1, geom.Color.hex(0xFFFFFF));
+    const d1 = try tracker.compute(gpa, &tree, viewport);
+    try std.testing.expect(d1.full_repaint);
+    try std.testing.expect(d1.ui_dirty);
+
+    // Frame 2: unchanged background & tex_gen -> clean.
+    try populate(gpa, &tree, tex, 1, geom.Color.hex(0xFFFFFF));
+    const d2 = try tracker.compute(gpa, &tree, viewport);
+    try std.testing.expect(!d2.full_repaint);
+    try std.testing.expect(!d2.ui_dirty);
+
+    // Frame 3: background switches to dark theme -> full_repaint + ui_dirty.
+    try populate(gpa, &tree, tex, 1, geom.Color.hex(0x0F172A));
+    const d3 = try tracker.compute(gpa, &tree, viewport);
+    try std.testing.expect(d3.full_repaint);
+    try std.testing.expect(d3.ui_dirty);
+
+    // Frame 4: all 8 scattered 120x120 texture_quads advance tex_gen -> 8 exact partial tiles, NOT .full!
+    try populate(gpa, &tree, tex, 2, geom.Color.hex(0x0F172A));
+    const d4 = try tracker.compute(gpa, &tree, viewport);
+    try std.testing.expect(!d4.full_repaint);
+    try std.testing.expect(d4.ui_dirty);
+    try std.testing.expectEqual(@as(usize, 8), d4.damage.slice().len);
+
+    var plan: CompositePlan = .{};
+    defer plan.deinit(gpa);
+    try plan.buildInto(gpa, &tree, d4, viewport, 1.0);
+    const partial = computePartialPlanForComposite(1280, 960, &plan);
+    switch (partial) {
+        .atlas => |at| try std.testing.expectEqual(@as(usize, 8), at.slice().len),
+        else => return error.TestUnexpectedResult,
+    }
 }

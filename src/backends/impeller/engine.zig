@@ -2568,6 +2568,10 @@ pub const Engine = struct {
         return self.caps;
     }
 
+    pub fn importInfo(self: *const Engine) ext.ImportInfo {
+        return gles_comp.queryImportInfo(self.egl_procs, self.egl_display, self.caps);
+    }
+
     pub fn destroyWindow(self: *Engine, window_id: u32) void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
@@ -3002,6 +3006,61 @@ pub const Engine = struct {
                             }
                         },
                     }
+                },
+                .draw_paint => |col| {
+                    const p = imp.ImpellerPaintNew() orelse continue;
+                    defer imp.ImpellerPaintRelease(p);
+                    var ic = toImpColor(col);
+                    imp.ImpellerPaintSetColor(p, &ic);
+                    imp.ImpellerPaintSetDrawStyle(p, imp.kImpellerDrawStyleFill);
+                    imp.ImpellerDisplayListBuilderDrawPaint(b, p);
+                },
+                .texture_quad => |tq| {
+                    if (tq.tex_idx >= plan.retained_textures.len) continue;
+                    const tex = plan.retained_textures[tq.tex_idx];
+                    if (tq.bg_color) |bg| {
+                        if (imp.ImpellerPaintNew()) |bg_p| {
+                            defer imp.ImpellerPaintRelease(bg_p);
+                            var ic = toImpColor(bg);
+                            imp.ImpellerPaintSetColor(bg_p, &ic);
+                            imp.ImpellerPaintSetDrawStyle(bg_p, imp.kImpellerDrawStyleFill);
+                            var r = toImpRect(tq.clip_rrect.rect);
+                            if (tq.clip_rrect.radii.isZero()) {
+                                imp.ImpellerDisplayListBuilderDrawRect(b, &r, bg_p);
+                            } else {
+                                var ir = toImpRadii(tq.clip_rrect.radii);
+                                imp.ImpellerDisplayListBuilderDrawRoundedRect(b, &r, &ir, bg_p);
+                            }
+                        }
+                    }
+                    const ti = tex.inner orelse continue;
+                    const imp_tex: imp.ImpellerTexture = if (ti.getNativeTex()) |nt|
+                        @ptrCast(nt)
+                    else
+                        (ensureTextureUploaded(ctx, tex) orelse continue);
+                    const p = imp.ImpellerPaintNew() orelse continue;
+                    defer imp.ImpellerPaintRelease(p);
+                    imp.ImpellerDisplayListBuilderSave(b);
+                    var cr = toImpRect(tq.clip_rrect.rect);
+                    if (tq.clip_rrect.radii.isZero()) {
+                        imp.ImpellerDisplayListBuilderClipRect(b, &cr, imp.kImpellerClipOperationIntersect);
+                    } else {
+                        var ir = toImpRadii(tq.clip_rrect.radii);
+                        imp.ImpellerDisplayListBuilderClipRoundedRect(b, &cr, &ir, imp.kImpellerClipOperationIntersect);
+                    }
+                    var src = imp.ImpellerRect{
+                        .x = 0,
+                        .y = 0,
+                        .width = @floatFromInt(tq.tex_width),
+                        .height = @floatFromInt(tq.tex_height),
+                    };
+                    var dst = toImpRect(tq.dst);
+                    const samp: imp.ImpellerTextureSampling = if (tq.sampling == .nearest)
+                        imp.kImpellerTextureSamplingNearestNeighbor
+                    else
+                        imp.kImpellerTextureSamplingLinear;
+                    imp.ImpellerDisplayListBuilderDrawTextureRect(b, imp_tex, &src, &dst, samp, p);
+                    imp.ImpellerDisplayListBuilderRestore(b);
                 },
             }
         }

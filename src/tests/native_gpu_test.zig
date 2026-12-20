@@ -6856,6 +6856,104 @@ test "Metal IOSurface import cache rejects mismatched or colliding buffer_key" {
     engine.destroyWindow(91);
 }
 
+test "Native Metal GPU: partial-present downsampled backdrop blur matches full-frame rendering (#909)" {
+    if (comptime !is_apple_metal) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var engine = try Engine.init(gpa, io, .metal);
+    defer engine.deinit();
+
+    const phys_w: i32 = 900;
+    const phys_h: i32 = 700;
+    const scale: f32 = 2.0;
+    const lw: f32 = @as(f32, @floatFromInt(phys_w)) / scale;
+    const lh: f32 = @as(f32, @floatFromInt(phys_h)) / scale;
+
+    const buildBlurScene = struct {
+        fn run(alloc: std.mem.Allocator, box_col: geom.Color, w: f32, h: f32) !canvas.DisplayList {
+            var rec = canvas.Recorder.init(alloc, .{ .x = 0, .y = 0, .w = w, .h = h });
+            defer rec.deinit();
+            try rec.drawPaint(geom.Color.rgba(0.86, 0.91, 0.98, 1.0));
+            try rec.fillRect(.{ .x = 0, .y = 0, .w = 60, .h = 350 }, geom.Color.rgba(0.80, 0.87, 0.96, 1.0));
+            try rec.applyBackdropFilter(.{
+                .rect = .{ .x = 60, .y = 0, .w = 390, .h = 350 },
+                .blur_sigma = 12,
+                .opacity = 1.0,
+            });
+            try rec.fillRect(.{ .x = 60, .y = 0, .w = 390, .h = 350 }, geom.Color.rgba(1.0, 1.0, 1.0, 0.70));
+            try rec.fillRect(.{ .x = 200, .y = 160, .w = 40, .h = 20 }, box_col);
+            return rec.finish();
+        }
+    }.run;
+
+    var off = try OffscreenTarget.initMetal(@intCast(phys_w), @intCast(phys_h));
+    defer off.deinit();
+
+    const byte_len: usize = @intCast(phys_w * phys_h * 4);
+    const partial_rgba = try gpa.alloc(u8, byte_len);
+    defer gpa.free(partial_rgba);
+    const ref_rgba = try gpa.alloc(u8, byte_len);
+    defer gpa.free(ref_rgba);
+
+    var dl1 = try buildBlurScene(gpa, geom.Color.rgba(0.92, 0.25, 0.25, 1.0), lw, lh);
+    defer dl1.release();
+    var dl2 = try buildBlurScene(gpa, geom.Color.rgba(0.20, 0.65, 0.92, 1.0), lw, lh);
+    defer dl2.release();
+
+    var dls1 = [_]canvas.DisplayList{dl1};
+    var ops = [_]compositor.PlanPaintOp{.{ .display_list = 0 }};
+    var seed_dmg: compositor.DamageList = .{};
+    seed_dmg.add(.{ .x = 40, .y = 40, .w = 140, .h = 140 });
+    const seed_plan = compositor.CompositePlan{
+        .viewport = .{ .x = 0, .y = 0, .w = lw, .h = lh },
+        .paint_scale = scale,
+        .damage = seed_dmg,
+        .ui_dirty = true,
+        .full_repaint = false,
+        .retained_dls = &dls1,
+        .paint_ops = &ops,
+    };
+    const out1 = try engine.presentPlanDetailed(1, off.presentTarget(), phys_w, phys_h, 1, &seed_plan, null, 0);
+    try std.testing.expectEqual(scheduler.PresentOutcome.seed, out1);
+    const out2 = try engine.presentPlanDetailed(1, off.presentTarget(), phys_w, phys_h, 2, &seed_plan, null, 0);
+    try std.testing.expectEqual(scheduler.PresentOutcome.partial_tile, out2);
+
+    var dls2 = [_]canvas.DisplayList{dl2};
+    var int_dmg: compositor.DamageList = .{};
+    int_dmg.add(.{ .x = 200, .y = 160, .w = 40, .h = 20 });
+    const plan2 = compositor.CompositePlan{
+        .viewport = .{ .x = 0, .y = 0, .w = lw, .h = lh },
+        .paint_scale = scale,
+        .damage = int_dmg,
+        .ui_dirty = true,
+        .full_repaint = false,
+        .backdrop_halo_px = 72,
+        .retained_dls = &dls2,
+        .paint_ops = &ops,
+    };
+    const out3 = try engine.presentPlanDetailed(1, off.presentTarget(), phys_w, phys_h, 3, &plan2, null, 0);
+    try std.testing.expectEqual(scheduler.PresentOutcome.partial_tile, out3);
+    try std.testing.expect(off.readRgba(partial_rgba));
+
+    const ref_plan = compositor.CompositePlan{
+        .viewport = .{ .x = 0, .y = 0, .w = lw, .h = lh },
+        .paint_scale = scale,
+        .ui_dirty = true,
+        .full_repaint = true,
+        .retained_dls = &dls2,
+        .paint_ops = &ops,
+    };
+    try engine.renderOffscreenRgba(&ref_plan, @intCast(phys_w), @intCast(phys_h), .rgba8_premul, ref_rgba, null);
+
+    var max_diff: u8 = 0;
+    for (ref_rgba, partial_rgba) |a, b| {
+        const d: u8 = if (a > b) a - b else b - a;
+        if (d > max_diff) max_diff = d;
+    }
+    try std.testing.expect(max_diff <= 1);
+}
+
 test {
     _ = @import("complex_text_e2e_test.zig");
 }
