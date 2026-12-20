@@ -1194,6 +1194,29 @@ pub const NativeGles2D = struct {
         return tex;
     }
 
+    pub fn updateRgbaTexture(gl: GlProcs, tex: u32, rgba: [*]const u8, w: u32, h: u32) bool {
+        if (tex == 0 or w == 0 or h == 0) return false;
+        const guard = gles_comp.GlStateGuard.capture(gl);
+        defer guard.restore(gl);
+
+        gl.activeTexture(GlProcs.GL_TEXTURE0);
+        gl.bindTexture(GlProcs.GL_TEXTURE_2D, tex);
+        gl.pixelStorei(GlProcs.GL_UNPACK_ALIGNMENT, 1);
+        gl.pixelStorei(GlProcs.GL_UNPACK_ROW_LENGTH, 0);
+        gl.texSubImage2D(
+            GlProcs.GL_TEXTURE_2D,
+            0,
+            0,
+            0,
+            @intCast(w),
+            @intCast(h),
+            GlProcs.GL_RGBA,
+            GlProcs.GL_UNSIGNED_BYTE,
+            rgba,
+        );
+        return true;
+    }
+
     fn ensurePipelines(self: *NativeGles2D, gl: GlProcs) bool {
         if (self.prog_2d != null and self.prog_blur != null and self.prog_blend != null and
             self.vbo != 0 and self.white_tex != 0)

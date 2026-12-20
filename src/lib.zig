@@ -102,6 +102,7 @@ pub const ParagraphBuilder = canvas.ParagraphBuilder;
 pub const Paragraph = canvas.Paragraph;
 pub const PathBuilder = canvas.PathBuilder;
 pub const Path = canvas.Path;
+pub const TextureUsage = canvas.TextureUsage;
 pub const Texture = canvas.Texture;
 pub const BoxShadow = canvas.BoxShadow;
 pub const ExternalTextureCommand = canvas.ExternalTextureCommand;
@@ -227,6 +228,8 @@ pub const HeadlessEngine = struct {
         return Texture.createFromRgba(self.gpa, rgba, w, h);
     }
 
+    pub fn trimMemory(_: *HeadlessEngine) void {}
+
     pub fn createTextureRgbaOwned(
         self: *HeadlessEngine,
         rgba_ptr: [*]const u8,
@@ -235,6 +238,19 @@ pub const HeadlessEngine = struct {
         h: u32,
         on_release: external_texture.ReleaseFn,
         release_ctx: ?*anyopaque,
+    ) ?Texture {
+        return self.createTextureRgbaOwnedWithUsage(rgba_ptr, len, w, h, on_release, release_ctx, .static);
+    }
+
+    pub fn createTextureRgbaOwnedWithUsage(
+        self: *HeadlessEngine,
+        rgba_ptr: [*]const u8,
+        len: usize,
+        w: u32,
+        h: u32,
+        on_release: external_texture.ReleaseFn,
+        release_ctx: ?*anyopaque,
+        _: TextureUsage,
     ) ?Texture {
         var tex = Texture.createFromRgbaOwned(self.gpa, len, w, h, on_release, release_ctx) orelse return null;
         if (self.sw != null) tex.inner.?.owned_rgba = rgba_ptr;

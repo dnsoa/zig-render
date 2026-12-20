@@ -7129,6 +7129,439 @@ test "T8c: D3D11 no-underlay skip Clear + blend_opaque matches Software referenc
     try expectColorNear(pixelAt(d3d_buf, W, 100, 70), pixelAt(sw_buf, W, 100, 70), 2);
 }
 
+fn fillCheckerboardRgba(buf: []u8, w: u32, h: u32, c0: [4]u8, c1: [4]u8) void {
+    for (0..h) |y| {
+        for (0..w) |x| {
+            const cell = ((x / 8) ^ (y / 8)) & 1;
+            const c = if (cell == 0) c0 else c1;
+            const off = (y * @as(usize, w) + x) * 4;
+            @memcpy(buf[off .. off + 4], &c);
+        }
+    }
+}
+
+fn runStreamingPoolContractOnDriver(
+    gpa: std.mem.Allocator,
+    engine: *Engine,
+    target: scheduler.PresentTarget,
+    readFn: *const fn (*anyopaque, []u8) bool,
+    read_ctx: *anyopaque,
+    can_recover_device: bool,
+) !void {
+    const W: u32 = 64;
+    const H: u32 = 64;
+    const byte_len: usize = W * H * 4;
+    const vp = geom.Rect{ .x = 0, .y = 0, .w = @floatFromInt(W), .h = @floatFromInt(H) };
+
+    var patterns: [3][byte_len]u8 = undefined;
+    fillCheckerboardRgba(&patterns[0], W, H, .{ 255, 0, 0, 255 }, .{ 0, 0, 128, 255 });
+    fillCheckerboardRgba(&patterns[1], W, H, .{ 0, 255, 0, 255 }, .{ 128, 0, 0, 255 });
+    fillCheckerboardRgba(&patterns[2], W, H, .{ 0, 0, 255, 255 }, .{ 0, 128, 0, 255 });
+
+    var scratch: [byte_len]u8 = undefined;
+    var readback: [byte_len]u8 = undefined;
+
+    const RelCounter = struct {
+        fn cb(raw: ?*anyopaque) callconv(.c) void {
+            const c: *std.atomic.Value(u32) = @ptrCast(@alignCast(raw.?));
+            _ = c.fetchAdd(1, .acq_rel);
+        }
+    };
+
+    var idle_rec = canvas.Recorder.init(gpa, vp);
+    defer idle_rec.deinit();
+    try idle_rec.fillRect(vp, geom.Color.rgba(0.1, 0.2, 0.3, 1.0));
+    var idle_dl = try idle_rec.finish();
+    defer idle_dl.release();
+    var idle_dls = [_]canvas.DisplayList{idle_dl};
+    var idle_ops = [_]compositor.PlanPaintOp{.{ .display_list = 0 }};
+    const idle_plan = compositor.CompositePlan{
+        .viewport = vp,
+        .paint_scale = 1.0,
+        .ui_dirty = true,
+        .full_repaint = true,
+        .retained_dls = &idle_dls,
+        .paint_ops = &idle_ops,
+    };
+
+    var seq: u64 = 1;
+
+    // 1. `.static` owned texture must NEVER enter the streaming reuse pool.
+    {
+        var static_released = std.atomic.Value(u32).init(0);
+        @memcpy(&scratch, &patterns[0]);
+        var static_tex = engine.createTextureRgbaOwnedWithUsage(
+            &scratch,
+            scratch.len,
+            W,
+            H,
+            RelCounter.cb,
+            &static_released,
+            .static,
+        ).?;
+        var rec = canvas.Recorder.init(gpa, vp);
+        defer rec.deinit();
+        try rec.drawTextureRect(vp, vp, static_tex, .nearest);
+        var dl = try rec.finish();
+        var dls = [_]canvas.DisplayList{dl};
+        var ops = [_]compositor.PlanPaintOp{.{ .display_list = 0 }};
+        const plan = compositor.CompositePlan{
+            .viewport = vp,
+            .paint_scale = 1.0,
+            .ui_dirty = true,
+            .full_repaint = true,
+            .retained_dls = &dls,
+            .paint_ops = &ops,
+        };
+        try std.testing.expect(engine.presentPlan(1, target, @intCast(W), @intCast(H), seq, &plan, null));
+        seq += 1;
+        try std.testing.expect(readFn(read_ctx, &readback));
+        try std.testing.expectEqualSlices(u8, &patterns[0], &readback);
+        dl.release();
+        static_tex.release();
+        try std.testing.expectEqual(@as(u32, 1), static_released.load(.acquire));
+
+        // Drain any deferred static retirement on next frame and verify pool remains 0.
+        try std.testing.expect(engine.presentPlan(1, target, @intCast(W), @intCast(H), seq, &idle_plan, null));
+        seq += 1;
+        const st = engine.streamingPoolStats();
+        try std.testing.expectEqual(@as(usize, 0), st.pooled_textures);
+        try std.testing.expectEqual(@as(usize, 0), st.pooled_bytes);
+        try std.testing.expectEqual(@as(u64, 0), st.allocated_textures);
+    }
+
+    // 2. 32 consecutive `.streaming` same-size frames alternating R/G/B checkerboard:
+    //    100% exact pixel match, zero stale residue, steady-state GPU allocs <= 4.
+    var streaming_released = std.atomic.Value(u32).init(0);
+    for (0..32) |frame_idx| {
+        const pat = &patterns[frame_idx % 3];
+        @memcpy(&scratch, pat);
+
+        var stex = engine.createTextureRgbaOwnedWithUsage(
+            &scratch,
+            scratch.len,
+            W,
+            H,
+            RelCounter.cb,
+            &streaming_released,
+            .streaming,
+        ).?;
+        var rec = canvas.Recorder.init(gpa, vp);
+        defer rec.deinit();
+        try rec.drawTextureRect(vp, vp, stex, .nearest);
+        var dl = try rec.finish();
+        var dls = [_]canvas.DisplayList{dl};
+        var ops = [_]compositor.PlanPaintOp{.{ .display_list = 0 }};
+        const plan = compositor.CompositePlan{
+            .viewport = vp,
+            .paint_scale = 1.0,
+            .ui_dirty = true,
+            .full_repaint = true,
+            .retained_dls = &dls,
+            .paint_ops = &ops,
+        };
+        try std.testing.expect(engine.presentPlan(1, target, @intCast(W), @intCast(H), seq, &plan, null));
+        seq += 1;
+        // Overwrite CPU scratch immediately after upload/present to catch any stale CPU reference.
+        @memset(&scratch, 0xA5);
+
+        try std.testing.expect(readFn(read_ctx, &readback));
+        try std.testing.expectEqualSlices(u8, pat, &readback);
+
+        dl.release();
+        stex.release();
+    }
+    try std.testing.expectEqual(@as(u32, 32), streaming_released.load(.acquire));
+
+    const post_stream = engine.streamingPoolStats();
+    try std.testing.expect(post_stream.allocated_textures >= 1);
+    try std.testing.expect(post_stream.allocated_textures <= 4);
+    try std.testing.expect(post_stream.reused_textures >= 28);
+    try std.testing.expect(post_stream.pooled_textures >= 1);
+
+    // 3. 121 consecutive idle frames -> pool occupancy drops to 0.
+    for (0..121) |_| {
+        try std.testing.expect(engine.presentPlan(1, target, @intCast(W), @intCast(H), seq, &idle_plan, null));
+        seq += 1;
+    }
+    const post_idle = engine.streamingPoolStats();
+    try std.testing.expectEqual(@as(usize, 0), post_idle.pooled_textures);
+    try std.testing.expectEqual(@as(usize, 0), post_idle.pooled_bytes);
+
+    // 4. `trimMemory()` evicts pooled streaming handles immediately.
+    {
+        var trim_released = std.atomic.Value(u32).init(0);
+        @memcpy(&scratch, &patterns[1]);
+        var stex = engine.createTextureRgbaOwnedWithUsage(
+            &scratch,
+            scratch.len,
+            W,
+            H,
+            RelCounter.cb,
+            &trim_released,
+            .streaming,
+        ).?;
+        var rec = canvas.Recorder.init(gpa, vp);
+        defer rec.deinit();
+        try rec.drawTextureRect(vp, vp, stex, .nearest);
+        var dl = try rec.finish();
+        var dls = [_]canvas.DisplayList{dl};
+        var ops = [_]compositor.PlanPaintOp{.{ .display_list = 0 }};
+        const plan = compositor.CompositePlan{
+            .viewport = vp,
+            .paint_scale = 1.0,
+            .ui_dirty = true,
+            .full_repaint = true,
+            .retained_dls = &dls,
+            .paint_ops = &ops,
+        };
+        try std.testing.expect(engine.presentPlan(1, target, @intCast(W), @intCast(H), seq, &plan, null));
+        seq += 1;
+        dl.release();
+        stex.release();
+        try std.testing.expect(engine.streamingPoolStats().pooled_textures >= 1);
+
+        engine.trimMemory();
+        try std.testing.expectEqual(@as(usize, 0), engine.streamingPoolStats().pooled_textures);
+        try std.testing.expectEqual(@as(usize, 0), engine.streamingPoolStats().pooled_bytes);
+    }
+
+    // 4b. Bounded capacity: retiring > MAX_POOLED_TEXTURES distinct sizes caps pool at 16.
+    {
+        var cap_released = std.atomic.Value(u32).init(0);
+        const ev_before = engine.streamingPoolStats().evicted_textures;
+        var cap_buf: [32 * 32 * 4]u8 = @splat(0x7F);
+        for (0..(native_eng.MAX_POOLED_TEXTURES + 4)) |k| {
+            const tw: u32 = @intCast(8 + k);
+            const th: u32 = 8;
+            const tlen: usize = @as(usize, tw) * th * 4;
+            var stex = engine.createTextureRgbaOwnedWithUsage(
+                cap_buf[0..tlen].ptr,
+                tlen,
+                tw,
+                th,
+                RelCounter.cb,
+                &cap_released,
+                .streaming,
+            ).?;
+            var rec = canvas.Recorder.init(gpa, vp);
+            defer rec.deinit();
+            try rec.drawTextureRect(.{ .x = 0, .y = 0, .w = @floatFromInt(tw), .h = @floatFromInt(th) }, vp, stex, .nearest);
+            var dl = try rec.finish();
+            var dls = [_]canvas.DisplayList{dl};
+            var ops = [_]compositor.PlanPaintOp{.{ .display_list = 0 }};
+            const plan = compositor.CompositePlan{
+                .viewport = vp,
+                .paint_scale = 1.0,
+                .ui_dirty = true,
+                .full_repaint = true,
+                .retained_dls = &dls,
+                .paint_ops = &ops,
+            };
+            try std.testing.expect(engine.presentPlan(1, target, @intCast(W), @intCast(H), seq, &plan, null));
+            seq += 1;
+            dl.release();
+            stex.release();
+        }
+        try std.testing.expect(engine.presentPlan(1, target, @intCast(W), @intCast(H), seq, &idle_plan, null));
+        seq += 1;
+        const cap_st = engine.streamingPoolStats();
+        try std.testing.expectEqual(native_eng.MAX_POOLED_TEXTURES, cap_st.pooled_textures);
+        try std.testing.expect(cap_st.evicted_textures >= ev_before + 4);
+        engine.trimMemory();
+        try std.testing.expectEqual(@as(usize, 0), engine.streamingPoolStats().pooled_textures);
+    }
+
+    // 5. `device_epoch` bump via `recoverDevice` clears pooled streaming handles.
+    if (can_recover_device) {
+        var rec_released = std.atomic.Value(u32).init(0);
+        @memcpy(&scratch, &patterns[2]);
+        var stex = engine.createTextureRgbaOwnedWithUsage(
+            &scratch,
+            scratch.len,
+            W,
+            H,
+            RelCounter.cb,
+            &rec_released,
+            .streaming,
+        ).?;
+        var rec = canvas.Recorder.init(gpa, vp);
+        defer rec.deinit();
+        try rec.drawTextureRect(vp, vp, stex, .nearest);
+        var dl = try rec.finish();
+        var dls = [_]canvas.DisplayList{dl};
+        var ops = [_]compositor.PlanPaintOp{.{ .display_list = 0 }};
+        const plan = compositor.CompositePlan{
+            .viewport = vp,
+            .paint_scale = 1.0,
+            .ui_dirty = true,
+            .full_repaint = true,
+            .retained_dls = &dls,
+            .paint_ops = &ops,
+        };
+        try std.testing.expect(engine.presentPlan(1, target, @intCast(W), @intCast(H), seq, &plan, null));
+        dl.release();
+        stex.release();
+        try std.testing.expect(engine.streamingPoolStats().pooled_textures >= 1);
+
+        const epoch_before = engine.deviceEpoch();
+        try engine.recoverDevice(null, null);
+        try std.testing.expectEqual(epoch_before + 1, engine.deviceEpoch());
+        try std.testing.expectEqual(@as(usize, 0), engine.streamingPoolStats().pooled_textures);
+    }
+}
+
+test "T6: StreamingTexPool OOM safety & Software/Headless ignore .streaming" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // GlStreamingPool + NativeTexHandle.createGlStreaming FailingAllocator OOM balance.
+    {
+        const pool = try native_eng.GlStreamingPool.create(gpa, io);
+        var succeeded = false;
+        var fail_idx: usize = 0;
+        while (fail_idx < 8) : (fail_idx += 1) {
+            var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
+            if (NativeTexHandle.createGlStreaming(fa.allocator(), .{ .tex_id = 42, .w = 8, .h = 8 }, 256, 1, pool)) |h| {
+                try std.testing.expectEqual(@as(usize, 1), pool.live.items.len);
+                try std.testing.expectEqual(@as(usize, 0), pool.retired.items.len);
+                h.destroy();
+                try std.testing.expectEqual(@as(usize, 0), pool.live.items.len);
+                try std.testing.expectEqual(@as(usize, 1), pool.retired.items.len);
+                succeeded = true;
+                break;
+            } else {
+                try std.testing.expect(fa.has_induced_failure);
+                try std.testing.expectEqual(@as(usize, 0), pool.live.items.len);
+                try std.testing.expectEqual(@as(usize, 0), pool.retired.items.len);
+            }
+        }
+        try std.testing.expect(succeeded);
+        pool.mu.lockUncancelable(io);
+        pool.alive = false;
+        pool.live.clearRetainingCapacity();
+        pool.retired.clearRetainingCapacity();
+        pool.mu.unlock(io);
+        pool.dropRef();
+    }
+
+    // VkStreamingPool + NativeTexHandle.createVkStreaming FailingAllocator OOM balance.
+    {
+        const pool = try native_eng.VkStreamingPool.create(gpa, io);
+        const dummy = nvk.VkOwnedTex{ .image = 11, .memory = 22, .view = 33, .w = 8, .h = 8 };
+        var succeeded = false;
+        var fail_idx: usize = 0;
+        while (fail_idx < 8) : (fail_idx += 1) {
+            var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
+            if (NativeTexHandle.createVkStreaming(fa.allocator(), dummy, 256, 1, pool)) |h| {
+                try std.testing.expectEqual(@as(u64, 33), h.vk_view_cache);
+                try std.testing.expectEqual(@as(usize, 1), pool.live.items.len);
+                h.destroy();
+                try std.testing.expectEqual(@as(usize, 0), pool.live.items.len);
+                try std.testing.expectEqual(@as(usize, 1), pool.retired.items.len);
+                succeeded = true;
+                break;
+            } else {
+                try std.testing.expect(fa.has_induced_failure);
+                try std.testing.expectEqual(@as(usize, 0), pool.live.items.len);
+                try std.testing.expectEqual(@as(usize, 0), pool.retired.items.len);
+            }
+        }
+        try std.testing.expect(succeeded);
+        pool.mu.lockUncancelable(io);
+        pool.alive = false;
+        pool.live.clearRetainingCapacity();
+        pool.retired.clearRetainingCapacity();
+        pool.mu.unlock(io);
+        pool.dropRef();
+    }
+
+    // Software and Headless ignore `.streaming` and leave pool count == 0.
+    const Rel = struct {
+        fn cb(raw: ?*anyopaque) callconv(.c) void {
+            const c: *std.atomic.Value(u32) = @ptrCast(@alignCast(raw.?));
+            _ = c.fetchAdd(1, .acq_rel);
+        }
+    };
+    var px: [4 * 4 * 4]u8 = @splat(0xCC);
+    for ([_]scheduler.BackendDesc{ .headless, .software }) |desc| {
+        var eng = try Engine.init(gpa, io, desc);
+        defer eng.deinit();
+        var rel = std.atomic.Value(u32).init(0);
+        var tex = eng.createTextureRgbaOwnedWithUsage(&px, px.len, 4, 4, Rel.cb, &rel, .streaming).?;
+        tex.release();
+        try std.testing.expectEqual(@as(u32, 1), rel.load(.acquire));
+        const st = eng.streamingPoolStats();
+        try std.testing.expectEqual(@as(usize, 0), st.pooled_textures);
+        try std.testing.expectEqual(@as(u64, 0), st.allocated_textures);
+        eng.trimMemory();
+    }
+}
+
+test "T6: Native Metal GPU streaming texture pool (.static exclusion, 32-frame RGB exact parity, <=4 allocs, 121-frame idle eviction)" {
+    if (comptime !is_apple_metal) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var engine = try Engine.init(gpa, io, .metal);
+    defer engine.deinit();
+    var offscreen = try OffscreenTarget.initMetal(64, 64);
+    defer offscreen.deinit();
+
+    const Reader = struct {
+        fn read(raw: *anyopaque, out: []u8) bool {
+            const o: *OffscreenTarget = @ptrCast(@alignCast(raw));
+            return o.readRgba(out);
+        }
+    };
+    try runStreamingPoolContractOnDriver(gpa, &engine, offscreen.presentTarget(), Reader.read, &offscreen, true);
+}
+
+test "T6: Native GLES 3.0 GPU streaming texture pool (.static exclusion, 32-frame RGB exact parity, <=4 allocs, 121-frame idle eviction)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const angle = (try AngleTestContext.initPbuffer(gpa, 64, 64)) orelse return;
+    defer angle.deinit();
+
+    var engine = try Engine.init(gpa, io, angle.backendDesc());
+    defer engine.deinit();
+
+    var offscreen = try ngles.GlesOffscreenTarget.init(engine.glProcs().?, 64, 64);
+    defer offscreen.deinit();
+
+    const Reader = struct {
+        fn read(raw: *anyopaque, out: []u8) bool {
+            const o: *ngles.GlesOffscreenTarget = @ptrCast(@alignCast(raw));
+            return o.readBytes(out);
+        }
+    };
+    try runStreamingPoolContractOnDriver(gpa, &engine, offscreen.presentTarget(), Reader.read, &offscreen, false);
+}
+
+test "T6: Native Vulkan 1.1+ GPU streaming texture pool (.static exclusion, 32-frame RGB exact parity, <=4 allocs, 121-frame idle eviction)" {
+    if (comptime !build_options.native_vulkan) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var engine = Engine.init(gpa, io, .{ .vulkan = .{} }) catch |err| switch (err) {
+        error.VulkanLoaderUnavailable, error.VulkanNoPhysicalDevice, error.VulkanInstanceCreateFailed => return,
+        else => return err,
+    };
+    defer engine.deinit();
+
+    var offscreen = try nvk.VkOffscreenTarget.init(engine.vulkanRenderer().?, 64, 64);
+    defer offscreen.deinit();
+
+    const Reader = struct {
+        fn read(raw: *anyopaque, out: []u8) bool {
+            const o: *nvk.VkOffscreenTarget = @ptrCast(@alignCast(raw));
+            return o.readBytes(out);
+        }
+    };
+    try runStreamingPoolContractOnDriver(gpa, &engine, offscreen.presentTarget(), Reader.read, &offscreen, false);
+}
+
 test {
     _ = @import("complex_text_e2e_test.zig");
 }

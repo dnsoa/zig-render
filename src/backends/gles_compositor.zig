@@ -109,6 +109,9 @@ pub const GlProcs = struct {
     pub const GL_GUILTY_CONTEXT_RESET: u32 = 0x8253;
     pub const GL_INNOCENT_CONTEXT_RESET: u32 = 0x8254;
     pub const GL_UNKNOWN_CONTEXT_RESET: u32 = 0x8255;
+    pub const GL_SYNC_GPU_COMMANDS_COMPLETE: u32 = 0x9117;
+    pub const GL_ALREADY_SIGNALED: u32 = 0x911A;
+    pub const GL_CONDITION_SATISFIED: u32 = 0x911C;
 
     getError: *const fn () callconv(.c) u32,
     getGraphicsResetStatus: ?*const fn () callconv(.c) u32 = null,
@@ -178,6 +181,9 @@ pub const GlProcs = struct {
     vertexAttribIPointer: ?*const fn (u32, i32, u32, i32, ?*const anyopaque) callconv(.c) void,
     drawArrays: *const fn (u32, i32, i32) callconv(.c) void,
     readPixels: ?*const fn (i32, i32, i32, i32, u32, u32, [*]u8) callconv(.c) void = null,
+    fenceSync: ?*const fn (u32, u32) callconv(.c) ?*anyopaque = null,
+    clientWaitSync: ?*const fn (?*anyopaque, u32, u64) callconv(.c) u32 = null,
+    deleteSync: ?*const fn (?*anyopaque) callconv(.c) void = null,
     eglImageTargetTexture2DOES: ?*const fn (u32, *anyopaque) callconv(.c) void,
 
     fn loadFn(comptime T: type, loader: ProcAddressFn, ctx: ?*anyopaque, name: [*:0]const u8) ?T {
@@ -254,6 +260,9 @@ pub const GlProcs = struct {
             .vertexAttribIPointer = loadFn(*const fn (u32, i32, u32, i32, ?*const anyopaque) callconv(.c) void, loader, ctx, "glVertexAttribIPointer"),
             .drawArrays = loadFn(*const fn (u32, i32, i32) callconv(.c) void, loader, ctx, "glDrawArrays") orelse return null,
             .readPixels = loadFn(*const fn (i32, i32, i32, i32, u32, u32, [*]u8) callconv(.c) void, loader, ctx, "glReadPixels"),
+            .fenceSync = loadFn(*const fn (u32, u32) callconv(.c) ?*anyopaque, loader, ctx, "glFenceSync"),
+            .clientWaitSync = loadFn(*const fn (?*anyopaque, u32, u64) callconv(.c) u32, loader, ctx, "glClientWaitSync"),
+            .deleteSync = loadFn(*const fn (?*anyopaque) callconv(.c) void, loader, ctx, "glDeleteSync"),
             .eglImageTargetTexture2DOES = loadFn(*const fn (u32, *anyopaque) callconv(.c) void, loader, ctx, "glEGLImageTargetTexture2DOES"),
             .getGraphicsResetStatus = loadFn(*const fn () callconv(.c) u32, loader, ctx, "glGetGraphicsResetStatus") orelse
                 loadFn(*const fn () callconv(.c) u32, loader, ctx, "glGetGraphicsResetStatusKHR") orelse
