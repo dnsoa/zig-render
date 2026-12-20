@@ -1957,12 +1957,10 @@ int zrMetalNative2DRenderWithPipeline(
         int fullY = gy;
         if (hasFullCoords && is_tile) {
           hasFullCoords = NO;
-          int cx = gx + sw / 2;
-          int cy = gy + sh / 2;
           for (int ri = 0; ri < region_count && regions != NULL; ++ri) {
             ZrMetalCopyRegion cr = regions[ri];
-            if (cx >= cr.src_x && cx < cr.src_x + cr.copy_w &&
-                cy >= cr.src_y && cy < cr.src_y + cr.copy_h) {
+            if (gx < cr.src_x + cr.copy_w && gx + sw > cr.src_x &&
+                gy < cr.src_y + cr.copy_h && gy + sh > cr.src_y) {
               fullX = gx + (cr.dst_x - cr.src_x);
               fullY = gy + (cr.dst_y - cr.src_y);
               hasFullCoords = YES;
@@ -1970,20 +1968,21 @@ int zrMetalNative2DRenderWithPipeline(
             }
           }
         }
+        // Choose ds solely from full-frame lattice origin (clipped tile sw/sh differ from full-frame).
         if (hasFullCoords &&
-            ((fullX & 3) == 0) && ((fullY & 3) == 0) && ((sw & 3) == 0) && ((sh & 3) == 0) &&
+            ((fullX & 3) == 0) && ((fullY & 3) == 0) &&
             sigma >= 8.0f && sw >= 32 && sh >= 32) {
           ds = 4;
         } else if (hasFullCoords &&
-                   ((fullX & 1) == 0) && ((fullY & 1) == 0) && ((sw & 1) == 0) && ((sh & 1) == 0) &&
+                   ((fullX & 1) == 0) && ((fullY & 1) == 0) &&
                    sigma >= 3.5f && sw >= 16 && sh >= 16) {
           ds = 2;
         }
 
-        int hw = (ds == 4) ? ((sw + 1) / 2) : sw;
-        int hh = (ds == 4) ? ((sh + 1) / 2) : sh;
-        int bw = (ds == 1) ? sw : ((sw + ds - 1) / ds);
-        int bh = (ds == 1) ? sh : ((sh + ds - 1) / ds);
+        int bw = (ds == 1) ? sw : (((fullX + sw + ds - 1) / ds) - (fullX / ds));
+        int bh = (ds == 1) ? sh : (((fullY + sh + ds - 1) / ds) - (fullY / ds));
+        int hw = (ds == 4) ? (bw * 2) : sw;
+        int hh = (ds == 4) ? (bh * 2) : sh;
         int allocW = (ds == 4) ? hw : bw;
         int allocH = (ds == 4) ? hh : bh;
         if (allocW > frameMaxBlurW) frameMaxBlurW = allocW;
