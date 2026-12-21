@@ -349,10 +349,10 @@ pub const EglProcs = struct {
     pub const EGL_BAD_SURFACE: i32 = 0x300D;
     pub const EGL_CONTEXT_LOST: i32 = 0x300E;
 
-    // EGL_EXT_device_drm + EGL_ANDROID_native_fence_sync / EGL_KHR_wait_sync
+    // EGL_EXT_device_drm(_render_node) + EGL_ANDROID_native_fence_sync / EGL_KHR_wait_sync
     pub const EGL_DRM_RENDER_NODE_FILE_EXT: i32 = 0x3377;
-    pub const EGL_SYNC_NATIVE_FENCE_ANDROID: u32 = 0x3F6;
-    pub const EGL_SYNC_NATIVE_FENCE_FD_ANDROID: i32 = 0x3F5;
+    pub const EGL_SYNC_NATIVE_FENCE_ANDROID: u32 = 0x3144;
+    pub const EGL_SYNC_NATIVE_FENCE_FD_ANDROID: i32 = 0x3145;
     pub const EGL_DRAW: i32 = 0x3059;
     pub const EGL_BUFFER_AGE_EXT: i32 = 0x313D;
 
@@ -426,18 +426,26 @@ pub const EglProcs = struct {
         return @ptrFromInt(@as(usize, @bitCast(d3d_dev)));
     }
 
-    fn queryDrmRenderNodeDev(self: EglProcs, egl_display: ?*anyopaque) ?u64 {
-        if (comptime builtin.target.os.tag != .linux) return null;
+    fn queryDrmRenderNodePath(self: EglProcs, egl_display: ?*anyopaque) ?[*:0]const u8 {
         const qda = self.queryDisplayAttribEXT orelse return null;
         const qds = self.queryDeviceStringEXT orelse return null;
         const dpy = egl_display orelse (if (self.getCurrentDisplay) |gcd| gcd() else null) orelse return null;
         var egl_dev: isize = 0;
         if (qda(dpy, EGL_DEVICE_EXT, &egl_dev) == 0 or egl_dev == 0) return null;
-        if (!self.hasExtension(dpy, "EGL_EXT_device_drm")) return null;
         const dev: *anyopaque = @ptrFromInt(@as(usize, @bitCast(egl_dev)));
-        const path = qds(dev, EGL_DRM_RENDER_NODE_FILE_EXT) orelse return null;
-        var st: std.os.linux.Statx = undefined;
-        const rc = std.os.linux.statx(std.os.linux.AT.FDCWD, path, 0, .{}, &st);
+        const dev_exts_cstr = qds(dev, EGL_EXTENSIONS) orelse return null;
+        const dev_exts = std.mem.span(dev_exts_cstr);
+        if (!hasToken(dev_exts, "EGL_EXT_device_drm_render_node") and !hasToken(dev_exts, "EGL_EXT_device_drm")) {
+            return null;
+        }
+        return qds(dev, EGL_DRM_RENDER_NODE_FILE_EXT);
+    }
+
+    fn queryDrmRenderNodeDev(self: EglProcs, egl_display: ?*anyopaque) ?u64 {
+        if (comptime builtin.target.os.tag != .linux) return null;
+        const path = self.queryDrmRenderNodePath(egl_display) orelse return null;
+        var st: std.os.linux.Statx = std.mem.zeroes(std.os.linux.Statx);
+        const rc = std.os.linux.statx(std.os.linux.AT.FDCWD, path, 0, std.os.linux.STATX.BASIC_STATS, &st);
         if (@as(isize, @bitCast(rc)) < 0) return null;
         return ext.makedev(st.rdev_major, st.rdev_minor);
     }
@@ -2455,4 +2463,43 @@ test "P3: GLES/EGL context and surface lost classification" {
     try std.testing.expectEqual(@as(?scheduler.PresentError, error.DeviceLost), classifyGlEglError(GlProcs.GL_NO_ERROR, GlProcs.GL_NO_ERROR, EglProcs.EGL_BAD_CONTEXT));
     try std.testing.expectEqual(@as(?scheduler.PresentError, error.SwapchainOutOfDate), classifyGlEglError(GlProcs.GL_NO_ERROR, GlProcs.GL_NO_ERROR, EglProcs.EGL_BAD_SURFACE));
     try std.testing.expectEqual(@as(?scheduler.PresentError, error.SwapchainOutOfDate), classifyGlEglError(GlProcs.GL_NO_ERROR, GlProcs.GL_NO_ERROR, EglProcs.EGL_BAD_NATIVE_WINDOW));
+}
+
+test "EglProcs: DRM render node checks device extensions and native fence enums" {
+    try std.testing.expectEqual(@as(u32, 0x3144), EglProcs.EGL_SYNC_NATIVE_FENCE_ANDROID);
+    try std.testing.expectEqual(@as(i32, 0x3145), EglProcs.EGL_SYNC_NATIVE_FENCE_FD_ANDROID);
+
+    const Mock = struct {
+        var dummy_dpy: u8 = 0;
+        var dummy_dev: u8 = 0;
+        var dev_exts: [*:0]const u8 = "EGL_NV_device_cuda EGL_EXT_device_drm EGL_EXT_device_drm_render_node";
+
+        fn queryDisplayString(_: ?*anyopaque, _: i32) callconv(.c) ?[*:0]const u8 {
+            return "EGL_EXT_image_dma_buf_import EGL_EXT_image_dma_buf_import_modifiers";
+        }
+
+        fn queryDisplayAttrib(_: ?*anyopaque, attr: i32, out: *isize) callconv(.c) u32 {
+            if (attr != EglProcs.EGL_DEVICE_EXT) return 0;
+            out.* = @bitCast(@intFromPtr(&dummy_dev));
+            return 1;
+        }
+
+        fn queryDeviceString(dev: ?*anyopaque, name: i32) callconv(.c) ?[*:0]const u8 {
+            if (dev != @as(?*anyopaque, @ptrCast(&dummy_dev))) return null;
+            if (name == EglProcs.EGL_EXTENSIONS) return dev_exts;
+            if (name == EglProcs.EGL_DRM_RENDER_NODE_FILE_EXT) return "/dev/dri/renderD128";
+            return null;
+        }
+    };
+
+    const egl: EglProcs = .{
+        .queryString = Mock.queryDisplayString,
+        .queryDisplayAttribEXT = Mock.queryDisplayAttrib,
+        .queryDeviceStringEXT = Mock.queryDeviceString,
+    };
+    const path = egl.queryDrmRenderNodePath(@ptrCast(&Mock.dummy_dpy)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("/dev/dri/renderD128", std.mem.span(path));
+
+    Mock.dev_exts = "EGL_MESA_device_software";
+    try std.testing.expectEqual(@as(?[*:0]const u8, null), egl.queryDrmRenderNodePath(@ptrCast(&Mock.dummy_dpy)));
 }
