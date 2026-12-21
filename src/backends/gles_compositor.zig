@@ -711,7 +711,7 @@ const win_d3d11 = struct {
         if (get_adapter(dxgi_dev, &adapter) < 0 or adapter == null) return null;
         defer {
             const rel: ReleaseFn = @ptrCast(@alignCast(adapter.?.vtbl[2]));
-            _ = rel(adapter);
+            _ = rel(adapter.?);
         }
         const get_desc: *const fn (*ComObj, *DXGI_ADAPTER_DESC) callconv(.winapi) i32 = @ptrCast(@alignCast(adapter.?.vtbl[8]));
         var desc: DXGI_ADAPTER_DESC = undefined;
