@@ -1581,7 +1581,7 @@ test "dupBorrowedFd duplicates without closing the producer-owned fence_fd" {
     if (comptime builtin.target.os.tag != .linux) return error.SkipZigTest;
     const fd: i32 = @intCast(std.os.linux.eventfd(0, 0));
     try std.testing.expect(fd >= 0);
-    defer std.os.linux.close(@intCast(fd));
+    defer _ = std.os.linux.close(@intCast(fd));
 
     const dup_fd = dupBorrowedFd(fd) orelse return error.TestUnexpectedResult;
     try std.testing.expect(dup_fd != fd);

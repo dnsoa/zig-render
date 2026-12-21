@@ -437,7 +437,7 @@ pub const EglProcs = struct {
         const dev: *anyopaque = @ptrFromInt(@as(usize, @bitCast(egl_dev)));
         const path = qds(dev, EGL_DRM_RENDER_NODE_FILE_EXT) orelse return null;
         var st: std.os.linux.Statx = undefined;
-        const rc = std.os.linux.statx(std.os.linux.AT.FDCWD, path, 0, 0, &st);
+        const rc = std.os.linux.statx(std.os.linux.AT.FDCWD, path, 0, .{}, &st);
         if (@as(isize, @bitCast(rc)) < 0) return null;
         return ext.makedev(st.rdev_major, st.rdev_minor);
     }
