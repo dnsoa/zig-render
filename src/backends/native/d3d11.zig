@@ -70,6 +70,21 @@ pub const IID_IDXGIFactory2 = GUID{
     .Data4 = .{ 0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0 },
 };
 
+pub const IID_IDCompositionDevice = GUID{
+    .Data1 = 0xc37ea93a,
+    .Data2 = 0xe7aa,
+    .Data3 = 0x450d,
+    .Data4 = .{ 0xb1, 0x6f, 0x97, 0x46, 0xcb, 0x04, 0x07, 0xf3 },
+};
+
+pub const IDXGIFACTORY2_CREATE_SWAPCHAIN_FOR_HWND: usize = 15;
+pub const IDXGIFACTORY2_CREATE_SWAPCHAIN_FOR_COMPOSITION: usize = 24;
+pub const IDCOMP_DEVICE_COMMIT: usize = 3;
+pub const IDCOMP_DEVICE_CREATE_TARGET_FOR_HWND: usize = 6;
+pub const IDCOMP_DEVICE_CREATE_VISUAL: usize = 7;
+pub const IDCOMP_TARGET_SET_ROOT: usize = 3;
+pub const IDCOMP_VISUAL_SET_CONTENT: usize = 15;
+
 pub const DXGI_USAGE_RENDER_TARGET_OUTPUT: u32 = 0x20;
 pub const DXGI_SCALING_STRETCH: u32 = 0;
 pub const DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL: u32 = 3;
@@ -418,6 +433,40 @@ fn ensureD3dDllsLoaded() bool {
                         }
                     }
                     g_d3d_loader_state.store(3, .release);
+                    return false;
+                }
+            },
+            else => std.atomic.spinLoopHint(),
+        }
+    }
+}
+
+const DCompositionCreateDeviceFn = *const fn (
+    ?*ComObj,
+    *const GUID,
+    *?*anyopaque,
+) callconv(win_cc) i32;
+
+var g_dcomp_loader_state: std.atomic.Value(u8) = .init(0);
+var g_dcomp_create_device: ?DCompositionCreateDeviceFn = null;
+
+fn ensureDcompDllLoaded() bool {
+    if (comptime !is_windows) return false;
+    while (true) {
+        switch (g_dcomp_loader_state.load(.acquire)) {
+            2 => return true,
+            3 => return false,
+            0 => {
+                if (g_dcomp_loader_state.cmpxchgWeak(0, 1, .acq_rel, .acquire) == null) {
+                    const dcomp_name = std.unicode.utf8ToUtf16LeStringLiteral("dcomp.dll");
+                    if (Win32Loader.LoadLibraryW(dcomp_name)) |hd| {
+                        if (Win32Loader.GetProcAddress(hd, "DCompositionCreateDevice")) |p_create| {
+                            g_dcomp_create_device = @ptrCast(@alignCast(p_create));
+                            g_dcomp_loader_state.store(2, .release);
+                            return true;
+                        }
+                    }
+                    g_dcomp_loader_state.store(3, .release);
                     return false;
                 }
             },
@@ -1730,6 +1779,7 @@ pub const NativeD3d11Backing = struct {
     backing: RenderTex = .{},
     tile: RenderTex = .{},
     valid: bool = false,
+    window_swapchain: ?DxgiWindowSwapchain = null,
 
     pub fn isValidFor(self: *const NativeD3d11Backing, w: i32, h: i32) bool {
         return self.isValidForFormat(w, h, DXGI_FORMAT_R8G8B8A8_UNORM);
@@ -1739,7 +1789,20 @@ pub const NativeD3d11Backing = struct {
         return self.valid and self.backing.tex != null and self.backing.w == w and self.backing.h == h and self.backing.fmt == fmt;
     }
 
+    pub fn matchesWindowTarget(self: *const NativeD3d11Backing, target: scheduler.Win32HwndTarget) bool {
+        const sc = self.window_swapchain orelse return false;
+        return sc.swapchain != null and sc.hwnd == target.hwnd and sc.transparent == target.transparent;
+    }
+
+    pub fn destroyWindowSwapchain(self: *NativeD3d11Backing) void {
+        if (self.window_swapchain) |*sc| {
+            sc.deinit();
+            self.window_swapchain = null;
+        }
+    }
+
     pub fn destroyAll(self: *NativeD3d11Backing) void {
+        self.destroyWindowSwapchain();
         self.backing.destroy();
         self.tile.destroy();
         self.valid = false;
@@ -1852,10 +1915,34 @@ pub const DxgiSwapchainOptions = struct {
     disable_alt_enter: bool = true,
 };
 
+pub fn buildSwapchainDesc1(width: u32, height: u32, opts: DxgiSwapchainOptions) DXGI_SWAP_CHAIN_DESC1 {
+    const buf_count = std.math.clamp(opts.buffer_count, 2, 4);
+    // ALLOW_TEARING is invalid with CreateSwapChainForComposition (DirectComposition).
+    const flags: u32 = if (opts.allow_tearing and !opts.premultiplied_alpha) DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING else 0;
+    return .{
+        .Width = width,
+        .Height = height,
+        .Format = opts.format,
+        .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        .BufferCount = buf_count,
+        // Per MSDN, CreateSwapChainForComposition requires DXGI_SCALING_STRETCH (0).
+        .Scaling = DXGI_SCALING_STRETCH,
+        .SwapEffect = if (opts.flip_discard) DXGI_SWAP_EFFECT_FLIP_DISCARD else DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        .AlphaMode = if (opts.premultiplied_alpha) DXGI_ALPHA_MODE_PREMULTIPLIED else DXGI_ALPHA_MODE_IGNORE,
+        .Flags = flags,
+    };
+}
+
 /// Headerless Windows DXGI flip-model `HWND` swapchain helper decoupled from GLFW/SDL3.
-/// Owns an `IDXGISwapChain1*` and supports `resize` with `DeviceLost` / `SwapchainOutOfDate` mapping.
+/// Owns an `IDXGISwapChain1*` (and optional DirectComposition visual tree when `transparent == true`)
+/// and supports `resize` with `DeviceLost` / `SwapchainOutOfDate` mapping.
 pub const DxgiWindowSwapchain = struct {
     swapchain: ?*ComObj = null,
+    hwnd: ?*anyopaque = null,
+    transparent: bool = false,
+    dcomp_dev: ?*ComObj = null,
+    dcomp_target: ?*ComObj = null,
+    dcomp_visual: ?*ComObj = null,
     width: u32 = 0,
     height: u32 = 0,
     format: u32 = DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -1898,49 +1985,106 @@ pub const DxgiWindowSwapchain = struct {
         const factory: *ComObj = @ptrCast(@alignCast(factory_raw.?));
         defer comRelease(factory);
 
-        const buf_count = std.math.clamp(opts.buffer_count, 2, 4);
-        const flags: u32 = if (opts.allow_tearing) DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING else 0;
-        const desc = DXGI_SWAP_CHAIN_DESC1{
-            .Width = width,
-            .Height = height,
-            .Format = opts.format,
-            .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            .BufferCount = buf_count,
-            .Scaling = DXGI_SCALING_STRETCH,
-            .SwapEffect = if (opts.flip_discard) DXGI_SWAP_EFFECT_FLIP_DISCARD else DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-            .AlphaMode = if (opts.premultiplied_alpha) DXGI_ALPHA_MODE_PREMULTIPLIED else DXGI_ALPHA_MODE_IGNORE,
-            .Flags = flags,
-        };
-
-        // IDXGIFactory2::CreateSwapChainForHwnd is vtable slot 15.
-        const create_sc: *const fn (
-            *ComObj,
-            *ComObj,
-            *anyopaque,
-            *const DXGI_SWAP_CHAIN_DESC1,
-            ?*const anyopaque,
-            ?*anyopaque,
-            *?*ComObj,
-        ) callconv(win_cc) i32 = @ptrCast(@alignCast(factory.vtbl[15]));
+        const desc = buildSwapchainDesc1(width, height, opts);
         var sc: ?*ComObj = null;
-        const hr = create_sc(factory, dev, hwnd, &desc, null, null, &sc);
-        if (hr < 0 or sc == null) {
-            return mapHResultToPresentError(hr);
+        var dcomp_dev: ?*ComObj = null;
+        var dcomp_target: ?*ComObj = null;
+        var dcomp_visual: ?*ComObj = null;
+
+        errdefer {
+            comRelease(dcomp_visual);
+            comRelease(dcomp_target);
+            comRelease(dcomp_dev);
+            comRelease(sc);
         }
 
-        if (opts.disable_alt_enter) {
-            // IDXGIFactory::MakeWindowAssociation is vtable slot 8.
-            const make_assoc: *const fn (*ComObj, *anyopaque, u32) callconv(win_cc) i32 = @ptrCast(@alignCast(factory.vtbl[8]));
-            _ = make_assoc(factory, hwnd, DXGI_MWA_NO_ALT_ENTER);
+        if (opts.premultiplied_alpha) {
+            if (!ensureDcompDllLoaded()) return error.UnsupportedBackend;
+            const dcomp_create = g_dcomp_create_device orelse return error.UnsupportedBackend;
+
+            // IDXGIFactory2::CreateSwapChainForComposition is vtable slot 24.
+            const create_comp_sc: *const fn (
+                *ComObj,
+                *ComObj,
+                *const DXGI_SWAP_CHAIN_DESC1,
+                ?*anyopaque,
+                *?*ComObj,
+            ) callconv(win_cc) i32 = @ptrCast(@alignCast(factory.vtbl[IDXGIFACTORY2_CREATE_SWAPCHAIN_FOR_COMPOSITION]));
+            const hr_sc = create_comp_sc(factory, dev, &desc, null, &sc);
+            if (hr_sc < 0 or sc == null) {
+                return mapHResultToPresentError(hr_sc);
+            }
+
+            var dcomp_raw: ?*anyopaque = null;
+            const hr_dev = dcomp_create(dxgi_dev, &IID_IDCompositionDevice, &dcomp_raw);
+            if (hr_dev < 0 or dcomp_raw == null) {
+                return mapHResultToPresentError(hr_dev);
+            }
+            dcomp_dev = @ptrCast(@alignCast(dcomp_raw.?));
+
+            const create_target: *const fn (*ComObj, *anyopaque, i32, *?*ComObj) callconv(win_cc) i32 =
+                @ptrCast(@alignCast(dcomp_dev.?.vtbl[IDCOMP_DEVICE_CREATE_TARGET_FOR_HWND]));
+            const hr_tgt = create_target(dcomp_dev.?, hwnd, 1, &dcomp_target);
+            if (hr_tgt < 0 or dcomp_target == null) {
+                return mapHResultToPresentError(hr_tgt);
+            }
+
+            const create_visual: *const fn (*ComObj, *?*ComObj) callconv(win_cc) i32 =
+                @ptrCast(@alignCast(dcomp_dev.?.vtbl[IDCOMP_DEVICE_CREATE_VISUAL]));
+            const hr_vis = create_visual(dcomp_dev.?, &dcomp_visual);
+            if (hr_vis < 0 or dcomp_visual == null) {
+                return mapHResultToPresentError(hr_vis);
+            }
+
+            const set_content: *const fn (*ComObj, ?*ComObj) callconv(win_cc) i32 =
+                @ptrCast(@alignCast(dcomp_visual.?.vtbl[IDCOMP_VISUAL_SET_CONTENT]));
+            const hr_content = set_content(dcomp_visual.?, sc);
+            if (hr_content < 0) return mapHResultToPresentError(hr_content);
+
+            const set_root: *const fn (*ComObj, ?*ComObj) callconv(win_cc) i32 =
+                @ptrCast(@alignCast(dcomp_target.?.vtbl[IDCOMP_TARGET_SET_ROOT]));
+            const hr_root = set_root(dcomp_target.?, dcomp_visual);
+            if (hr_root < 0) return mapHResultToPresentError(hr_root);
+
+            const commit_fn: *const fn (*ComObj) callconv(win_cc) i32 =
+                @ptrCast(@alignCast(dcomp_dev.?.vtbl[IDCOMP_DEVICE_COMMIT]));
+            const hr_commit = commit_fn(dcomp_dev.?);
+            if (hr_commit < 0) return mapHResultToPresentError(hr_commit);
+        } else {
+            // IDXGIFactory2::CreateSwapChainForHwnd is vtable slot 15.
+            const create_sc: *const fn (
+                *ComObj,
+                *ComObj,
+                *anyopaque,
+                *const DXGI_SWAP_CHAIN_DESC1,
+                ?*const anyopaque,
+                ?*anyopaque,
+                *?*ComObj,
+            ) callconv(win_cc) i32 = @ptrCast(@alignCast(factory.vtbl[IDXGIFACTORY2_CREATE_SWAPCHAIN_FOR_HWND]));
+            const hr = create_sc(factory, dev, hwnd, &desc, null, null, &sc);
+            if (hr < 0 or sc == null) {
+                return mapHResultToPresentError(hr);
+            }
+
+            if (opts.disable_alt_enter) {
+                // IDXGIFactory::MakeWindowAssociation is vtable slot 8.
+                const make_assoc: *const fn (*ComObj, *anyopaque, u32) callconv(win_cc) i32 = @ptrCast(@alignCast(factory.vtbl[8]));
+                _ = make_assoc(factory, hwnd, DXGI_MWA_NO_ALT_ENTER);
+            }
         }
 
         return .{
             .swapchain = sc,
+            .hwnd = hwnd,
+            .transparent = opts.premultiplied_alpha,
+            .dcomp_dev = dcomp_dev,
+            .dcomp_target = dcomp_target,
+            .dcomp_visual = dcomp_visual,
             .width = width,
             .height = height,
             .format = opts.format,
-            .buffer_count = buf_count,
-            .flags = flags,
+            .buffer_count = desc.BufferCount,
+            .flags = desc.Flags,
             .generation = 1,
         };
     }
@@ -1953,6 +2097,12 @@ pub const DxgiWindowSwapchain = struct {
         const resize_fn: *const fn (*ComObj, u32, u32, u32, u32, u32) callconv(win_cc) i32 = @ptrCast(@alignCast(sc.vtbl[13]));
         const hr = resize_fn(sc, self.buffer_count, width, height, self.format, self.flags);
         if (hr < 0) return mapHResultToPresentError(hr);
+        if (self.dcomp_dev) |ddev| {
+            const commit_fn: *const fn (*ComObj) callconv(win_cc) i32 =
+                @ptrCast(@alignCast(ddev.vtbl[IDCOMP_DEVICE_COMMIT]));
+            const hr_commit = commit_fn(ddev);
+            if (hr_commit < 0) return mapHResultToPresentError(hr_commit);
+        }
         self.width = width;
         self.height = height;
         self.generation +%= 1;
@@ -1963,6 +2113,9 @@ pub const DxgiWindowSwapchain = struct {
     }
 
     pub fn deinit(self: *DxgiWindowSwapchain) void {
+        comRelease(self.dcomp_visual);
+        comRelease(self.dcomp_target);
+        comRelease(self.dcomp_dev);
         comRelease(self.swapchain);
         self.* = .{};
     }
@@ -4270,4 +4423,84 @@ test "Issue #47: DxgiWindowSwapchain ABI, defaults, and lifecycle guards" {
     try std.testing.expectError(error.InvalidDimensions, sc.resize(0, 100));
     try std.testing.expectError(error.SwapchainOutOfDate, sc.resize(100, 100));
     sc.deinit();
+}
+
+test "Task 1a: DirectComposition vtable slots, DXGI_SWAP_CHAIN_DESC1, and NativeD3d11Backing target matching" {
+    try std.testing.expectEqual(@as(usize, 15), IDXGIFACTORY2_CREATE_SWAPCHAIN_FOR_HWND);
+    try std.testing.expectEqual(@as(usize, 24), IDXGIFACTORY2_CREATE_SWAPCHAIN_FOR_COMPOSITION);
+    try std.testing.expectEqual(@as(usize, 3), IDCOMP_DEVICE_COMMIT);
+    try std.testing.expectEqual(@as(usize, 6), IDCOMP_DEVICE_CREATE_TARGET_FOR_HWND);
+    try std.testing.expectEqual(@as(usize, 7), IDCOMP_DEVICE_CREATE_VISUAL);
+    try std.testing.expectEqual(@as(usize, 3), IDCOMP_TARGET_SET_ROOT);
+    try std.testing.expectEqual(@as(usize, 15), IDCOMP_VISUAL_SET_CONTENT);
+
+    const opaque_desc = buildSwapchainDesc1(1280, 720, .{ .premultiplied_alpha = false, .allow_tearing = true });
+    try std.testing.expectEqual(DXGI_SCALING_STRETCH, opaque_desc.Scaling);
+    try std.testing.expectEqual(DXGI_SWAP_EFFECT_FLIP_DISCARD, opaque_desc.SwapEffect);
+    try std.testing.expectEqual(DXGI_ALPHA_MODE_IGNORE, opaque_desc.AlphaMode);
+    try std.testing.expectEqual(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, opaque_desc.Flags);
+
+    const comp_desc = buildSwapchainDesc1(640, 480, .{ .premultiplied_alpha = true, .allow_tearing = true });
+    try std.testing.expectEqual(DXGI_SCALING_STRETCH, comp_desc.Scaling);
+    try std.testing.expectEqual(DXGI_SWAP_EFFECT_FLIP_DISCARD, comp_desc.SwapEffect);
+    try std.testing.expectEqual(DXGI_ALPHA_MODE_PREMULTIPLIED, comp_desc.AlphaMode);
+    try std.testing.expectEqual(@as(u32, 0), comp_desc.Flags);
+
+    // Reverse-order COM release verification (visual -> target -> device -> swapchain).
+    const Tracker = struct {
+        var order: [4]u8 = .{ 0, 0, 0, 0 };
+        var count: usize = 0;
+        fn rel1(_: *ComObj) callconv(win_cc) u32 {
+            order[count] = 1;
+            count += 1;
+            return 0;
+        }
+        fn rel2(_: *ComObj) callconv(win_cc) u32 {
+            order[count] = 2;
+            count += 1;
+            return 0;
+        }
+        fn rel3(_: *ComObj) callconv(win_cc) u32 {
+            order[count] = 3;
+            count += 1;
+            return 0;
+        }
+        fn rel4(_: *ComObj) callconv(win_cc) u32 {
+            order[count] = 4;
+            count += 1;
+            return 0;
+        }
+    };
+    Tracker.count = 0;
+    var v1: [3]*const anyopaque = .{ @ptrCast(&Tracker.rel1), @ptrCast(&Tracker.rel1), @ptrCast(&Tracker.rel1) };
+    var v2: [3]*const anyopaque = .{ @ptrCast(&Tracker.rel2), @ptrCast(&Tracker.rel2), @ptrCast(&Tracker.rel2) };
+    var v3: [3]*const anyopaque = .{ @ptrCast(&Tracker.rel3), @ptrCast(&Tracker.rel3), @ptrCast(&Tracker.rel3) };
+    var v4: [3]*const anyopaque = .{ @ptrCast(&Tracker.rel4), @ptrCast(&Tracker.rel4), @ptrCast(&Tracker.rel4) };
+    var obj_vis = ComObj{ .vtbl = &v1 };
+    var obj_tgt = ComObj{ .vtbl = &v2 };
+    var obj_dev = ComObj{ .vtbl = &v3 };
+    var obj_sc = ComObj{ .vtbl = &v4 };
+    var hwnd_a: u8 = 0;
+    var hwnd_b: u8 = 0;
+
+    var backing: NativeD3d11Backing = .{
+        .window_swapchain = .{
+            .swapchain = &obj_sc,
+            .hwnd = &hwnd_a,
+            .transparent = true,
+            .dcomp_dev = &obj_dev,
+            .dcomp_target = &obj_tgt,
+            .dcomp_visual = &obj_vis,
+            .width = 320,
+            .height = 240,
+        },
+    };
+    try std.testing.expect(backing.matchesWindowTarget(.{ .hwnd = &hwnd_a, .transparent = true }));
+    try std.testing.expect(!backing.matchesWindowTarget(.{ .hwnd = &hwnd_a, .transparent = false }));
+    try std.testing.expect(!backing.matchesWindowTarget(.{ .hwnd = &hwnd_b, .transparent = true }));
+
+    backing.destroyAll();
+    try std.testing.expect(backing.window_swapchain == null);
+    try std.testing.expectEqual(@as(usize, 4), Tracker.count);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, &Tracker.order);
 }

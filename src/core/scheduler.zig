@@ -98,6 +98,16 @@ pub const CpuRgbaTarget = struct {
     format: CpuRgbaFormat = .rgba8_premul,
 };
 
+pub const Win32HwndTarget = struct {
+    /// Win32 `HWND` handle managed by the host windowing layer; `Engine` owns the backing
+    /// `DxgiWindowSwapchain` (regular HWND or DirectComposition premultiplied-alpha chain)
+    /// inside `WindowSlot.backing.d3d11`.
+    hwnd: *anyopaque,
+    /// When `true`, binds via inbox `dcomp.dll` (`CreateSwapChainForComposition` with
+    /// `DXGI_ALPHA_MODE_PREMULTIPLIED`) for per-pixel transparent popups and custom chrome.
+    transparent: bool = false,
+};
+
 pub const PresentTarget = union(enum) {
     /// Apple `CAMetalLayer*` (`__bridge void*`).
     metal_layer: *anyopaque,
@@ -107,6 +117,8 @@ pub const PresentTarget = union(enum) {
     gl_fbo: u32,
     /// Windows `IDXGISwapChain*` (renders into backbuffer 0 and calls `Present`).
     dxgi_swapchain: *anyopaque,
+    /// Windows `HWND` whose `IDXGISwapChain1*` (and optional DirectComposition visual) is owned by `Engine`.
+    win32_hwnd: Win32HwndTarget,
     /// Windows `ID3D11RenderTargetView*` bound directly without calling `Present`.
     d3d11_rtv: *anyopaque,
     /// Offscreen D3D11 render-target + CPU staging readback surface (`D3d11OffscreenTarget*`).

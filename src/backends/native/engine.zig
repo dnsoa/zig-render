@@ -1797,7 +1797,10 @@ pub const Engine = struct {
         ext_reg: ?*ext.ExternalTextureRegistry,
         swap_interval: i32,
     ) scheduler.PresentError!scheduler.PresentOutcome {
-        if (phys_w <= 0 or phys_h <= 0) return error.InvalidDimensions;
+        if (phys_w <= 0 or phys_h <= 0) {
+            if (target == .win32_hwnd and self.driver == .d3d11) return .noop;
+            return error.InvalidDimensions;
+        }
         if (self.driver == .headless or target == .headless) {
             if (ext_reg) |reg| {
                 for (plan.external_slots) |slot| {
@@ -2473,7 +2476,7 @@ pub const Engine = struct {
                 else => return error.TargetMismatch,
             },
             .d3d11 => switch (target) {
-                .dxgi_swapchain, .d3d11_rtv, .d3d11_offscreen => {},
+                .dxgi_swapchain, .win32_hwnd, .d3d11_rtv, .d3d11_offscreen => {},
                 else => return error.TargetMismatch,
             },
             .vulkan => switch (target) {
@@ -2568,6 +2571,8 @@ pub const Engine = struct {
         slot.pending_swap_damage = false;
         slot.pending_swap_count = 0;
         try self.validateTargetForDriver(target);
+        // Win32 minimized windows report 0x0 client pixels: skip before backing/swapchain work.
+        if (target == .win32_hwnd and (phys_w <= 0 or phys_h <= 0)) return .noop;
 
         const pool: ?*anyopaque = if (comptime enable_metal)
             (if (self.driver == .metal) metal_ffi.zrMetalPoolPush() else null)
@@ -2579,7 +2584,33 @@ pub const Engine = struct {
         defer self.clearStagedBlobsLocked();
         defer self.compiler.endFrame();
 
-        var backing_valid = try self.prepareBackingLocked(slot, target, phys_w, phys_h, plan.color_pipeline);
+        var effective_target = target;
+        if (target == .win32_hwnd) {
+            const win_t = target.win32_hwnd;
+            const raw_dev = self.driver.d3d11.rawDevice() orelse return error.DeviceLost;
+            if (slot.backing == .none) slot.backing = .{ .d3d11 = .{} };
+            const d3b = &slot.backing.d3d11;
+            const req_w: u32 = @intCast(phys_w);
+            const req_h: u32 = @intCast(phys_h);
+            if (!d3b.matchesWindowTarget(win_t)) {
+                d3b.destroyWindowSwapchain();
+                d3b.window_swapchain = nd3d.DxgiWindowSwapchain.init(raw_dev, win_t.hwnd, req_w, req_h, .{
+                    .premultiplied_alpha = win_t.transparent,
+                }) catch |err| {
+                    self.invalidateBackingLocked(slot, 0, 0);
+                    return err;
+                };
+            } else if (d3b.window_swapchain.?.width != req_w or d3b.window_swapchain.?.height != req_h) {
+                d3b.window_swapchain.?.resize(req_w, req_h) catch |err| {
+                    d3b.destroyWindowSwapchain();
+                    self.invalidateBackingLocked(slot, 0, 0);
+                    return err;
+                };
+            }
+            effective_target = d3b.window_swapchain.?.presentTarget();
+        }
+
+        var backing_valid = try self.prepareBackingLocked(slot, effective_target, phys_w, phys_h, plan.color_pipeline);
         const scale_changed = slot.last_paint_scale > 0 and @abs(slot.last_paint_scale - plan.paint_scale) > 1e-3;
         const size_changed = slot.last_phys_w > 0 and (slot.last_phys_w != phys_w or slot.last_phys_h != phys_h);
         const pipeline_changed = slot.has_last_pipeline and !slot.last_color_pipeline.eql(plan.color_pipeline);
@@ -2623,7 +2654,7 @@ pub const Engine = struct {
         if (plan.canSkipUiRaster() and backing_valid) {
             if (self.tryPresentVideoOnlyLocked(
                 slot,
-                target,
+                effective_target,
                 phys_w,
                 phys_h,
                 frame_seq,
@@ -2680,7 +2711,7 @@ pub const Engine = struct {
                 )) {
                     if (self.submitAndPresentCompiledLocked(
                         slot,
-                        target,
+                        effective_target,
                         true,
                         phys_w,
                         phys_h,
@@ -2743,7 +2774,7 @@ pub const Engine = struct {
 
         if (self.submitAndPresentCompiledLocked(
             slot,
-            target,
+            effective_target,
             false,
             phys_w,
             phys_h,
@@ -3314,3 +3345,31 @@ pub const Engine = struct {
         return true;
     }
 };
+
+test "Task 1a: Engine win32_hwnd target validation and 0x0 minimized noop guard" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var eng = try Engine.init(gpa, io, .{ .headless = {} });
+    defer eng.deinit();
+
+    var dummy_hwnd: u8 = 0;
+    const win_target: scheduler.PresentTarget = .{ .win32_hwnd = .{ .hwnd = &dummy_hwnd, .transparent = false } };
+
+    // On headless driver, 0x0 still returns InvalidDimensions (not d3d11).
+    var plan = compositor.CompositePlan{};
+    try std.testing.expectError(
+        error.InvalidDimensions,
+        eng.presentPlanDetailed(1, win_target, 0, 100, 1, &plan, null, 1),
+    );
+
+    // Simulate an active d3d11 driver slot to verify validateTargetForDriver + minimized noop guard.
+    eng.driver = .{ .d3d11 = .{} };
+    try eng.validateTargetForDriver(win_target);
+    const out_w0 = try eng.presentPlanDetailed(1, win_target, 0, 600, 1, &plan, null, 1);
+    try std.testing.expectEqual(scheduler.PresentOutcome.noop, out_w0);
+    const out_h0 = try eng.presentPlanDetailed(1, win_target, 800, 0, 2, &plan, null, 1);
+    try std.testing.expectEqual(scheduler.PresentOutcome.noop, out_h0);
+}

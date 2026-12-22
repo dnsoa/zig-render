@@ -148,6 +148,7 @@ pub const VulkanImageTarget = scheduler.VulkanImageTarget;
 pub const VulkanSwapchainTarget = scheduler.VulkanSwapchainTarget;
 pub const CpuRgbaFormat = scheduler.CpuRgbaFormat;
 pub const CpuRgbaTarget = scheduler.CpuRgbaTarget;
+pub const Win32HwndTarget = scheduler.Win32HwndTarget;
 pub const PresentTarget = scheduler.PresentTarget;
 pub const PresentError = scheduler.PresentError;
 pub const PresentOutcome = scheduler.PresentOutcome;
