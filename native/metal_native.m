@@ -130,7 +130,7 @@ typedef struct Zr2DUniforms {
 } Zr2DUniforms;
 
 #define ZR_BLUR_MAX_TAPS 25
-#define ZR_RING_SLOTS 2
+#define ZR_RING_SLOTS 3
 
 typedef struct ZrBlurUniforms {
   float dst_size[2];
@@ -737,8 +737,10 @@ typedef struct ZrBlendUniforms {
   id<MTLBuffer> _vertRing[ZR_RING_SLOTS];
   id<MTLBuffer> _primRing[ZR_RING_SLOTS];
   id<MTLBuffer> _clipRing[ZR_RING_SLOTS];
-  dispatch_semaphore_t _inFlightSem;
+  dispatch_semaphore_t _slotSem[ZR_RING_SLOTS];
   int _ringIdx;
+  BOOL _glyphTexNeedsFullUpload;
+  BOOL _glyphColorTexNeedsFullUpload;
   _Atomic int _deviceLost;
   os_unfair_lock _serialLock;
   uint64_t _activeSerials[ZR_RING_SLOTS];
@@ -746,6 +748,7 @@ typedef struct ZrBlendUniforms {
   _Atomic uint64_t _completedSerial;
 }
 @property(nonatomic, strong, nullable) id<MTLDevice> device;
+@property(nonatomic, strong, nullable) id<MTLCommandQueue> commandQueue;
 @property(nonatomic, strong, nullable) id<MTLRenderPipelineState> srcOverPso;
 @property(nonatomic, strong, nullable) id<MTLRenderPipelineState> fastSrcOverPso;
 @property(nonatomic, strong, nullable) id<MTLRenderPipelineState> dstOutPso;
@@ -818,10 +821,14 @@ static id<MTLBuffer> zrUploadRingBuffer(id<MTLDevice> dev,
 - (instancetype)init {
   self = [super init];
   if (self != nil) {
-    _inFlightSem = dispatch_semaphore_create(ZR_RING_SLOTS);
     _ringIdx = 0;
+    _glyphTexNeedsFullUpload = YES;
+    _glyphColorTexNeedsFullUpload = YES;
     _serialLock = OS_UNFAIR_LOCK_INIT;
-    for (int i = 0; i < ZR_RING_SLOTS; ++i) _activeSerials[i] = 0;
+    for (int i = 0; i < ZR_RING_SLOTS; ++i) {
+      _slotSem[i] = dispatch_semaphore_create(1);
+      _activeSerials[i] = 0;
+    }
     atomic_store_explicit(&_submitSerial, 0, memory_order_relaxed);
     atomic_store_explicit(&_completedSerial, 0, memory_order_relaxed);
   }
@@ -830,7 +837,8 @@ static id<MTLBuffer> zrUploadRingBuffer(id<MTLDevice> dev,
 
 - (BOOL)ensurePipelinesForDevice:(id<MTLDevice>)dev format:(MTLPixelFormat)fmt {
   if (dev == nil) return NO;
-  if (_device == dev && _psoFormat == fmt && _srcOverPso != nil && _fastSrcOverPso != nil && _dstOutPso != nil &&
+  if (_device == dev && _psoFormat == fmt && _commandQueue != nil &&
+      _srcOverPso != nil && _fastSrcOverPso != nil && _dstOutPso != nil &&
       _plusPso != nil && _mulP1Pso != nil && _mulP2Pso != nil &&
       _screenPso != nil && _dstOverPso != nil && _srcAtopPso != nil &&
       _xorPso != nil && _srcInP1Pso != nil && _srcInP2Pso != nil &&
@@ -840,9 +848,12 @@ static id<MTLBuffer> zrUploadRingBuffer(id<MTLDevice> dev,
   }
 
   if (_device != dev) {
+    _commandQueue = nil;
     _glyphTex = nil;
     _glyphColorTex = nil;
     _gradTex = nil;
+    _glyphTexNeedsFullUpload = YES;
+    _glyphColorTexNeedsFullUpload = YES;
     _blurPing = nil;
     _blurPong = nil;
     for (int i = 0; i < ZR_MAX_LAYER_STACK; ++i) {
@@ -877,6 +888,11 @@ static id<MTLBuffer> zrUploadRingBuffer(id<MTLDevice> dev,
                  mipmapLevel:0
                    withBytes:white_px
                  bytesPerRow:4];
+  }
+
+  if (_commandQueue == nil) {
+    _commandQueue = [dev newCommandQueue];
+    if (_commandQueue == nil) return NO;
   }
 
   NSError* err = nil;
@@ -1082,14 +1098,17 @@ static id<MTLBuffer> zrUploadRingBuffer(id<MTLDevice> dev,
   return _blurPing != nil && _blurPong != nil;
 }
 
-- (void)syncAtlasTexture:(id<MTLTexture> __strong*)ioTex
-                    data:(const uint8_t*)data
-                   width:(uint32_t)w
-                  height:(uint32_t)h
-                 dirtyY0:(uint32_t)dirtyY0
-                 dirtyY1:(uint32_t)dirtyY1
-              formatMode:(int)formatMode {
-  if (_device == nil || data == NULL || w == 0 || h == 0) return;
+- (BOOL)encodeAtlasUpload:(id<MTLCommandBuffer>)cb
+                  blitEnc:(id<MTLBlitCommandEncoder> __strong*)ioBlit
+                    ioTex:(id<MTLTexture> __strong*)ioTex
+                     data:(const uint8_t*)data
+                    width:(uint32_t)w
+                   height:(uint32_t)h
+                  dirtyY0:(uint32_t)dirtyY0
+                  dirtyY1:(uint32_t)dirtyY1
+               formatMode:(int)formatMode
+          needsFullUpload:(BOOL*)ioNeedsFull {
+  if (_device == nil || cb == nil || data == NULL || w == 0 || h == 0) return NO;
   MTLPixelFormat expectedFmt =
       (formatMode == 2) ? MTLPixelFormatR8Unorm
                         : (formatMode == 1 ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA8Unorm);
@@ -1104,19 +1123,41 @@ static id<MTLBuffer> zrUploadRingBuffer(id<MTLDevice> dev,
                                                           height:h
                                                        mipmapped:NO];
     desc.usage = MTLTextureUsageShaderRead;
+    desc.storageMode = MTLStorageModePrivate;
     tex = [_device newTextureWithDescriptor:desc];
     *ioTex = tex;
     recreated = YES;
+    if (ioNeedsFull != NULL) *ioNeedsFull = YES;
   }
-  if (tex == nil) return;
-  uint32_t y0 = recreated ? 0 : dirtyY0;
-  uint32_t y1 = recreated ? h : (dirtyY1 > h ? h : dirtyY1);
-  if (y1 > y0) {
-    [tex replaceRegion:MTLRegionMake2D(0, y0, w, y1 - y0)
-           mipmapLevel:0
-             withBytes:(data + (size_t)y0 * (size_t)w * bpp)
-           bytesPerRow:(size_t)w * bpp];
+  if (tex == nil) return NO;
+  BOOL doFull = (ioNeedsFull != NULL) ? (*ioNeedsFull || recreated) : NO;
+  uint32_t y0 = doFull ? 0 : dirtyY0;
+  uint32_t y1 = doFull ? h : (dirtyY1 > h ? h : dirtyY1);
+  if (y1 <= y0) return NO;
+
+  NSUInteger rowBytes = (NSUInteger)w * bpp;
+  NSUInteger rows = (NSUInteger)(y1 - y0);
+  NSUInteger byteLen = rows * rowBytes;
+  id<MTLBuffer> staging = [_device newBufferWithBytes:(data + (size_t)y0 * rowBytes)
+                                               length:byteLen
+                                              options:MTLResourceStorageModeShared];
+  if (staging == nil) return NO;
+  id<MTLBlitCommandEncoder> blit = *ioBlit;
+  if (blit == nil) {
+    blit = [cb blitCommandEncoder];
+    if (blit == nil) return NO;
+    *ioBlit = blit;
   }
+  [blit copyFromBuffer:staging
+          sourceOffset:0
+     sourceBytesPerRow:rowBytes
+   sourceBytesPerImage:byteLen
+            sourceSize:MTLSizeMake((NSUInteger)w, rows, 1)
+             toTexture:tex
+      destinationSlice:0
+      destinationLevel:0
+     destinationOrigin:MTLOriginMake(0, (NSUInteger)y0, 0)];
+  return YES;
 }
 
 @end
@@ -1160,13 +1201,22 @@ void zrMetalNative2DReset(void* renderer_ptr) {
     r.plusPso = nil;
     r.mulP1Pso = nil;
     r.mulP2Pso = nil;
+    r.screenPso = nil;
+    r.dstOverPso = nil;
+    r.srcAtopPso = nil;
+    r.xorPso = nil;
+    r.srcInP1Pso = nil;
+    r.srcInP2Pso = nil;
     r.blurPso = nil;
+    r.blendPso = nil;
     r.linearSampler = nil;
     r.nearestSampler = nil;
     r.whiteTex = nil;
     r.glyphTex = nil;
     r.glyphColorTex = nil;
     r.gradTex = nil;
+    r->_glyphTexNeedsFullUpload = YES;
+    r->_glyphColorTexNeedsFullUpload = YES;
     r.blurPing = nil;
     r.blurPong = nil;
     for (int i = 0; i < ZR_MAX_LAYER_STACK; ++i) {
@@ -1177,6 +1227,7 @@ void zrMetalNative2DReset(void* renderer_ptr) {
       r->_primRing[i] = nil;
       r->_clipRing[i] = nil;
     }
+    r.commandQueue = nil;
     r.device = nil;
     r.psoFormat = MTLPixelFormatInvalid;
     r.lastStatus = 0;
@@ -1528,51 +1579,19 @@ int zrMetalNative2DRenderWithPipeline(
     b.sdrWhiteNits = sdr_white_nits;
     b.maxHeadroom = max_headroom;
 
-    if (b.commandQueue == nil) {
-      b.commandQueue = [dev newCommandQueue];
-      if (b.commandQueue == nil) {
-        r.lastStatus = 2;
-        return 0;
-      }
-    }
     if (![r ensurePipelinesForDevice:dev format:fmt]) {
       r.lastStatus = 3;
       return 0;
     }
-
-    if (glyph_alpha != NULL && glyph_w > 0 && glyph_h > 0) {
-      id<MTLTexture> gTex = r.glyphTex;
-      [r syncAtlasTexture:&gTex
-                     data:glyph_alpha
-                    width:glyph_w
-                   height:glyph_h
-                  dirtyY0:glyph_dirty_y0
-                  dirtyY1:glyph_dirty_y1
-               formatMode:2];
-      r.glyphTex = gTex;
+    if (r.commandQueue == nil) {
+      r.lastStatus = 2;
+      return 0;
     }
-    if (glyph_color_rgba != NULL && glyph_color_w > 0 && glyph_color_h > 0) {
-      id<MTLTexture> gcTex = r.glyphColorTex;
-      [r syncAtlasTexture:&gcTex
-                     data:glyph_color_rgba
-                    width:glyph_color_w
-                   height:glyph_color_h
-                  dirtyY0:glyph_color_dirty_y0
-                  dirtyY1:glyph_color_dirty_y1
-               formatMode:0];
-      r.glyphColorTex = gcTex;
-    }
-    if (grad_rgba != NULL && grad_w > 0 && grad_h > 0) {
-      id<MTLTexture> grTex = r.gradTex;
-      [r syncAtlasTexture:&grTex
-                     data:grad_rgba
-                    width:grad_w
-                   height:grad_h
-                  dirtyY0:0
-                  dirtyY1:grad_dirty_rows
-               formatMode:(grad_is_f16 != 0 ? 1 : 0)];
-      r.gradTex = grTex;
-    }
+    // All windows sharing `ZrMetalNative2D` MUST submit to the single shared
+    // command queue so Metal tracks GPU read/write hazards on shared textures
+    // (`glyphTex`, `glyphColorTex`, `gradTex`, `blurPing`/`blurPong`, `_layerPool`)
+    // across multi-window batches (e.g., main window + popup window).
+    b.commandQueue = r.commandQueue;
 
     NSMutableArray<id<MTLTexture>>* transTexs = nil;
     if (transients != NULL && transient_count > 0) {
@@ -1604,14 +1623,14 @@ int zrMetalNative2DRenderWithPipeline(
       }
     }
 
-    dispatch_semaphore_t inFlightSem = r->_inFlightSem;
+    int ringSlot = r->_ringIdx;
+    r->_ringIdx = (r->_ringIdx + 1) % ZR_RING_SLOTS;
+    dispatch_semaphore_t inFlightSem = r->_slotSem[ringSlot];
     BOOL semAcquired = NO;
     if (inFlightSem != nil) {
       dispatch_semaphore_wait(inFlightSem, DISPATCH_TIME_FOREVER);
       semAcquired = YES;
     }
-    int ringSlot = r->_ringIdx;
-    r->_ringIdx = (r->_ringIdx + 1) % ZR_RING_SLOTS;
 
     ZrGpuClip dummy_clip;
     memset(&dummy_clip, 0, sizeof(dummy_clip));
@@ -1629,11 +1648,63 @@ int zrMetalNative2DRenderWithPipeline(
         ? zrUploadRingBuffer(dev, &r->_clipRing[ringSlot], clips, (NSUInteger)clip_count * sizeof(ZrGpuClip), ZR_WARM_CLIP_BYTES)
         : zrUploadRingBuffer(dev, &r->_clipRing[ringSlot], &dummy_clip, sizeof(ZrGpuClip), ZR_WARM_CLIP_BYTES);
 
-    id<MTLCommandBuffer> cb = [b.commandQueue commandBuffer];
+    id<MTLCommandBuffer> cb = [r.commandQueue commandBuffer];
     if (cb == nil) {
       if (semAcquired) dispatch_semaphore_signal(inFlightSem);
       r.lastStatus = 2;
       return 0;
+    }
+
+    // Upload dirty atlas slices via GPU blit on `cb` instead of CPU `replaceRegion`
+    // so previous in-flight command buffers finish sampling `glyphTex`/`gradTex`
+    // before this frame's updates land in private GPU memory.
+    id<MTLBlitCommandEncoder> atlasBlit = nil;
+    BOOL uploadedGlyph = NO;
+    BOOL uploadedGlyphColor = NO;
+    if (glyph_alpha != NULL && glyph_w > 0 && glyph_h > 0) {
+      id<MTLTexture> gTex = r.glyphTex;
+      uploadedGlyph = [r encodeAtlasUpload:cb
+                                   blitEnc:&atlasBlit
+                                     ioTex:&gTex
+                                      data:glyph_alpha
+                                     width:glyph_w
+                                    height:glyph_h
+                                   dirtyY0:glyph_dirty_y0
+                                   dirtyY1:glyph_dirty_y1
+                                formatMode:2
+                           needsFullUpload:&r->_glyphTexNeedsFullUpload];
+      r.glyphTex = gTex;
+    }
+    if (glyph_color_rgba != NULL && glyph_color_w > 0 && glyph_color_h > 0) {
+      id<MTLTexture> gcTex = r.glyphColorTex;
+      uploadedGlyphColor = [r encodeAtlasUpload:cb
+                                        blitEnc:&atlasBlit
+                                          ioTex:&gcTex
+                                           data:glyph_color_rgba
+                                          width:glyph_color_w
+                                         height:glyph_color_h
+                                        dirtyY0:glyph_color_dirty_y0
+                                        dirtyY1:glyph_color_dirty_y1
+                                     formatMode:0
+                                needsFullUpload:&r->_glyphColorTexNeedsFullUpload];
+      r.glyphColorTex = gcTex;
+    }
+    if (grad_rgba != NULL && grad_w > 0 && grad_h > 0) {
+      id<MTLTexture> grTex = r.gradTex;
+      [r encodeAtlasUpload:cb
+                   blitEnc:&atlasBlit
+                     ioTex:&grTex
+                      data:grad_rgba
+                     width:grad_w
+                    height:grad_h
+                   dirtyY0:0
+                   dirtyY1:grad_dirty_rows
+                formatMode:(grad_is_f16 != 0 ? 1 : 0)
+           needsFullUpload:NULL];
+      r.gradTex = grTex;
+    }
+    if (atlasBlit != nil) {
+      [atlasBlit endEncoding];
     }
 
     id<MTLTexture> rootTarget = is_tile ? b.tileTexture : b.backingTexture;
@@ -2201,13 +2272,6 @@ int zrMetalNative2DRenderWithPipeline(
         b.tileWidth = 0;
         b.tileHeight = 0;
       }
-    } else {
-      b.backingValid = YES;
-      if (b.tileTexture != nil) {
-        b.tileTexture = nil;
-        b.tileWidth = 0;
-        b.tileHeight = 0;
-      }
     }
 
     // Frame-scoped transient render target reclamation (Impeller RenderTargetCache style):
@@ -2249,7 +2313,18 @@ int zrMetalNative2DRenderWithPipeline(
       }
     }
 
-    if (dstTex != nil && b.backingValid) {
+    if (dstTex != nil && (b.backingValid || !is_tile)) {
+      if (!is_tile) {
+        b.backingValid = YES;
+        if (b.tileTexture != nil) {
+          b.tileTexture = nil;
+          b.tileWidth = 0;
+          b.tileHeight = 0;
+        }
+      }
+      if (uploadedGlyph) r->_glyphTexNeedsFullUpload = NO;
+      if (uploadedGlyphColor) r->_glyphColorTexNeedsFullUpload = NO;
+
       BOOL needShaderPresent =
           (quad_count > 0 && quads != NULL) ||
           (linMode != 0) ||
@@ -2297,12 +2372,7 @@ int zrMetalNative2DRenderWithPipeline(
       os_unfair_lock_lock(&r->_serialLock);
       cbSerial = atomic_load_explicit(&r->_submitSerial, memory_order_relaxed) + 1;
       atomic_store_explicit(&r->_submitSerial, cbSerial, memory_order_release);
-      for (int i = 0; i < ZR_RING_SLOTS; ++i) {
-        if (r->_activeSerials[i] == 0) {
-          r->_activeSerials[i] = cbSerial;
-          break;
-        }
-      }
+      r->_activeSerials[ringSlot] = cbSerial;
       os_unfair_lock_unlock(&r->_serialLock);
       __weak ZrMetalNative2D* weakR = r;
       dispatch_semaphore_t doneSem = semAcquired ? inFlightSem : nil;
@@ -2315,11 +2385,8 @@ int zrMetalNative2DRenderWithPipeline(
             strongR.lastStatus = 2;
           }
           os_unfair_lock_lock(&strongR->_serialLock);
-          for (int i = 0; i < ZR_RING_SLOTS; ++i) {
-            if (strongR->_activeSerials[i] == cbSerial) {
-              strongR->_activeSerials[i] = 0;
-              break;
-            }
+          if (strongR->_activeSerials[ringSlot] == cbSerial) {
+            strongR->_activeSerials[ringSlot] = 0;
           }
           uint64_t minActive = UINT64_MAX;
           for (int i = 0; i < ZR_RING_SLOTS; ++i) {

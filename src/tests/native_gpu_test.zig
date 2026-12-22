@@ -6954,6 +6954,208 @@ test "Native Metal GPU: partial-present downsampled backdrop blur matches full-f
     try std.testing.expect(max_diff <= 1);
 }
 
+test "Native Metal GPU: back-to-back multi-window submits synchronize shared queue, atlases, blur, and ring slots" {
+    if (comptime !is_apple_metal) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var engine = try Engine.init(gpa, io, .metal);
+    defer engine.deinit();
+
+    var fonts = canvas.FontContext.init(gpa);
+    defer fonts.deinit();
+
+    const makeParagraph = struct {
+        fn run(fc: *canvas.FontContext, text: []const u8, color: geom.Color, width: f32) !canvas.Paragraph {
+            var pb = canvas.ParagraphBuilder.init(fc);
+            defer pb.deinit();
+            try pb.pushStyle(.{ .size = 18, .weight = .w600, .color = color });
+            try pb.addText(text);
+            pb.popStyle();
+            return pb.build(width);
+        }
+    }.run;
+
+    const w1_pw: i32 = 960;
+    const w1_ph: i32 = 640;
+    const w2_pw: i32 = 320;
+    const w2_ph: i32 = 400;
+    const scale: f32 = 2.0;
+    const w1_lw: f32 = @as(f32, @floatFromInt(w1_pw)) / scale;
+    const w1_lh: f32 = @as(f32, @floatFromInt(w1_ph)) / scale;
+    const w2_lw: f32 = @as(f32, @floatFromInt(w2_pw)) / scale;
+    const w2_lh: f32 = @as(f32, @floatFromInt(w2_ph)) / scale;
+
+    var p1 = try makeParagraph(&fonts, "主窗口内容 Main Window", geom.Color.rgba(0.95, 0.98, 1.0, 1.0), 420);
+    defer p1.release();
+    var p2 = try makeParagraph(&fonts, "撤销 重做 剪切 复制 粘贴 全选", geom.Color.rgba(0.1, 0.1, 0.12, 1.0), 140);
+    defer p2.release();
+
+    const buildMainDl = struct {
+        fn run(alloc: std.mem.Allocator, para: canvas.Paragraph, badge_col: geom.Color, lw: f32, lh: f32) !canvas.DisplayList {
+            const vp = geom.Rect{ .x = 0, .y = 0, .w = lw, .h = lh };
+            var rec = canvas.Recorder.init(alloc, vp);
+            defer rec.deinit();
+            const stops = [_]geom.GradientStop{
+                .{ .offset = 0.0, .color = geom.Color.rgba(0.05, 0.45, 0.30, 1.0) },
+                .{ .offset = 0.5, .color = geom.Color.rgba(0.08, 0.65, 0.72, 1.0) },
+                .{ .offset = 1.0, .color = geom.Color.rgba(0.10, 0.30, 0.75, 1.0) },
+            };
+            try rec.fillLinearGradient(vp, geom.CornerRadii.all(0), .{
+                .start = .{ .x = 0, .y = 0 },
+                .end = .{ .x = lw, .y = lh },
+                .stops = &stops,
+            });
+            try rec.applyBackdropFilter(.{
+                .rect = .{ .x = 40, .y = 40, .w = lw - 80, .h = lh - 80 },
+                .blur_sigma = 10,
+                .opacity = 1.0,
+            });
+            try rec.fillRect(.{ .x = 40, .y = 40, .w = lw - 80, .h = lh - 80 }, geom.Color.rgba(0.08, 0.12, 0.18, 0.45));
+            try rec.drawParagraph(para, .{ .x = 60, .y = 70 });
+            try rec.fillRect(.{ .x = 200, .y = 180, .w = 48, .h = 32 }, badge_col);
+            return rec.finish();
+        }
+    }.run;
+
+    const buildPopupDl = struct {
+        fn run(alloc: std.mem.Allocator, para: canvas.Paragraph, lw: f32, lh: f32) !canvas.DisplayList {
+            const vp = geom.Rect{ .x = 0, .y = 0, .w = lw, .h = lh };
+            var rec = canvas.Recorder.init(alloc, vp);
+            defer rec.deinit();
+            const stops = [_]geom.GradientStop{
+                .{ .offset = 0.0, .color = geom.Color.rgba(0.95, 0.15, 0.15, 1.0) },
+                .{ .offset = 0.5, .color = geom.Color.rgba(0.98, 0.62, 0.10, 1.0) },
+                .{ .offset = 1.0, .color = geom.Color.rgba(0.95, 0.90, 0.15, 1.0) },
+            };
+            try rec.fillLinearGradient(vp, geom.CornerRadii.all(10), .{
+                .start = .{ .x = 0, .y = 0 },
+                .end = .{ .x = lw, .y = lh },
+                .stops = &stops,
+            });
+            try rec.applyBackdropFilter(.{
+                .rect = .{ .x = 12, .y = 12, .w = lw - 24, .h = lh - 24 },
+                .blur_sigma = 8,
+                .opacity = 1.0,
+            });
+            try rec.fillRect(.{ .x = 12, .y = 12, .w = lw - 24, .h = lh - 24 }, geom.Color.rgba(1.0, 1.0, 1.0, 0.65));
+            try rec.drawParagraph(para, .{ .x = 20, .y = 24 });
+            return rec.finish();
+        }
+    }.run;
+
+    var main_dl_a = try buildMainDl(gpa, p1, geom.Color.rgba(0.20, 0.85, 0.40, 1.0), w1_lw, w1_lh);
+    defer main_dl_a.release();
+    var main_dl_b = try buildMainDl(gpa, p1, geom.Color.rgba(0.25, 0.55, 0.95, 1.0), w1_lw, w1_lh);
+    defer main_dl_b.release();
+    var popup_dl = try buildPopupDl(gpa, p2, w2_lw, w2_lh);
+    defer popup_dl.release();
+
+    var ops = [_]compositor.PlanPaintOp{.{ .display_list = 0 }};
+    var main_dls_a = [_]canvas.DisplayList{main_dl_a};
+    var main_dls_b = [_]canvas.DisplayList{main_dl_b};
+    var popup_dls = [_]canvas.DisplayList{popup_dl};
+
+    const main_full_b = compositor.CompositePlan{
+        .viewport = .{ .x = 0, .y = 0, .w = w1_lw, .h = w1_lh },
+        .paint_scale = scale,
+        .ui_dirty = true,
+        .full_repaint = true,
+        .retained_dls = &main_dls_b,
+        .paint_ops = &ops,
+    };
+    const popup_full = compositor.CompositePlan{
+        .viewport = .{ .x = 0, .y = 0, .w = w2_lw, .h = w2_lh },
+        .paint_scale = scale,
+        .ui_dirty = true,
+        .full_repaint = true,
+        .retained_dls = &popup_dls,
+        .paint_ops = &ops,
+    };
+
+    // Golden single-window references rendered in isolation first.
+    const ref1 = try gpa.alloc(u8, @intCast(w1_pw * w1_ph * 4));
+    defer gpa.free(ref1);
+    const ref2 = try gpa.alloc(u8, @intCast(w2_pw * w2_ph * 4));
+    defer gpa.free(ref2);
+    try engine.renderOffscreenRgba(&main_full_b, @intCast(w1_pw), @intCast(w1_ph), .rgba8_premul, ref1, null);
+    try engine.renderOffscreenRgba(&popup_full, @intCast(w2_pw), @intCast(w2_ph), .rgba8_premul, ref2, null);
+
+    // Fresh engine with cold glyph/gradient atlases so the popup forces new glyph + gradient uploads
+    // while window 1's command buffers are still in-flight on the GPU.
+    var live = try Engine.init(gpa, io, .metal);
+    defer live.deinit();
+
+    var off1 = try OffscreenTarget.initMetal(@intCast(w1_pw), @intCast(w1_ph));
+    defer off1.deinit();
+    var off2 = try OffscreenTarget.initMetal(@intCast(w2_pw), @intCast(w2_ph));
+    defer off2.deinit();
+
+    const main_full_a = compositor.CompositePlan{
+        .viewport = .{ .x = 0, .y = 0, .w = w1_lw, .h = w1_lh },
+        .paint_scale = scale,
+        .ui_dirty = true,
+        .full_repaint = true,
+        .retained_dls = &main_dls_a,
+        .paint_ops = &ops,
+    };
+    var dmg: compositor.DamageList = .{};
+    dmg.add(.{ .x = 200, .y = 180, .w = 48, .h = 32 });
+    const main_tile_a = compositor.CompositePlan{
+        .viewport = .{ .x = 0, .y = 0, .w = w1_lw, .h = w1_lh },
+        .paint_scale = scale,
+        .damage = dmg,
+        .ui_dirty = true,
+        .full_repaint = false,
+        .backdrop_halo_px = 60,
+        .retained_dls = &main_dls_a,
+        .paint_ops = &ops,
+    };
+    const main_tile_b = compositor.CompositePlan{
+        .viewport = .{ .x = 0, .y = 0, .w = w1_lw, .h = w1_lh },
+        .paint_scale = scale,
+        .damage = dmg,
+        .ui_dirty = true,
+        .full_repaint = false,
+        .backdrop_halo_px = 60,
+        .retained_dls = &main_dls_b,
+        .paint_ops = &ops,
+    };
+
+    // Seed window 1, then burst 8 interleaved window-1 + window-2 frames with zero CPU waits in between.
+    _ = try live.presentPlanDetailed(1, off1.presentTarget(), w1_pw, w1_ph, 1, &main_full_a, null, 0);
+    var seq: u64 = 2;
+    for (0..8) |iter| {
+        const w1_plan = if (iter % 2 == 0) &main_tile_a else &main_tile_b;
+        const out1 = try live.presentPlanDetailed(1, off1.presentTarget(), w1_pw, w1_ph, seq, w1_plan, null, 0);
+        try std.testing.expectEqual(scheduler.PresentOutcome.partial_tile, out1);
+        seq += 1;
+        _ = try live.presentPlanDetailed(2, off2.presentTarget(), w2_pw, w2_ph, seq, &popup_full, null, 1);
+        seq += 1;
+    }
+
+    const got1 = try gpa.alloc(u8, @intCast(w1_pw * w1_ph * 4));
+    defer gpa.free(got1);
+    const got2 = try gpa.alloc(u8, @intCast(w2_pw * w2_ph * 4));
+    defer gpa.free(got2);
+    try std.testing.expect(off1.readRgba(got1));
+    try std.testing.expect(off2.readRgba(got2));
+
+    var max_diff1: u8 = 0;
+    for (ref1, got1) |a, b| {
+        const d: u8 = if (a > b) a - b else b - a;
+        if (d > max_diff1) max_diff1 = d;
+    }
+    try std.testing.expect(max_diff1 <= 1);
+
+    var max_diff2: u8 = 0;
+    for (ref2, got2) |a, b| {
+        const d: u8 = if (a > b) a - b else b - a;
+        if (d > max_diff2) max_diff2 = d;
+    }
+    try std.testing.expect(max_diff2 <= 1);
+}
+
 test "T8c: GLES bottom-left scissor flip and Engine takePendingSwapDamage consume-once semantics" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
