@@ -979,6 +979,7 @@ pub const Engine = struct {
     pub fn trimMemory(self: *Engine) void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
+        self.compiler.trimMemory();
         switch (self.driver) {
             .metal => |*m| self.evictAllMetalStreamingLocked(m.streaming_pool),
             .gles => |*g| self.evictAllGlStreamingLocked(g.gl_procs, g.streaming_pool),

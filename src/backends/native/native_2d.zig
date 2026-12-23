@@ -621,14 +621,25 @@ pub const FrameCompiler = struct {
     active_target_bounds: [4]i32 = .{ 0, 0, 0, 0 },
     color_pipeline: geom.ColorPipeline = .{},
 
-    pub const WARM_VERTS_CAP: usize = 2048;
-    pub const WARM_PRIMS_CAP: usize = 512;
-    pub const WARM_CLIPS_CAP: usize = 128;
-    pub const WARM_CMDS_CAP: usize = 256;
-    pub const WARM_SCRATCH_CAP: usize = 2048;
+    // Keep steady-state desktop frames warm below macOS XZone's 1 MiB huge-chunk threshold
+    // (~768 KiB for verts) and allow active heavy scenes up to MAX_STEADY_* without per-frame
+    // clearAndFree/realloc thrashing.
+    pub const WARM_VERTS_CAP: usize = 16384;
+    pub const MAX_STEADY_VERTS_CAP: usize = 65536;
+    pub const WARM_PRIMS_CAP: usize = 2048;
+    pub const MAX_STEADY_PRIMS_CAP: usize = 8192;
+    pub const WARM_CLIPS_CAP: usize = 256;
+    pub const WARM_CMDS_CAP: usize = 512;
+    pub const WARM_SCRATCH_CAP: usize = 4096;
 
-    fn trimListToWarmCap(comptime T: type, gpa: std.mem.Allocator, list: *std.ArrayListUnmanaged(T), warm_cap: usize) void {
-        if (list.capacity > warm_cap) {
+    fn trimListToWarmCap(
+        comptime T: type,
+        gpa: std.mem.Allocator,
+        list: *std.ArrayListUnmanaged(T),
+        warm_cap: usize,
+        max_steady_cap: usize,
+    ) void {
+        if (list.capacity > warm_cap and (list.items.len <= warm_cap or list.capacity > max_steady_cap)) {
             list.clearAndFree(gpa);
         } else {
             list.clearRetainingCapacity();
@@ -771,27 +782,49 @@ pub const FrameCompiler = struct {
         self.layer_depth = 0;
     }
 
-    /// Release oversized per-frame staging and tessellation scratch buffers immediately
-    /// after frame submission so spike frames do not pin multi-MB CPU memory at 0 FPS.
+    /// Release oversized per-frame staging and tessellation scratch buffers after frame
+    /// submission while retaining steady-state capacity for active frames to avoid per-frame
+    /// huge-chunk realloc/free churn on macOS XZone.
     pub fn endFrame(self: *FrameCompiler) void {
         for (self.owned_transient_bufs.items) |buf| self.gpa.free(buf);
         self.owned_transient_bufs.clearRetainingCapacity();
-        trimListToWarmCap(GpuVertex, self.gpa, &self.verts, WARM_VERTS_CAP);
-        trimListToWarmCap(GpuPrim, self.gpa, &self.prims, WARM_PRIMS_CAP);
-        trimListToWarmCap(GpuClip, self.gpa, &self.clips, WARM_CLIPS_CAP);
-        trimListToWarmCap(GpuCmdC, self.gpa, &self.cmds, WARM_CMDS_CAP);
-        trimListToWarmCap(TransientTexDesc, self.gpa, &self.transients, 64);
-        trimListToWarmCap(geom.Point, self.gpa, &self.contour_pts, WARM_SCRATCH_CAP);
-        trimListToWarmCap(ContourSpan, self.gpa, &self.contours, 256);
-        trimListToWarmCap(DirectedEdge, self.gpa, &self.path_edges, WARM_SCRATCH_CAP);
-        trimListToWarmCap(DirectedEdge, self.gpa, &self.aet_edges, WARM_SCRATCH_CAP);
-        trimListToWarmCap(f32, self.gpa, &self.slab_ys, WARM_SCRATCH_CAP);
-        trimListToWarmCap(ActiveSpanEdge, self.gpa, &self.active_edges, WARM_SCRATCH_CAP);
-        trimListToWarmCap(canvas.PathOp, self.gpa, &self.stroke_dash_ops, WARM_SCRATCH_CAP);
-        trimListToWarmCap(geom.Point, self.gpa, &self.stroke_local_pts, WARM_SCRATCH_CAP);
-        trimListToWarmCap(canvas.FlattenedSubpath, self.gpa, &self.stroke_local_subs, 256);
-        trimListToWarmCap(geom.Point, self.gpa, &self.stroke_clean_pts, WARM_SCRATCH_CAP);
-        trimListToWarmCap(canvas.PathOp, self.gpa, &self.deco_ops, WARM_SCRATCH_CAP);
+        trimListToWarmCap(GpuVertex, self.gpa, &self.verts, WARM_VERTS_CAP, MAX_STEADY_VERTS_CAP);
+        trimListToWarmCap(GpuPrim, self.gpa, &self.prims, WARM_PRIMS_CAP, MAX_STEADY_PRIMS_CAP);
+        trimListToWarmCap(GpuClip, self.gpa, &self.clips, WARM_CLIPS_CAP, WARM_CLIPS_CAP);
+        trimListToWarmCap(GpuCmdC, self.gpa, &self.cmds, WARM_CMDS_CAP, WARM_CMDS_CAP);
+        trimListToWarmCap(TransientTexDesc, self.gpa, &self.transients, 64, 64);
+        trimListToWarmCap(geom.Point, self.gpa, &self.contour_pts, WARM_SCRATCH_CAP, WARM_SCRATCH_CAP);
+        trimListToWarmCap(ContourSpan, self.gpa, &self.contours, 256, 256);
+        trimListToWarmCap(DirectedEdge, self.gpa, &self.path_edges, WARM_SCRATCH_CAP, WARM_SCRATCH_CAP);
+        trimListToWarmCap(DirectedEdge, self.gpa, &self.aet_edges, WARM_SCRATCH_CAP, WARM_SCRATCH_CAP);
+        trimListToWarmCap(f32, self.gpa, &self.slab_ys, WARM_SCRATCH_CAP, WARM_SCRATCH_CAP);
+        trimListToWarmCap(ActiveSpanEdge, self.gpa, &self.active_edges, WARM_SCRATCH_CAP, WARM_SCRATCH_CAP);
+        trimListToWarmCap(canvas.PathOp, self.gpa, &self.stroke_dash_ops, WARM_SCRATCH_CAP, WARM_SCRATCH_CAP);
+        trimListToWarmCap(geom.Point, self.gpa, &self.stroke_local_pts, WARM_SCRATCH_CAP, WARM_SCRATCH_CAP);
+        trimListToWarmCap(canvas.FlattenedSubpath, self.gpa, &self.stroke_local_subs, 256, 256);
+        trimListToWarmCap(geom.Point, self.gpa, &self.stroke_clean_pts, WARM_SCRATCH_CAP, WARM_SCRATCH_CAP);
+        trimListToWarmCap(canvas.PathOp, self.gpa, &self.deco_ops, WARM_SCRATCH_CAP, WARM_SCRATCH_CAP);
+    }
+
+    /// Reclaim all steady-state oversized buffers and tessellation cache under memory pressure.
+    pub fn trimMemory(self: *FrameCompiler) void {
+        self.path_tess_cache.deinit(self.gpa);
+        trimListToWarmCap(GpuVertex, self.gpa, &self.verts, WARM_VERTS_CAP, WARM_VERTS_CAP);
+        trimListToWarmCap(GpuPrim, self.gpa, &self.prims, WARM_PRIMS_CAP, WARM_PRIMS_CAP);
+        trimListToWarmCap(GpuClip, self.gpa, &self.clips, WARM_CLIPS_CAP, WARM_CLIPS_CAP);
+        trimListToWarmCap(GpuCmdC, self.gpa, &self.cmds, WARM_CMDS_CAP, WARM_CMDS_CAP);
+        trimListToWarmCap(TransientTexDesc, self.gpa, &self.transients, 64, 64);
+        trimListToWarmCap(geom.Point, self.gpa, &self.contour_pts, WARM_SCRATCH_CAP, WARM_SCRATCH_CAP);
+        trimListToWarmCap(ContourSpan, self.gpa, &self.contours, 256, 256);
+        trimListToWarmCap(DirectedEdge, self.gpa, &self.path_edges, WARM_SCRATCH_CAP, WARM_SCRATCH_CAP);
+        trimListToWarmCap(DirectedEdge, self.gpa, &self.aet_edges, WARM_SCRATCH_CAP, WARM_SCRATCH_CAP);
+        trimListToWarmCap(f32, self.gpa, &self.slab_ys, WARM_SCRATCH_CAP, WARM_SCRATCH_CAP);
+        trimListToWarmCap(ActiveSpanEdge, self.gpa, &self.active_edges, WARM_SCRATCH_CAP, WARM_SCRATCH_CAP);
+        trimListToWarmCap(canvas.PathOp, self.gpa, &self.stroke_dash_ops, WARM_SCRATCH_CAP, WARM_SCRATCH_CAP);
+        trimListToWarmCap(geom.Point, self.gpa, &self.stroke_local_pts, WARM_SCRATCH_CAP, WARM_SCRATCH_CAP);
+        trimListToWarmCap(canvas.FlattenedSubpath, self.gpa, &self.stroke_local_subs, 256, 256);
+        trimListToWarmCap(geom.Point, self.gpa, &self.stroke_clean_pts, WARM_SCRATCH_CAP, WARM_SCRATCH_CAP);
+        trimListToWarmCap(canvas.PathOp, self.gpa, &self.deco_ops, WARM_SCRATCH_CAP, WARM_SCRATCH_CAP);
     }
 
     fn curState(self: *FrameCompiler) *State {
@@ -2855,34 +2888,53 @@ pub const FrameCompiler = struct {
         }.less);
 
         self.slab_ys.clearRetainingCapacity();
-        if (self.path_edges.items.len <= 192) {
+        const y_start = @floor(@max(bb.y, sc_y0));
+        const y_end = @ceil(@min(bb.y + bb.h, sc_y1));
+        const scanline_count: usize = if (y_end >= y_start) @as(usize, @intFromFloat(y_end - y_start)) + 1 else 0;
+        const max_exact_slabs: usize = @max(scanline_count * 2, 64);
+
+        var use_scanlines = self.path_edges.items.len > 192;
+        if (!use_scanlines) {
             for (self.path_edges.items) |e| {
                 if (e.y0 >= sc_y0 - 1.0 and e.y0 <= sc_y1 + 1.0) try self.slab_ys.append(self.gpa, e.y0);
                 if (e.y1 >= sc_y0 - 1.0 and e.y1 <= sc_y1 + 1.0) try self.slab_ys.append(self.gpa, e.y1);
+                if (self.slab_ys.items.len > max_exact_slabs) {
+                    use_scanlines = true;
+                    break;
+                }
             }
-            try self.slab_ys.append(self.gpa, @max(bb.y, sc_y0));
-            try self.slab_ys.append(self.gpa, @min(bb.y + bb.h, sc_y1));
+            if (!use_scanlines) {
+                try self.slab_ys.append(self.gpa, @max(bb.y, sc_y0));
+                try self.slab_ys.append(self.gpa, @min(bb.y + bb.h, sc_y1));
 
-            for (self.path_edges.items, 0..) |e1, i| {
-                for (self.path_edges.items[i + 1 ..]) |e2| {
-                    if (e2.y0 >= e1.y1 - 1e-4) break;
-                    const y_lo = @max(e1.y0, e2.y0);
-                    const y_hi = @min(e1.y1, e2.y1);
-                    if (y_hi <= y_lo + 1e-4) continue;
-                    const ds = e1.slope - e2.slope;
-                    if (@abs(ds) < 1e-6) continue;
-                    const x1_lo = e1.x0 + (y_lo - e1.y0) * e1.slope;
-                    const x2_lo = e2.x0 + (y_lo - e2.y0) * e2.slope;
-                    const y_hit = y_lo + (x2_lo - x1_lo) / ds;
-                    if (y_hit > y_lo + 1e-4 and y_hit < y_hi - 1e-4 and y_hit >= sc_y0 and y_hit <= sc_y1) {
-                        try self.slab_ys.append(self.gpa, y_hit);
+                outer: for (self.path_edges.items, 0..) |e1, i| {
+                    for (self.path_edges.items[i + 1 ..]) |e2| {
+                        if (e2.y0 >= e1.y1 - 1e-4) break;
+                        const y_lo = @max(e1.y0, e2.y0);
+                        const y_hi = @min(e1.y1, e2.y1);
+                        if (y_hi <= y_lo + 1e-4) continue;
+                        const ds = e1.slope - e2.slope;
+                        if (@abs(ds) < 1e-6) continue;
+                        const x1_lo = e1.x0 + (y_lo - e1.y0) * e1.slope;
+                        const x2_lo = e2.x0 + (y_lo - e2.y0) * e2.slope;
+                        const y_hit = y_lo + (x2_lo - x1_lo) / ds;
+                        if (y_hit > y_lo + 1e-4 and y_hit < y_hi - 1e-4 and y_hit >= sc_y0 and y_hit <= sc_y1) {
+                            try self.slab_ys.append(self.gpa, y_hit);
+                            if (self.slab_ys.items.len > max_exact_slabs) {
+                                use_scanlines = true;
+                                break :outer;
+                            }
+                        }
                     }
                 }
             }
-            std.mem.sort(f32, self.slab_ys.items, {}, std.sort.asc(f32));
-        } else {
-            var y = @floor(@max(bb.y, sc_y0));
-            const y_end = @ceil(@min(bb.y + bb.h, sc_y1));
+            if (!use_scanlines) {
+                std.mem.sort(f32, self.slab_ys.items, {}, std.sort.asc(f32));
+            }
+        }
+        if (use_scanlines) {
+            self.slab_ys.clearRetainingCapacity();
+            var y = y_start;
             while (y <= y_end) : (y += 1.0) {
                 try self.slab_ys.append(self.gpa, y);
             }
@@ -3938,8 +3990,13 @@ pub const FrameCompiler = struct {
                     .round => {
                         const cos_th = std.math.clamp(on0.x * on1.x + on0.y * on1.y, -1.0, 1.0);
                         const theta = std.math.acos(cos_th);
-                        const j_steps = std.math.clamp(@as(usize, @intFromFloat(@ceil(hw_px * theta * 0.45))), 3, 24);
-                        try self.appendStrokeArcFan(p, on0, dir0, hw, theta, j_steps, ctm);
+                        if (theta < 0.25) {
+                            const tri = [3]geom.Point{ p, out_p0, out_p1 };
+                            try self.appendPositiveScreenContour(&tri, ctm);
+                        } else {
+                            const j_steps = std.math.clamp(@as(usize, @intFromFloat(@ceil(hw_px * theta * 0.45))), 3, 24);
+                            try self.appendStrokeArcFan(p, on0, dir0, hw, theta, j_steps, ctm);
+                        }
                     },
                 }
             }
@@ -4992,7 +5049,7 @@ test "FrameCompiler snaps 1:1 axis-aligned glyphs to integer pixels with nearest
     try std.testing.expect(saw_rot_batch);
 }
 
-test "FrameCompiler reclaims oversized CPU buffer capacities immediately on endFrame" {
+test "FrameCompiler retains steady-state heavy buffers and reclaims spikes/idle on endFrame" {
     const gpa = std.testing.allocator;
     var fc = FrameCompiler.init(gpa);
     defer fc.deinit();
@@ -5003,7 +5060,7 @@ test "FrameCompiler reclaims oversized CPU buffer capacities immediately on endF
     fc.endFrame();
     try std.testing.expectEqual(warm_cap, fc.verts.capacity);
 
-    // Oversized spike capacities are reclaimed immediately on endFrame (0-FPS idle safe).
+    // Unused oversized spike capacities are reclaimed immediately on endFrame (0-FPS idle safe).
     try fc.verts.ensureTotalCapacity(gpa, 32768);
     try fc.prims.ensureTotalCapacity(gpa, 4096);
     try fc.contour_pts.ensureTotalCapacity(gpa, 8192);
@@ -5011,4 +5068,47 @@ test "FrameCompiler reclaims oversized CPU buffer capacities immediately on endF
     try std.testing.expectEqual(@as(usize, 0), fc.verts.capacity);
     try std.testing.expectEqual(@as(usize, 0), fc.prims.capacity);
     try std.testing.expectEqual(@as(usize, 0), fc.contour_pts.capacity);
+
+    // Active heavy frame within MAX_STEADY_VERTS_CAP retains capacity to avoid XZone realloc churn.
+    try fc.verts.resize(gpa, FrameCompiler.WARM_VERTS_CAP + 4096);
+    const steady_cap = fc.verts.capacity;
+    try std.testing.expect(steady_cap <= FrameCompiler.MAX_STEADY_VERTS_CAP);
+    fc.endFrame();
+    try std.testing.expectEqual(steady_cap, fc.verts.capacity);
+    try std.testing.expectEqual(@as(usize, 0), fc.verts.items.len);
+
+    // Once the next frame is light (len <= WARM_VERTS_CAP), endFrame reclaims the oversized buffer.
+    fc.endFrame();
+    try std.testing.expectEqual(@as(usize, 0), fc.verts.capacity);
+
+    // Explicit trimMemory reclaims retained steady-state buffers immediately.
+    try fc.verts.resize(gpa, FrameCompiler.WARM_VERTS_CAP + 4096);
+    fc.endFrame();
+    try std.testing.expect(fc.verts.capacity > FrameCompiler.WARM_VERTS_CAP);
+    fc.trimMemory();
+    try std.testing.expectEqual(@as(usize, 0), fc.verts.capacity);
+}
+
+test "buildScanbandEdgesAndSlabs caps micro-slab explosion on stroked curved icons" {
+    const gpa = std.testing.allocator;
+    var fc = FrameCompiler.init(gpa);
+    defer fc.deinit();
+
+    // 16x16 logical px circle (32x32 physical px at 2x DPR) stroked with round cap/join.
+    const k: f32 = 8.0 * 0.55228475;
+    const ops = [_]canvas.PathOp{
+        .{ .move_to = .{ .x = 10.0, .y = 2.0 } },
+        .{ .cubic_to = .{ .c1 = .{ .x = 10.0 + k, .y = 2.0 }, .c2 = .{ .x = 18.0, .y = 10.0 - k }, .to = .{ .x = 18.0, .y = 10.0 } } },
+        .{ .cubic_to = .{ .c1 = .{ .x = 18.0, .y = 10.0 + k }, .c2 = .{ .x = 10.0 + k, .y = 18.0 }, .to = .{ .x = 10.0, .y = 18.0 } } },
+        .{ .cubic_to = .{ .c1 = .{ .x = 10.0 - k, .y = 18.0 }, .c2 = .{ .x = 2.0, .y = 10.0 + k }, .to = .{ .x = 2.0, .y = 10.0 } } },
+        .{ .cubic_to = .{ .c1 = .{ .x = 2.0, .y = 10.0 - k }, .c2 = .{ .x = 10.0 - k, .y = 2.0 }, .to = .{ .x = 10.0, .y = 2.0 } } },
+        .close,
+    };
+    const ctm = geom.Mat2D{ .a = 2.0, .b = 0.0, .c = 0.0, .d = 2.0, .tx = 0.0, .ty = 0.0 };
+    const bb = try fc.buildStrokeOutlineScreenContours(&ops, ctm, 1.75, .round, .round, 4.0, &.{}, 0.0);
+    try fc.emitCurrentContoursBatch(bb, .{ 1, 1, 1, 1 }, .{ 0, 0, 64, 64 }, -1, .src_over, .non_zero);
+
+    // Bounded to ~1px scanlines (~36 slabs * <=2 spans * 18 verts ~= 1300 verts), never multi-thousand micro-slabs.
+    try std.testing.expect(fc.verts.items.len > 0);
+    try std.testing.expect(fc.verts.items.len <= 2400);
 }
