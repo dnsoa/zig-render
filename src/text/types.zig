@@ -310,6 +310,17 @@ pub const DecorationRun = struct {
     y: f32,
     thickness: f32,
     line_idx: u32,
+    utf8_start: u32 = 0,
+    utf8_end: u32 = 0,
+};
+
+pub const LineDecorationMetrics = struct {
+    baseline_y: f32,
+    ascent: f32,
+    underline_offset: f32,
+    underline_thickness: f32,
+    strikeout_offset: f32,
+    strikeout_thickness: f32,
 };
 
 pub const FontDecorationMetrics = struct {

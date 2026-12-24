@@ -254,6 +254,8 @@ pub const Color = struct {
     b: f32 = 0,
     a: f32 = 1,
 
+    pub const transparent: Color = .{ .r = 0, .g = 0, .b = 0, .a = 0 };
+
     pub fn rgba(r: f32, g: f32, b: f32, a: f32) Color {
         return .{ .r = r, .g = g, .b = b, .a = a };
     }

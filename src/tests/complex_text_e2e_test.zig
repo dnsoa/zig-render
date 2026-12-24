@@ -906,3 +906,287 @@ test "Audit hardening: ParagraphStyle.locale fallback, RTL visual-left ellipsis,
         } else |_| {}
     }
 }
+
+test "#86: PaintSpan drawParagraphStyled zero-reshape color override, transparent spoiler hiding, emoji alpha modulation, and font-metric decoration pixel parity" {
+    if (comptime !text_types.use_harfbuzz) return;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const W: u32 = 360;
+    const H: u32 = 80;
+    const vp = geom.Rect{ .x = 0, .y = 0, .w = @floatFromInt(W), .h = @floatFromInt(H) };
+
+    var sw_engine = try native_eng.Engine.init(gpa, io, .software);
+    defer sw_engine.deinit();
+    var out_a = try nsw.SwOffscreenTarget.init(gpa, W, H);
+    defer out_a.deinit();
+    var out_b = try nsw.SwOffscreenTarget.init(gpa, W, H);
+    defer out_b.deinit();
+
+    var fonts = canvas.FontContext.init(gpa);
+    defer fonts.deinit();
+
+    const Helper = struct {
+        fn renderDl(
+            alloc: std.mem.Allocator,
+            io_val: std.Io,
+            eng: *native_eng.Engine,
+            target: *nsw.SwOffscreenTarget,
+            dl: canvas.DisplayList,
+            bounds: geom.Rect,
+            seq: u32,
+        ) !void {
+            var tree: compositor.LayerTree = .{};
+            defer tree.deinit(alloc);
+            var tracker: compositor.DamageTracker = .{};
+            defer tracker.deinit(alloc);
+            const root = try tree.addRoot(alloc);
+            _ = try tree.addDisplayList(alloc, root, 1, .{ .dl = dl, .local_bounds = bounds, .dl_gen = seq });
+            var ext_reg = ext.ExternalTextureRegistry.init(alloc, io_val);
+            defer ext_reg.deinit();
+            const dmg = try tracker.compute(alloc, &tree, bounds);
+            var plan = try compositor.CompositePlan.build(alloc, &tree, dmg, bounds, 1.0);
+            defer plan.deinit(alloc);
+            try std.testing.expect(eng.presentPlan(186, target.presentTarget(), W, H, seq, &plan, &ext_reg));
+        }
+    };
+
+    const bg_col = geom.Color.rgba(0, 0, 0, 1);
+    const base_white = geom.Color.rgba(1, 1, 1, 1);
+    const pure_red = geom.Color.rgba(1, 0, 0, 1);
+    const pure_green = geom.Color.rgba(0, 1, 0, 1);
+    const pure_blue = geom.Color.rgba(0, 0, 1, 1);
+
+    // 1. Single shaped Paragraph handle ("Alpha Beta \u{2764}\u{FE0F}") reused across multiple DLs without reshaping.
+    const msg = "Alpha Beta \u{2764}\u{FE0F}";
+    var base_para = try buildSingleSpanPara(&fonts, .{ .family = "sans-serif", .size = 24.0, .color = base_white }, .{}, msg, 340.0);
+    defer base_para.release();
+
+    // 1a. Empty spans fast-path bitwise pixel equality with drawParagraph.
+    {
+        var rec1 = canvas.Recorder.init(gpa, vp);
+        defer rec1.deinit();
+        try rec1.fillRect(vp, bg_col);
+        try rec1.drawParagraph(base_para, .{ .x = 12, .y = 16 });
+        var dl1 = try rec1.finish();
+        defer dl1.release();
+
+        var rec2 = canvas.Recorder.init(gpa, vp);
+        defer rec2.deinit();
+        try rec2.fillRect(vp, bg_col);
+        try rec2.drawParagraphStyled(base_para, .{ .x = 12, .y = 16 }, &.{});
+        var dl2 = try rec2.finish();
+        defer dl2.release();
+
+        try Helper.renderDl(gpa, io, &sw_engine, &out_a, dl1, vp, 1);
+        try Helper.renderDl(gpa, io, &sw_engine, &out_b, dl2, vp, 2);
+        try std.testing.expectEqualSlices(u8, out_a.pixels(), out_b.pixels());
+    }
+
+    // 1b. Zero-reshape recolor ("Alpha" -> red), transparent spoiler ("Beta" -> hidden), and Emoji alpha modulation.
+    var alpha_box: [4]canvas.TextBox = undefined;
+    try std.testing.expect(base_para.selectionRectsBuf(0, 5, .tight, &alpha_box) >= 1);
+    var beta_box: [4]canvas.TextBox = undefined;
+    try std.testing.expect(base_para.selectionRectsBuf(6, 10, .tight, &beta_box) >= 1);
+    var emoji_box: [4]canvas.TextBox = undefined;
+    try std.testing.expect(base_para.selectionRectsBuf(11, msg.len, .tight, &emoji_box) >= 1);
+
+    {
+        const spans_hidden = [_]canvas.PaintSpan{
+            .{ .lo = 0, .hi = 5, .color = pure_red },
+            .{ .lo = 6, .hi = 10, .color = geom.Color.transparent },
+            .{ .lo = 11, .hi = @intCast(msg.len), .color = geom.Color.rgba(0, 0, 1, 0.4) },
+        };
+        var rec = canvas.Recorder.init(gpa, vp);
+        defer rec.deinit();
+        try rec.fillRect(vp, bg_col);
+        try rec.drawParagraphStyled(base_para, .{ .x = 12, .y = 16 }, &spans_hidden);
+        var dl = try rec.finish();
+        defer dl.release();
+
+        try Helper.renderDl(gpa, io, &sw_engine, &out_a, dl, vp, 3);
+        const px = out_a.pixels();
+
+        // "Alpha" region must have red pixels with zero green/blue.
+        const ax0: u32 = @intFromFloat(@max(0.0, @floor(12.0 + alpha_box[0].rect.x)));
+        const ax1: u32 = @min(W, @as(u32, @intFromFloat(@ceil(12.0 + alpha_box[0].rect.x + alpha_box[0].rect.w))));
+        var red_hits: usize = 0;
+        for (16..56) |yy| {
+            for (ax0..ax1) |xx| {
+                const p = gpu_test.pixelAt(px, W, @intCast(xx), @intCast(yy));
+                if (p[0] > 40) {
+                    red_hits += 1;
+                    try std.testing.expectEqual(@as(u8, 0), p[1]);
+                    try std.testing.expectEqual(@as(u8, 0), p[2]);
+                }
+            }
+        }
+        try std.testing.expect(red_hits > 20);
+
+        // "Beta" region must be 100% hidden (pure black background, 0 ink pixels).
+        const bx0: u32 = @intFromFloat(@max(0.0, @ceil(12.0 + beta_box[0].rect.x + 2.0)));
+        const bx1: u32 = @min(W, @as(u32, @intFromFloat(@floor(12.0 + beta_box[0].rect.x + beta_box[0].rect.w - 2.0))));
+        for (16..56) |yy| {
+            for (bx0..bx1) |xx| {
+                const p = gpu_test.pixelAt(px, W, @intCast(xx), @intCast(yy));
+                try std.testing.expectEqual([4]u8{ 0, 0, 0, 255 }, p);
+            }
+        }
+
+        // Color Emoji "\u{2764}\u{FE0F}" must preserve red polychrome (not tinted blue) with ~0.4 alpha attenuation.
+        const ex0: u32 = @intFromFloat(@max(0.0, @floor(12.0 + emoji_box[0].rect.x)));
+        const ex1: u32 = @min(W, @as(u32, @intFromFloat(@ceil(12.0 + emoji_box[0].rect.x + emoji_box[0].rect.w))));
+        var emoji_red_dom: usize = 0;
+        var emoji_max_r: u8 = 0;
+        for (14..60) |yy| {
+            for (ex0..ex1) |xx| {
+                const p = gpu_test.pixelAt(px, W, @intCast(xx), @intCast(yy));
+                if (p[0] > p[2] + 15) {
+                    emoji_red_dom += 1;
+                    emoji_max_r = @max(emoji_max_r, p[0]);
+                }
+            }
+        }
+        try std.testing.expect(emoji_red_dom > 10);
+        try std.testing.expect(emoji_max_r <= 120); // attenuated by 0.4 alpha over black
+
+        // Reveal "Beta" in pure green using the exact same `base_para` handle.
+        const spans_revealed = [_]canvas.PaintSpan{
+            .{ .lo = 6, .hi = 10, .color = pure_green },
+        };
+        var rec_rev = canvas.Recorder.init(gpa, vp);
+        defer rec_rev.deinit();
+        try rec_rev.fillRect(vp, bg_col);
+        try rec_rev.drawParagraphStyled(base_para, .{ .x = 12, .y = 16 }, &spans_revealed);
+        var dl_rev = try rec_rev.finish();
+        defer dl_rev.release();
+        try Helper.renderDl(gpa, io, &sw_engine, &out_b, dl_rev, vp, 4);
+        var green_hits: usize = 0;
+        for (16..56) |yy| {
+            for (bx0..bx1) |xx| {
+                const p = gpu_test.pixelAt(out_b.pixels(), W, @intCast(xx), @intCast(yy));
+                if (p[1] > 40 and p[0] == 0 and p[2] == 0) green_hits += 1;
+            }
+        }
+        try std.testing.expect(green_hits > 15);
+    }
+
+    // 2. Font-metric decoration bitwise pixel parity: static TextStyle.decoration vs dynamic PaintSpan.decoration
+    //    for both `.solid` (underline + line_through) and `.wavy` (underline).
+    const deco_text = "Hover Link Parity";
+    var plain_deco_para = try buildSingleSpanPara(&fonts, .{ .family = "sans-serif", .size = 22.0, .color = pure_blue }, .{}, deco_text, 320.0);
+    defer plain_deco_para.release();
+
+    // 2a. Solid underline + line_through
+    {
+        var static_solid = try buildSingleSpanPara(
+            &fonts,
+            .{
+                .family = "sans-serif",
+                .size = 22.0,
+                .color = pure_blue,
+                .decoration = .{ .underline = true, .line_through = true },
+                .decoration_style = .solid,
+                .decoration_color = pure_blue,
+            },
+            .{},
+            deco_text,
+            320.0,
+        );
+        defer static_solid.release();
+
+        var rec_st = canvas.Recorder.init(gpa, vp);
+        defer rec_st.deinit();
+        try rec_st.fillRect(vp, bg_col);
+        try rec_st.drawParagraph(static_solid, .{ .x = 14, .y = 18 });
+        var dl_st = try rec_st.finish();
+        defer dl_st.release();
+
+        const dyn_spans = [_]canvas.PaintSpan{
+            .{
+                .lo = 0,
+                .hi = @intCast(deco_text.len),
+                .decoration = .{ .underline = true, .line_through = true },
+                .decoration_style = .solid,
+                .decoration_color = pure_blue,
+            },
+        };
+        var rec_dy = canvas.Recorder.init(gpa, vp);
+        defer rec_dy.deinit();
+        try rec_dy.fillRect(vp, bg_col);
+        try rec_dy.drawParagraphStyled(plain_deco_para, .{ .x = 14, .y = 18 }, &dyn_spans);
+        var dl_dy = try rec_dy.finish();
+        defer dl_dy.release();
+
+        try Helper.renderDl(gpa, io, &sw_engine, &out_a, dl_st, vp, 5);
+        try Helper.renderDl(gpa, io, &sw_engine, &out_b, dl_dy, vp, 6);
+        try std.testing.expectEqualSlices(u8, out_a.pixels(), out_b.pixels());
+
+        // Suppress static decoration dynamically via `.decoration = .none` -> matches undecorated paragraph!
+        var rec_plain = canvas.Recorder.init(gpa, vp);
+        defer rec_plain.deinit();
+        try rec_plain.fillRect(vp, bg_col);
+        try rec_plain.drawParagraph(plain_deco_para, .{ .x = 14, .y = 18 });
+        var dl_plain = try rec_plain.finish();
+        defer dl_plain.release();
+
+        const clear_spans = [_]canvas.PaintSpan{
+            .{ .lo = 0, .hi = @intCast(deco_text.len), .decoration = .none },
+        };
+        var rec_clr = canvas.Recorder.init(gpa, vp);
+        defer rec_clr.deinit();
+        try rec_clr.fillRect(vp, bg_col);
+        try rec_clr.drawParagraphStyled(static_solid, .{ .x = 14, .y = 18 }, &clear_spans);
+        var dl_clr = try rec_clr.finish();
+        defer dl_clr.release();
+
+        try Helper.renderDl(gpa, io, &sw_engine, &out_a, dl_plain, vp, 7);
+        try Helper.renderDl(gpa, io, &sw_engine, &out_b, dl_clr, vp, 8);
+        try std.testing.expectEqualSlices(u8, out_a.pixels(), out_b.pixels());
+    }
+
+    // 2b. Wavy underline with custom decoration_color
+    {
+        var static_wavy = try buildSingleSpanPara(
+            &fonts,
+            .{
+                .family = "sans-serif",
+                .size = 22.0,
+                .color = pure_blue,
+                .decoration = .{ .underline = true },
+                .decoration_style = .wavy,
+                .decoration_color = pure_red,
+            },
+            .{},
+            deco_text,
+            320.0,
+        );
+        defer static_wavy.release();
+
+        var rec_st = canvas.Recorder.init(gpa, vp);
+        defer rec_st.deinit();
+        try rec_st.fillRect(vp, bg_col);
+        try rec_st.drawParagraph(static_wavy, .{ .x = 14, .y = 18 });
+        var dl_st = try rec_st.finish();
+        defer dl_st.release();
+
+        const wavy_spans = [_]canvas.PaintSpan{
+            .{
+                .lo = 0,
+                .hi = @intCast(deco_text.len),
+                .decoration = .{ .underline = true },
+                .decoration_style = .wavy,
+                .decoration_color = pure_red,
+            },
+        };
+        var rec_dy = canvas.Recorder.init(gpa, vp);
+        defer rec_dy.deinit();
+        try rec_dy.fillRect(vp, bg_col);
+        try rec_dy.drawParagraphStyled(plain_deco_para, .{ .x = 14, .y = 18 }, &wavy_spans);
+        var dl_dy = try rec_dy.finish();
+        defer dl_dy.release();
+
+        try Helper.renderDl(gpa, io, &sw_engine, &out_a, dl_st, vp, 9);
+        try Helper.renderDl(gpa, io, &sw_engine, &out_b, dl_dy, vp, 10);
+        try std.testing.expectEqualSlices(u8, out_a.pixels(), out_b.pixels());
+    }
+}

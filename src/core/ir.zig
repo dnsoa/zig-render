@@ -154,6 +154,17 @@ pub const TextDecorationStyle = enum(u8) {
     wavy,
 };
 
+pub const PaintSpan = struct {
+    /// Half-open UTF-8 byte interval `[lo, hi)` within the shaped paragraph text
+    /// (must be monotonically non-decreasing by `lo` and non-overlapping).
+    lo: u32,
+    hi: u32,
+    color: ?geom.Color = null,
+    decoration: ?TextDecorationLines = null,
+    decoration_style: ?TextDecorationStyle = null,
+    decoration_color: ?geom.Color = null,
+};
+
 pub const FontVariation = struct {
     tag: [4]u8,
     value: f32,
@@ -1579,6 +1590,7 @@ pub const DisplayListAux = struct {
     fill_path_grads: []RecordedFillPathGrad = &.{},
     stroke_paths: []RecordedStrokePath = &.{},
     stroke_path_grads: []RecordedStrokePathGrad = &.{},
+    paint_spans: []PaintSpan = &.{},
 
     pub fn deinit(self: *DisplayListAux, gpa: std.mem.Allocator) void {
         for (self.fill_path_grads) |*fg| fg.path.release();
@@ -1592,6 +1604,7 @@ pub const DisplayListAux = struct {
         if (self.fill_path_grads.len > 0) gpa.free(self.fill_path_grads);
         if (self.stroke_paths.len > 0) gpa.free(self.stroke_paths);
         if (self.stroke_path_grads.len > 0) gpa.free(self.stroke_path_grads);
+        if (self.paint_spans.len > 0) gpa.free(self.paint_spans);
         self.* = .{};
     }
 };
@@ -1652,7 +1665,13 @@ pub const RecordedOp = union(enum) {
         dst: geom.Rect,
         sampling: geom.Sampling,
     },
-    draw_paragraph: struct { para: Paragraph, origin: geom.Point, size: geom.Size },
+    draw_paragraph: struct {
+        para: Paragraph,
+        origin: geom.Point,
+        size: geom.Size,
+        span_start: u32 = 0,
+        span_len: u32 = 0,
+    },
     draw_external_texture: ExternalTextureCommand,
     draw_display_list: struct { child: DisplayList, bounds: geom.Rect, offset: geom.Point, opacity: f32 },
 };
@@ -1721,6 +1740,22 @@ pub const DisplayList = struct {
 
     pub fn opCount(self: DisplayList) usize {
         return self.ops().len;
+    }
+
+    pub fn paintSpansSlice(self: DisplayList, span_start: u32, span_len: u32) []const PaintSpan {
+        if (span_len == 0) return &.{};
+        const d = self.inner orelse return &.{};
+        const start: usize = span_start;
+        const end: usize = @min(start + @as(usize, span_len), d.aux.paint_spans.len);
+        if (start >= end) return &.{};
+        return d.aux.paint_spans[start..end];
+    }
+
+    pub fn paintSpans(self: DisplayList, op: RecordedOp) []const PaintSpan {
+        return switch (op) {
+            .draw_paragraph => |dp| self.paintSpansSlice(dp.span_start, dp.span_len),
+            else => &.{},
+        };
     }
 };
 
@@ -2439,6 +2474,7 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
             fill_path_grads: std.ArrayListUnmanaged(RecordedFillPathGrad) = .empty,
             stroke_paths: std.ArrayListUnmanaged(RecordedStrokePath) = .empty,
             stroke_path_grads: std.ArrayListUnmanaged(RecordedStrokePathGrad) = .empty,
+            paint_spans: std.ArrayListUnmanaged(PaintSpan) = .empty,
             hooks: *const CanvasHooks = default_hooks,
 
             pub fn initWithHooks(gpa: std.mem.Allocator, cull_bounds: geom.Rect, hooks: *const CanvasHooks) Self {
@@ -2462,6 +2498,7 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                 self.fill_path_grads.deinit(self.gpa);
                 self.stroke_paths.deinit(self.gpa);
                 self.stroke_path_grads.deinit(self.gpa);
+                self.paint_spans.deinit(self.gpa);
                 self.dash_intervals.deinit(self.gpa);
                 self.grad_stops.deinit(self.gpa);
                 self.ops.deinit(self.gpa);
@@ -2955,6 +2992,33 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                 } });
             }
 
+            pub fn drawParagraphStyled(self: *Self, para: Paragraph, origin: geom.Point, spans: []const PaintSpan) !void {
+                if (!para.valid()) return;
+                if (spans.len == 0) return self.drawParagraph(para, origin);
+                if (std.debug.runtime_safety) {
+                    var prev_hi: u32 = 0;
+                    for (spans, 0..) |sp, i| {
+                        std.debug.assert(sp.lo <= sp.hi);
+                        if (i > 0) std.debug.assert(sp.lo >= prev_hi);
+                        prev_hi = sp.hi;
+                    }
+                }
+                const span_start: u32 = @intCast(self.paint_spans.items.len);
+                const span_len: u32 = @intCast(spans.len);
+                try self.paint_spans.appendSlice(self.gpa, spans);
+                errdefer self.paint_spans.shrinkRetainingCapacity(span_start);
+                const m = para.metrics();
+                var retained = para.retain();
+                errdefer retained.release();
+                try self.ops.append(self.gpa, .{ .draw_paragraph = .{
+                    .para = retained,
+                    .origin = origin,
+                    .size = .{ .w = m.longest_line_width, .h = m.height },
+                    .span_start = span_start,
+                    .span_len = span_len,
+                } });
+            }
+
             pub fn drawExternalTexture(self: *Self, cmd: ExternalTextureCommand) !void {
                 try self.ops.append(self.gpa, .{ .draw_external_texture = cmd });
             }
@@ -3037,6 +3101,12 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                     &.{};
                 errdefer if (owned_spgs.len > 0) self.gpa.free(owned_spgs);
 
+                const owned_pspans: []PaintSpan = if (self.paint_spans.items.len > 0)
+                    try self.gpa.dupe(PaintSpan, self.paint_spans.items)
+                else
+                    &.{};
+                errdefer if (owned_pspans.len > 0) self.gpa.free(owned_pspans);
+
                 const owned_aux: DisplayListAux = .{
                     .color_filters = owned_cfs,
                     .rrect_diffs = owned_diffs,
@@ -3046,6 +3116,7 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                     .fill_path_grads = owned_fpgs,
                     .stroke_paths = owned_sps,
                     .stroke_path_grads = owned_spgs,
+                    .paint_spans = owned_pspans,
                 };
 
                 var native_dl: ?*anyopaque = null;
@@ -3068,6 +3139,7 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                 self.fill_path_grads.clearRetainingCapacity();
                 self.stroke_paths.clearRetainingCapacity();
                 self.stroke_path_grads.clearRetainingCapacity();
+                self.paint_spans.clearRetainingCapacity();
 
                 inner.* = .{
                     .gpa = self.gpa,

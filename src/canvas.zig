@@ -30,6 +30,7 @@ pub const TextDirection = ir.TextDirection;
 pub const TextAlign = ir.TextAlign;
 pub const TextDecorationLines = ir.TextDecorationLines;
 pub const TextDecorationStyle = ir.TextDecorationStyle;
+pub const PaintSpan = ir.PaintSpan;
 pub const FontVariation = ir.FontVariation;
 pub const PlaceholderAlignment = ir.PlaceholderAlignment;
 pub const InlinePlaceholder = ir.InlinePlaceholder;
@@ -100,4 +101,52 @@ test "Recorder, Paragraph UTF-8 wrapping + hit-test, and nested DisplayList refc
     var parent_dl = try parent_rec.finish();
     defer parent_dl.release();
     try std.testing.expectEqual(@as(usize, 3), parent_dl.opCount());
+}
+
+test "drawParagraphStyled PaintSpan pool, zero-alloc empty fast path, and DisplayList.paintSpans" {
+    const gpa = std.testing.allocator;
+
+    var fonts = FontContext.init(gpa);
+    defer fonts.deinit();
+
+    var pb = ParagraphBuilder.init(&fonts);
+    defer pb.deinit();
+    try pb.pushStyle(.{ .family = "Inter", .size = 15 });
+    try pb.addText("Alpha Beta Gamma");
+    pb.popStyle();
+
+    var para = try pb.build(240);
+    defer para.release();
+
+    var rec = Recorder.init(gpa, .{ .x = 0, .y = 0, .w = 240, .h = 60 });
+    defer rec.deinit();
+    try rec.drawParagraph(para, .{ .x = 0, .y = 0 });
+    try rec.drawParagraphStyled(para, .{ .x = 0, .y = 20 }, &.{});
+    var plain_dl = try rec.finish();
+    defer plain_dl.release();
+    try std.testing.expectEqual(@as(usize, 0), plain_dl.inner.?.aux.paint_spans.len);
+    try std.testing.expectEqual(@as(usize, 0), plain_dl.paintSpans(plain_dl.ops()[0]).len);
+    try std.testing.expectEqual(@as(usize, 0), plain_dl.paintSpans(plain_dl.ops()[1]).len);
+
+    const spans = [_]PaintSpan{
+        .{ .lo = 0, .hi = 5, .color = geom.Color.hex(0xEF4444) },
+        .{
+            .lo = 6,
+            .hi = 10,
+            .color = geom.Color.transparent,
+            .decoration = .{ .underline = true },
+            .decoration_style = .wavy,
+            .decoration_color = geom.Color.hex(0x3B82F6),
+        },
+    };
+    try rec.drawParagraphStyled(para, .{ .x = 4, .y = 4 }, &spans);
+    var styled_dl = try rec.finish();
+    defer styled_dl.release();
+
+    const got = styled_dl.paintSpans(styled_dl.ops()[0]);
+    try std.testing.expectEqual(@as(usize, 2), got.len);
+    try std.testing.expectEqual(@as(u32, 0), got[0].lo);
+    try std.testing.expectEqual(@as(u32, 5), got[0].hi);
+    try std.testing.expectEqual(true, got[1].decoration.?.underline);
+    try std.testing.expectEqual(TextDecorationStyle.wavy, got[1].decoration_style.?);
 }
