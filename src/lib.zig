@@ -83,6 +83,7 @@ pub const TextDirection = canvas.TextDirection;
 pub const TextAlign = canvas.TextAlign;
 pub const TextDecorationLines = canvas.TextDecorationLines;
 pub const TextDecorationStyle = canvas.TextDecorationStyle;
+pub const PaintSpan = canvas.PaintSpan;
 pub const FontVariation = canvas.FontVariation;
 pub const PlaceholderAlignment = canvas.PlaceholderAlignment;
 pub const InlinePlaceholder = canvas.InlinePlaceholder;

@@ -164,6 +164,8 @@ pub fn coalesceLineDecorations(
                         colorApproxEql(cur.run.color, at.decoration_color))
                     {
                         cur.run.x1 = @max(cur.run.x1, atom_x1);
+                        cur.run.utf8_start = @min(cur.run.utf8_start, at.utf8_start);
+                        cur.run.utf8_end = @max(cur.run.utf8_end, at.utf8_end);
                         if (at.font_size > cur.max_font_size) {
                             cur.max_font_size = at.font_size;
                             cur.run.y = y;
@@ -187,6 +189,8 @@ pub fn coalesceLineDecorations(
                         .y = y,
                         .thickness = thick,
                         .line_idx = line_idx,
+                        .utf8_start = at.utf8_start,
+                        .utf8_end = at.utf8_end,
                     },
                     .max_font_size = at.font_size,
                 };

@@ -1968,7 +1968,12 @@ pub const FrameCompiler = struct {
                     try self.emitDrawTexture(dt.tex, dt.src, dt.dst, dt.tex.w, dt.tex.h, dt.sampling, hooks);
                 },
                 .draw_paragraph => |dp| {
-                    try self.emitDrawParagraph(dp.para, dp.origin, glyph_atlas);
+                    try self.emitDrawParagraph(
+                        dp.para,
+                        dp.origin,
+                        dl.paintSpansSlice(dp.span_start, dp.span_len),
+                        glyph_atlas,
+                    );
                 },
                 .draw_external_texture => |ec| {
                     if (ext_reg) |reg| {
@@ -4382,10 +4387,297 @@ pub const FrameCompiler = struct {
         }
     }
 
+    fn matchPaintSpan(spans: []const canvas.PaintSpan, cursor: *usize, utf8_byte: u32) ?canvas.PaintSpan {
+        if (spans.len == 0) return null;
+        var c = @min(cursor.*, spans.len - 1);
+        if (utf8_byte < spans[c].lo) {
+            if (c > 0 and utf8_byte >= spans[c - 1].lo) {
+                c -= 1;
+            } else {
+                var lo: usize = 0;
+                var hi: usize = c;
+                while (lo < hi) {
+                    const mid = lo + (hi - lo) / 2;
+                    if (spans[mid].hi <= utf8_byte) {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                c = lo;
+            }
+        } else {
+            while (c < spans.len and spans[c].hi <= utf8_byte) : (c += 1) {}
+        }
+        cursor.* = @min(c, spans.len - 1);
+        if (c < spans.len and utf8_byte >= spans[c].lo and utf8_byte < spans[c].hi) {
+            return spans[c];
+        }
+        return null;
+    }
+
+    fn lowerBoundClusterEndAfter(clusters: []const canvas.ClusterRecord, byte_lo: u32) usize {
+        var lo: usize = 0;
+        var hi: usize = clusters.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (clusters[mid].utf8_end <= byte_lo) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    fn lowerBoundSpanEndAfter(spans: []const canvas.PaintSpan, byte_lo: u32) usize {
+        var lo: usize = 0;
+        var hi: usize = spans.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (spans[mid].hi <= byte_lo) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    fn resolveSpanFallbackColor(glyphs: []const nfont.PositionedGlyph, lo: u32, hi: u32) geom.Color {
+        for (glyphs) |g| {
+            if (g.utf8_end > lo and g.utf8_start < hi) return g.color;
+        }
+        return if (glyphs.len > 0) glyphs[0].color else geom.Color.rgba(0, 0, 0, 1);
+    }
+
+    fn emitClusterByteRangeDecoration(
+        self: *FrameCompiler,
+        pi: *const canvas.Paragraph.Inner,
+        np: *const nfont.NativeParagraph,
+        byte_lo: u32,
+        byte_hi: u32,
+        only_line: ?u32,
+        kind: nfont.DecorationKind,
+        style: canvas.TextDecorationStyle,
+        color: geom.Color,
+        override_y: ?f32,
+        override_thick: ?f32,
+        origin: geom.Point,
+        pass_blend: BlendKind,
+    ) !void {
+        if (byte_lo >= byte_hi) return;
+        var idx = lowerBoundClusterEndAfter(pi.clusters, byte_lo);
+        var cur_opt: ?nfont.DecorationRun = null;
+
+        while (idx < pi.clusters.len) : (idx += 1) {
+            const c = pi.clusters[idx];
+            if (c.utf8_start >= byte_hi) break;
+            if (c.utf8_end <= byte_lo) continue;
+            if (only_line) |li| {
+                if (c.line_idx < li) continue;
+                if (c.line_idx > li) break;
+            }
+            if (c.flags.is_placeholder or c.flags.is_hard_break or c.flags.is_trailing_ws) {
+                if (cur_opt) |run| {
+                    try self.emitDecorationRun(run, origin, pass_blend);
+                    cur_opt = null;
+                }
+                continue;
+            }
+            if (c.advance <= 0) continue;
+
+            var thick: f32 = 1.0;
+            var y: f32 = 0.0;
+            if (override_y != null and override_thick != null) {
+                y = override_y.?;
+                thick = override_thick.?;
+            } else if (c.line_idx < np.line_deco_metrics.len) {
+                const lm = np.line_deco_metrics[c.line_idx];
+                thick = switch (kind) {
+                    .underline, .overline => lm.underline_thickness,
+                    .line_through => lm.strikeout_thickness,
+                };
+                y = switch (kind) {
+                    .underline => lm.baseline_y + lm.underline_offset,
+                    .overline => lm.baseline_y - lm.ascent + thick * 0.5,
+                    .line_through => lm.baseline_y - lm.strikeout_offset,
+                };
+            } else {
+                const dm = nfont.types.defaultDecorationMetrics(@max(1.0, c.ascent), c.ascent);
+                thick = switch (kind) {
+                    .underline, .overline => dm.underline_thickness,
+                    .line_through => dm.strikeout_thickness,
+                };
+                y = switch (kind) {
+                    .underline => c.ascent + dm.underline_offset,
+                    .overline => thick * 0.5,
+                    .line_through => c.ascent - dm.strikeout_offset,
+                };
+            }
+
+            const cx0 = c.visual_x;
+            const cx1 = c.visual_x + c.advance;
+            if (cur_opt) |*cur| {
+                if (cur.line_idx == c.line_idx and cx0 <= cur.x1 + 0.5 and cx1 >= cur.x0 - 0.5) {
+                    cur.x0 = @min(cur.x0, cx0);
+                    cur.x1 = @max(cur.x1, cx1);
+                    continue;
+                }
+                try self.emitDecorationRun(cur.*, origin, pass_blend);
+                cur_opt = null;
+            }
+
+            cur_opt = .{
+                .kind = kind,
+                .style = style,
+                .color = color,
+                .x0 = cx0,
+                .x1 = cx1,
+                .y = y,
+                .thickness = thick,
+                .line_idx = c.line_idx,
+                .utf8_start = c.utf8_start,
+                .utf8_end = c.utf8_end,
+            };
+        }
+
+        if (cur_opt) |run| {
+            try self.emitDecorationRun(run, origin, pass_blend);
+        }
+    }
+
+    fn emitStyledDecorationsForPass(
+        self: *FrameCompiler,
+        pi: *const canvas.Paragraph.Inner,
+        np: *const nfont.NativeParagraph,
+        spans: []const canvas.PaintSpan,
+        origin: geom.Point,
+        pass_blend: BlendKind,
+        is_post_glyph_pass: bool,
+    ) !void {
+        for (np.decorations) |d| {
+            const want = if (is_post_glyph_pass)
+                (d.kind == .line_through)
+            else
+                (d.kind == .underline or d.kind == .overline);
+            if (!want) continue;
+
+            if (d.utf8_start >= d.utf8_end) {
+                const probe = if (d.utf8_start > 0) d.utf8_start - 1 else 0;
+                var cursor: usize = 0;
+                if (matchPaintSpan(spans, &cursor, probe)) |sp| {
+                    if (sp.decoration != null) continue;
+                    var mod_d = d;
+                    if (sp.decoration_style) |ds| mod_d.style = ds;
+                    mod_d.color = sp.decoration_color orelse sp.color orelse d.color;
+                    try self.emitDecorationRun(mod_d, origin, pass_blend);
+                } else {
+                    try self.emitDecorationRun(d, origin, pass_blend);
+                }
+                continue;
+            }
+
+            var s_idx = lowerBoundSpanEndAfter(spans, d.utf8_start);
+            if (s_idx >= spans.len or spans[s_idx].lo >= d.utf8_end) {
+                try self.emitDecorationRun(d, origin, pass_blend);
+                continue;
+            }
+
+            const first_sp = spans[s_idx];
+            if (first_sp.lo <= d.utf8_start and first_sp.hi >= d.utf8_end) {
+                if (first_sp.decoration == null) {
+                    var mod_d = d;
+                    if (first_sp.decoration_style) |ds| mod_d.style = ds;
+                    mod_d.color = first_sp.decoration_color orelse first_sp.color orelse d.color;
+                    try self.emitDecorationRun(mod_d, origin, pass_blend);
+                }
+                continue;
+            }
+
+            var cur_b = d.utf8_start;
+            while (s_idx < spans.len and cur_b < d.utf8_end) : (s_idx += 1) {
+                const sp = spans[s_idx];
+                if (sp.lo >= d.utf8_end) break;
+                if (sp.lo > cur_b) {
+                    const gap_hi = @min(d.utf8_end, sp.lo);
+                    try self.emitClusterByteRangeDecoration(
+                        pi,
+                        np,
+                        cur_b,
+                        gap_hi,
+                        d.line_idx,
+                        d.kind,
+                        d.style,
+                        d.color,
+                        d.y,
+                        d.thickness,
+                        origin,
+                        pass_blend,
+                    );
+                    cur_b = gap_hi;
+                }
+                const ov_lo = @max(cur_b, sp.lo);
+                const ov_hi = @min(d.utf8_end, sp.hi);
+                if (ov_hi > ov_lo and sp.decoration == null) {
+                    try self.emitClusterByteRangeDecoration(
+                        pi,
+                        np,
+                        ov_lo,
+                        ov_hi,
+                        d.line_idx,
+                        d.kind,
+                        sp.decoration_style orelse d.style,
+                        sp.decoration_color orelse sp.color orelse d.color,
+                        d.y,
+                        d.thickness,
+                        origin,
+                        pass_blend,
+                    );
+                }
+                cur_b = @max(cur_b, ov_hi);
+            }
+            if (cur_b < d.utf8_end) {
+                try self.emitClusterByteRangeDecoration(
+                    pi,
+                    np,
+                    cur_b,
+                    d.utf8_end,
+                    d.line_idx,
+                    d.kind,
+                    d.style,
+                    d.color,
+                    d.y,
+                    d.thickness,
+                    origin,
+                    pass_blend,
+                );
+            }
+        }
+
+        for (spans) |sp| {
+            const dec = sp.decoration orelse continue;
+            if (!dec.hasAny() or sp.lo >= sp.hi) continue;
+            const style = sp.decoration_style orelse .solid;
+            const col = sp.decoration_color orelse sp.color orelse resolveSpanFallbackColor(np.glyphs, sp.lo, sp.hi);
+            if (!is_post_glyph_pass) {
+                if (dec.underline) {
+                    try self.emitClusterByteRangeDecoration(pi, np, sp.lo, sp.hi, null, .underline, style, col, null, null, origin, pass_blend);
+                }
+                if (dec.overline) {
+                    try self.emitClusterByteRangeDecoration(pi, np, sp.lo, sp.hi, null, .overline, style, col, null, null, origin, pass_blend);
+                }
+            } else if (dec.line_through) {
+                try self.emitClusterByteRangeDecoration(pi, np, sp.lo, sp.hi, null, .line_through, style, col, null, null, origin, pass_blend);
+            }
+        }
+    }
+
     fn emitDrawParagraph(
         self: *FrameCompiler,
         para: canvas.Paragraph,
         origin: geom.Point,
+        spans: []const canvas.PaintSpan,
         glyph_atlas: *nfont.GlyphAtlas,
     ) !void {
         if (comptime build_options.backend == .impeller) return;
@@ -4396,7 +4688,7 @@ pub const FrameCompiler = struct {
         const pi = para.inner orelse return;
         const raw_np = pi.native_para orelse return;
         const np: *const nfont.NativeParagraph = @ptrCast(@alignCast(raw_np));
-        if (np.glyphs.len == 0 and np.decorations.len == 0) return;
+        if (np.glyphs.len == 0 and np.decorations.len == 0 and spans.len == 0) return;
 
         const m = para.metrics();
         var bx0 = origin.x - 4.0;
@@ -4409,6 +4701,23 @@ pub const FrameCompiler = struct {
             bx1 = @max(bx1, origin.x + d.x1 + pad);
             by0 = @min(by0, origin.y + d.y - pad);
             by1 = @max(by1, origin.y + d.y + pad);
+        }
+        if (spans.len > 0) {
+            for (spans) |sp| {
+                if (sp.decoration) |dec| {
+                    if (dec.hasAny()) {
+                        for (np.line_deco_metrics) |lm| {
+                            const max_t = @max(lm.underline_thickness, lm.strikeout_thickness);
+                            const pad = @max(6.0, max_t * 4.0);
+                            by0 = @min(by0, origin.y + lm.baseline_y - lm.ascent - pad);
+                            by1 = @max(by1, origin.y + lm.baseline_y + lm.underline_offset + pad);
+                        }
+                        bx0 = @min(bx0, origin.x - 8.0);
+                        bx1 = @max(bx1, origin.x + @max(@max(m.longest_line_width, m.width), 1.0) + 8.0);
+                        break;
+                    }
+                }
+            }
         }
         const para_bounds = geom.Rect{
             .x = bx0,
@@ -4444,10 +4753,14 @@ pub const FrameCompiler = struct {
                 @abs(st.ctm.a - raster_sc) < 1e-3 and @abs(st.ctm.d - raster_sc) < 1e-3;
             const glyph_sampling: geom.Sampling = if (snap_1to1) .nearest else .linear;
 
-            for (np.decorations) |d| {
-                if (d.kind == .underline or d.kind == .overline) {
-                    try self.emitDecorationRun(d, origin, pass_blend);
+            if (spans.len == 0) {
+                for (np.decorations) |d| {
+                    if (d.kind == .underline or d.kind == .overline) {
+                        try self.emitDecorationRun(d, origin, pass_blend);
+                    }
                 }
+            } else {
+                try self.emitStyledDecorationsForPass(pi, np, spans, origin, pass_blend, false);
             }
 
             var mono_prim_opt: ?u32 = null;
@@ -4462,7 +4775,17 @@ pub const FrameCompiler = struct {
             const sc_x1: f32 = @floatFromInt(st.scissor[0] + st.scissor[2]);
             const sc_y1: f32 = @floatFromInt(st.scissor[1] + st.scissor[3]);
 
+            var span_cursor: usize = 0;
             for (np.glyphs) |g| {
+                var eff_color = g.color;
+                if (spans.len > 0) {
+                    const probe_byte: u32 = if (g.utf8_start == g.utf8_end and g.utf8_start > 0) g.utf8_start - 1 else g.utf8_start;
+                    if (matchPaintSpan(spans, &span_cursor, probe_byte)) |sp| {
+                        if (sp.color) |sc| eff_color = sc;
+                    }
+                    if (eff_color.a <= 0.0001 and pass_blend.isNoopOnZeroColor()) continue;
+                }
+
                 var grew_old_h: ?u32 = null;
                 const resolved = glyph_atlas.resolveGlyphOrTransient(g, raster_sc, &grew_old_h) catch continue;
                 if (grew_old_h) |oh| {
@@ -4539,9 +4862,9 @@ pub const FrameCompiler = struct {
                         const v_max = @as(f32, @floatFromInt(@as(u32, entry.px_y) + @as(u32, entry.px_h))) * inv_ah;
 
                         const vcol = if (entry.is_color)
-                            [4]f32{ 1, 1, 1, std.math.clamp(g.color.a * st.opacity, 0.0, 1.0) }
+                            [4]f32{ 1, 1, 1, std.math.clamp(eff_color.a * st.opacity, 0.0, 1.0) }
                         else
-                            resolvePaintPremul(g.color, st.opacity, st.color_filter, self.color_pipeline);
+                            resolvePaintPremul(eff_color, st.opacity, st.color_filter, self.color_pipeline);
 
                         try self.emitQuadScreenVerts(p0, p1, p2, p3, .{ u_min, v_min }, .{ u_max, v_min }, .{ u_max, v_max }, .{ u_min, v_max }, vcol, prim_idx);
                     },
@@ -4605,9 +4928,9 @@ pub const FrameCompiler = struct {
                         }
 
                         const vcol = if (tg.is_color)
-                            [4]f32{ 1, 1, 1, std.math.clamp(g.color.a * st.opacity, 0.0, 1.0) }
+                            [4]f32{ 1, 1, 1, std.math.clamp(eff_color.a * st.opacity, 0.0, 1.0) }
                         else
-                            resolvePaintPremul(g.color, st.opacity, st.color_filter, self.color_pipeline);
+                            resolvePaintPremul(eff_color, st.opacity, st.color_filter, self.color_pipeline);
 
                         const ov_first_v: u32 = @intCast(self.verts.items.len);
                         try self.emitQuadScreenVerts(p0, p1, p2, p3, .{ 0, 0 }, .{ 1, 0 }, .{ 1, 1 }, .{ 0, 1 }, vcol, prim_idx);
@@ -4622,10 +4945,14 @@ pub const FrameCompiler = struct {
                 try self.appendBatchVerts(pass_blend, batch_tex_kind, null, 0, glyph_sampling, st.scissor, batch_first_v, emitted);
             }
 
-            for (np.decorations) |d| {
-                if (d.kind == .line_through) {
-                    try self.emitDecorationRun(d, origin, pass_blend);
+            if (spans.len == 0) {
+                for (np.decorations) |d| {
+                    if (d.kind == .line_through) {
+                        try self.emitDecorationRun(d, origin, pass_blend);
+                    }
                 }
+            } else {
+                try self.emitStyledDecorationsForPass(pi, np, spans, origin, pass_blend, true);
             }
         }
     }

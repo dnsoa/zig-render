@@ -26,6 +26,7 @@ pub const ZrCtShapedGlyph = types.ZrCtShapedGlyph;
 pub const ZrCtGlyphBitmapInfo = types.ZrCtGlyphBitmapInfo;
 pub const DecorationKind = types.DecorationKind;
 pub const DecorationRun = types.DecorationRun;
+pub const LineDecorationMetrics = types.LineDecorationMetrics;
 pub const FontDecorationMetrics = types.FontDecorationMetrics;
 pub const GlyphSource = types.GlyphSource;
 pub const PositionedGlyph = types.PositionedGlyph;
@@ -477,6 +478,7 @@ pub const NativeParagraph = struct {
     gpa: std.mem.Allocator,
     glyphs: []PositionedGlyph,
     decorations: []DecorationRun = &.{},
+    line_deco_metrics: []LineDecorationMetrics = &.{},
     line_lefts: []f32,
     retained_ct_fonts: []*anyopaque,
     retained_dw_faces: []*anyopaque,
@@ -501,11 +503,52 @@ pub const NativeParagraph = struct {
         if (self.retained_dw_faces.len > 0) gpa.free(self.retained_dw_faces);
         if (self.retained_ct_fonts.len > 0) gpa.free(self.retained_ct_fonts);
         if (self.line_lefts.len > 0) gpa.free(self.line_lefts);
+        if (self.line_deco_metrics.len > 0) gpa.free(self.line_deco_metrics);
         if (self.decorations.len > 0) gpa.free(self.decorations);
         if (self.glyphs.len > 0) gpa.free(self.glyphs);
         gpa.destroy(self);
     }
 };
+
+fn lineDecoMetricsFromAtoms(
+    baseline_y: f32,
+    ascent: f32,
+    fallback_font_size: f32,
+    atoms_slice: []const ShapedAtom,
+) LineDecorationMetrics {
+    var best_sz: f32 = 0;
+    var best_atom: ?ShapedAtom = null;
+    for (atoms_slice) |at| {
+        if (at.is_placeholder) continue;
+        if (best_atom == null or at.font_size > best_sz) {
+            best_sz = at.font_size;
+            best_atom = at;
+        }
+    }
+    if (best_atom) |dom| {
+        const ul_off = if (dom.underline_offset > 0) dom.underline_offset else @max(1.5, dom.font_size * 0.14);
+        const ul_th = @max(0.5, if (dom.underline_thickness > 0) dom.underline_thickness else @max(1.0, dom.font_size / 14.0));
+        const st_off = if (dom.strikeout_offset > 0) dom.strikeout_offset else @max(1.0, dom.ascent * 0.38);
+        const st_th = @max(0.5, if (dom.strikeout_thickness > 0) dom.strikeout_thickness else @max(1.0, dom.font_size / 14.0));
+        return .{
+            .baseline_y = baseline_y,
+            .ascent = ascent,
+            .underline_offset = ul_off,
+            .underline_thickness = ul_th,
+            .strikeout_offset = st_off,
+            .strikeout_thickness = st_th,
+        };
+    }
+    const dm = types.defaultDecorationMetrics(@max(1.0, fallback_font_size), ascent);
+    return .{
+        .baseline_y = baseline_y,
+        .ascent = ascent,
+        .underline_offset = dm.underline_offset,
+        .underline_thickness = @max(0.5, dm.underline_thickness),
+        .strikeout_offset = dm.strikeout_offset,
+        .strikeout_thickness = @max(0.5, dm.strikeout_thickness),
+    };
+}
 
 const StyledToken = struct {
     utf8_start: u32,
@@ -783,6 +826,8 @@ pub fn paragraphBuild(
     defer placeholders_list.deinit(gpa);
     var decorations_list: std.ArrayListUnmanaged(DecorationRun) = .empty;
     defer decorations_list.deinit(gpa);
+    var line_deco_list: std.ArrayListUnmanaged(LineDecorationMetrics) = .empty;
+    defer line_deco_list.deinit(gpa);
     var line_lefts_list: std.ArrayListUnmanaged(f32) = .empty;
     defer line_lefts_list.deinit(gpa);
     var glyphs_list: std.ArrayListUnmanaged(PositionedGlyph) = .empty;
@@ -920,6 +965,15 @@ pub fn paragraphBuild(
                 .is_hard_break = !truncated_empty,
             });
             try line_lefts_list.append(gpa, 0);
+            try line_deco_list.append(
+                gpa,
+                lineDecoMetricsFromAtoms(
+                    y_cursor + bl,
+                    nl.ascent,
+                    nl.font_size,
+                    if (ellipsis_atoms.items.len > 0) ellipsis_atoms.items else (&nl)[0..1],
+                ),
+            );
             longest_line = @max(longest_line, ell_w);
             y_cursor += lh;
             idx += 1;
@@ -937,6 +991,10 @@ pub fn paragraphBuild(
                     .is_hard_break = false,
                 });
                 try line_lefts_list.append(gpa, 0);
+                try line_deco_list.append(
+                    gpa,
+                    lineDecoMetricsFromAtoms(y_cursor + bl, nl.ascent, nl.font_size, (&nl)[0..1]),
+                );
                 y_cursor += lh;
             }
             continue;
@@ -1316,6 +1374,10 @@ pub fn paragraphBuild(
             .is_hard_break = ended_by_hard_break and !line_truncated,
         });
         try line_lefts_list.append(gpa, line_left);
+        try line_deco_list.append(
+            gpa,
+            lineDecoMetricsFromAtoms(y_cursor + baseline_in_line, max_asc, def_font_sz, vis_slice),
+        );
         y_cursor += max_lh;
 
         if (line_truncated) break;
@@ -1336,6 +1398,15 @@ pub fn paragraphBuild(
                     .is_hard_break = false,
                 });
                 try line_lefts_list.append(gpa, 0);
+                try line_deco_list.append(
+                    gpa,
+                    lineDecoMetricsFromAtoms(
+                        y_cursor + baseline_in_line,
+                        max_asc,
+                        def_font_sz,
+                        atoms.items[line_atom_end .. line_atom_end + 1],
+                    ),
+                );
                 y_cursor += max_lh;
             }
         }
@@ -1354,8 +1425,14 @@ pub fn paragraphBuild(
             .is_hard_break = false,
         });
         try line_lefts_list.append(gpa, 0);
+        try line_deco_list.append(
+            gpa,
+            lineDecoMetricsFromAtoms(def_base, def_base, def_font_sz, &.{}),
+        );
         y_cursor = def_line_h;
     }
+
+    std.debug.assert(line_deco_list.items.len == lines_list.items.len);
 
     // Allocate wrapper structs before `toOwnedSlice` so list-level `errdefer`s on `ct_fonts`
     // and `shared_ttfs` still release retained `CTFontRef`s and ref-counted font blobs on OOM.
@@ -1372,6 +1449,8 @@ pub fn paragraphBuild(
     errdefer gpa.free(owned_placeholders);
     const owned_lefts = try line_lefts_list.toOwnedSlice(gpa);
     errdefer gpa.free(owned_lefts);
+    const owned_line_decos = try line_deco_list.toOwnedSlice(gpa);
+    errdefer gpa.free(owned_line_decos);
     const owned_decorations = try decorations_list.toOwnedSlice(gpa);
     errdefer gpa.free(owned_decorations);
     const owned_glyphs = try glyphs_list.toOwnedSlice(gpa);
@@ -1406,6 +1485,7 @@ pub fn paragraphBuild(
         .gpa = gpa,
         .glyphs = owned_glyphs,
         .decorations = owned_decorations,
+        .line_deco_metrics = owned_line_decos,
         .line_lefts = owned_lefts,
         .retained_ct_fonts = owned_ct_fonts,
         .retained_dw_faces = owned_dw_faces,
