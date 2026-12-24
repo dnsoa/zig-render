@@ -43,6 +43,7 @@ const AppleSdkCache = struct {
             break :blk p;
         };
         mod.addSystemFrameworkPath(.{ .cwd_relative = b.fmt("{s}/System/Library/Frameworks", .{sdk}) });
+        mod.addSystemFrameworkPath(.{ .cwd_relative = b.fmt("{s}/System/Library/SubFrameworks", .{sdk}) });
         mod.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sdk}) });
         mod.addLibraryPath(.{ .cwd_relative = b.fmt("{s}/usr/lib", .{sdk}) });
     }
@@ -139,11 +140,17 @@ fn buildTextShaperLibs(
     if (!use_harfbuzz) return .{};
 
     var out: TextShaperLibs = .{};
-    const need_apple_sdk = target.result.os.tag == .macos and builtin.os.tag == .macos and !target.query.isNativeOs();
+    const is_ios = target.result.os.tag == .ios;
+    const need_apple_sdk = builtin.os.tag == .macos and
+        (is_ios or (target.result.os.tag == .macos and !target.query.isNativeOs()));
+    const apple_sdk_name: ?[]const u8 = if (is_ios)
+        (if (target.result.abi == .simulator) "iphonesimulator" else "iphoneos")
+    else
+        null;
 
     const sb_dep = b.dependencyLazy("sheenbidi_src", .{}) catch return error.LazyDependencyNeeded;
     const sb_lib = pkg_sheenbidi.build(b, sb_dep, .{ .target = target, .optimize = optimize });
-    if (need_apple_sdk) sdk_cache.addPaths(b, sb_lib.root_module, null);
+    if (need_apple_sdk) sdk_cache.addPaths(b, sb_lib.root_module, apple_sdk_name);
     out.sheenbidi = sb_lib;
 
     if (use_freetype) {
@@ -159,7 +166,7 @@ fn buildTextShaperLibs(
         if (!sys_zlib) {
             const z_dep = b.dependencyLazy("zlib_src", .{}) catch return error.LazyDependencyNeeded;
             const z_lib = pkg_zlib.build(b, z_dep, .{ .target = target, .optimize = optimize });
-            if (need_apple_sdk) sdk_cache.addPaths(b, z_lib.root_module, null);
+            if (need_apple_sdk) sdk_cache.addPaths(b, z_lib.root_module, apple_sdk_name);
             out.zlib = z_lib;
             zlib_inc = z_dep.path(pkg_zlib.include_subpath);
         }
@@ -174,7 +181,7 @@ fn buildTextShaperLibs(
                 .zlib_lib = out.zlib,
                 .zlib_inc = zlib_inc,
             });
-            if (need_apple_sdk) sdk_cache.addPaths(b, png_out.lib.root_module, null);
+            if (need_apple_sdk) sdk_cache.addPaths(b, png_out.lib.root_module, apple_sdk_name);
             out.libpng = png_out.lib;
             png_inc = png_dep.path(pkg_libpng.include_subpath);
             png_gen_inc = png_out.gen_include_dir;
@@ -191,7 +198,7 @@ fn buildTextShaperLibs(
                 .zlib_lib = out.zlib,
                 .zlib_inc = zlib_inc,
             });
-            if (need_apple_sdk) sdk_cache.addPaths(b, built_ft.root_module, null);
+            if (need_apple_sdk) sdk_cache.addPaths(b, built_ft.root_module, apple_sdk_name);
             out.freetype = built_ft;
         }
     }
@@ -204,7 +211,7 @@ fn buildTextShaperLibs(
             .target = target,
             .optimize = optimize,
         });
-        if (need_apple_sdk) sdk_cache.addPaths(b, hb_lib.root_module, null);
+        if (need_apple_sdk) sdk_cache.addPaths(b, hb_lib.root_module, apple_sdk_name);
         out.harfbuzz = hb_lib;
         out.link_cpp = target.result.abi != .msvc;
     }
@@ -389,7 +396,7 @@ fn configureNativeModule(
             mod.addIncludePath(b.path("native"));
             mod.addCSourceFiles(.{
                 .files = &.{ "native/metal_present.m", "native/metal_native.m" },
-                .flags = &.{ "-fobjc-arc", "-fno-sanitize=undefined" },
+                .flags = &.{ "-fobjc-arc", "-fno-sanitize=undefined", "-Wno-nullability-completeness" },
             });
             for ([_][]const u8{ "UIKit", "Foundation", "QuartzCore", "Metal", "IOSurface", "Accelerate" }) |fw| {
                 mod.linkFramework(fw, .{});

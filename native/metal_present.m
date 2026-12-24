@@ -1403,13 +1403,23 @@ static BOOL zrBindQuadTextures(id<MTLDevice> dev,
 }
 - (void)presentAfterMinimumDuration:(CFTimeInterval)duration {
   if (_realDrawable != nil) {
-    [_realDrawable presentAfterMinimumDuration:duration];
+    id target = _realDrawable;
+    if ([target respondsToSelector:@selector(presentAfterMinimumDuration:)]) {
+      [target presentAfterMinimumDuration:duration];
+    } else {
+      [target present];
+    }
     _realDrawable = nil;
   }
 }
 - (void)addPresentedHandler:(MTLDrawablePresentedHandler)block {
   if (_realDrawable != nil && block != nil) {
-    [_realDrawable addPresentedHandler:block];
+    id target = _realDrawable;
+    if ([target respondsToSelector:@selector(addPresentedHandler:)]) {
+      [target addPresentedHandler:block];
+    } else {
+      block(self);
+    }
   } else if (block != nil) {
     block(self);
   }
@@ -1846,7 +1856,7 @@ int zrMetalPresentVideoOnly(void* backing_ptr,
 int zrIosurfaceLockPlanes(void* iosurface_ptr, ZrLockedIosurface* out_info) {
   if (iosurface_ptr == NULL || out_info == NULL) return 0;
   IOSurfaceRef surf = (IOSurfaceRef)iosurface_ptr;
-  if (IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) return 0;
+  if (IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL) != KERN_SUCCESS) return 0;
   memset(out_info, 0, sizeof(*out_info));
   out_info->width = (uint32_t)IOSurfaceGetWidth(surf);
   out_info->height = (uint32_t)IOSurfaceGetHeight(surf);
@@ -1882,7 +1892,7 @@ int zrMetalStageIosurfaceToRgba(void* iosurface_ptr,
                                 uint32_t dst_h) {
   if (iosurface_ptr == NULL || dst_rgba == NULL || dst_w == 0 || dst_h == 0) return 0;
   IOSurfaceRef surf = (IOSurfaceRef)iosurface_ptr;
-  if (IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) return 0;
+  if (IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL) != KERN_SUCCESS) return 0;
 
   int ok = 0;
   if (format == ZR_FMT_NV12 && IOSurfaceGetPlaneCount(surf) >= 2 && color_matrix <= 1) {
@@ -2001,7 +2011,7 @@ void* zrIosurfaceCreateNv12(uint32_t width,
   if (surf == NULL) return NULL;
 
   if (y_src != NULL && uv_src != NULL) {
-    if (IOSurfaceLock(surf, 0, NULL) == kIOReturnSuccess) {
+    if (IOSurfaceLock(surf, 0, NULL) == KERN_SUCCESS) {
       uint8_t* dstY = (uint8_t*)IOSurfaceGetBaseAddressOfPlane(surf, 0);
       size_t dstYStride = IOSurfaceGetBytesPerRowOfPlane(surf, 0);
       for (uint32_t r = 0; r < height; ++r) {
@@ -2059,7 +2069,7 @@ void* zrIosurfaceCreateP010(uint32_t width,
   if (surf == NULL) return NULL;
 
   if (y_src != NULL && uv_src != NULL) {
-    if (IOSurfaceLock(surf, 0, NULL) == kIOReturnSuccess) {
+    if (IOSurfaceLock(surf, 0, NULL) == KERN_SUCCESS) {
       uint8_t* dstY = (uint8_t*)IOSurfaceGetBaseAddressOfPlane(surf, 0);
       size_t dstYStride = IOSurfaceGetBytesPerRowOfPlane(surf, 0);
       for (uint32_t r = 0; r < height; ++r) {
@@ -2094,7 +2104,7 @@ void* zrIosurfaceCreateBgra(uint32_t width,
   if (surf == NULL) return NULL;
 
   if (bgra_src != NULL) {
-    if (IOSurfaceLock(surf, 0, NULL) == kIOReturnSuccess) {
+    if (IOSurfaceLock(surf, 0, NULL) == KERN_SUCCESS) {
       uint8_t* dst = (uint8_t*)IOSurfaceGetBaseAddress(surf);
       size_t dstStride = IOSurfaceGetBytesPerRow(surf);
       for (uint32_t r = 0; r < height; ++r) {
@@ -2124,7 +2134,7 @@ void* zrIosurfaceCreateRgba16f(uint32_t width,
   if (surf == NULL) return NULL;
 
   if (rgba16f_src != NULL) {
-    if (IOSurfaceLock(surf, 0, NULL) == kIOReturnSuccess) {
+    if (IOSurfaceLock(surf, 0, NULL) == KERN_SUCCESS) {
       uint8_t* dst = (uint8_t*)IOSurfaceGetBaseAddress(surf);
       size_t dstStride = IOSurfaceGetBytesPerRow(surf);
       for (uint32_t r = 0; r < height; ++r) {
