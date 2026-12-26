@@ -441,6 +441,30 @@ pub const LeafKindTag = enum(u8) {
 };
 
 pub const MAX_PRESENT_UNDERLAY_SLOTS: usize = 16;
+pub const MAX_PRESENT_OVERLAY_SLOTS: usize = 4;
+
+/// Backend capability bitmask for hardware `present_overlay` blending modes.
+pub const PresentCaps = struct {
+    overlay_blend_mask: u16 = 0,
+
+    pub const none: PresentCaps = .{ .overlay_blend_mask = 0 };
+    pub const basic_overlay: PresentCaps = fromModes(&.{ .source_over, .plus, .screen });
+
+    pub fn fromModes(modes: []const geom.BlendMode) PresentCaps {
+        var mask: u16 = 0;
+        for (modes) |m| {
+            const bit: u4 = @intCast(@backingInt(m));
+            mask |= @as(u16, 1) << bit;
+        }
+        return .{ .overlay_blend_mask = mask };
+    }
+
+    pub inline fn supportsPresentBlend(self: PresentCaps, mode: geom.BlendMode) bool {
+        const idx = @backingInt(mode);
+        if (idx >= 16) return false;
+        return (self.overlay_blend_mask & (@as(u16, 1) << @as(u4, @intCast(idx)))) != 0;
+    }
+};
 
 pub const LayerSnapshot = struct {
     id: LayerId,
@@ -451,6 +475,8 @@ pub const LayerSnapshot = struct {
     effective_opacity: f32,
     transform_hash: u64,
     clip_hash: u64,
+    cmd_hash: u64 = 0,
+    is_alpha_external: bool = false,
 };
 
 pub const BackdropHalo = struct {
@@ -460,9 +486,12 @@ pub const BackdropHalo = struct {
 
 pub const DamageResult = struct {
     damage: DamageList = .{},
-    /// True when any UI layer (or external texture geometry/clip/opacity/topology) changed;
-    /// false when ONLY existing external texture `frame_gen` values advanced.
+    /// True when any UI layer (or non-alpha external texture geometry/clip/opacity/topology) changed;
+    /// false when ONLY external texture `frame_gen` values or pure alpha-overlay geometry/lifecycle changed.
     ui_dirty: bool = false,
+    /// True when an `alpha_layout != .none` external texture was added, removed, or changed geometry/cmd.
+    /// `CompositePlan` resolves whether this requires UI backing repaint (mode transitions / `.inline_dl`).
+    alpha_external_changed: bool = false,
     /// Maximum logical-space blur margin required among intersecting `BackdropFilter` layers.
     backdrop_halo: f32 = 0,
     /// Active per-backdrop regions for localized per-tile halo expansion in `PartialPlan`.
@@ -685,14 +714,22 @@ pub const DamageTracker = struct {
                     @abs(prev.effective_opacity - curr.effective_opacity) > 1e-4 or
                     prev.transform_hash != curr.transform_hash or
                     prev.clip_hash != curr.clip_hash or
+                    prev.cmd_hash != curr.cmd_hash or
                     prev.kind_tag != curr.kind_tag;
 
                 if (geom_changed) {
                     recordDirtyRect(out, grid, counter, prev.world_rect);
                     recordDirtyRect(out, grid, counter, curr.world_rect);
-                    out.ui_dirty = true;
-                    if (curr.kind_tag == .external_texture) {
+                    if (prev.kind_tag == .external_texture and curr.kind_tag == .external_texture and
+                        prev.is_alpha_external and curr.is_alpha_external)
+                    {
+                        out.alpha_external_changed = true;
                         recordDirtyExternalId(out, curr.id);
+                    } else {
+                        out.ui_dirty = true;
+                        if (curr.kind_tag == .external_texture) {
+                            recordDirtyExternalId(out, curr.id);
+                        }
                     }
                 } else if (prev.content_gen != curr.content_gen) {
                     recordDirtyRect(out, grid, counter, curr.world_rect);
@@ -710,13 +747,18 @@ pub const DamageTracker = struct {
             } else {
                 // Added layer.
                 recordDirtyRect(out, grid, counter, curr.world_rect);
-                out.ui_dirty = true;
-                if (curr.kind_tag == .external_texture) {
+                if (curr.kind_tag == .external_texture and curr.is_alpha_external) {
+                    out.alpha_external_changed = true;
                     recordDirtyExternalId(out, curr.id);
-                } else if (curr.kind_tag == .backdrop_filter) {
-                    const halo_rect = curr.world_rect.expand(curr.halo);
-                    markOverlappingExternal(self.prev_layers.items, halo_rect, out, grid, counter);
-                    markOverlappingExternal(self.curr_layers.items, halo_rect, out, grid, counter);
+                } else {
+                    out.ui_dirty = true;
+                    if (curr.kind_tag == .external_texture) {
+                        recordDirtyExternalId(out, curr.id);
+                    } else if (curr.kind_tag == .backdrop_filter) {
+                        const halo_rect = curr.world_rect.expand(curr.halo);
+                        markOverlappingExternal(self.prev_layers.items, halo_rect, out, grid, counter);
+                        markOverlappingExternal(self.curr_layers.items, halo_rect, out, grid, counter);
+                    }
                 }
             }
         }
@@ -725,11 +767,15 @@ pub const DamageTracker = struct {
         for (self.prev_layers.items) |prev| {
             if (!self.curr_index_map.contains(prev.id)) {
                 recordDirtyRect(out, grid, counter, prev.world_rect);
-                out.ui_dirty = true;
-                if (prev.kind_tag == .backdrop_filter) {
-                    const halo_rect = prev.world_rect.expand(prev.halo);
-                    markOverlappingExternal(self.prev_layers.items, halo_rect, out, grid, counter);
-                    markOverlappingExternal(self.curr_layers.items, halo_rect, out, grid, counter);
+                if (prev.kind_tag == .external_texture and prev.is_alpha_external) {
+                    out.alpha_external_changed = true;
+                } else {
+                    out.ui_dirty = true;
+                    if (prev.kind_tag == .backdrop_filter) {
+                        const halo_rect = prev.world_rect.expand(prev.halo);
+                        markOverlappingExternal(self.prev_layers.items, halo_rect, out, grid, counter);
+                        markOverlappingExternal(self.curr_layers.items, halo_rect, out, grid, counter);
+                    }
                 }
             }
         }
@@ -850,6 +896,8 @@ pub const DamageTracker = struct {
                     .effective_opacity = accum_opacity,
                     .transform_hash = mat.hash(),
                     .clip_hash = clip_hash,
+                    .cmd_hash = hashExternalCmd(et.cmd),
+                    .is_alpha_external = et.cmd.alpha_layout != .none,
                 });
             },
             .texture_quad => |tq| {
@@ -878,6 +926,37 @@ fn approxEqOptColor(a: ?geom.Color, b: ?geom.Color) bool {
         @abs(ca.g - cb.g) <= 1e-4 and
         @abs(ca.b - cb.b) <= 1e-4 and
         @abs(ca.a - cb.a) <= 1e-4;
+}
+
+fn hashF32(h: u64, v: f32) u64 {
+    return (h ^ @as(u32, @bitCast(v))) *% 0x100000001b3;
+}
+
+fn hashOptRect(h_in: u64, r_opt: ?geom.Rect) u64 {
+    if (r_opt) |r| {
+        var h = (h_in ^ 1) *% 0x100000001b3;
+        h = hashF32(h, r.x);
+        h = hashF32(h, r.y);
+        h = hashF32(h, r.w);
+        h = hashF32(h, r.h);
+        return h;
+    }
+    return (h_in ^ 0) *% 0x100000001b3;
+}
+
+fn hashExternalCmd(cmd: canvas.ExternalTextureCommand) u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    const sid: u64 = @backingInt(cmd.stream);
+    h = (h ^ (sid & 0xffffffff)) *% 0x100000001b3;
+    h = (h ^ (sid >> 32)) *% 0x100000001b3;
+    h = (h ^ @backingInt(cmd.rotation)) *% 0x100000001b3;
+    h = (h ^ @intFromBool(cmd.mirror_x)) *% 0x100000001b3;
+    h = (h ^ @backingInt(cmd.sampling)) *% 0x100000001b3;
+    h = (h ^ @backingInt(cmd.alpha_layout)) *% 0x100000001b3;
+    h = (h ^ @backingInt(cmd.blend_mode)) *% 0x100000001b3;
+    h = hashOptRect(h, cmd.rgb_rect_norm);
+    h = hashOptRect(h, cmd.alpha_rect_norm);
+    return h;
 }
 
 fn hashTextureQuadGeom(cmd: TextureQuadCmd) u64 {
@@ -917,10 +996,13 @@ pub const ExternalCompositeMode = enum(u8) {
     /// in the persistent 1x backing texture; `VideoPresentCompositor` composites `NV12`/`P010`/`BGRA`
     /// directly during final presentation.
     present_underlay,
-    /// Optical path when an upper `BackdropFilter` overlaps the video or `opacity < 1.0`.
-    /// When `backdrop_region != null`, unblurred complement strips (`underlayClips()`) still
-    /// present zero-copy as GPU underlays while inline staging & partial-tile rasterization
-    /// are scoped strictly to `backdrop_region`.
+    /// Zero-copy transparent overlay fast path (`alpha_layout != .none`): persistent UI backing
+    /// is blitted untouched (no `DstOut` punch hole), then the alpha external texture is blended
+    /// on top during final presentation using `cmd.blend_mode`.
+    present_overlay,
+    /// Optical / fallback path when an upper `BackdropFilter` (or upper UI for alpha streams)
+    /// overlaps the video, `opacity < 1.0`, non-axis-aligned transform, unsupported present blend,
+    /// or slot cap is exceeded.
     inline_dl,
 };
 
@@ -957,6 +1039,10 @@ pub const PlannedExternalSlot = struct {
 
     pub inline fn hasUnderlayQuads(self: *const PlannedExternalSlot) bool {
         return self.underlay_clip_count > 0;
+    }
+
+    pub inline fn isPresentOverlay(self: *const PlannedExternalSlot) bool {
+        return self.mode == .present_overlay;
     }
 };
 
@@ -1090,6 +1176,7 @@ pub const CompositePlan = struct {
     damage: DamageList = .{},
     ui_dirty: bool = true,
     full_repaint: bool = true,
+    overlay_removed_present: bool = false,
     backdrop_halo_px: i32 = 0,
     active_backdrops: [MAX_TRACKED_BACKDROPS]BackdropHalo = @splat(.{}),
     active_backdrop_len: u8 = 0,
@@ -1105,6 +1192,10 @@ pub const CompositePlan = struct {
     _ops_buf: std.ArrayListUnmanaged(PlanPaintOp) = .empty,
     _raw_slots: std.ArrayListUnmanaged(RawSlot) = .empty,
     _backdrops: std.ArrayListUnmanaged(UpperBackdrop) = .empty,
+    _upper_draws: std.ArrayListUnmanaged(UpperDraw) = .empty,
+    // Preserved across `releaseRetained()` to detect `present_overlay <-> inline_dl` transitions.
+    _prev_slot_states: std.ArrayListUnmanaged(PrevSlotState) = .empty,
+    _has_prev_plan: bool = false,
 
     const UpperBackdrop = struct {
         world_rect: geom.Rect,
@@ -1112,11 +1203,23 @@ pub const CompositePlan = struct {
         paint_order: u32,
     };
 
+    const UpperDraw = struct {
+        world_rect: geom.Rect,
+        paint_order: u32,
+    };
+
+    const PrevSlotState = struct {
+        layer_id: LayerId,
+        mode: ExternalCompositeMode,
+        world_rect: geom.Rect,
+    };
+
     const RawSlot = struct {
         slot: PlannedExternalSlot,
         mat: geom.Mat2D,
         paint_order: u32,
         axis_aligned: bool,
+        multi_rrect_clip: bool,
     };
 
     pub fn build(
@@ -1126,14 +1229,23 @@ pub const CompositePlan = struct {
         viewport: geom.Rect,
         paint_scale: f32,
     ) !CompositePlan {
+        return buildWithCaps(gpa, tree, dmg, viewport, paint_scale, PresentCaps.basic_overlay);
+    }
+
+    pub fn buildWithCaps(
+        gpa: std.mem.Allocator,
+        tree: *const LayerTree,
+        dmg: DamageResult,
+        viewport: geom.Rect,
+        paint_scale: f32,
+        caps: PresentCaps,
+    ) !CompositePlan {
         var plan: CompositePlan = .{ .viewport = viewport };
         errdefer plan.deinit(gpa);
-        try plan.buildInto(gpa, tree, dmg, viewport, paint_scale);
+        try plan.buildIntoWithCaps(gpa, tree, dmg, viewport, paint_scale, caps);
         return plan;
     }
 
-    /// Rebuilds the composite plan in place, reusing internal backing capacities for
-    /// zero-allocation steady-state frame planning.
     /// Releases retained DisplayLists and Textures while keeping internal backing capacities.
     pub fn releaseRetained(self: *CompositePlan) void {
         for (self._dls_buf.items) |*d| d.release();
@@ -1144,7 +1256,9 @@ pub const CompositePlan = struct {
         self._slots_buf.clearRetainingCapacity();
         self._raw_slots.clearRetainingCapacity();
         self._backdrops.clearRetainingCapacity();
+        self._upper_draws.clearRetainingCapacity();
         self.background = null;
+        self.overlay_removed_present = false;
         self.external_slots = &.{};
         self.retained_dls = &.{};
         self.retained_textures = &.{};
@@ -1159,8 +1273,25 @@ pub const CompositePlan = struct {
         viewport: geom.Rect,
         paint_scale: f32,
     ) !void {
+        return self.buildIntoWithCaps(gpa, tree, dmg, viewport, paint_scale, PresentCaps.basic_overlay);
+    }
+
+    pub fn buildIntoWithCaps(
+        self: *CompositePlan,
+        gpa: std.mem.Allocator,
+        tree: *const LayerTree,
+        dmg: DamageResult,
+        viewport: geom.Rect,
+        paint_scale: f32,
+        caps: PresentCaps,
+    ) !void {
         self.releaseRetained();
         errdefer self.releaseRetained();
+
+        if (dmg.full_repaint) {
+            self._prev_slot_states.clearRetainingCapacity();
+            self._has_prev_plan = false;
+        }
 
         if (tree.background) |bg| {
             try self._ops_buf.append(gpa, .{ .draw_paint = bg });
@@ -1174,10 +1305,13 @@ pub const CompositePlan = struct {
                 tree.root,
                 geom.Mat2D.identity(),
                 .{ .rect = viewport },
+                false,
+                false,
                 1.0,
                 &paint_order,
                 &self._raw_slots,
                 &self._backdrops,
+                &self._upper_draws,
                 &self._dls_buf,
                 &self._textures_buf,
                 &self._ops_buf,
@@ -1191,9 +1325,44 @@ pub const CompositePlan = struct {
         var any_dirty_inline = false;
         var has_localized_split = false;
         var underlay_quad_count: usize = 0;
+        var overlay_slot_count: usize = 0;
 
         for (self._raw_slots.items, 0..) |item, i| {
             var s = item.slot;
+            if (s.cmd.alpha_layout != .none) {
+                var mode: ExternalCompositeMode = .inline_dl;
+                const eligible_overlay = s.opacity >= 0.999 and
+                    item.axis_aligned and
+                    !item.multi_rrect_clip and
+                    caps.supportsPresentBlend(s.cmd.blend_mode) and
+                    overlay_slot_count < MAX_PRESENT_OVERLAY_SLOTS;
+                if (eligible_overlay) {
+                    var occluded = false;
+                    for (self._upper_draws.items) |ud| {
+                        if (ud.paint_order > item.paint_order and geom.Rect.overlaps(ud.world_rect, s.world_rect)) {
+                            occluded = true;
+                            break;
+                        }
+                    }
+                    if (!occluded) {
+                        for (self._backdrops.items) |bf| {
+                            if (bf.paint_order > item.paint_order and geom.Rect.overlaps(bf.world_rect, s.world_rect)) {
+                                occluded = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!occluded) {
+                        mode = .present_overlay;
+                        overlay_slot_count += 1;
+                    }
+                }
+                s.underlay_clip_count = 0;
+                s.mode = mode;
+                final_slots[i] = s;
+                continue;
+            }
+
             const eligible_underlay = s.opacity >= 0.999 and item.axis_aligned;
             var mode: ExternalCompositeMode = if (eligible_underlay) .present_underlay else .inline_dl;
             var overlap_sample_union: geom.Rect = .{};
@@ -1217,8 +1386,6 @@ pub const CompositePlan = struct {
                     underlay_quad_count += 1;
                 }
             } else if (eligible_underlay and overlap_sample_union.isValid()) {
-                // Attempt hybrid zero-copy underlay + localized `backdrop_region` split when
-                // `clip_rrect` either has zero radii or matches `world_rect` directly.
                 const visible_world = geom.Rect.intersect(s.world_rect, s.clip_rrect.rect);
                 const can_split_rrect = visible_world.isValid() and
                     (s.clip_rrect.radii.isZero() or approxEqRect(s.clip_rrect.rect, s.world_rect));
@@ -1255,12 +1422,90 @@ pub const CompositePlan = struct {
             final_slots[i] = s;
         }
 
+        // Preserve z-order: if an upper external slot (`j > i`) overlaps a `.present_overlay`
+        // slot and is NOT itself `.present_overlay`, demote the lower overlay to `.inline_dl`.
+        var rev_i: usize = final_slots.len;
+        while (rev_i > 0) {
+            rev_i -= 1;
+            if (final_slots[rev_i].mode != .present_overlay) continue;
+            var j: usize = rev_i + 1;
+            while (j < final_slots.len) : (j += 1) {
+                if (final_slots[j].mode != .present_overlay and
+                    geom.Rect.overlaps(final_slots[rev_i].world_rect, final_slots[j].world_rect))
+                {
+                    final_slots[rev_i].mode = .inline_dl;
+                    break;
+                }
+            }
+        }
+
+        var plan_damage = dmg.damage;
+        var mode_transition_ui_dirty = false;
+        var overlay_removed = false;
+
+        for (final_slots) |es| {
+            if (es.cmd.alpha_layout != .none and es.mode == .inline_dl and dmg.isExternalDirty(es.layer_id)) {
+                any_dirty_inline = true;
+            }
+        }
+
+        if (!self._has_prev_plan) {
+            if (dmg.alpha_external_changed) {
+                mode_transition_ui_dirty = true;
+            }
+        } else {
+            for (final_slots) |es| {
+                var found_prev: ?PrevSlotState = null;
+                for (self._prev_slot_states.items) |ps| {
+                    if (ps.layer_id == es.layer_id) {
+                        found_prev = ps;
+                        break;
+                    }
+                }
+                if (found_prev) |ps| {
+                    if (ps.mode != es.mode) {
+                        mode_transition_ui_dirty = true;
+                        plan_damage.add(ps.world_rect);
+                        plan_damage.add(es.world_rect);
+                    }
+                } else if (es.mode == .inline_dl) {
+                    mode_transition_ui_dirty = true;
+                    plan_damage.add(es.world_rect);
+                }
+            }
+            for (self._prev_slot_states.items) |ps| {
+                var still_present = false;
+                for (final_slots) |es| {
+                    if (es.layer_id == ps.layer_id) {
+                        still_present = true;
+                        break;
+                    }
+                }
+                if (!still_present) {
+                    if (ps.mode == .present_overlay) {
+                        overlay_removed = true;
+                    } else {
+                        mode_transition_ui_dirty = true;
+                        plan_damage.add(ps.world_rect);
+                    }
+                }
+            }
+        }
+
+        try self._prev_slot_states.resize(gpa, final_slots.len);
+        for (final_slots, 0..) |es, i| {
+            self._prev_slot_states.items[i] = .{
+                .layer_id = es.layer_id,
+                .mode = es.mode,
+                .world_rect = es.world_rect,
+            };
+        }
+        self._has_prev_plan = true;
+
         // When ONLY external `frame_gen` values advanced (`!dmg.ui_dirty and !dmg.full_repaint`)
         // and every dirty `.inline_dl` stream uses a localized `backdrop_region` split, narrow
-        // UI-backing damage strictly to the affected `backdrop_region`(s) so `PartialPlan.atlas`
-        // re-rasterizes only the frosted-glass patch instead of repainting the entire video rect!
-        var plan_damage = dmg.damage;
-        if (!dmg.ui_dirty and !dmg.full_repaint and any_dirty_inline and has_localized_split) {
+        // UI-backing damage strictly to the affected `backdrop_region`(s).
+        if (!dmg.ui_dirty and !dmg.full_repaint and !mode_transition_ui_dirty and any_dirty_inline and has_localized_split) {
             var all_dirty_inline_localized = true;
             var narrowed: DamageList = .{};
             for (final_slots) |es| {
@@ -1279,6 +1524,7 @@ pub const CompositePlan = struct {
                 plan_damage = narrowed;
             }
         }
+        plan_damage.clampToViewport(viewport);
 
         const scaled_halo = if (std.math.isFinite(dmg.backdrop_halo) and dmg.backdrop_halo > 0 and std.math.isFinite(paint_scale) and paint_scale > 0)
             @min(@ceil(dmg.backdrop_halo * paint_scale), 512.0)
@@ -1291,9 +1537,9 @@ pub const CompositePlan = struct {
         self.color_pipeline = tree.color_pipeline;
         self.background = tree.background;
         self.damage = plan_damage;
-        // Only mark UI dirty for `.inline_dl` when that inline stream actually changed this frame!
-        self.ui_dirty = dmg.ui_dirty or any_dirty_inline;
+        self.ui_dirty = dmg.ui_dirty or any_dirty_inline or mode_transition_ui_dirty;
         self.full_repaint = dmg.full_repaint;
+        self.overlay_removed_present = overlay_removed;
         self.backdrop_halo_px = halo_px;
         self.active_backdrops = dmg.active_backdrops;
         self.active_backdrop_len = dmg.active_backdrop_len;
@@ -1311,12 +1557,14 @@ pub const CompositePlan = struct {
         self._ops_buf.deinit(gpa);
         self._raw_slots.deinit(gpa);
         self._backdrops.deinit(gpa);
+        self._upper_draws.deinit(gpa);
+        self._prev_slot_states.deinit(gpa);
         self.* = .{ .viewport = .{} };
     }
 
     /// True when the persistent 1x UI backing texture requires zero 2D re-rasterization this frame.
     pub fn canSkipUiRaster(self: *const CompositePlan) bool {
-        return !self.ui_dirty and !self.full_repaint and self.external_slots.len > 0;
+        return !self.ui_dirty and !self.full_repaint and (self.external_slots.len > 0 or self.overlay_removed_present);
     }
 
     pub fn hasAnyUnderlayQuads(self: *const CompositePlan) bool {
@@ -1326,16 +1574,30 @@ pub const CompositePlan = struct {
         return false;
     }
 
+    pub fn hasAnyOverlayQuads(self: *const CompositePlan) bool {
+        for (self.external_slots) |es| {
+            if (es.isPresentOverlay()) return true;
+        }
+        return false;
+    }
+
+    pub fn hasAnyPresentQuads(self: *const CompositePlan) bool {
+        return self.hasAnyUnderlayQuads() or self.hasAnyOverlayQuads();
+    }
+
     fn walkChildren(
         gpa: std.mem.Allocator,
         tree: *const LayerTree,
         first_child: u32,
         mat: geom.Mat2D,
         clip_rr: geom.RRect,
+        has_rrect_clip: bool,
+        multi_rrect_clip: bool,
         accum_opacity: f32,
         paint_order: *u32,
         raw_slots: *std.ArrayListUnmanaged(RawSlot),
         backdrops: *std.ArrayListUnmanaged(UpperBackdrop),
+        upper_draws: *std.ArrayListUnmanaged(UpperDraw),
         dls: *std.ArrayListUnmanaged(canvas.DisplayList),
         textures: *std.ArrayListUnmanaged(canvas.Texture),
         ops: *std.ArrayListUnmanaged(PlanPaintOp),
@@ -1344,7 +1606,7 @@ pub const CompositePlan = struct {
         var bounds: geom.Rect = .{};
         var child = first_child;
         while (child != NO_NODE) : (child = tree.nodes.items[child].next_sibling) {
-            const cb = try walkPlan(gpa, tree, child, mat, clip_rr, accum_opacity, paint_order, raw_slots, backdrops, dls, textures, ops, depth + 1);
+            const cb = try walkPlan(gpa, tree, child, mat, clip_rr, has_rrect_clip, multi_rrect_clip, accum_opacity, paint_order, raw_slots, backdrops, upper_draws, dls, textures, ops, depth + 1);
             bounds = geom.Rect.unionRect(bounds, cb);
         }
         return bounds;
@@ -1356,10 +1618,13 @@ pub const CompositePlan = struct {
         idx: u32,
         mat: geom.Mat2D,
         clip_rr: geom.RRect,
+        has_rrect_clip: bool,
+        multi_rrect_clip: bool,
         accum_opacity: f32,
         paint_order: *u32,
         raw_slots: *std.ArrayListUnmanaged(RawSlot),
         backdrops: *std.ArrayListUnmanaged(UpperBackdrop),
+        upper_draws: *std.ArrayListUnmanaged(UpperDraw),
         dls: *std.ArrayListUnmanaged(canvas.DisplayList),
         textures: *std.ArrayListUnmanaged(canvas.Texture),
         ops: *std.ArrayListUnmanaged(PlanPaintOp),
@@ -1369,13 +1634,13 @@ pub const CompositePlan = struct {
         const node = tree.nodes.items[idx];
         switch (node.kind) {
             .container => {
-                return walkChildren(gpa, tree, node.first_child, mat, clip_rr, accum_opacity, paint_order, raw_slots, backdrops, dls, textures, ops, depth);
+                return walkChildren(gpa, tree, node.first_child, mat, clip_rr, has_rrect_clip, multi_rrect_clip, accum_opacity, paint_order, raw_slots, backdrops, upper_draws, dls, textures, ops, depth);
             },
             .offset => |pt| {
                 const next_mat = mat.translate(pt.x, pt.y);
                 const mark = ops.items.len;
                 try ops.append(gpa, .{ .save_offset = pt });
-                const sub = try walkChildren(gpa, tree, node.first_child, next_mat, clip_rr, accum_opacity, paint_order, raw_slots, backdrops, dls, textures, ops, depth);
+                const sub = try walkChildren(gpa, tree, node.first_child, next_mat, clip_rr, has_rrect_clip, multi_rrect_clip, accum_opacity, paint_order, raw_slots, backdrops, upper_draws, dls, textures, ops, depth);
                 if (ops.items.len == mark + 1) {
                     ops.shrinkRetainingCapacity(mark);
                     return .{};
@@ -1387,7 +1652,7 @@ pub const CompositePlan = struct {
                 const next_mat = mat.applyTransform(tr.xf, tr.pivot_w, tr.pivot_h);
                 const mark = ops.items.len;
                 try ops.append(gpa, .{ .save_transform = tr });
-                const sub = try walkChildren(gpa, tree, node.first_child, next_mat, clip_rr, accum_opacity, paint_order, raw_slots, backdrops, dls, textures, ops, depth);
+                const sub = try walkChildren(gpa, tree, node.first_child, next_mat, clip_rr, has_rrect_clip, multi_rrect_clip, accum_opacity, paint_order, raw_slots, backdrops, upper_draws, dls, textures, ops, depth);
                 if (ops.items.len == mark + 1) {
                     ops.shrinkRetainingCapacity(mark);
                     return .{};
@@ -1401,11 +1666,11 @@ pub const CompositePlan = struct {
                 const next_op = accum_opacity * clamped;
                 if (next_op <= 0.001) return .{};
                 if (clamped >= 0.999) {
-                    return walkChildren(gpa, tree, node.first_child, mat, clip_rr, next_op, paint_order, raw_slots, backdrops, dls, textures, ops, depth);
+                    return walkChildren(gpa, tree, node.first_child, mat, clip_rr, has_rrect_clip, multi_rrect_clip, next_op, paint_order, raw_slots, backdrops, upper_draws, dls, textures, ops, depth);
                 }
                 const mark = ops.items.len;
                 try ops.append(gpa, .{ .save_opacity = .{ .bounds = .{}, .alpha = clamped } });
-                const sub = try walkChildren(gpa, tree, node.first_child, mat, clip_rr, next_op, paint_order, raw_slots, backdrops, dls, textures, ops, depth);
+                const sub = try walkChildren(gpa, tree, node.first_child, mat, clip_rr, has_rrect_clip, multi_rrect_clip, next_op, paint_order, raw_slots, backdrops, upper_draws, dls, textures, ops, depth);
                 if (ops.items.len == mark + 1 or !sub.isValid()) {
                     ops.shrinkRetainingCapacity(mark);
                     return .{};
@@ -1420,7 +1685,7 @@ pub const CompositePlan = struct {
                 const next_clip = geom.RRect{ .rect = next_rect, .radii = clip_rr.radii };
                 const mark = ops.items.len;
                 try ops.append(gpa, .{ .save_clip_rect = cr });
-                const sub = try walkChildren(gpa, tree, node.first_child, mat, next_clip, accum_opacity, paint_order, raw_slots, backdrops, dls, textures, ops, depth);
+                const sub = try walkChildren(gpa, tree, node.first_child, mat, next_clip, has_rrect_clip, multi_rrect_clip, accum_opacity, paint_order, raw_slots, backdrops, upper_draws, dls, textures, ops, depth);
                 if (ops.items.len == mark + 1) {
                     ops.shrinkRetainingCapacity(mark);
                     return .{};
@@ -1439,13 +1704,16 @@ pub const CompositePlan = struct {
                     .bottom_right = rr.radii.bottom_right * scale,
                     .bottom_left = rr.radii.bottom_left * scale,
                 };
+                const adds_rrect = !scaled_radii.isZero();
+                const next_multi = multi_rrect_clip or (has_rrect_clip and adds_rrect);
+                const next_has = has_rrect_clip or adds_rrect;
                 const next_clip = geom.RRect{
                     .rect = next_rect,
-                    .radii = if (!scaled_radii.isZero()) scaled_radii else clip_rr.radii,
+                    .radii = if (adds_rrect) scaled_radii else clip_rr.radii,
                 };
                 const mark = ops.items.len;
                 try ops.append(gpa, .{ .save_clip_rrect = rr });
-                const sub = try walkChildren(gpa, tree, node.first_child, mat, next_clip, accum_opacity, paint_order, raw_slots, backdrops, dls, textures, ops, depth);
+                const sub = try walkChildren(gpa, tree, node.first_child, mat, next_clip, next_has, next_multi, accum_opacity, paint_order, raw_slots, backdrops, upper_draws, dls, textures, ops, depth);
                 if (ops.items.len == mark + 1) {
                     ops.shrinkRetainingCapacity(mark);
                     return .{};
@@ -1457,9 +1725,13 @@ pub const CompositePlan = struct {
                 paint_order.* += 1;
                 if (!bf.filter.rect.isValid()) return .{};
                 const halo = clampBackdropHalo(bf.filter.blur_sigma, mat.maxAxisScale());
-                if (halo > 0) {
-                    const clipped_bf = geom.Rect.intersect(mat.mapRect(bf.filter.rect), clip_rr.rect);
-                    if (clipped_bf.isValid()) {
+                const clipped_bf = geom.Rect.intersect(mat.mapRect(bf.filter.rect), clip_rr.rect);
+                if (clipped_bf.isValid()) {
+                    try upper_draws.append(gpa, .{
+                        .world_rect = if (halo > 0) clipped_bf.expand(halo) else clipped_bf,
+                        .paint_order = paint_order.*,
+                    });
+                    if (halo > 0) {
                         try backdrops.append(gpa, .{
                             .world_rect = clipped_bf.expand(halo),
                             .sample_rect = clipped_bf.expand(halo + 6.0),
@@ -1473,17 +1745,26 @@ pub const CompositePlan = struct {
             .punch_hole => |rr| {
                 paint_order.* += 1;
                 if (!rr.rect.isValid()) return .{};
+                const visible = geom.Rect.intersect(mat.mapRect(rr.rect), clip_rr.rect);
+                if (visible.isValid()) {
+                    try upper_draws.append(gpa, .{ .world_rect = visible, .paint_order = paint_order.* });
+                }
                 try ops.append(gpa, .{ .punch_hole = rr });
                 return rr.rect;
             },
             .display_list => |dn| {
                 paint_order.* += 1;
                 if (dn.dl.valid()) {
+                    const local_b = if (dn.overflow > 0) dn.local_bounds.expand(dn.overflow) else dn.local_bounds;
+                    const visible = geom.Rect.intersect(mat.mapRect(local_b), clip_rr.rect);
+                    if (visible.isValid()) {
+                        try upper_draws.append(gpa, .{ .world_rect = visible, .paint_order = paint_order.* });
+                    }
                     try dls.ensureUnusedCapacity(gpa, 1);
                     const dl_idx: u32 = @intCast(dls.items.len);
                     dls.appendAssumeCapacity(dn.dl.retain());
                     try ops.append(gpa, .{ .display_list = dl_idx });
-                    return if (dn.overflow > 0) dn.local_bounds.expand(dn.overflow) else dn.local_bounds;
+                    return local_b;
                 }
                 return .{};
             },
@@ -1498,13 +1779,14 @@ pub const CompositePlan = struct {
                     .mat = mat,
                     .paint_order = paint_order.*,
                     .axis_aligned = axis_aligned,
+                    .multi_rrect_clip = multi_rrect_clip,
                     .slot = .{
                         .layer_id = node.id,
                         .cmd = et.cmd,
                         .world_rect = world,
                         .clip_rrect = clip_rr,
                         .opacity = accum_opacity,
-                        .mode = .present_underlay,
+                        .mode = if (et.cmd.alpha_layout != .none) .present_overlay else .present_underlay,
                     },
                 });
                 try ops.append(gpa, .{ .external_slot = slot_idx });
@@ -1515,6 +1797,7 @@ pub const CompositePlan = struct {
                 if (!tq.cmd.clip_rrect.rect.isValid()) return .{};
                 const visible = geom.Rect.intersect(mat.mapRect(tq.cmd.clip_rrect.rect), clip_rr.rect);
                 if (!visible.isValid() or tq.cmd.texture.inner == null) return .{};
+                try upper_draws.append(gpa, .{ .world_rect = visible, .paint_order = paint_order.* });
                 try textures.ensureUnusedCapacity(gpa, 1);
                 const tex_idx: u32 = @intCast(textures.items.len);
                 textures.appendAssumeCapacity(tq.cmd.texture.retain());
@@ -2673,4 +2956,191 @@ test "T8c: SwapchainDamageRing age 0..5, full invalidation, resize reset, 50% cu
     // resize recordFrame resets prior history.
     ring.recordFrame(640, 480, &cur, false);
     try std.testing.expect(ring.unionForAge(2, &cur, 640, 480, &out) == null);
+}
+
+test "present_overlay eligibility, 6 degradation triggers, invalidation, and OOM safety" {
+    const gpa = std.testing.allocator;
+    const viewport = geom.Rect{ .x = 0, .y = 0, .w = 800, .h = 600 };
+    const sid = ext.ExternalStreamId.pack(1, 1);
+    const fx_rect = geom.Rect{ .x = 100, .y = 80, .w = 200, .h = 150 };
+
+    var rec = canvas.Recorder.init(gpa, viewport);
+    defer rec.deinit();
+    try rec.fillRect(.{ .x = 150, .y = 100, .w = 40, .h = 40 }, geom.Color.hex(0xFF0000));
+    var dl = try rec.finish();
+    defer dl.release();
+
+    // 1. Clean alpha overlay over UI -> .present_overlay (never .present_underlay).
+    {
+        var tree: LayerTree = .{};
+        defer tree.deinit(gpa);
+        var tracker: DamageTracker = .{};
+        defer tracker.deinit(gpa);
+        var plan: CompositePlan = .{};
+        defer plan.deinit(gpa);
+
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = dl, .local_bounds = viewport, .dl_gen = 1 });
+        _ = try tree.addExternalTexture(gpa, root, 2, .{
+            .cmd = .{ .stream = sid, .dst = fx_rect, .alpha_layout = .rgb_left_alpha_right, .blend_mode = .plus },
+            .frame_gen = 1,
+        });
+        const d1 = try tracker.compute(gpa, &tree, viewport);
+        try plan.buildIntoWithCaps(gpa, &tree, d1, viewport, 1.0, PresentCaps.basic_overlay);
+        try std.testing.expectEqual(ExternalCompositeMode.present_overlay, plan.external_slots[0].mode);
+        try std.testing.expectEqual(@as(u8, 0), plan.external_slots[0].underlay_clip_count);
+
+        // Move overlay: UI backing stays clean (canSkipUiRaster == true) and damage covers prev U curr.
+        const fx_moved = geom.Rect{ .x = 240, .y = 120, .w = 200, .h = 150 };
+        tree.clear();
+        const r2 = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, r2, 1, .{ .dl = dl, .local_bounds = viewport, .dl_gen = 1 });
+        _ = try tree.addExternalTexture(gpa, r2, 2, .{
+            .cmd = .{ .stream = sid, .dst = fx_moved, .alpha_layout = .rgb_left_alpha_right, .blend_mode = .plus },
+            .frame_gen = 2,
+        });
+        const d2 = try tracker.compute(gpa, &tree, viewport);
+        try plan.buildIntoWithCaps(gpa, &tree, d2, viewport, 1.0, PresentCaps.basic_overlay);
+        try std.testing.expectEqual(ExternalCompositeMode.present_overlay, plan.external_slots[0].mode);
+        try std.testing.expect(!plan.ui_dirty);
+        try std.testing.expect(plan.canSkipUiRaster());
+        try std.testing.expect(plan.damage.hasAny());
+
+        // Remove overlay: still no ui_dirty, overlay_removed_present == true, canSkipUiRaster == true.
+        tree.clear();
+        const r3 = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, r3, 1, .{ .dl = dl, .local_bounds = viewport, .dl_gen = 1 });
+        const d3 = try tracker.compute(gpa, &tree, viewport);
+        try plan.buildIntoWithCaps(gpa, &tree, d3, viewport, 1.0, PresentCaps.basic_overlay);
+        try std.testing.expect(!plan.ui_dirty);
+        try std.testing.expect(plan.overlay_removed_present);
+        try std.testing.expect(plan.canSkipUiRaster());
+    }
+
+    // 2. All 6 degradation triggers -> .inline_dl.
+    // (a) opacity < 1.0
+    {
+        var tree: LayerTree = .{};
+        defer tree.deinit(gpa);
+        var tracker: DamageTracker = .{};
+        defer tracker.deinit(gpa);
+        const root = try tree.addRoot(gpa);
+        const op = try tree.addOpacity(gpa, root, 1, 0.5);
+        _ = try tree.addExternalTexture(gpa, op, 2, .{ .cmd = .{ .stream = sid, .dst = fx_rect, .alpha_layout = .alpha_left_rgb_right }, .frame_gen = 1 });
+        const dmg = try tracker.compute(gpa, &tree, viewport);
+        var plan = try CompositePlan.build(gpa, &tree, dmg, viewport, 1.0);
+        defer plan.deinit(gpa);
+        try std.testing.expectEqual(ExternalCompositeMode.inline_dl, plan.external_slots[0].mode);
+    }
+    // (b) non-axis-aligned rotation
+    {
+        var tree: LayerTree = .{};
+        defer tree.deinit(gpa);
+        var tracker: DamageTracker = .{};
+        defer tracker.deinit(gpa);
+        const root = try tree.addRoot(gpa);
+        const tr = try tree.addTransform(gpa, root, 1, .{ .xf = .{ .rotation_deg = 15 }, .pivot_w = 100, .pivot_h = 75 });
+        _ = try tree.addExternalTexture(gpa, tr, 2, .{ .cmd = .{ .stream = sid, .dst = fx_rect, .alpha_layout = .rgb_top_alpha_bottom }, .frame_gen = 1 });
+        const dmg = try tracker.compute(gpa, &tree, viewport);
+        var plan = try CompositePlan.build(gpa, &tree, dmg, viewport, 1.0);
+        defer plan.deinit(gpa);
+        try std.testing.expectEqual(ExternalCompositeMode.inline_dl, plan.external_slots[0].mode);
+    }
+    // (c) nested rounded-rect clip
+    {
+        var tree: LayerTree = .{};
+        defer tree.deinit(gpa);
+        var tracker: DamageTracker = .{};
+        defer tracker.deinit(gpa);
+        const root = try tree.addRoot(gpa);
+        const c1 = try tree.addClipRRect(gpa, root, 1, .{ .rect = viewport, .radii = geom.CornerRadii.all(12) });
+        const c2 = try tree.addClipRRect(gpa, c1, 2, .{ .rect = fx_rect, .radii = geom.CornerRadii.all(8) });
+        _ = try tree.addExternalTexture(gpa, c2, 3, .{ .cmd = .{ .stream = sid, .dst = fx_rect, .alpha_layout = .premul_rgba }, .frame_gen = 1 });
+        const dmg = try tracker.compute(gpa, &tree, viewport);
+        var plan = try CompositePlan.build(gpa, &tree, dmg, viewport, 1.0);
+        defer plan.deinit(gpa);
+        try std.testing.expectEqual(ExternalCompositeMode.inline_dl, plan.external_slots[0].mode);
+    }
+    // (d) overlapping upper UI + transition present_overlay <-> inline_dl sets ui_dirty
+    {
+        var tree: LayerTree = .{};
+        defer tree.deinit(gpa);
+        var tracker: DamageTracker = .{};
+        defer tracker.deinit(gpa);
+        var plan: CompositePlan = .{};
+        defer plan.deinit(gpa);
+
+        const r1 = try tree.addRoot(gpa);
+        _ = try tree.addExternalTexture(gpa, r1, 1, .{ .cmd = .{ .stream = sid, .dst = fx_rect, .alpha_layout = .straight_rgba }, .frame_gen = 1 });
+        const d1 = try tracker.compute(gpa, &tree, viewport);
+        try plan.buildInto(gpa, &tree, d1, viewport, 1.0);
+        try std.testing.expectEqual(ExternalCompositeMode.present_overlay, plan.external_slots[0].mode);
+
+        tree.clear();
+        const r2 = try tree.addRoot(gpa);
+        _ = try tree.addExternalTexture(gpa, r2, 1, .{ .cmd = .{ .stream = sid, .dst = fx_rect, .alpha_layout = .straight_rgba }, .frame_gen = 2 });
+        _ = try tree.addDisplayList(gpa, r2, 2, .{ .dl = dl, .local_bounds = .{ .x = 150, .y = 100, .w = 40, .h = 40 }, .dl_gen = 1 });
+        const d2 = try tracker.compute(gpa, &tree, viewport);
+        try plan.buildInto(gpa, &tree, d2, viewport, 1.0);
+        try std.testing.expectEqual(ExternalCompositeMode.inline_dl, plan.external_slots[0].mode);
+        try std.testing.expect(plan.ui_dirty);
+    }
+    // (e) unsupported blend mode in PresentCaps
+    {
+        var tree: LayerTree = .{};
+        defer tree.deinit(gpa);
+        var tracker: DamageTracker = .{};
+        defer tracker.deinit(gpa);
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addExternalTexture(gpa, root, 1, .{ .cmd = .{ .stream = sid, .dst = fx_rect, .alpha_layout = .rgb_left_alpha_right, .blend_mode = .multiply }, .frame_gen = 1 });
+        const dmg = try tracker.compute(gpa, &tree, viewport);
+        var plan = try CompositePlan.buildWithCaps(gpa, &tree, dmg, viewport, 1.0, PresentCaps.basic_overlay);
+        defer plan.deinit(gpa);
+        try std.testing.expectEqual(ExternalCompositeMode.inline_dl, plan.external_slots[0].mode);
+    }
+    // (f) > MAX_PRESENT_OVERLAY_SLOTS (4)
+    {
+        var tree: LayerTree = .{};
+        defer tree.deinit(gpa);
+        var tracker: DamageTracker = .{};
+        defer tracker.deinit(gpa);
+        const root = try tree.addRoot(gpa);
+        for (0..MAX_PRESENT_OVERLAY_SLOTS + 1) |i| {
+            const x: f32 = @floatFromInt(i * 100);
+            _ = try tree.addExternalTexture(gpa, root, @intCast(i + 1), .{
+                .cmd = .{ .stream = ext.ExternalStreamId.pack(@intCast(i + 1), 1), .dst = .{ .x = x, .y = 10, .w = 80, .h = 60 }, .alpha_layout = .rgb_left_alpha_right },
+                .frame_gen = 1,
+            });
+        }
+        const dmg = try tracker.compute(gpa, &tree, viewport);
+        var plan = try CompositePlan.build(gpa, &tree, dmg, viewport, 1.0);
+        defer plan.deinit(gpa);
+        for (0..MAX_PRESENT_OVERLAY_SLOTS) |i| {
+            try std.testing.expectEqual(ExternalCompositeMode.present_overlay, plan.external_slots[i].mode);
+        }
+        try std.testing.expectEqual(ExternalCompositeMode.inline_dl, plan.external_slots[MAX_PRESENT_OVERLAY_SLOTS].mode);
+    }
+
+    // 3. FailingAllocator OOM safety on buildIntoWithCaps.
+    {
+        var tree: LayerTree = .{};
+        defer tree.deinit(gpa);
+        var tracker: DamageTracker = .{};
+        defer tracker.deinit(gpa);
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = dl, .local_bounds = viewport, .dl_gen = 1 });
+        _ = try tree.addExternalTexture(gpa, root, 2, .{ .cmd = .{ .stream = sid, .dst = fx_rect, .alpha_layout = .rgb_left_alpha_right }, .frame_gen = 1 });
+        const dmg = try tracker.compute(gpa, &tree, viewport);
+        var fail_idx: usize = 0;
+        while (fail_idx < 16) : (fail_idx += 1) {
+            var oom_plan: CompositePlan = .{};
+            defer oom_plan.deinit(gpa);
+            var oom_alloc = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
+            oom_plan.buildIntoWithCaps(oom_alloc.allocator(), &tree, dmg, viewport, 1.0, PresentCaps.basic_overlay) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                continue;
+            };
+            break;
+        }
+    }
 }

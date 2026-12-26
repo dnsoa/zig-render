@@ -524,6 +524,164 @@ fn sceneNv12VideoAndHud(gpa: std.mem.Allocator, io: std.Io, engine: *zr.Engine, 
     };
 }
 
+fn sceneAlphaSplitOverlay(gpa: std.mem.Allocator, io: std.Io, engine: *zr.Engine, offscreen: *zr.MetalOffscreenTarget) !fmt.SceneCapture {
+    var ext_reg = zr.ExternalTextureRegistry.init(gpa, io);
+    defer ext_reg.deinit();
+    const stream = try ext_reg.register();
+    defer ext_reg.unregister(stream);
+
+    const FW: usize = 64;
+    const FH: usize = 32;
+    var y_buf: [FW * FH]u8 = undefined;
+    var uv_buf: [FW * (FH / 2)]u8 = undefined;
+    for (0..FH) |yy| {
+        for (0..FW) |xx| {
+            if (xx < FW / 2) {
+                y_buf[yy * FW + xx] = 63;
+            } else {
+                y_buf[yy * FW + xx] = if (xx >= (FW * 3) / 4) 235 else 16;
+            }
+        }
+    }
+    for (0..(FH / 2)) |uy| {
+        for (0..(FW / 2)) |ux| {
+            const off = uy * FW + ux * 2;
+            if (ux * 2 < FW / 2) {
+                uv_buf[off] = 102;
+                uv_buf[off + 1] = 240;
+            } else {
+                uv_buf[off] = 128;
+                uv_buf[off + 1] = 128;
+            }
+        }
+    }
+    var surf = try TestIosurface.initNv12(FW, FH, &y_buf, FW, &uv_buf, FW);
+    defer surf.deinit();
+
+    const fx_box = zr.Rect{ .x = 40, .y = 30, .w = 240, .h = 140 };
+    var bg_rec = zr.Recorder.init(gpa, SCENE_VP);
+    defer bg_rec.deinit();
+    try bg_rec.fillRect(SCENE_VP, zr.Color.hex(0x0F172A));
+    var bg_dl = try bg_rec.finish();
+    defer bg_dl.release();
+
+    var tree: zr.LayerTree = .{};
+    defer tree.deinit(gpa);
+    var tracker: zr.DamageTracker = .{};
+    defer tracker.deinit(gpa);
+
+    if (!ext_reg.publish(stream, .{
+        .width = FW,
+        .height = FH,
+        .color_space = .{ .matrix = .bt709, .range = .limited },
+        .buffer = .{ .iosurface = .{ .surface = surf.handle.?, .format = .nv12 } },
+        .release = noOpRelease,
+    })) return error.PublishFailed;
+
+    const root = try tree.addRoot(gpa);
+    _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = bg_dl, .local_bounds = SCENE_VP, .dl_gen = 1 });
+    _ = try tree.addExternalTexture(gpa, root, 2, .{
+        .cmd = .{ .stream = stream, .dst = fx_box, .alpha_layout = .rgb_left_alpha_right, .blend_mode = .screen },
+        .frame_gen = ext_reg.frameGen(stream),
+    });
+
+    const dmg = try tracker.compute(gpa, &tree, SCENE_VP);
+    var plan = try zr.CompositePlan.build(gpa, &tree, dmg, SCENE_VP, 1.0);
+    defer plan.deinit(gpa);
+    if (!engine.presentPlan(9, offscreen.presentTarget(), @intCast(SCENE_W), @intCast(SCENE_H), 1, &plan, &ext_reg)) {
+        return error.PresentFailed;
+    }
+    ext_reg.onFramePresented(9, 1);
+    const rgba = try gpa.alloc(u8, SCENE_W * SCENE_H * 4);
+    errdefer gpa.free(rgba);
+    if (!offscreen.readRgba(rgba)) return error.ReadbackFailed;
+    engine.destroyWindow(9);
+    return .{ .name = "alpha_split_overlay_screen", .width = SCENE_W, .height = SCENE_H, .rgba = rgba };
+}
+
+fn sceneAlphaSplitInlineDl(gpa: std.mem.Allocator, io: std.Io, engine: *zr.Engine, offscreen: *zr.MetalOffscreenTarget) !fmt.SceneCapture {
+    var ext_reg = zr.ExternalTextureRegistry.init(gpa, io);
+    defer ext_reg.deinit();
+    const stream = try ext_reg.register();
+    defer ext_reg.unregister(stream);
+
+    const FW: usize = 64;
+    const FH: usize = 32;
+    var y_buf: [FW * FH]u8 = undefined;
+    var uv_buf: [FW * (FH / 2)]u8 = undefined;
+    for (0..FH) |yy| {
+        for (0..FW) |xx| {
+            if (xx >= FW / 2) {
+                y_buf[yy * FW + xx] = 173;
+            } else {
+                y_buf[yy * FW + xx] = if (xx >= FW / 4) 235 else 16;
+            }
+        }
+    }
+    for (0..(FH / 2)) |uy| {
+        for (0..(FW / 2)) |ux| {
+            const off = uy * FW + ux * 2;
+            if (ux * 2 >= FW / 2) {
+                uv_buf[off] = 42;
+                uv_buf[off + 1] = 26;
+            } else {
+                uv_buf[off] = 128;
+                uv_buf[off + 1] = 128;
+            }
+        }
+    }
+    var surf = try TestIosurface.initNv12(FW, FH, &y_buf, FW, &uv_buf, FW);
+    defer surf.deinit();
+
+    const fx_box = zr.Rect{ .x = 40, .y = 30, .w = 240, .h = 140 };
+    const hud_rect = zr.Rect{ .x = 120, .y = 60, .w = 140, .h = 80 };
+    var bg_rec = zr.Recorder.init(gpa, SCENE_VP);
+    defer bg_rec.deinit();
+    try bg_rec.fillRect(SCENE_VP, zr.Color.hex(0x0F172A));
+    var bg_dl = try bg_rec.finish();
+    defer bg_dl.release();
+
+    var hud_rec = zr.Recorder.init(gpa, hud_rect);
+    defer hud_rec.deinit();
+    try hud_rec.fillRect(hud_rect, zr.Color.rgba(1.0, 1.0, 1.0, 0.5));
+    var hud_dl = try hud_rec.finish();
+    defer hud_dl.release();
+
+    var tree: zr.LayerTree = .{};
+    defer tree.deinit(gpa);
+    var tracker: zr.DamageTracker = .{};
+    defer tracker.deinit(gpa);
+
+    if (!ext_reg.publish(stream, .{
+        .width = FW,
+        .height = FH,
+        .color_space = .{ .matrix = .bt709, .range = .limited },
+        .buffer = .{ .iosurface = .{ .surface = surf.handle.?, .format = .nv12 } },
+        .release = noOpRelease,
+    })) return error.PublishFailed;
+
+    const root = try tree.addRoot(gpa);
+    _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = bg_dl, .local_bounds = SCENE_VP, .dl_gen = 1 });
+    _ = try tree.addExternalTexture(gpa, root, 2, .{
+        .cmd = .{ .stream = stream, .dst = fx_box, .alpha_layout = .alpha_left_rgb_right },
+        .frame_gen = ext_reg.frameGen(stream),
+    });
+    _ = try tree.addDisplayList(gpa, root, 3, .{ .dl = hud_dl, .local_bounds = hud_rect, .dl_gen = 1 });
+
+    const dmg = try tracker.compute(gpa, &tree, SCENE_VP);
+    var plan = try zr.CompositePlan.build(gpa, &tree, dmg, SCENE_VP, 1.0);
+    defer plan.deinit(gpa);
+    if (!engine.presentPlan(10, offscreen.presentTarget(), @intCast(SCENE_W), @intCast(SCENE_H), 1, &plan, &ext_reg)) {
+        return error.PresentFailed;
+    }
+    ext_reg.onFramePresented(10, 1);
+    const rgba = try gpa.alloc(u8, SCENE_W * SCENE_H * 4);
+    errdefer gpa.free(rgba);
+    if (!offscreen.readRgba(rgba)) return error.ReadbackFailed;
+    engine.destroyWindow(10);
+    return .{ .name = "alpha_split_inline_dl", .width = SCENE_W, .height = SCENE_H, .rgba = rgba };
+}
+
 fn sceneNv12CoverNestedClipAndRotation(gpa: std.mem.Allocator, io: std.Io, engine: *zr.Engine, offscreen: *zr.MetalOffscreenTarget) !fmt.SceneCapture {
     var ext_reg = zr.ExternalTextureRegistry.init(gpa, io);
     defer ext_reg.deinit();
@@ -1035,6 +1193,8 @@ pub fn main(init: std.process.Init) !void {
     try scenes.append(gpa, try sceneNv12VideoAndHud(gpa, io, &engine, &offscreen));
     try scenes.append(gpa, try sceneNv12CoverNestedClipAndRotation(gpa, io, &engine, &offscreen));
     try scenes.append(gpa, try sceneTextureQuadFitModes(gpa, &engine, &offscreen));
+    try scenes.append(gpa, try sceneAlphaSplitOverlay(gpa, io, &engine, &offscreen));
+    try scenes.append(gpa, try sceneAlphaSplitInlineDl(gpa, io, &engine, &offscreen));
 
     const benches = [_]fmt.BenchCapture{
         try bench200Cards(gpa, io, &engine),

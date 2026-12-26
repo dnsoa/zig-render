@@ -914,6 +914,10 @@ const kPlanarFragmentBody: [:0]const u8 =
     \\uniform float u_sdr_white_nits;
     \\uniform float u_max_headroom;
     \\uniform float u_p010_scale;
+    \\uniform int u_alpha_layout;
+    \\uniform vec4 u_rgb_rect;
+    \\uniform vec4 u_alpha_rect;
+    \\uniform vec2 u_tex_size;
     \\uniform sampler2D u_tex0;
     \\uniform sampler2D u_tex1;
     \\
@@ -960,29 +964,69 @@ const kPlanarFragmentBody: [:0]const u8 =
     \\  if (u_rotation == 90) uv = vec2(u0.y, 1.0 - u0.x);
     \\  else if (u_rotation == 180) uv = vec2(1.0 - u0.x, 1.0 - u0.y);
     \\  else if (u_rotation == 270) uv = vec2(1.0 - u0.y, u0.x);
+    \\  bool is_split = (u_alpha_layout >= 1 && u_alpha_layout <= 4);
+    \\  vec2 tsz = max(u_tex_size, vec2(1.0));
+    \\  vec2 uv_rgb = uv;
+    \\  vec2 uv_chroma = uv;
+    \\  vec2 uv_a = uv;
+    \\  if (is_split) {
+    \\    vec2 h0 = min(vec2(0.5) / tsz, u_rgb_rect.zw * 0.5);
+    \\    vec2 hc = min(vec2(1.0) / tsz, u_rgb_rect.zw * 0.5);
+    \\    vec2 ha = min(vec2(0.5) / tsz, u_alpha_rect.zw * 0.5);
+    \\    uv_rgb = clamp(u_rgb_rect.xy + uv * u_rgb_rect.zw, u_rgb_rect.xy + h0, u_rgb_rect.xy + u_rgb_rect.zw - h0);
+    \\    uv_chroma = clamp(u_rgb_rect.xy + uv * u_rgb_rect.zw, u_rgb_rect.xy + hc, u_rgb_rect.xy + u_rgb_rect.zw - hc);
+    \\    uv_a = clamp(u_alpha_rect.xy + uv * u_alpha_rect.zw, u_alpha_rect.xy + ha, u_alpha_rect.xy + u_alpha_rect.zw - ha);
+    \\  }
     \\  if (u_mode == 0) {
-    \\    vec4 c = texture(u_tex0, uv);
+    \\    vec4 c = texture(u_tex0, uv_rgb);
+    \\    if (u_alpha_layout == 5) {
+    \\      float a_in = clamp(c.a, 0.0, 1.0);
+    \\      vec3 raw_pm = (u_swizzle_rb != 0) ? c.bgr : c.rgb;
+    \\      if (u_src_primaries <= 1 && u_dst_primaries <= 1 && u_src_transfer == 0 && u_dst_transfer == 0 && u_max_headroom <= 1.001) {
+    \\        out_color = vec4(raw_pm * cov, a_in * cov);
+    \\        return;
+    \\      }
+    \\      vec3 straight = (a_in > 1e-5) ? (raw_pm / a_in) : vec3(0.0);
+    \\      vec3 mapped_pm = zrMapVideoColor(straight, u_src_primaries, u_src_transfer, u_dst_primaries, u_dst_transfer, u_sdr_white_nits, u_max_headroom);
+    \\      float a = a_in * cov;
+    \\      out_color = vec4(mapped_pm * a, a);
+    \\      return;
+    \\    }
     \\    vec3 raw_rgb = (u_swizzle_rb != 0) ? c.bgr : c.rgb;
     \\    vec3 mapped = zrMapVideoColor(raw_rgb, u_src_primaries, u_src_transfer, u_dst_primaries, u_dst_transfer, u_sdr_white_nits, u_max_headroom);
-    \\    float a = clamp(c.a, 0.0, 1.0) * cov;
+    \\    float a_src = c.a;
+    \\    if (is_split) {
+    \\      vec4 ca = texture(u_tex0, uv_a);
+    \\      a_src = (u_swizzle_rb != 0) ? ca.b : ca.r;
+    \\    }
+    \\    float a = clamp(a_src, 0.0, 1.0) * cov;
     \\    out_color = vec4(mapped * a, a);
     \\    return;
     \\  }
     \\  float y = 0.0;
     \\  float cb = 0.0;
     \\  float cr = 0.0;
+    \\  float alpha_sample = 1.0;
     \\  if (u_mode == 3) {
-    \\    float y10 = texture(u_tex0, uv).r * u_p010_scale;
-    \\    vec2 uv10 = texture(u_tex1, uv).rg * u_p010_scale;
+    \\    float y10 = texture(u_tex0, uv_rgb).r * u_p010_scale;
+    \\    vec2 uv10 = texture(u_tex1, uv_chroma).rg * u_p010_scale;
     \\    y = (u_full_range == 0) ? ((y10 - 64.0) / 876.0) : (y10 / 1023.0);
     \\    cb = (u_full_range == 0) ? ((uv10.x - 512.0) / 896.0) : ((uv10.x - 512.0) / 1023.0);
     \\    cr = (u_full_range == 0) ? ((uv10.y - 512.0) / 896.0) : ((uv10.y - 512.0) / 1023.0);
+    \\    if (is_split) {
+    \\      float a10 = texture(u_tex0, uv_a).r * u_p010_scale;
+    \\      alpha_sample = clamp((u_full_range == 0) ? ((a10 - 64.0) / 876.0) : (a10 / 1023.0), 0.0, 1.0);
+    \\    }
     \\  } else {
-    \\    float y_raw = texture(u_tex0, uv).r;
-    \\    vec2 uv_raw = texture(u_tex1, uv).rg;
+    \\    float y_raw = texture(u_tex0, uv_rgb).r;
+    \\    vec2 uv_raw = texture(u_tex1, uv_chroma).rg;
     \\    y = (u_full_range == 0) ? (y_raw - (16.0 / 255.0)) * (255.0 / 219.0) : y_raw;
     \\    cb = (u_full_range == 0) ? (uv_raw.x - (128.0 / 255.0)) * (255.0 / 224.0) : (uv_raw.x - (128.0 / 255.0));
     \\    cr = (u_full_range == 0) ? (uv_raw.y - (128.0 / 255.0)) * (255.0 / 224.0) : (uv_raw.y - (128.0 / 255.0));
+    \\    if (is_split) {
+    \\      float a_raw = texture(u_tex0, uv_a).r;
+    \\      alpha_sample = clamp((u_full_range == 0) ? (a_raw - (16.0 / 255.0)) * (255.0 / 219.0) : a_raw, 0.0, 1.0);
+    \\    }
     \\  }
     \\  vec3 rgb = (u_color_matrix == 1)
     \\    ? vec3(y + 1.402 * cr, y - 0.344136 * cb - 0.714136 * cr, y + 1.772 * cb)
@@ -991,7 +1035,8 @@ const kPlanarFragmentBody: [:0]const u8 =
     \\        : vec3(y + 1.5748 * cr, y - 0.187324 * cb - 0.468124 * cr, y + 1.8556 * cb));
     \\  rgb = clamp(rgb, vec3(0.0), vec3(1.0));
     \\  vec3 mapped = zrMapVideoColor(rgb, u_src_primaries, u_src_transfer, u_dst_primaries, u_dst_transfer, u_sdr_white_nits, u_max_headroom);
-    \\  out_color = vec4(mapped * cov, cov);
+    \\  float final_a = alpha_sample * cov;
+    \\  out_color = vec4(mapped * final_a, final_a);
     \\}
 ;
 
@@ -1017,6 +1062,10 @@ const kExternalOesFragmentEssl300: [:0]const u8 =
     \\uniform int u_dst_transfer;
     \\uniform float u_sdr_white_nits;
     \\uniform float u_max_headroom;
+    \\uniform int u_alpha_layout;
+    \\uniform vec4 u_rgb_rect;
+    \\uniform vec4 u_alpha_rect;
+    \\uniform vec2 u_tex_size;
     \\uniform samplerExternalOES u_ext_tex;
     \\
 ++ kColorMathGlsl ++
@@ -1046,9 +1095,25 @@ const kExternalOesFragmentEssl300: [:0]const u8 =
     \\  if (u_rotation == 90) uv = vec2(u0.y, 1.0 - u0.x);
     \\  else if (u_rotation == 180) uv = vec2(1.0 - u0.x, 1.0 - u0.y);
     \\  else if (u_rotation == 270) uv = vec2(1.0 - u0.y, u0.x);
-    \\  vec4 c = texture(u_ext_tex, uv);
+    \\  bool is_split = (u_alpha_layout >= 1 && u_alpha_layout <= 4);
+    \\  vec2 tsz = max(u_tex_size, vec2(1.0));
+    \\  vec2 uv_rgb = uv;
+    \\  vec2 uv_a = uv;
+    \\  if (is_split) {
+    \\    vec2 h0 = min(vec2(0.5) / tsz, u_rgb_rect.zw * 0.5);
+    \\    vec2 ha = min(vec2(0.5) / tsz, u_alpha_rect.zw * 0.5);
+    \\    uv_rgb = clamp(u_rgb_rect.xy + uv * u_rgb_rect.zw, u_rgb_rect.xy + h0, u_rgb_rect.xy + u_rgb_rect.zw - h0);
+    \\    uv_a = clamp(u_alpha_rect.xy + uv * u_alpha_rect.zw, u_alpha_rect.xy + ha, u_alpha_rect.xy + u_alpha_rect.zw - ha);
+    \\  }
+    \\  vec4 c = texture(u_ext_tex, uv_rgb);
+    \\  if (u_alpha_layout == 5) {
+    \\    float a_in = clamp(c.a, 0.0, 1.0);
+    \\    out_color = vec4(c.rgb * cov, a_in * cov);
+    \\    return;
+    \\  }
     \\  vec3 mapped = zrMapVideoColor(c.rgb, u_src_primaries, u_src_transfer, u_dst_primaries, u_dst_transfer, u_sdr_white_nits, u_max_headroom);
-    \\  float a = clamp(c.a, 0.0, 1.0) * cov;
+    \\  float a_src = is_split ? texture(u_ext_tex, uv_a).r : c.a;
+    \\  float a = clamp(a_src, 0.0, 1.0) * cov;
     \\  out_color = vec4(mapped * a, a);
     \\}
 ;
@@ -1073,6 +1138,10 @@ const ProgramUniforms = struct {
     u_sdr_white_nits: i32 = -1,
     u_max_headroom: i32 = -1,
     u_p010_scale: i32 = -1,
+    u_alpha_layout: i32 = -1,
+    u_rgb_rect: i32 = -1,
+    u_alpha_rect: i32 = -1,
+    u_tex_size: i32 = -1,
     u_tex0: i32 = -1,
     u_tex1: i32 = -1,
 };
@@ -1134,6 +1203,10 @@ fn compileProgram(gl: GlProcs, vs_src: [:0]const u8, fs_src: [:0]const u8) ?Prog
         .u_sdr_white_nits = gl.getUniformLocation(prog, "u_sdr_white_nits"),
         .u_max_headroom = gl.getUniformLocation(prog, "u_max_headroom"),
         .u_p010_scale = gl.getUniformLocation(prog, "u_p010_scale"),
+        .u_alpha_layout = gl.getUniformLocation(prog, "u_alpha_layout"),
+        .u_rgb_rect = gl.getUniformLocation(prog, "u_rgb_rect"),
+        .u_alpha_rect = gl.getUniformLocation(prog, "u_alpha_rect"),
+        .u_tex_size = gl.getUniformLocation(prog, "u_tex_size"),
         .u_tex0 = blk: {
             const loc = gl.getUniformLocation(prog, "u_tex0");
             break :blk if (loc >= 0) loc else gl.getUniformLocation(prog, "u_ext_tex");
@@ -1755,7 +1828,20 @@ pub const GlesVideoCompositor = struct {
             }
         }
 
+        gl.blendEquation(GlProcs.GL_FUNC_ADD);
+        gl.blendFuncSeparate(GlProcs.GL_ONE, GlProcs.GL_ONE_MINUS_SRC_ALPHA, GlProcs.GL_ONE, GlProcs.GL_ONE_MINUS_SRC_ALPHA);
         drawBackingOverlay(gl, self.planar.?, backing_gl_tex, fw, fh, backing_is_linear, quad_pipeline);
+
+        for (slots) |slot| {
+            if (slot.mode != .present_overlay) continue;
+            const acq = reg.acquireForPresent(slot.cmd.stream, window_id, present_seq) orelse continue;
+            switch (slot.cmd.blend_mode) {
+                .plus => gl.blendFuncSeparate(GlProcs.GL_ONE, GlProcs.GL_ONE, GlProcs.GL_ONE, GlProcs.GL_ONE),
+                .screen => gl.blendFuncSeparate(GlProcs.GL_ONE, GlProcs.GL_ONE_MINUS_SRC_COLOR, GlProcs.GL_ONE, GlProcs.GL_ONE_MINUS_SRC_ALPHA),
+                else => gl.blendFuncSeparate(GlProcs.GL_ONE, GlProcs.GL_ONE_MINUS_SRC_ALPHA, GlProcs.GL_ONE, GlProcs.GL_ONE_MINUS_SRC_ALPHA),
+            }
+            self.drawExternalQuadClip(gl, egl, egl_display, acq.frame, slot, slot.clip_rrect, quad_pipeline, paint_scale, fw, fh, reg);
+        }
 
         if (use_linear_comp) {
             gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, target_fbo);
@@ -1903,6 +1989,19 @@ pub const GlesVideoCompositor = struct {
         return true;
     }
 
+    fn setAlphaUniforms(gl: GlProcs, p: ProgramUniforms, slot: compositor.PlannedExternalSlot, frame: ext.ExternalFrame) void {
+        const is_overlay = slot.mode == .present_overlay and slot.cmd.alpha_layout != .none;
+        const layout_i: i32 = if (is_overlay) @intCast(@backingInt(slot.cmd.alpha_layout)) else 0;
+        const rects: geom.ExternalAlphaLayout.ResolvedRects = if (is_overlay)
+            slot.cmd.alpha_layout.resolveRects(slot.cmd.rgb_rect_norm, slot.cmd.alpha_rect_norm)
+        else
+            .{ .rgb = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .alpha = .{ .x = 0, .y = 0, .w = 1, .h = 1 } };
+        if (p.u_alpha_layout >= 0) gl.uniform1i(p.u_alpha_layout, layout_i);
+        if (p.u_rgb_rect >= 0) gl.uniform4f(p.u_rgb_rect, rects.rgb.x, rects.rgb.y, rects.rgb.w, rects.rgb.h);
+        if (p.u_alpha_rect >= 0) gl.uniform4f(p.u_alpha_rect, rects.alpha.x, rects.alpha.y, rects.alpha.w, rects.alpha.h);
+        if (p.u_tex_size >= 0) gl.uniform2f(p.u_tex_size, @floatFromInt(@max(frame.width, 1)), @floatFromInt(@max(frame.height, 1)));
+    }
+
     fn drawExternalQuadClip(
         self: *GlesVideoCompositor,
         gl: GlProcs,
@@ -1978,7 +2077,7 @@ pub const GlesVideoCompositor = struct {
 
                 gl.activeTexture(GlProcs.GL_TEXTURE0);
                 gl.bindTexture(GlProcs.GL_TEXTURE_EXTERNAL_OES, imp.tex0);
-                bindOesUniformsAndDraw(gl, oes_prog, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, rot, mir, frame.color_space, pipeline);
+                bindOesUniformsAndDraw(gl, oes_prog, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, rot, mir, frame.color_space, pipeline, slot, frame);
                 gl.bindTexture(GlProcs.GL_TEXTURE_EXTERNAL_OES, 0);
             },
             .ahardware_buffer => |ahb| {
@@ -2014,7 +2113,7 @@ pub const GlesVideoCompositor = struct {
 
                 gl.activeTexture(GlProcs.GL_TEXTURE0);
                 gl.bindTexture(GlProcs.GL_TEXTURE_EXTERNAL_OES, imp.tex0);
-                bindOesUniformsAndDraw(gl, oes_prog, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, rot, mir, frame.color_space, pipeline);
+                bindOesUniformsAndDraw(gl, oes_prog, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, rot, mir, frame.color_space, pipeline, slot, frame);
                 gl.bindTexture(GlProcs.GL_TEXTURE_EXTERNAL_OES, 0);
             },
             .dxgi_shared => |dxgi| {
@@ -2080,15 +2179,15 @@ pub const GlesVideoCompositor = struct {
                     gl.bindTexture(GlProcs.GL_TEXTURE_2D, imp.tex1);
                     const mode: i32 = if (dxgi.format == .p010) 3 else 1;
                     const p010_scale: f32 = if (dxgi.format == .p010) (65535.0 / 64.0) else 1.0;
-                    bindPlanarUniformsAndDraw(gl, p, mode, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, cm, fr, rot, mir, 0, frame.color_space, pipeline, p010_scale);
+                    bindPlanarUniformsAndDraw(gl, p, mode, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, cm, fr, rot, mir, 0, frame.color_space, pipeline, p010_scale, slot, frame);
                 } else {
                     gl.activeTexture(GlProcs.GL_TEXTURE0);
                     gl.bindTexture(GlProcs.GL_TEXTURE_2D, imp.tex0);
-                    bindPlanarUniformsAndDraw(gl, p, 0, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, cm, fr, rot, mir, 0, frame.color_space, pipeline, 1.0);
+                    bindPlanarUniformsAndDraw(gl, p, 0, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, cm, fr, rot, mir, 0, frame.color_space, pipeline, 1.0, slot, frame);
                 }
             },
             .cpu => |cpu| {
-                self.drawCpuQuad(gl, cpu, frame.width, frame.height, filter, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, cm, fr, rot, mir, frame.color_space, pipeline);
+                self.drawCpuQuad(gl, cpu, frame.width, frame.height, filter, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, cm, fr, rot, mir, frame.color_space, pipeline, slot, frame);
             },
             .iosurface => {},
         }
@@ -2171,6 +2270,8 @@ pub const GlesVideoCompositor = struct {
         mir: i32,
         src_cs: geom.ColorSpace,
         pipeline: geom.ColorPipeline,
+        slot: compositor.PlannedExternalSlot,
+        frame: ext.ExternalFrame,
     ) void {
         if (cpu.planes[0].len == 0 or w == 0 or h == 0) return;
         const p = self.planar.?;
@@ -2205,7 +2306,7 @@ pub const GlesVideoCompositor = struct {
                 gl.pixelStorei(GlProcs.GL_UNPACK_ROW_LENGTH, if (cpu.strides[1] > uv_w * 2) @intCast(cpu.strides[1] / 2) else 0);
                 gl.texImage2D(GlProcs.GL_TEXTURE_2D, 0, @intCast(GlProcs.GL_RG8), @intCast(uv_w), @intCast(uv_h), 0, GlProcs.GL_RG, GlProcs.GL_UNSIGNED_BYTE, cpu.planes[1].ptr);
 
-                bindPlanarUniformsAndDraw(gl, p, 1, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, cm, fr, rot, mir, 0, src_cs, pipeline, 1.0);
+                bindPlanarUniformsAndDraw(gl, p, 1, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, cm, fr, rot, mir, 0, src_cs, pipeline, 1.0, slot, frame);
             },
             .p010 => {
                 if (cpu.planes[1].len == 0 or w < 2 or h < 2) return;
@@ -2232,7 +2333,7 @@ pub const GlesVideoCompositor = struct {
                 setupTex2DParams(gl, filter);
                 if (!uploadP010PlaneF16(gl, GlProcs.GL_RG16F, GlProcs.GL_RG, 2, uv_w, uv_h, cpu.planes[1], cpu.strides[1])) return;
 
-                bindPlanarUniformsAndDraw(gl, p, 3, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, cm, fr, rot, mir, 0, src_cs, pipeline, 1.0);
+                bindPlanarUniformsAndDraw(gl, p, 3, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, cm, fr, rot, mir, 0, src_cs, pipeline, 1.0, slot, frame);
             },
             .rgba8, .bgra8 => {
                 var t0: u32 = 0;
@@ -2250,7 +2351,7 @@ pub const GlesVideoCompositor = struct {
                 const swizzle_rb: i32 = if (cpu.format == .bgra8 and !use_bgra_ext) 1 else 0;
                 gl.texImage2D(GlProcs.GL_TEXTURE_2D, 0, internal_fmt, @intCast(w), @intCast(h), 0, src_fmt, GlProcs.GL_UNSIGNED_BYTE, cpu.planes[0].ptr);
 
-                bindPlanarUniformsAndDraw(gl, p, 0, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, cm, fr, rot, mir, swizzle_rb, src_cs, pipeline, 1.0);
+                bindPlanarUniformsAndDraw(gl, p, 0, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, cm, fr, rot, mir, swizzle_rb, src_cs, pipeline, 1.0, slot, frame);
             },
             .rgba16f => {
                 var t0: u32 = 0;
@@ -2264,7 +2365,7 @@ pub const GlesVideoCompositor = struct {
                 gl.pixelStorei(GlProcs.GL_UNPACK_ROW_LENGTH, if (cpu.strides[0] > w * 8 and cpu.strides[0] % 8 == 0) @intCast(cpu.strides[0] / 8) else 0);
                 gl.texImage2D(GlProcs.GL_TEXTURE_2D, 0, @intCast(GlProcs.GL_RGBA16F), @intCast(w), @intCast(h), 0, GlProcs.GL_RGBA, GlProcs.GL_HALF_FLOAT, cpu.planes[0].ptr);
 
-                bindPlanarUniformsAndDraw(gl, p, 0, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, cm, fr, rot, mir, 0, src_cs, pipeline, 1.0);
+                bindPlanarUniformsAndDraw(gl, p, 0, fw, fh, dst_x, dst_y, dst_w, dst_h, clip_x, clip_y, clip_w, clip_h, r_tl, r_tr, r_br, r_bl, cm, fr, rot, mir, 0, src_cs, pipeline, 1.0, slot, frame);
             },
         }
     }
@@ -2298,8 +2399,11 @@ fn bindOesUniformsAndDraw(
     mir: i32,
     src_cs: geom.ColorSpace,
     pipeline: geom.ColorPipeline,
+    slot: compositor.PlannedExternalSlot,
+    frame: ext.ExternalFrame,
 ) void {
     gl.useProgram(p.prog);
+    GlesVideoCompositor.setAlphaUniforms(gl, p, slot, frame);
     gl.uniform2f(p.u_viewport, fw, fh);
     gl.uniform4f(p.u_dst_rect, dst_x, dst_y, dst_w, dst_h);
     gl.uniform4f(p.u_clip_rect, clip_x, clip_y, clip_w, clip_h);
@@ -2344,8 +2448,11 @@ fn bindPlanarUniformsAndDraw(
     src_cs: geom.ColorSpace,
     pipeline: geom.ColorPipeline,
     p010_scale: f32,
+    slot: compositor.PlannedExternalSlot,
+    frame: ext.ExternalFrame,
 ) void {
     gl.useProgram(p.prog);
+    GlesVideoCompositor.setAlphaUniforms(gl, p, slot, frame);
     gl.uniform2f(p.u_viewport, fw, fh);
     gl.uniform4f(p.u_dst_rect, dst_x, dst_y, dst_w, dst_h);
     gl.uniform4f(p.u_clip_rect, clip_x, clip_y, clip_w, clip_h);

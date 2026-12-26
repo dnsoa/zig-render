@@ -1376,7 +1376,9 @@ pub const kD3d11VideoHlsl: []const u8 =
     \\  float u_sdr_white_nits;
     \\  float u_max_headroom;
     \\  float u_p010_scale;
-    \\  float _pad_v2;
+    \\  int u_alpha_layout;
+    \\  float4 u_rgb_rect;
+    \\  float4 u_alpha_rect;
     \\};
     \\
     \\Texture2D<float4> g_tex0 : register(t0);
@@ -1554,28 +1556,63 @@ pub const kD3d11VideoHlsl: []const u8 =
     \\  else if (u_rotation == 2) uv = float2(1.0 - uv.x, 1.0 - uv.y);
     \\  else if (u_rotation == 3) uv = float2(1.0 - uv.y, uv.x);
     \\
+    \\  bool is_split = (u_alpha_layout >= 1 && u_alpha_layout <= 4);
+    \\  uint tw = 1, th = 1;
+    \\  g_tex0.GetDimensions(tw, th);
+    \\  float2 tsz = float2(max((uint)1, tw), max((uint)1, th));
+    \\  float2 uv_rgb = uv;
+    \\  float2 uv_chroma = uv;
+    \\  float2 uv_a = uv;
+    \\  if (is_split) {
+    \\    float2 h0 = min(float2(0.5, 0.5) / tsz, u_rgb_rect.zw * 0.5);
+    \\    float2 hc = min(float2(1.0, 1.0) / tsz, u_rgb_rect.zw * 0.5);
+    \\    float2 ha = min(float2(0.5, 0.5) / tsz, u_alpha_rect.zw * 0.5);
+    \\    uv_rgb = clamp(u_rgb_rect.xy + uv * u_rgb_rect.zw, u_rgb_rect.xy + h0, u_rgb_rect.xy + u_rgb_rect.zw - h0);
+    \\    uv_chroma = clamp(u_rgb_rect.xy + uv * u_rgb_rect.zw, u_rgb_rect.xy + hc, u_rgb_rect.xy + u_rgb_rect.zw - hc);
+    \\    uv_a = clamp(u_alpha_rect.xy + uv * u_alpha_rect.zw, u_alpha_rect.xy + ha, u_alpha_rect.xy + u_alpha_rect.zw - ha);
+    \\  }
     \\  if (u_mode == 1) {
-    \\    float4 c = g_tex0.SampleLevel(g_samp, uv, 0.0);
+    \\    float4 c = g_tex0.SampleLevel(g_samp, uv_rgb, 0.0);
+    \\    if (u_alpha_layout == 5) {
+    \\      float a_in = saturate(c.a);
+    \\      if (u_src_primaries <= 1 && u_dst_primaries <= 1 && u_src_transfer == 0 && u_dst_transfer == 0 && u_max_headroom <= 1.001) {
+    \\        return float4(c.rgb * cov, a_in * cov);
+    \\      }
+    \\      float3 straight = (a_in > 1e-5) ? (c.rgb / a_in) : float3(0.0, 0.0, 0.0);
+    \\      float3 mapped_pm = zrVidMapColor(straight, u_src_primaries, u_src_transfer, u_dst_primaries, u_dst_transfer, u_sdr_white_nits, u_max_headroom);
+    \\      float a_pm = a_in * cov;
+    \\      return float4(mapped_pm * a_pm, a_pm);
+    \\    }
     \\    float3 mapped = zrVidMapColor(c.rgb, u_src_primaries, u_src_transfer, u_dst_primaries, u_dst_transfer, u_sdr_white_nits, u_max_headroom);
-    \\    float a = saturate(c.a) * cov;
+    \\    float a_src = is_split ? g_tex0.SampleLevel(g_samp, uv_a, 0.0).r : c.a;
+    \\    float a = saturate(a_src) * cov;
     \\    return float4(mapped * a, a);
     \\  }
     \\
     \\  float y_val = 0.0;
     \\  float cb = 0.0;
     \\  float cr = 0.0;
+    \\  float alpha_sample = 1.0;
     \\  if (u_mode == 3) {
-    \\    float y10 = g_tex0.SampleLevel(g_samp, uv, 0.0).r * u_p010_scale;
-    \\    float2 uv10 = g_tex1.SampleLevel(g_samp, uv, 0.0) * u_p010_scale;
+    \\    float y10 = g_tex0.SampleLevel(g_samp, uv_rgb, 0.0).r * u_p010_scale;
+    \\    float2 uv10 = g_tex1.SampleLevel(g_samp, uv_chroma, 0.0) * u_p010_scale;
     \\    y_val = (u_full_range != 0) ? (y10 / 1023.0) : ((y10 - 64.0) / 876.0);
     \\    cb = (u_full_range != 0) ? ((uv10.x - 512.0) / 1023.0) : ((uv10.x - 512.0) / 896.0);
     \\    cr = (u_full_range != 0) ? ((uv10.y - 512.0) / 1023.0) : ((uv10.y - 512.0) / 896.0);
+    \\    if (is_split) {
+    \\      float a10 = g_tex0.SampleLevel(g_samp, uv_a, 0.0).r * u_p010_scale;
+    \\      alpha_sample = saturate((u_full_range != 0) ? (a10 / 1023.0) : ((a10 - 64.0) / 876.0));
+    \\    }
     \\  } else {
-    \\    float y_raw = g_tex0.SampleLevel(g_samp, uv, 0.0).r;
-    \\    float2 uv_raw = g_tex1.SampleLevel(g_samp, uv, 0.0);
+    \\    float y_raw = g_tex0.SampleLevel(g_samp, uv_rgb, 0.0).r;
+    \\    float2 uv_raw = g_tex1.SampleLevel(g_samp, uv_chroma, 0.0);
     \\    y_val = (u_full_range != 0) ? y_raw : ((y_raw - (16.0 / 255.0)) * (255.0 / 219.0));
     \\    cb = (u_full_range != 0) ? (uv_raw.x - (128.0 / 255.0)) : ((uv_raw.x - (128.0 / 255.0)) * (255.0 / 224.0));
     \\    cr = (u_full_range != 0) ? (uv_raw.y - (128.0 / 255.0)) : ((uv_raw.y - (128.0 / 255.0)) * (255.0 / 224.0));
+    \\    if (is_split) {
+    \\      float a_raw = g_tex0.SampleLevel(g_samp, uv_a, 0.0).r;
+    \\      alpha_sample = saturate((u_full_range != 0) ? a_raw : ((a_raw - (16.0 / 255.0)) * (255.0 / 219.0)));
+    \\    }
     \\  }
     \\  float3 rgb;
     \\  if (u_color_matrix == 1) {
@@ -1599,7 +1636,8 @@ pub const kD3d11VideoHlsl: []const u8 =
     \\  }
     \\  rgb = saturate(rgb);
     \\  float3 mapped_yuv = zrVidMapColor(rgb, u_src_primaries, u_src_transfer, u_dst_primaries, u_dst_transfer, u_sdr_white_nits, u_max_headroom);
-    \\  return float4(mapped_yuv * cov, cov);
+    \\  float final_a = alpha_sample * cov;
+    \\  return float4(mapped_yuv * final_a, final_a);
     \\}
 ;
 
@@ -1689,14 +1727,16 @@ const VideoCbuf = extern struct {
     sdr_white_nits: f32 = 203.0,
     max_headroom: f32 = 1.0,
     p010_scale: f32 = 1.0,
-    _pad_v2: f32 = 0.0,
+    alpha_layout: i32 = 0,
+    rgb_rect: [4]f32 = .{ 0, 0, 1, 1 },
+    alpha_rect: [4]f32 = .{ 0, 0, 1, 1 },
 };
 
 comptime {
     std.debug.assert(@sizeOf(DrawCbuf) == 32);
     std.debug.assert(@sizeOf(BlurCbuf) == 464);
     std.debug.assert(@sizeOf(BlendCbuf) == 48);
-    std.debug.assert(@sizeOf(VideoCbuf) == 112);
+    std.debug.assert(@sizeOf(VideoCbuf) == 144);
 }
 
 // ---- Render-Target Surface, Per-Window Backing & Offscreen Readback ---------
@@ -3923,6 +3963,7 @@ pub const NativeD3d112D = struct {
             }
 
             // Overlay persistent 1x UI backing (`mode = 2`) with premultiplied SrcOver.
+            ctxOmSetBlendState(ctx, if (has_underlay_slots) self.blend_src_over else self.blend_opaque, &bf, 0xFFFFFFFF);
             const vc = VideoCbuf{
                 .viewport = .{ fw, fh },
                 .mode = 2,
@@ -3946,6 +3987,18 @@ pub const NativeD3d112D = struct {
             ctxDraw(ctx, 6, 0);
             const unbind = [2]?*ComObj{ null, null };
             ctxPsSetSrvs(ctx, 0, &unbind);
+
+            for (slots) |slot| {
+                if (slot.mode != .present_overlay) continue;
+                const acq = reg.acquireForPresent(slot.cmd.stream, window_id, present_seq) orelse continue;
+                const overlay_bs = switch (slot.cmd.blend_mode) {
+                    .plus => self.blend_plus,
+                    .screen => self.blend_screen,
+                    else => self.blend_src_over,
+                };
+                ctxOmSetBlendState(ctx, overlay_bs, &bf, 0xFFFFFFFF);
+                self.drawExternalQuad(dev, ctx, acq.frame, slot, slot.clip_rrect, comp_pipe, scale, fw, fh, reg);
+            }
 
             if (need_linear_comp) {
                 ctxOmSetRenderTarget(ctx, target_rtv, null);
@@ -4027,6 +4080,17 @@ pub const NativeD3d112D = struct {
             .sdr_white_nits = pipeline.sdr_white_nits,
             .max_headroom = pipeline.max_headroom,
             .p010_scale = 1.0,
+            .alpha_layout = if (slot.mode == .present_overlay) @intCast(@backingInt(slot.cmd.alpha_layout)) else 0,
+            .rgb_rect = blk: {
+                if (slot.mode != .present_overlay) break :blk .{ 0, 0, 1, 1 };
+                const r = slot.cmd.alpha_layout.resolveRects(slot.cmd.rgb_rect_norm, slot.cmd.alpha_rect_norm).rgb;
+                break :blk .{ r.x, r.y, r.w, r.h };
+            },
+            .alpha_rect = blk: {
+                if (slot.mode != .present_overlay) break :blk .{ 0, 0, 1, 1 };
+                const r = slot.cmd.alpha_layout.resolveRects(slot.cmd.rgb_rect_norm, slot.cmd.alpha_rect_norm).alpha;
+                break :blk .{ r.x, r.y, r.w, r.h };
+            },
         };
 
         ctxPsSetSampler(ctx, 0, if (slot.cmd.sampling == .nearest) self.samp_nearest else self.samp_linear);
@@ -4348,7 +4412,7 @@ pub const NativeD3d112D = struct {
 test "D3D11 ABI layout, HLSL SM 5.0 shader sources, and dirty-tile CopySubresourceRegion box clipping" {
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(DrawCbuf));
     try std.testing.expectEqual(@as(usize, 464), @sizeOf(BlurCbuf));
-    try std.testing.expectEqual(@as(usize, 112), @sizeOf(VideoCbuf));
+    try std.testing.expectEqual(@as(usize, 144), @sizeOf(VideoCbuf));
 
     try std.testing.expect(std.mem.find(u8, kD3d112dHlsl, "StructuredBuffer<ZrGpuPrim> g_prims : register(t1);") != null);
     try std.testing.expect(std.mem.find(u8, kD3d112dHlsl, "StructuredBuffer<ZrGpuClip> g_clips : register(t2);") != null);

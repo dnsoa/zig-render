@@ -36,11 +36,14 @@ typedef struct ZrShaderQuadParams {
   int32_t dst_primaries;
   int32_t dst_transfer;
   int32_t backing_is_linear;
-  int32_t _pad[2];
+  int32_t alpha_layout;
+  int32_t _pad0;
+  float rgb_rect[4];
+  float alpha_rect[4];
 } ZrShaderQuadParams;
 
-_Static_assert(sizeof(ZrShaderQuadParams) == 112, "ZrShaderQuadParams must be 112 bytes");
-_Static_assert(sizeof(ZrMetalVideoQuad) == 160, "ZrMetalVideoQuad must be 160 bytes");
+_Static_assert(sizeof(ZrShaderQuadParams) == 144, "ZrShaderQuadParams must be 144 bytes");
+_Static_assert(sizeof(ZrMetalVideoQuad) == 208, "ZrMetalVideoQuad must be 208 bytes");
 
 static NSString* const kZrCompositorMslSource = @
     "#include <metal_stdlib>\n"
@@ -63,7 +66,10 @@ static NSString* const kZrCompositorMslSource = @
     "  int dst_primaries;\n"
     "  int dst_transfer;\n"
     "  int backing_is_linear;\n"
-    "  int _pad0; int _pad1;\n"
+    "  int alpha_layout;\n"
+    "  int _pad0;\n"
+    "  float4 rgb_rect;\n"
+    "  float4 alpha_rect;\n"
     "};\n"
     "\n"
     "struct VSOut {\n"
@@ -254,17 +260,42 @@ static NSString* const kZrCompositorMslSource = @
     "  } else if (p.rotation == 3 || p.rotation == 270) {\n"
     "    uv = float2(1.0 - u0.y, u0.x);\n"
     "  }\n"
+    "  bool is_split = (p.alpha_layout >= 1 && p.alpha_layout <= 4);\n"
+    "  float2 tex_sz = float2(max((uint)1, tex0.get_width()), max((uint)1, tex0.get_height()));\n"
+    "  float2 uv_rgb = uv;\n"
+    "  float2 uv_chroma = uv;\n"
+    "  float2 uv_a = uv;\n"
+    "  if (is_split) {\n"
+    "    float2 h0 = min(0.5 / tex_sz, p.rgb_rect.zw * 0.5);\n"
+    "    float2 hc = min(1.0 / tex_sz, p.rgb_rect.zw * 0.5);\n"
+    "    float2 ha = min(0.5 / tex_sz, p.alpha_rect.zw * 0.5);\n"
+    "    uv_rgb = clamp(p.rgb_rect.xy + uv * p.rgb_rect.zw, p.rgb_rect.xy + h0, p.rgb_rect.xy + p.rgb_rect.zw - h0);\n"
+    "    uv_chroma = clamp(p.rgb_rect.xy + uv * p.rgb_rect.zw, p.rgb_rect.xy + hc, p.rgb_rect.xy + p.rgb_rect.zw - hc);\n"
+    "    uv_a = clamp(p.alpha_rect.xy + uv * p.alpha_rect.zw, p.alpha_rect.xy + ha, p.alpha_rect.xy + p.alpha_rect.zw - ha);\n"
+    "  }\n"
     "  if (p.mode == 0) {\n"
-    "    float4 c = tex0.sample(samp, uv);\n"
+    "    float4 c = tex0.sample(samp, uv_rgb);\n"
+    "    if (p.alpha_layout == 5) {\n"
+    "      float a_in = clamp(c.a, 0.0, 1.0);\n"
+    "      if (p.src_primaries <= 1 && p.dst_primaries <= 1 && p.src_transfer == 0 && p.dst_transfer == 0 && p.max_headroom <= 1.001) {\n"
+    "        return float4(c.rgb * cov, a_in * cov);\n"
+    "      }\n"
+    "      float3 straight = (a_in > 1e-5) ? (c.rgb / a_in) : float3(0.0);\n"
+    "      float3 mapped = zrMapVideoColor(straight, p);\n"
+    "      float a = a_in * cov;\n"
+    "      return float4(mapped * a, a);\n"
+    "    }\n"
     "    float3 mapped = zrMapVideoColor(c.rgb, p);\n"
-    "    float a = clamp(c.a, 0.0, 1.0) * cov;\n"
+    "    float a_src = is_split ? tex0.sample(samp, uv_a).r : c.a;\n"
+    "    float a = clamp(a_src, 0.0, 1.0) * cov;\n"
     "    return float4(mapped * a, a);\n"
     "  }\n"
     "  float y, cb, cr;\n"
+    "  float alpha_sample = 1.0;\n"
     "  if (p.mode == 3) {\n"
     "    const float kP010Scale = 65535.0 / 64.0;\n"
-    "    float y10 = tex0.sample(samp, uv).r * kP010Scale;\n"
-    "    float2 uv10 = tex1.sample(samp, uv).rg * kP010Scale;\n"
+    "    float y10 = tex0.sample(samp, uv_rgb).r * kP010Scale;\n"
+    "    float2 uv10 = tex1.sample(samp, uv_chroma).rg * kP010Scale;\n"
     "    if (p.full_range == 0) {\n"
     "      y = (y10 - 64.0) / 876.0;\n"
     "      cb = (uv10.x - 512.0) / 896.0;\n"
@@ -274,9 +305,13 @@ static NSString* const kZrCompositorMslSource = @
     "      cb = (uv10.x - 512.0) / 1023.0;\n"
     "      cr = (uv10.y - 512.0) / 1023.0;\n"
     "    }\n"
+    "    if (is_split) {\n"
+    "      float a10 = tex0.sample(samp, uv_a).r * kP010Scale;\n"
+    "      alpha_sample = clamp((p.full_range == 0) ? ((a10 - 64.0) / 876.0) : (a10 / 1023.0), 0.0, 1.0);\n"
+    "    }\n"
     "  } else {\n"
-    "    float y_raw = tex0.sample(samp, uv).r;\n"
-    "    float2 uv_raw = tex1.sample(samp, uv).rg;\n"
+    "    float y_raw = tex0.sample(samp, uv_rgb).r;\n"
+    "    float2 uv_raw = tex1.sample(samp, uv_chroma).rg;\n"
     "    if (p.full_range == 0) {\n"
     "      y = (y_raw - (16.0 / 255.0)) * (255.0 / 219.0);\n"
     "      cb = (uv_raw.x - (128.0 / 255.0)) * (255.0 / 224.0);\n"
@@ -285,6 +320,10 @@ static NSString* const kZrCompositorMslSource = @
     "      y = y_raw;\n"
     "      cb = uv_raw.x - (128.0 / 255.0);\n"
     "      cr = uv_raw.y - (128.0 / 255.0);\n"
+    "    }\n"
+    "    if (is_split) {\n"
+    "      float a_raw = tex0.sample(samp, uv_a).r;\n"
+    "      alpha_sample = clamp((p.full_range == 0) ? ((a_raw - (16.0 / 255.0)) * (255.0 / 219.0)) : a_raw, 0.0, 1.0);\n"
     "    }\n"
     "  }\n"
     "  float3 rgb;\n"
@@ -297,7 +336,8 @@ static NSString* const kZrCompositorMslSource = @
     "  }\n"
     "  rgb = clamp(rgb, 0.0, 1.0);\n"
     "  float3 mapped = zrMapVideoColor(rgb, p);\n"
-    "  return float4(mapped * cov, cov);\n"
+    "  float final_a = alpha_sample * cov;\n"
+    "  return float4(mapped * final_a, final_a);\n"
     "}\n";
 
 static BOOL zrIsFlutterDrawableProtocol(Protocol* proto) {
@@ -405,7 +445,11 @@ static BOOL zrIsFlutterDrawableProtocol(Protocol* proto) {
     _linearSampler = nil;
     _nearestSampler = nil;
     _compositePipeline = nil;
+    _compositePlusPipeline = nil;
+    _compositeScreenPipeline = nil;
     _linearCompositePipeline = nil;
+    _linearCompositePlusPipeline = nil;
+    _linearCompositeScreenPipeline = nil;
     _linearCompTexture = nil;
     for (int r = 0; r < ZR_CPU_VID_RING; ++r) {
       for (int s = 0; s < ZR_CPU_VID_SLOTS; ++s) {
@@ -481,7 +525,7 @@ static BOOL zrIsFlutterDrawableProtocol(Protocol* proto) {
   return YES;
 }
 
-static id<MTLRenderPipelineState> zrBuildCompositePso(id<MTLDevice> dev, MTLPixelFormat fmt) {
+static id<MTLRenderPipelineState> zrBuildCompositePsoMode(id<MTLDevice> dev, MTLPixelFormat fmt, int blend_mode) {
   NSError* err = nil;
   MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
   id<MTLLibrary> lib = [dev newLibraryWithSource:kZrCompositorMslSource options:opts error:&err];
@@ -498,21 +542,38 @@ static id<MTLRenderPipelineState> zrBuildCompositePso(id<MTLDevice> dev, MTLPixe
   att.blendingEnabled = YES;
   att.rgbBlendOperation = MTLBlendOperationAdd;
   att.alphaBlendOperation = MTLBlendOperationAdd;
-  att.sourceRGBBlendFactor = MTLBlendFactorOne;
-  att.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-  att.sourceAlphaBlendFactor = MTLBlendFactorOne;
-  att.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+  if (blend_mode == 1) {
+    // Plus (Additive)
+    att.sourceRGBBlendFactor = MTLBlendFactorOne;
+    att.destinationRGBBlendFactor = MTLBlendFactorOne;
+    att.sourceAlphaBlendFactor = MTLBlendFactorOne;
+    att.destinationAlphaBlendFactor = MTLBlendFactorOne;
+  } else if (blend_mode == 2) {
+    // Screen
+    att.sourceRGBBlendFactor = MTLBlendFactorOne;
+    att.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceColor;
+    att.sourceAlphaBlendFactor = MTLBlendFactorOne;
+    att.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+  } else {
+    // Premultiplied SrcOver
+    att.sourceRGBBlendFactor = MTLBlendFactorOne;
+    att.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    att.sourceAlphaBlendFactor = MTLBlendFactorOne;
+    att.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+  }
   return [dev newRenderPipelineStateWithDescriptor:pdesc error:&err];
 }
 
 - (BOOL)ensurePipelineForDevice:(id<MTLDevice>)dev format:(MTLPixelFormat)fmt {
   if (dev == nil) return NO;
-  if (_compositePipeline != nil && _device == dev && _pipelineFormat == fmt &&
-      _linearSampler != nil && _nearestSampler != nil) {
+  if (_compositePipeline != nil && _compositePlusPipeline != nil && _compositeScreenPipeline != nil &&
+      _device == dev && _pipelineFormat == fmt && _linearSampler != nil && _nearestSampler != nil) {
     return YES;
   }
-  id<MTLRenderPipelineState> pso = zrBuildCompositePso(dev, fmt);
-  if (pso == nil) return NO;
+  id<MTLRenderPipelineState> pso = zrBuildCompositePsoMode(dev, fmt, 0);
+  id<MTLRenderPipelineState> psoPlus = zrBuildCompositePsoMode(dev, fmt, 1);
+  id<MTLRenderPipelineState> psoScreen = zrBuildCompositePsoMode(dev, fmt, 2);
+  if (pso == nil || psoPlus == nil || psoScreen == nil) return NO;
 
   if (_linearSampler == nil || _nearestSampler == nil) {
     MTLSamplerDescriptor* sdesc = [[MTLSamplerDescriptor alloc] init];
@@ -531,15 +592,23 @@ static id<MTLRenderPipelineState> zrBuildCompositePso(id<MTLDevice> dev, MTLPixe
   }
 
   _compositePipeline = pso;
+  _compositePlusPipeline = psoPlus;
+  _compositeScreenPipeline = psoScreen;
   _pipelineFormat = fmt;
   return YES;
 }
 
 - (BOOL)ensureLinearPipelineForDevice:(id<MTLDevice>)dev {
   if (dev == nil) return NO;
-  if (_linearCompositePipeline != nil && _device == dev) return YES;
-  _linearCompositePipeline = zrBuildCompositePso(dev, MTLPixelFormatRGBA16Float);
-  return _linearCompositePipeline != nil;
+  if (_linearCompositePipeline != nil && _linearCompositePlusPipeline != nil &&
+      _linearCompositeScreenPipeline != nil && _device == dev) {
+    return YES;
+  }
+  _linearCompositePipeline = zrBuildCompositePsoMode(dev, MTLPixelFormatRGBA16Float, 0);
+  _linearCompositePlusPipeline = zrBuildCompositePsoMode(dev, MTLPixelFormatRGBA16Float, 1);
+  _linearCompositeScreenPipeline = zrBuildCompositePsoMode(dev, MTLPixelFormatRGBA16Float, 2);
+  return _linearCompositePipeline != nil && _linearCompositePlusPipeline != nil &&
+         _linearCompositeScreenPipeline != nil;
 }
 
 static id<MTLTexture> zrEnsureCpuTex(id<MTLDevice> dev,
@@ -1069,84 +1138,102 @@ static BOOL zrBindQuadTextures(id<MTLDevice> dev,
     vidRing = _cpuVidRingIdx;
     _cpuVidRingIdx = (_cpuVidRingIdx + 1) % ZR_CPU_VID_RING;
   }
-  for (int i = 0; i < n; ++i) {
-    const ZrMetalVideoQuad* q = &quads[i];
-    if (q->dst_w <= 0.0f || q->dst_h <= 0.0f || q->clip_w <= 0.0f || q->clip_h <= 0.0f) continue;
+  for (int pass = 0; pass < 2; ++pass) {
+    if (pass == 1) {
+      [enc setRenderPipelineState:pso];
+      ZrShaderQuadParams uiP;
+      memset(&uiP, 0, sizeof(uiP));
+      uiP.viewport[0] = (float)_fullWidth;
+      uiP.viewport[1] = (float)_fullHeight;
+      uiP.sdr_white_nits = _sdrWhiteNits > 1.0f ? _sdrWhiteNits : 203.0f;
+      uiP.max_headroom = _maxHeadroom > 0.01f ? _maxHeadroom : 1.0f;
+      uiP.dst_rect[0] = 0.0f;
+      uiP.dst_rect[1] = 0.0f;
+      uiP.dst_rect[2] = (float)_fullWidth;
+      uiP.dst_rect[3] = (float)_fullHeight;
+      uiP.mode = 2;
+      uiP.dst_transfer = uiDstTransfer;
+      uiP.backing_is_linear = uiIsLinear ? 1 : 0;
 
-    id<MTLTexture> t0 = nil;
-    id<MTLTexture> t1 = nil;
-    int32_t mode = 0;
-    id<MTLTexture> __strong* c0 = (i < ZR_CPU_VID_SLOTS) ? &_cpuVidTex0[vidRing][i] : NULL;
-    id<MTLTexture> __strong* c1 = (i < ZR_CPU_VID_SLOTS) ? &_cpuVidTex1[vidRing][i] : NULL;
-    if (!zrBindQuadTextures(dev, q, c0, c1, &t0, &t1, &mode)) continue;
-    if (q->iosurface != NULL && outPinned != NULL) {
-      IOSurfaceRef surf = (IOSurfaceRef)q->iosurface;
-      BOOL seen = NO;
-      for (int k = 0; k < outPinned->count; ++k) {
-        if (outPinned->surfs[k] == surf) {
-          seen = YES;
-          break;
+      [enc setVertexBytes:&uiP length:sizeof(uiP) atIndex:0];
+      [enc setFragmentBytes:&uiP length:sizeof(uiP) atIndex:0];
+      [enc setFragmentTexture:uiTex atIndex:0];
+      [enc setFragmentTexture:uiTex atIndex:1];
+      [enc setFragmentSamplerState:_nearestSampler atIndex:0];
+      [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+    }
+    for (int i = 0; i < n; ++i) {
+      const ZrMetalVideoQuad* q = &quads[i];
+      if ((pass == 0 && q->is_overlay != 0) || (pass == 1 && q->is_overlay == 0)) continue;
+      if (q->dst_w <= 0.0f || q->dst_h <= 0.0f || q->clip_w <= 0.0f || q->clip_h <= 0.0f) continue;
+
+      id<MTLTexture> t0 = nil;
+      id<MTLTexture> t1 = nil;
+      int32_t mode = 0;
+      id<MTLTexture> __strong* c0 = (i < ZR_CPU_VID_SLOTS) ? &_cpuVidTex0[vidRing][i] : NULL;
+      id<MTLTexture> __strong* c1 = (i < ZR_CPU_VID_SLOTS) ? &_cpuVidTex1[vidRing][i] : NULL;
+      if (!zrBindQuadTextures(dev, q, c0, c1, &t0, &t1, &mode)) continue;
+      if (q->iosurface != NULL && outPinned != NULL) {
+        IOSurfaceRef surf = (IOSurfaceRef)q->iosurface;
+        BOOL seen = NO;
+        for (int k = 0; k < outPinned->count; ++k) {
+          if (outPinned->surfs[k] == surf) {
+            seen = YES;
+            break;
+          }
+        }
+        if (!seen && outPinned->count < ZR_MAX_VIDEO_QUADS) {
+          outPinned->surfs[outPinned->count++] = surf;
         }
       }
-      if (!seen && outPinned->count < ZR_MAX_VIDEO_QUADS) {
-        outPinned->surfs[outPinned->count++] = surf;
+
+      if (pass == 1) {
+        id<MTLRenderPipelineState> overlayPso = pso;
+        if (q->blend_mode == 1) {
+          overlayPso = forceLinearDst ? _linearCompositePlusPipeline : _compositePlusPipeline;
+        } else if (q->blend_mode == 2) {
+          overlayPso = forceLinearDst ? _linearCompositeScreenPipeline : _compositeScreenPipeline;
+        }
+        [enc setRenderPipelineState:(overlayPso != nil ? overlayPso : pso)];
       }
+
+      ZrShaderQuadParams p;
+      memset(&p, 0, sizeof(p));
+      p.viewport[0] = (float)_fullWidth;
+      p.viewport[1] = (float)_fullHeight;
+      p.sdr_white_nits = q->sdr_white_nits > 1.0f ? q->sdr_white_nits : 203.0f;
+      p.max_headroom = q->max_headroom > 0.01f ? q->max_headroom : 1.0f;
+      p.dst_rect[0] = q->dst_x;
+      p.dst_rect[1] = q->dst_y;
+      p.dst_rect[2] = q->dst_w;
+      p.dst_rect[3] = q->dst_h;
+      p.clip_rect[0] = q->clip_x;
+      p.clip_rect[1] = q->clip_y;
+      p.clip_rect[2] = q->clip_w;
+      p.clip_rect[3] = q->clip_h;
+      memcpy(p.radii, q->radii, sizeof(p.radii));
+      p.mode = mode;
+      p.color_matrix = q->color_matrix;
+      p.full_range = q->full_range;
+      p.rotation = q->rotation;
+      p.mirror_x = q->mirror_x;
+      p.src_primaries = q->src_primaries;
+      p.src_transfer = q->src_transfer;
+      p.dst_primaries = q->dst_primaries;
+      p.dst_transfer = forceLinearDst ? 1 : q->dst_transfer;
+      p.alpha_layout = q->alpha_layout;
+      memcpy(p.rgb_rect, q->rgb_rect, sizeof(p.rgb_rect));
+      memcpy(p.alpha_rect, q->alpha_rect, sizeof(p.alpha_rect));
+
+      [enc setVertexBytes:&p length:sizeof(p) atIndex:0];
+      [enc setFragmentBytes:&p length:sizeof(p) atIndex:0];
+      [enc setFragmentTexture:t0 atIndex:0];
+      [enc setFragmentTexture:t1 atIndex:1];
+      [enc setFragmentSamplerState:(q->sampling_nearest ? _nearestSampler : _linearSampler)
+                           atIndex:0];
+      [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
     }
-
-    ZrShaderQuadParams p;
-    memset(&p, 0, sizeof(p));
-    p.viewport[0] = (float)_fullWidth;
-    p.viewport[1] = (float)_fullHeight;
-    p.sdr_white_nits = q->sdr_white_nits > 1.0f ? q->sdr_white_nits : 203.0f;
-    p.max_headroom = q->max_headroom > 0.01f ? q->max_headroom : 1.0f;
-    p.dst_rect[0] = q->dst_x;
-    p.dst_rect[1] = q->dst_y;
-    p.dst_rect[2] = q->dst_w;
-    p.dst_rect[3] = q->dst_h;
-    p.clip_rect[0] = q->clip_x;
-    p.clip_rect[1] = q->clip_y;
-    p.clip_rect[2] = q->clip_w;
-    p.clip_rect[3] = q->clip_h;
-    memcpy(p.radii, q->radii, sizeof(p.radii));
-    p.mode = mode;
-    p.color_matrix = q->color_matrix;
-    p.full_range = q->full_range;
-    p.rotation = q->rotation;
-    p.mirror_x = q->mirror_x;
-    p.src_primaries = q->src_primaries;
-    p.src_transfer = q->src_transfer;
-    p.dst_primaries = q->dst_primaries;
-    p.dst_transfer = forceLinearDst ? 1 : q->dst_transfer;
-
-    [enc setVertexBytes:&p length:sizeof(p) atIndex:0];
-    [enc setFragmentBytes:&p length:sizeof(p) atIndex:0];
-    [enc setFragmentTexture:t0 atIndex:0];
-    [enc setFragmentTexture:t1 atIndex:1];
-    [enc setFragmentSamplerState:(q->sampling_nearest ? _nearestSampler : _linearSampler)
-                         atIndex:0];
-    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
   }
-
-  ZrShaderQuadParams uiP;
-  memset(&uiP, 0, sizeof(uiP));
-  uiP.viewport[0] = (float)_fullWidth;
-  uiP.viewport[1] = (float)_fullHeight;
-  uiP.sdr_white_nits = _sdrWhiteNits > 1.0f ? _sdrWhiteNits : 203.0f;
-  uiP.max_headroom = _maxHeadroom > 0.01f ? _maxHeadroom : 1.0f;
-  uiP.dst_rect[0] = 0.0f;
-  uiP.dst_rect[1] = 0.0f;
-  uiP.dst_rect[2] = (float)_fullWidth;
-  uiP.dst_rect[3] = (float)_fullHeight;
-  uiP.mode = 2;
-  uiP.dst_transfer = uiDstTransfer;
-  uiP.backing_is_linear = uiIsLinear ? 1 : 0;
-
-  [enc setVertexBytes:&uiP length:sizeof(uiP) atIndex:0];
-  [enc setFragmentBytes:&uiP length:sizeof(uiP) atIndex:0];
-  [enc setFragmentTexture:uiTex atIndex:0];
-  [enc setFragmentTexture:uiTex atIndex:1];
-  [enc setFragmentSamplerState:_nearestSampler atIndex:0];
-  [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
 }
 
 - (BOOL)encodeVideoAndBackingComposite:(id<MTLCommandBuffer>)cb
@@ -1781,7 +1868,7 @@ int zrMetalPresentVideoOnly(void* backing_ptr,
                             const ZrMetalVideoQuad* quads,
                             int quad_count) {
   if (backing_ptr == NULL || (layer_ptr == NULL && test_dest_ptr == NULL) ||
-      full_w <= 0 || full_h <= 0 || quads == NULL || quad_count <= 0) {
+      full_w <= 0 || full_h <= 0 || quad_count < 0 || (quad_count > 0 && quads == NULL)) {
     return 0;
   }
   int ok = 0;

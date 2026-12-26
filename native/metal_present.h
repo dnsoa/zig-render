@@ -10,7 +10,7 @@
 #include <stdint.h>
 
 #define ZR_MAX_PARTIAL_REGIONS 16
-#define ZR_MAX_VIDEO_QUADS 64
+#define ZR_MAX_VIDEO_QUADS 68
 
 enum {
   ZR_FMT_RGBA8 = 0,
@@ -77,6 +77,12 @@ typedef struct ZrMetalVideoQuad {
   uint64_t stream_id;
   uint64_t buffer_key;
   uint64_t now_ns;
+  int alpha_layout;
+  int blend_mode; // 0 = source_over, 1 = plus, 2 = screen
+  int is_overlay;
+  int _pad_alpha;
+  float rgb_rect[4];   // x, y, w, h normalized [0..1]
+  float alpha_rect[4]; // x, y, w, h normalized [0..1]
 } ZrMetalVideoQuad;
 
 @protocol FlutterMetalDrawable <CAMetalDrawable>
@@ -102,7 +108,11 @@ typedef struct ZrMetalVideoQuad {
 @property(nonatomic, strong, nullable) id<MTLTexture> tileTexture;
 @property(nonatomic, strong, nullable) id<MTLTexture> linearCompTexture;
 @property(nonatomic, strong, nullable) id<MTLRenderPipelineState> compositePipeline;
+@property(nonatomic, strong, nullable) id<MTLRenderPipelineState> compositePlusPipeline;
+@property(nonatomic, strong, nullable) id<MTLRenderPipelineState> compositeScreenPipeline;
 @property(nonatomic, strong, nullable) id<MTLRenderPipelineState> linearCompositePipeline;
+@property(nonatomic, strong, nullable) id<MTLRenderPipelineState> linearCompositePlusPipeline;
+@property(nonatomic, strong, nullable) id<MTLRenderPipelineState> linearCompositeScreenPipeline;
 @property(nonatomic, strong, nullable) id<MTLSamplerState> linearSampler;
 @property(nonatomic, strong, nullable) id<MTLSamplerState> nearestSampler;
 @property(nonatomic, assign) MTLPixelFormat pixelFormat;
