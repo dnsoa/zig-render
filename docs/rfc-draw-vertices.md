@@ -1,6 +1,6 @@
 # `zig-render` `drawVertices` 通用三角形网格绘制接缝 RFC 与实施计划
 
-> **状态**: Draft v1（待评审）
+> **状态**: Draft v2（已响应 PR #89 初审意见）
 > **仓库**: `dnsoa/zig-render`（Zig 0.17.1，基准提交 `main @ 2115eb6`）
 > **关联下游**: `millken/zi`（最小 `PaintTarget` 接缝）、`podto/zi-spine`（Spine 骨骼动画扩展）、3D 翻牌/搓牌网格组件
 
@@ -102,7 +102,7 @@ pub const RecordedDrawVertices = struct {
     indices_off: u32,
     /// `0` 表示非索引三角形列表；`> 0` 表示从 `mesh_indices[indices_off..]` 读取。
     indices_len: u32,
-    /// 录制期预计算的局部坐标 AABB，用于 `cull_bounds` 与 `beginDrawPasses`。
+    /// 录制期预计算的局部坐标 AABB，供 `beginDrawPasses` 确定离屏层/模糊边界。
     bounds: geom.Rect,
     sampling: geom.Sampling = .linear,
     premultiplied_alpha: bool = false,
@@ -117,7 +117,7 @@ pub const RecordedDrawVertices = struct {
 - `DisplayListAux.deinit(gpa)`：遍历 `self.draw_vertices`，对非空 `dv.texture` 调用 `release()`，再依次释放三个切片。
 - `Recorder` 在所有数组追加均成功后才对 `opts.texture` 执行 `retain()`（或使用 `errdefer` 回滚），确保 OOM 注入测试下零泄漏。
 - `RecordedOp` 新增 1 个成员：`draw_vertices: u32`（指向 `aux.draw_vertices` 下标）。
-- **脏区集成**：录制时用 `self.ctm.mapRect(local_bounds)` 扩展 `Recorder.cull_bounds`，使 `LayerTree` 和 `DamageTracker` 自动感知网格脏区，**`src/core/compositor.zig` 零改动**。
+- **边界与合成器兼容**：与 `fill_rect` / `draw_texture` 保持一致，`Recorder.cull_bounds` 仍由调用方在 `Recorder.init(gpa, cull_bounds)` 时声明（不逐 op 扩张）；`RecordedDrawVertices.bounds` 专用于 `beginDrawPasses` 计算离屏层与模糊区域。`DamageTracker`（`compositor.zig`）基于 `LayerSnapshot` diff，**`src/core/compositor.zig` 零改动**。
 
 ---
 
@@ -143,7 +143,7 @@ pub const RecordedDrawVertices = struct {
 | `color0.a` | 继承的 `cur.opacity` | 保持不变 |
 
 > **关键避坑：为什么上传型 PMA 纹理必须用 `FLAG_PMA_TEXTURE (bit 6)`，而不能复用 `base_mode == 1`？**
-> 在 `src/backends/native/gles.zig:435` 中，`base_mode == 1` 专用于**离屏 FBO 层**，会执行 `1.0 - v_uv.y * u_tex_uv_scale.y` 的 Y 轴翻转，且跳过 sRGB 解码。上传的 Spine PMA 图集是 top-down 纹理且可能需要 sRGB->Linear 解码，因此必须走 `base_mode == 0` 路径并通过 `bit 6 (64)` 区分 PMA 与 Straight Alpha。
+> 在 `src/backends/native/gles.zig:434` 中，`base_mode == 1` 专用于**离屏 FBO 层**，会执行 `1.0 - v_uv.y * u_tex_uv_scale.y` 的 Y 轴翻转，且跳过 sRGB 解码。上传的 Spine PMA 图集是 top-down 纹理且可能需要 sRGB->Linear 解码，因此必须走 `base_mode == 0` 路径并通过 `bit 6 (64)` 区分 PMA 与 Straight Alpha。
 
 > **前向兼容预留**：对于 3D 翻牌/搓牌，CPU 细分 `4×6` 或 `8×8` 网格即可消除仿射 UV 畸变且本身也是弯曲变形所需；若未来需要单 Quad 透视校正插值，`GpuVertex._pad[0]`（空闲 32-bit）可直接承载 `inv_w`，仍不破坏 48B 布局。
 
@@ -233,12 +233,18 @@ c = zrApplyColorFilter(c, pr.flags, ...);
 out_col = c * pr.color0.a;
 ```
 
-**数学一致性验证**（设 `c = (tex.rgb * tex.a, tex.a)`，`v_color = (light.rgb * light.a, light.a)`）：
-- 当 `dark = (0,0,0)`：`out = (tex.rgb * light.rgb * tex.a * light.a, tex.a * light.a)`，与 `c * v_color` 恒等。
-- 当 `tex = (0,0,0,1)`（不透明黑）且 `light = (1,1,1,1)`：`c.a - c.rgb = (1,1,1)`，输出 `dark.rgb`，符合 Spine 暗部着色定义。
-- 当 `tex = (1,1,1,1)`（不透明白）：`c.a - c.rgb = (0,0,0)`，输出 `light.rgb`，暗部色不影响高光。
-- 当 `tex.a == 0`：`c = (0,0,0,0)`，输出 `(0,0,0,0)`，透明区域无溢色。
-- `max(c.a - c.rgb, 0.0)` 防护 HDR / FP16 下 `c.rgb > c.a` 导致的负值伪影。
+**数学一致性验证（对齐 Esoteric Software 官方 Spine Two-Color Tint / Tint Black 规范）**：
+- Spine 官方 Two-Color Tint（又称 **Tint Black**，见 `spine-unity` Rendering 文档 `Spine/Skeleton Tint` 以及 `EsotericSoftware/spine-runtimes` 的 `spine-webgl` / `spine-cocos2dx` / `spine-libgdx` 着色器）将纹理**亮部**用 `light`（`Tint Color`）染色、**暗部**用 `dark`（`Black Point`）染色：
+  - Straight Alpha 形式：`out.rgb = (tex.rgb * light.rgb + (1 - tex.rgb) * dark.rgb) * tex.a * light.a`，`out.a = tex.a * light.a`。
+  - 转为 Premultiplied Alpha（设 `c = (tex.rgb * tex.a, tex.a)`，`v_color = (light.rgb * light.a, light.a)`）：
+    `out.rgb = c.rgb * v_color.rgb + (c.a - c.rgb) * dark.rgb * v_color.a`，`out.a = c.a * v_color.a`（与 `spine-runtimes` 官方 PMA 着色器 `((texColor.a - 1.0) * v_dark.a + 1.0 - texColor.rgb) * v_dark.rgb + texColor.rgb * v_light.rgb` 在 `v_dark.a = 1.0` 且 `v_dark.rgb` 预乘 `light.a` 时逐项恒等）。
+- 边界校验：
+  - 当 `dark = (0,0,0)`：`out = c * v_color`，退化为标准单色顶点调制。
+  - 当 `tex = (0,0,0,1)`（不透明黑）且 `light = (1,1,1,1)`：`c.a - c.rgb = (1,1,1)`，输出 `dark.rgb`（暗部染黑点色）。
+  - 当 `tex = (1,1,1,1)`（不透明白）：`c.a - c.rgb = (0,0,0)`，输出 `light.rgb`（亮部染亮色）。
+  - 当 `light = dark`：输出纯色覆盖 `light.rgb * tex.a * light.a`；当 `light = (0,0,0,1), dark = (1,1,1)`：反色。
+  - 当 `tex.a == 0`：`c = (0,0,0,0)`，输出 `(0,0,0,0)`，透明区域无溢色。
+  - `max(c.a - c.rgb, 0.0)` 防护 HDR / FP16 下 `c.rgb > c.a` 导致的负值伪影。
 
 ### 4.2 5 端改动点清单
 
@@ -252,8 +258,8 @@ out_col = c * pr.color0.a;
 
 ### 4.3 非原生后端策略
 
-- **`headless`**：完整支持 IR 录制、边界更新、验证与释放。
-- **`impeller`**（`src/backends/impeller/engine.zig`）：`dl_try_build_static` 遇 `.draw_vertices` 返回 `null`（重放分支显式 no-op 跳过，绝不 panic）；黄金像素对比测试将 `draw_vertices` 用例限定于 5 端原生后端互验（Metal/GLES/D3D11/Vulkan 对齐 SIMD SW 参考）。
+- **`headless`**：完整支持 IR 录制、边界计算、验证与释放。
+- **`impeller`**（`src/backends/impeller/engine.zig`）：在 `displayListTryBuildStatic`（`engine.zig:943-965`，含 `else => {}` 兜底）中显式新增 `.draw_vertices => return null` 分支，并在 `buildImpellerDisplayList` 穷举 `switch` 中显式补齐 `.draw_vertices => {}` no-op 分支；黄金像素对比测试将 `draw_vertices` 用例限定于 5 端原生后端互验（Metal/GLES/D3D11/Vulkan 对齐 SIMD SW 参考）。
 
 ---
 
@@ -280,8 +286,8 @@ drawVertices: ?*const fn (
 
 1. **Step 1 — IR 与公共门面（`src/core/ir.zig`, `src/lib.zig`, `src/backends/impeller/engine.zig`）**
    - 定义 `MeshVertex`、`DrawVerticesOptions`、`RecordedDrawVertices`。
-   - 扩展 `DisplayListAux`、`RecordedOp`、`Recorder.drawVertices`（含完整校验、纹理 `retain`/`release`、`cull_bounds` 更新）。
-   - `impeller/engine.zig` 补齐 `.draw_vertices` 安全跳过分支。
+   - 扩展 `DisplayListAux`、`RecordedOp`、`Recorder.drawVertices`（含完整校验、纹理 `retain`/`release`、局部 `dv.bounds` 预计算）。
+   - `impeller/engine.zig` 在 `displayListTryBuildStatic` 与 `buildImpellerDisplayList` 中显式补齐 `.draw_vertices` 分支。
    - 补齐 `src/core/ir.zig` 单元测试与 OOM 零泄漏测试。
 2. **Step 2 — 编译器与参考软光栅（`src/backends/native/native_2d.zig`, `src/backends/native/sw.zig`）**
    - 实现 `emitDrawVertices`（纹理路径 + 无纹理路径 + CPU 侧 `ColorFilter` 辅助函数）。
@@ -299,9 +305,9 @@ drawVertices: ?*const fn (
 ### 7.1 必测用例矩阵
 
 1. **IR 与内存安全（`src/core/ir.zig`）**：
-   - 索引与非索引网格录制与 `cull_bounds` 验证；
+   - 索引与非索引网格录制与局部 `dv.bounds` 验证；
    - `vertices.len < 3` no-op、`vertices.len % 3 != 0`（无索引）、`indices.len % 3 != 0`、越界 `idx >= vertices.len`、`vertices.len > 65535` 均返回 `error.InvalidVertices`；
-   - 含 `NaN`/`Inf` 顶点不崩溃、不污染 `cull_bounds`；
+   - 含 `NaN`/`Inf` 顶点不崩溃、不污染 `dv.bounds`；
    - OOM 注入循环下 `Texture` 引用计数与 `DisplayListAux` 零泄漏。
 2. **5 端黄金像素一致性（`src/tests/native_gpu_test.zig`，阈值 `<= ±4/255`）**：
    - **Case A（无纹理顶点色）**：红/绿/蓝三顶点渐变三角形 + 叠加 `ColorFilter.grayscale()`；
