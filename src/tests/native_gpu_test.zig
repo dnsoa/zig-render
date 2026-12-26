@@ -8270,6 +8270,275 @@ test "Wave 0: present_overlay alpha-split (4 layouts + premul/straight + custom 
     }
 }
 
+test "#89: drawVertices 5-backend Golden Pixel Parity (<= +-4/255) & single-draw-call batching (Cases A-E)" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const W: u32 = 256;
+    const H: u32 = 192;
+    const vp = geom.Rect{ .x = 0, .y = 0, .w = @floatFromInt(W), .h = @floatFromInt(H) };
+
+    // 2x2 straight-alpha texture: (0,0)=red, (1,0)=green, (0,1)=50% blue, (1,1)=white
+    const straight_rgba = [_]u8{
+        255, 0, 0,   255, 0,   255, 0,   255,
+        0,   0, 255, 128, 255, 255, 255, 255,
+    };
+    // 2x2 Spine PMA texture: (0,0)=white, (1,0)=opaque black, (0,1)=50% gray PMA, (1,1)=50% red PMA
+    const pma_rgba = [_]u8{
+        255, 255, 255, 255, 0,   0, 0, 255,
+        64,  64,  64,  128, 128, 0, 0, 128,
+    };
+
+    const quadIdx = [_]u16{ 0, 1, 2, 0, 2, 3 };
+    const makeQuad = struct {
+        fn f(x: f32, y: f32, w: f32, h: f32, c0: geom.Color, c1: geom.Color, c2: geom.Color, c3: geom.Color) [4]canvas.MeshVertex {
+            return .{
+                .{ .pos = .{ .x = x, .y = y }, .uv = .{ .x = 0, .y = 0 }, .color = c0 },
+                .{ .pos = .{ .x = x + w, .y = y }, .uv = .{ .x = 1, .y = 0 }, .color = c1 },
+                .{ .pos = .{ .x = x + w, .y = y + h }, .uv = .{ .x = 1, .y = 1 }, .color = c2 },
+                .{ .pos = .{ .x = x, .y = y + h }, .uv = .{ .x = 0, .y = 1 }, .color = c3 },
+            };
+        }
+    }.f;
+
+    // 1. Single-draw-call batching verification: two consecutive drawVertices sharing texture/blend/sampling/scissor
+    //    with distinct dark_color and ColorFilter MUST collapse into cmds.len == 1.
+    {
+        var batch_tex = canvas.Texture.createFromRgba(gpa, &pma_rgba, 2, 2).?;
+        defer batch_tex.release();
+        var rec = canvas.Recorder.init(gpa, vp);
+        defer rec.deinit();
+        const q1 = makeQuad(10, 10, 40, 40, geom.Color.rgba(1, 1, 1, 1), geom.Color.rgba(1, 1, 1, 1), geom.Color.rgba(1, 1, 1, 1), geom.Color.rgba(1, 1, 1, 1));
+        const q2 = makeQuad(60, 10, 40, 40, geom.Color.rgba(1, 0.8, 0.5, 1), geom.Color.rgba(1, 0.8, 0.5, 1), geom.Color.rgba(1, 0.8, 0.5, 1), geom.Color.rgba(1, 0.8, 0.5, 1));
+        try rec.drawVertices(&q1, &quadIdx, .{
+            .texture = batch_tex,
+            .sampling = .nearest,
+            .premultiplied_alpha = true,
+            .dark_color = geom.Color.rgba(0.8, 0.1, 0.1, 1.0),
+        });
+        try rec.setColorFilter(geom.ColorFilter.grayscale());
+        try rec.drawVertices(&q2, &quadIdx, .{
+            .texture = batch_tex,
+            .sampling = .nearest,
+            .premultiplied_alpha = true,
+            .dark_color = geom.Color.rgba(0.1, 0.2, 0.9, 1.0),
+        });
+        var dl = try rec.finish();
+        defer dl.release();
+
+        var dls = [_]canvas.DisplayList{dl};
+        var ops = [_]compositor.PlanPaintOp{.{ .display_list = 0 }};
+        const plan = compositor.CompositePlan{
+            .viewport = vp,
+            .paint_scale = 1.0,
+            .ui_dirty = true,
+            .full_repaint = true,
+            .retained_dls = &dls,
+            .paint_ops = &ops,
+        };
+        var fc = n2d.FrameCompiler.init(gpa);
+        defer fc.deinit();
+        var glyph_atlas = nfont.GlyphAtlas.init(gpa);
+        defer glyph_atlas.deinit();
+        var grad_atlas = n2d.GradientAtlas.init(gpa);
+        defer grad_atlas.deinit();
+        var dummy_ctx: u8 = 0;
+        const DummyHooks = struct {
+            fn ensureTex(_: *anyopaque, tex: canvas.Texture) ?*anyopaque {
+                return if (tex.inner) |inn| @ptrCast(inn) else null;
+            }
+            fn stageExt(_: *anyopaque, _: ext.ExternalFrame) ?[]const u8 {
+                return null;
+            }
+        };
+        const tile = compositor.TileRects{ .atlas_x = 0, .atlas_y = 0, .render_x = 0, .render_y = 0, .render_w = @intCast(W), .render_h = @intCast(H), .copy_x = 0, .copy_y = 0, .copy_w = @intCast(W), .copy_h = @intCast(H) };
+        try fc.compileTile(&plan, tile, 1, 1, null, &glyph_atlas, &grad_atlas, .{
+            .ctx = &dummy_ctx,
+            .ensureTexture = DummyHooks.ensureTex,
+            .stageExternalRgba = DummyHooks.stageExt,
+        });
+        try std.testing.expectEqual(@as(usize, 1), fc.cmds.items.len);
+        try std.testing.expectEqual(@as(usize, 2), fc.prims.items.len);
+        try std.testing.expectEqual(@as(usize, 12), fc.verts.items.len);
+    }
+
+    // 2. Build full Cases A-E scene for any Engine and render offscreen RGBA.
+    const renderScene = struct {
+        fn run(eng: *Engine, out_rgba: []u8) !void {
+            var straight_tex = eng.createTextureRgba(&straight_rgba, 2, 2).?;
+            defer straight_tex.release();
+            var pma_tex = eng.createTextureRgba(&pma_rgba, 2, 2).?;
+            defer pma_tex.release();
+
+            var rec = canvas.Recorder.init(gpa, vp);
+            defer rec.deinit();
+
+            // Dark slate background
+            try rec.fillRect(vp, geom.Color.rgba(0.1, 0.12, 0.16, 1.0));
+
+            // Case A: Untextured vertex-colored indexed quad + CTM + opacity
+            try rec.save();
+            try rec.translate(8, 8);
+            try rec.saveLayer(.{ .x = 0, .y = 0, .w = 64, .h = 64 }, .{ .opacity = 0.8 });
+            const q_a = makeQuad(
+                0,
+                0,
+                64,
+                64,
+                geom.Color.rgba(1, 0, 0, 1),
+                geom.Color.rgba(0, 1, 0, 1),
+                geom.Color.rgba(0, 0, 1, 1),
+                geom.Color.rgba(1, 1, 0, 1),
+            );
+            try rec.drawVertices(&q_a, &quadIdx, .{});
+            try rec.restore();
+            try rec.restore();
+
+            // Case B: Textured straight-alpha UV mesh + clip
+            try rec.save();
+            try rec.clipRect(.{ .x = 92, .y = 12, .w = 56, .h = 56 });
+            const white = geom.Color.rgba(1, 1, 1, 1);
+            const q_b = makeQuad(88, 8, 64, 64, white, white, white, white);
+            try rec.drawVertices(&q_b, &quadIdx, .{
+                .texture = straight_tex,
+                .sampling = .nearest,
+                .premultiplied_alpha = false,
+            });
+            try rec.restore();
+
+            // Case C: Spine PMA texture + vertex light tint + opacity
+            try rec.saveLayer(.{ .x = 168, .y = 8, .w = 64, .h = 64 }, .{ .opacity = 0.8 });
+            const light_c = geom.Color.rgba(0.5, 1.0, 0.8, 0.75);
+            const q_c = makeQuad(168, 8, 64, 64, light_c, light_c, light_c, light_c);
+            try rec.drawVertices(&q_c, &quadIdx, .{
+                .texture = pma_tex,
+                .sampling = .nearest,
+                .premultiplied_alpha = true,
+            });
+            try rec.restore();
+
+            // Case D: Spine Two-Color Tint (Tint Black) on PMA texture
+            const light_d = geom.Color.rgba(1.0, 0.8, 0.2, 1.0);
+            const dark_d = geom.Color.rgba(0.2, 0.4, 0.9, 1.0);
+            const q_d = makeQuad(8, 96, 112, 80, light_d, light_d, light_d, light_d);
+            try rec.drawVertices(&q_d, &quadIdx, .{
+                .texture = pma_tex,
+                .sampling = .nearest,
+                .premultiplied_alpha = true,
+                .dark_color = dark_d,
+            });
+
+            // Case E: ColorFilter (grayscale) + BlendMode.plus additive glow
+            try rec.save();
+            try rec.setColorFilter(geom.ColorFilter.grayscale());
+            const q_e1 = makeQuad(136, 96, 112, 80, white, white, white, white);
+            try rec.drawVertices(&q_e1, &quadIdx, .{
+                .texture = straight_tex,
+                .sampling = .nearest,
+                .premultiplied_alpha = false,
+            });
+            try rec.setColorFilter(null);
+            try rec.setBlendMode(.plus);
+            const glow = geom.Color.rgba(0.3, 0.5, 0.2, 0.8);
+            const q_e2 = makeQuad(152, 112, 80, 48, glow, glow, glow, glow);
+            try rec.drawVertices(&q_e2, &quadIdx, .{
+                .texture = pma_tex,
+                .sampling = .nearest,
+                .premultiplied_alpha = true,
+            });
+            try rec.restore();
+
+            var dl = try rec.finish();
+            defer dl.release();
+
+            var dls = [_]canvas.DisplayList{dl};
+            var ops = [_]compositor.PlanPaintOp{.{ .display_list = 0 }};
+            const plan = compositor.CompositePlan{
+                .viewport = vp,
+                .paint_scale = 1.0,
+                .ui_dirty = true,
+                .full_repaint = true,
+                .retained_dls = &dls,
+                .paint_ops = &ops,
+            };
+            var ext_reg = ext.ExternalTextureRegistry.init(gpa, io);
+            defer ext_reg.deinit();
+            try eng.renderOffscreenRgba(&plan, W, H, .rgba8_premul, out_rgba, &ext_reg);
+        }
+    }.run;
+
+    const sw_buf = try gpa.alloc(u8, W * H * 4);
+    defer gpa.free(sw_buf);
+    const gpu_buf = try gpa.alloc(u8, W * H * 4);
+    defer gpa.free(gpu_buf);
+
+    var sw_engine = try Engine.init(gpa, io, .software);
+    defer sw_engine.deinit();
+    try renderScene(&sw_engine, sw_buf);
+
+    // Semantic spot checks on Software reference:
+    // Case D (0,0) white texel -> light_d (255, 204, 51, 255)
+    try expectColorNear(pixelAt(sw_buf, W, 36, 116), .{ 255, 204, 51, 255 }, 4);
+    // Case D (1,0) opaque black texel -> dark_d (51, 102, 230, 255)
+    try expectColorNear(pixelAt(sw_buf, W, 92, 116), .{ 51, 102, 230, 255 }, 4);
+    // Case B outside clip rect (89, 10) -> slate background ~(26, 31, 41, 255)
+    try expectColorNear(pixelAt(sw_buf, W, 89, 10), .{ 26, 31, 41, 255 }, 4);
+    // Case B inside clip rect (104, 24) -> red texel (255, 0, 0, 255)
+    try expectColorNear(pixelAt(sw_buf, W, 104, 24), .{ 255, 0, 0, 255 }, 4);
+
+    const Probe = struct { name: []const u8, x: u32, y: u32 };
+    const probes = [_]Probe{
+        .{ .name = "caseA_center", .x = 40, .y = 40 },
+        .{ .name = "caseA_tl", .x = 16, .y = 16 },
+        .{ .name = "caseB_red", .x = 104, .y = 24 },
+        .{ .name = "caseB_blue50", .x = 104, .y = 56 },
+        .{ .name = "caseB_clipped", .x = 89, .y = 10 },
+        .{ .name = "caseC_white_pma", .x = 184, .y = 24 },
+        .{ .name = "caseC_gray50_pma", .x = 184, .y = 56 },
+        .{ .name = "caseD_light_tint", .x = 36, .y = 116 },
+        .{ .name = "caseD_dark_tint", .x = 92, .y = 116 },
+        .{ .name = "caseD_gray50_tint", .x = 36, .y = 156 },
+        .{ .name = "caseD_red50_tint", .x = 92, .y = 156 },
+        .{ .name = "caseE_gray_only", .x = 144, .y = 104 },
+        .{ .name = "caseE_plus_glow", .x = 172, .y = 124 },
+    };
+
+    const verifyDriver = struct {
+        fn check(label: []const u8, eng: *Engine, ref: []const u8, out: []u8) !void {
+            try renderScene(eng, out);
+            for (probes) |pr| {
+                try expectGoldenBackendParity(label, "drawVertices", pr.name, pr.x, pr.y, pixelAt(ref, W, pr.x, pr.y), pixelAt(out, W, pr.x, pr.y), 4);
+            }
+        }
+    }.check;
+
+    if (comptime is_apple_metal) {
+        var me = try Engine.init(gpa, io, .metal);
+        defer me.deinit();
+        try verifyDriver("Apple Metal", &me, sw_buf, gpu_buf);
+    }
+    if (try AngleTestContext.initPbuffer(gpa, W, H)) |angle_ctx| {
+        defer angle_ctx.deinit();
+        var ge = try Engine.init(gpa, io, angle_ctx.backendDesc());
+        defer ge.deinit();
+        try verifyDriver("GLES 3.0 (ANGLE)", &ge, sw_buf, gpu_buf);
+    }
+    if (comptime is_windows_d3d11) {
+        var de = try Engine.init(gpa, io, .{ .d3d11 = .{ .prefer_warp = true } });
+        defer de.deinit();
+        try verifyDriver("Direct3D 11 (WARP)", &de, sw_buf, gpu_buf);
+    }
+    if (comptime build_options.native_vulkan) {
+        if (Engine.init(gpa, io, .{ .vulkan = .{} }) catch |err| switch (err) {
+            error.VulkanLoaderUnavailable, error.VulkanNoPhysicalDevice, error.VulkanInstanceCreateFailed => null,
+            else => return err,
+        }) |ve_val| {
+            var ve = ve_val;
+            defer ve.deinit();
+            try verifyDriver("Vulkan 1.1+", &ve, sw_buf, gpu_buf);
+        }
+    }
+}
+
 test {
     _ = @import("complex_text_e2e_test.zig");
 }

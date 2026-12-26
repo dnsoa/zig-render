@@ -23,6 +23,8 @@ pub const CanvasHooks = ir.CanvasHooks;
 pub const noop_hooks = ir.noop_hooks;
 
 pub const ExternalTextureCommand = ir.ExternalTextureCommand;
+pub const MeshVertex = ir.MeshVertex;
+pub const DrawVerticesOptions = ir.DrawVerticesOptions;
 pub const BoxShadow = ir.BoxShadow;
 pub const FontWeight = ir.FontWeight;
 pub const FontStyle = ir.FontStyle;
