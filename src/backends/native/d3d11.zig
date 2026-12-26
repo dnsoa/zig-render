@@ -1196,8 +1196,25 @@ pub const kD3d112dHlsl: []const u8 =
     \\    } else {
     \\      geom_cov = 1.0;
     \\      float4 raw = g_tex0.SampleLevel(g_samp0, inp.uv * u_tex_uv_scale, 0.0);
-    \\      float3 rgb = ((prim.flags & 128) != 0) ? zrDecodeSrgbToBacking(raw.rgb, linear_mode) : raw.rgb;
-    \\      float4 c = float4(rgb * raw.a, raw.a);
+    \\      float4 c;
+    \\      if ((prim.flags & 64) != 0) {
+    \\        c = raw;
+    \\        if ((prim.flags & 128) != 0 && linear_mode > 0) {
+    \\          float a = saturate(c.a);
+    \\          float3 u = (a > 1e-5) ? max(float3(0.0, 0.0, 0.0), zrDecodeSrgbToBacking(saturate(c.rgb / a), linear_mode)) : float3(0.0, 0.0, 0.0);
+    \\          c = float4(u * a, a);
+    \\        }
+    \\      } else {
+    \\        float3 rgb = ((prim.flags & 128) != 0) ? max(float3(0.0, 0.0, 0.0), zrDecodeSrgbToBacking(raw.rgb, linear_mode)) : raw.rgb;
+    \\        c = float4(rgb * raw.a, raw.a);
+    \\      }
+    \\      if ((prim.flags & 16) != 0) {
+    \\        if ((prim.flags & 32) != 0) {
+    \\          c = float4(c.rgb * inp.color.rgb + max(c.a - c.rgb, float3(0.0, 0.0, 0.0)) * prim.color0.rgb * inp.color.a, c.a * inp.color.a);
+    \\        } else {
+    \\          c = c * inp.color;
+    \\        }
+    \\      }
     \\      c = zrApplyColorFilter(c, prim.flags, prim.rect, prim.radii, prim.p0, prim.p1, prim.aux_rect, linear_mode);
     \\      out_col = c * prim.color0.a;
     \\    }

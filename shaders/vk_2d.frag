@@ -330,8 +330,25 @@ void main() {
         } else {
             geom_cov = 1.0;
             vec4 raw = texture(u_tex0, v_uv * pc.tex_uv_scale);
-            vec3 rgb = ((pr.flags & 128) != 0) ? zrDecodeSrgbToBacking(raw.rgb, linear_mode) : raw.rgb;
-            vec4 c = vec4(rgb * raw.a, raw.a);
+            vec4 c;
+            if ((pr.flags & 64) != 0) {
+                c = raw;
+                if ((pr.flags & 128) != 0 && linear_mode > 0) {
+                    float a = clamp(c.a, 0.0, 1.0);
+                    vec3 u = (a > 1e-5) ? max(vec3(0.0), zrDecodeSrgbToBacking(clamp(c.rgb / a, vec3(0.0), vec3(1.0)), linear_mode)) : vec3(0.0);
+                    c = vec4(u * a, a);
+                }
+            } else {
+                vec3 rgb = ((pr.flags & 128) != 0) ? max(vec3(0.0), zrDecodeSrgbToBacking(raw.rgb, linear_mode)) : raw.rgb;
+                c = vec4(rgb * raw.a, raw.a);
+            }
+            if ((pr.flags & 16) != 0) {
+                if ((pr.flags & 32) != 0) {
+                    c = vec4(c.rgb * v_color.rgb + max(c.a - c.rgb, vec3(0.0)) * pr.color0.rgb * v_color.a, c.a * v_color.a);
+                } else {
+                    c = c * v_color;
+                }
+            }
             c = zrApplyColorFilter(c, pr.flags, pr.rect, pr.radii, pr.p0, pr.p1, pr.aux_rect, linear_mode);
             out_col = c * pr.color0.a;
         }

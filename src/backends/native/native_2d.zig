@@ -1991,6 +1991,15 @@ pub const FrameCompiler = struct {
                         }
                     }
                 },
+                .draw_vertices => |dv_idx| {
+                    const dv = inner.aux.draw_vertices[dv_idx];
+                    const verts = inner.aux.mesh_vertices[dv.verts_off..][0..dv.verts_len];
+                    const idxs: ?[]const u16 = if (dv.indices_len > 0)
+                        inner.aux.mesh_indices[dv.indices_off..][0..dv.indices_len]
+                    else
+                        null;
+                    try self.emitDrawVertices(dv, verts, idxs, hooks);
+                },
                 .draw_display_list => |dd| {
                     if (!dd.child.valid() or dd.opacity <= 0.001) continue;
                     const clamped_op = std.math.clamp(dd.opacity, 0.0, 1.0);
@@ -4149,6 +4158,125 @@ pub const FrameCompiler = struct {
             const white = [4]f32{ 1, 1, 1, 1 };
             try self.emitQuadScreenVerts(p0, p1, p2, p3, .{ u_min, v_min }, .{ u_max, v_min }, .{ u_max, v_max }, .{ u_min, v_max }, white, prim_idx);
             try self.appendBatchVerts(pass_blend, tex_kind, gpu_ptr, trans_idx, sampling, st.scissor, first_v, 6);
+        }
+    }
+
+    fn emitDrawVertices(
+        self: *FrameCompiler,
+        dv: canvas.RecordedDrawVertices,
+        verts: []const canvas.MeshVertex,
+        idxs: ?[]const u16,
+        hooks: BackendHooks,
+    ) !void {
+        const cur = self.curState().*;
+        if (cur.scissor[2] <= 0 or cur.scissor[3] <= 0 or !dv.bounds.isValid()) return;
+        const eff_blend = BlendKind.fromBlendMode(cur.blend_mode);
+        if (cur.opacity <= 0.001 and eff_blend.isNoopOnZeroColor()) return;
+
+        var tex_kind: TexKind = .none;
+        var gpu_ptr: ?*anyopaque = null;
+        var trans_idx: i32 = 0;
+
+        if (dv.texture) |tex| {
+            const ti = tex.inner orelse return;
+            if (tex.w == 0 or tex.h == 0) return;
+            tex_kind = .external_gpu;
+            gpu_ptr = hooks.ensureTexture(hooks.ctx, tex);
+            if (gpu_ptr == null) {
+                const rgba_ptr: [*]const u8 = if (ti.cpu_rgba) |s| s.ptr else (ti.owned_rgba orelse return);
+                trans_idx = @intCast(self.transients.items.len);
+                try self.transients.append(self.gpa, .{
+                    .rgba_ptr = rgba_ptr,
+                    .width = tex.w,
+                    .height = tex.h,
+                    .stride = tex.w * 4,
+                });
+                tex_kind = .transient;
+            }
+        }
+
+        const tri_count: usize = if (idxs) |ix| ix.len / 3 else verts.len / 3;
+        if (tri_count == 0) return;
+        const is_textured = dv.texture != null;
+
+        var scope = try self.beginDrawPasses(dv.bounds, null);
+        while (try self.nextDrawPass(&scope)) |pass_blend| {
+            const st = self.curState().*;
+
+            var prim: GpuPrim = undefined;
+            if (is_textured) {
+                var flags: i32 = 16; // FLAG_VERTEX_COLOR
+                if (dv.premultiplied_alpha) flags |= 64; // FLAG_PMA_TEXTURE (stays on base_mode == 0 top-down path)
+                if (self.color_pipeline.useLinearBacking()) flags |= 128;
+                var dark_rgb: [3]f32 = .{ 0, 0, 0 };
+                if (dv.dark_color) |dc| {
+                    flags |= 32; // FLAG_DARK_TINT
+                    dark_rgb = if (self.color_pipeline.useLinearBacking())
+                        color_mod.mapColorToPipeline(.{ dc.r, dc.g, dc.b }, geom.ColorSpace.srgb, self.color_pipeline, false)
+                    else
+                        .{
+                            std.math.clamp(dc.r, 0.0, 1.0),
+                            std.math.clamp(dc.g, 0.0, 1.0),
+                            std.math.clamp(dc.b, 0.0, 1.0),
+                        };
+                }
+                prim = .{
+                    .kind = @backingInt(PrimKind.tex_rgba),
+                    .clip_idx = st.clip_idx,
+                    .px_scale = 1.0,
+                    .flags = flags,
+                    .color0 = .{ dark_rgb[0], dark_rgb[1], dark_rgb[2], std.math.clamp(cur.opacity, 0.0, 1.0) },
+                };
+                encodeColorFilterInPrim(&prim, cur.color_filter, self.color_pipeline);
+            } else {
+                prim = .{
+                    .kind = @backingInt(PrimKind.solid_tri),
+                    .clip_idx = st.clip_idx,
+                    .px_scale = 1.0,
+                    .flags = 0,
+                };
+            }
+
+            const prim_idx: u32 = @intCast(self.prims.items.len);
+            try self.prims.append(self.gpa, prim);
+
+            const first_v: u32 = @intCast(self.verts.items.len);
+            try self.verts.ensureUnusedCapacity(self.gpa, tri_count * 3);
+            var emitted: u32 = 0;
+
+            for (0..tri_count) |t| {
+                const v0 = if (idxs) |ix| verts[ix[t * 3 + 0]] else verts[t * 3 + 0];
+                const v1 = if (idxs) |ix| verts[ix[t * 3 + 1]] else verts[t * 3 + 1];
+                const v2 = if (idxs) |ix| verts[ix[t * 3 + 2]] else verts[t * 3 + 2];
+
+                const p0 = st.ctm.mapPoint(v0.pos.x, v0.pos.y);
+                const p1 = st.ctm.mapPoint(v1.pos.x, v1.pos.y);
+                const p2 = st.ctm.mapPoint(v2.pos.x, v2.pos.y);
+                if (!std.math.isFinite(p0.x) or !std.math.isFinite(p0.y) or
+                    !std.math.isFinite(p1.x) or !std.math.isFinite(p1.y) or
+                    !std.math.isFinite(p2.x) or !std.math.isFinite(p2.y)) continue;
+
+                const tri_v = [3]canvas.MeshVertex{ v0, v1, v2 };
+                const tri_p = [3]geom.Point{ p0, p1, p2 };
+                inline for (0..3) |k| {
+                    const vc = if (is_textured)
+                        premulColorForPipeline(tri_v[k].color, 1.0, self.color_pipeline)
+                    else
+                        resolvePaintPremul(tri_v[k].color, cur.opacity, cur.color_filter, self.color_pipeline);
+                    self.verts.appendAssumeCapacity(.{
+                        .pos = .{ tri_p[k].x, tri_p[k].y },
+                        .uv = .{ tri_v[k].uv.x, tri_v[k].uv.y },
+                        .color = vc,
+                        .prim_idx = prim_idx,
+                    });
+                }
+                emitted += 3;
+            }
+
+            if (emitted > 0) {
+                const samp = if (is_textured) dv.sampling else .linear;
+                try self.appendBatchVerts(pass_blend, tex_kind, gpu_ptr, trans_idx, samp, st.scissor, first_v, emitted);
+            }
         }
     }
 

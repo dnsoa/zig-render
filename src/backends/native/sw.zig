@@ -1995,20 +1995,60 @@ fn rasterBatchTriangles(
                                 }
                             }
                         } else {
+                            const is_pma = (prim.flags & 64) != 0;
+                            const use_vcol = (prim.flags & 16) != 0;
+                            const use_dark = (prim.flags & 32) != 0;
                             inline for (0..4) |lane| {
                                 if (inside[lane] and clip_cov[lane] > 0.0) {
                                     const cov = clip_cov[lane];
                                     const raw = sampleTexRgba(tex, uv_x[lane] * tex_uv_scale[0], uv_y[lane] * tex_uv_scale[1], nearest);
-                                    const rgb = if (decode_srgb)
-                                        decodeSrgbToBackingSw(.{ raw[0], raw[1], raw[2] }, linear_mode)
-                                    else
-                                        [3]f32{ raw[0], raw[1], raw[2] };
-                                    var c = Vec4f{
-                                        @max(0.0, rgb[0]) * raw[3],
-                                        @max(0.0, rgb[1]) * raw[3],
-                                        @max(0.0, rgb[2]) * raw[3],
-                                        raw[3],
-                                    };
+                                    var c: Vec4f = undefined;
+                                    if (is_pma) {
+                                        c = raw;
+                                        if (decode_srgb) {
+                                            const a = std.math.clamp(c[3], 0.0, 1.0);
+                                            if (a > 1e-5) {
+                                                const inv_a = 1.0 / a;
+                                                const u = decodeSrgbToBackingSw(.{
+                                                    std.math.clamp(c[0] * inv_a, 0.0, 1.0),
+                                                    std.math.clamp(c[1] * inv_a, 0.0, 1.0),
+                                                    std.math.clamp(c[2] * inv_a, 0.0, 1.0),
+                                                }, linear_mode);
+                                                c = .{ @max(0.0, u[0]) * a, @max(0.0, u[1]) * a, @max(0.0, u[2]) * a, a };
+                                            } else {
+                                                c = .{ 0.0, 0.0, 0.0, a };
+                                            }
+                                        }
+                                    } else {
+                                        const rgb = if (decode_srgb)
+                                            decodeSrgbToBackingSw(.{ raw[0], raw[1], raw[2] }, linear_mode)
+                                        else
+                                            [3]f32{ raw[0], raw[1], raw[2] };
+                                        c = .{
+                                            @max(0.0, rgb[0]) * raw[3],
+                                            @max(0.0, rgb[1]) * raw[3],
+                                            @max(0.0, rgb[2]) * raw[3],
+                                            raw[3],
+                                        };
+                                    }
+                                    if (use_vcol) {
+                                        const vc = if (flat_color)
+                                            c0_vec
+                                        else
+                                            c0_vec * @as(Vec4f, @splat(w0_v[lane])) +
+                                                c1_vec * @as(Vec4f, @splat(w1_v[lane])) +
+                                                c2_vec * @as(Vec4f, @splat(w2_v[lane]));
+                                        if (use_dark) {
+                                            c = .{
+                                                c[0] * vc[0] + @max(c[3] - c[0], 0.0) * prim.color0[0] * vc[3],
+                                                c[1] * vc[1] + @max(c[3] - c[1], 0.0) * prim.color0[1] * vc[3],
+                                                c[2] * vc[2] + @max(c[3] - c[2], 0.0) * prim.color0[2] * vc[3],
+                                                c[3] * vc[3],
+                                            };
+                                        } else {
+                                            c = c * vc;
+                                        }
+                                    }
                                     c = applyColorFilterSw(c, prim, ef_headroom);
                                     blendPixel(rt.buf.ptr, row_px + @as(usize, @intCast(ix + @as(i32, @intCast(lane)))), is_f16, headroom, c * @as(Vec4f, @splat(prim.color0[3] * cov)), cov, blend_kind);
                                 }

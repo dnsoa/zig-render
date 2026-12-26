@@ -108,6 +108,8 @@ pub const TextureUsage = canvas.TextureUsage;
 pub const Texture = canvas.Texture;
 pub const BoxShadow = canvas.BoxShadow;
 pub const ExternalTextureCommand = canvas.ExternalTextureCommand;
+pub const MeshVertex = canvas.MeshVertex;
+pub const DrawVerticesOptions = canvas.DrawVerticesOptions;
 pub const DisplayList = canvas.DisplayList;
 pub const Recorder = canvas.Recorder;
 

@@ -950,6 +950,7 @@ pub fn displayListTryBuildStatic(
     for (ops) |op| {
         switch (op) {
             .draw_external_texture => return null,
+            .draw_vertices => return null,
             .draw_texture => |dt| {
                 const ti = dt.tex.inner orelse return null;
                 if (ti.getNativeTex() == null) return null;
@@ -2143,6 +2144,7 @@ fn buildImpellerDisplayList(
                     }
                 }
             },
+            .draw_vertices => {},
             .draw_display_list => |dd| {
                 const child_ci = dd.child.inner orelse continue;
                 const non_bt709 = isNonBt709Active();

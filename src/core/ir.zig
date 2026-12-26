@@ -98,6 +98,27 @@ pub const ExternalTextureCommand = struct {
     blend_mode: geom.BlendMode = .source_over,
 };
 
+pub const MeshVertex = struct {
+    /// Logical coordinates; transformed to screen space by the active CTM (`Mat2D`) at compile time.
+    pos: geom.Point,
+    /// Normalized top-down texture coordinates `[0..1]`; ignored when `texture == null`.
+    uv: geom.Point = .{ .x = 0, .y = 0 },
+    /// Straight-alpha extended-sRGB vertex color (converted to backing premultiplied color at compile time).
+    color: geom.Color = .{ .r = 1, .g = 1, .b = 1, .a = 1 },
+};
+
+pub const DrawVerticesOptions = struct {
+    /// Optional texture to sample; when `null`, draws untextured vertex-colored triangles.
+    texture: ?Texture = null,
+    /// Texture filter mode (`.linear` or `.nearest`).
+    sampling: geom.Sampling = .linear,
+    /// When `true`, uploaded texture pixels are already premultiplied-alpha (e.g. Spine PMA atlases).
+    premultiplied_alpha: bool = false,
+    /// Optional Spine Two-Color Tint (Tint Black) dark color (`rgb` used, `a` ignored).
+    /// Applies only when `texture != null`.
+    dark_color: ?geom.Color = null,
+};
+
 pub const BoxShadow = struct {
     rect: geom.Rect,
     radii: geom.CornerRadii = .{},
@@ -1588,6 +1609,20 @@ pub const RecordedStrokePathGrad = struct {
     dash_offset: f32 = 0.0,
 };
 
+pub const RecordedDrawVertices = struct {
+    texture: ?Texture = null,
+    verts_off: u32,
+    verts_len: u32,
+    indices_off: u32,
+    /// `0` indicates a non-indexed triangle list; `> 0` slices `aux.mesh_indices[indices_off..]`.
+    indices_len: u32,
+    /// Precomputed local-space AABB used by `beginDrawPasses` for offscreen layer / blur sizing.
+    bounds: geom.Rect,
+    sampling: geom.Sampling = .linear,
+    premultiplied_alpha: bool = false,
+    dark_color: ?geom.Color = null,
+};
+
 pub const DisplayListAux = struct {
     color_filters: []geom.ColorFilter = &.{},
     rrect_diffs: []RecordedRRectDiff = &.{},
@@ -1599,11 +1634,17 @@ pub const DisplayListAux = struct {
     stroke_path_grads: []RecordedStrokePathGrad = &.{},
     paint_spans: []PaintSpan = &.{},
     external_textures: []ExternalTextureCommand = &.{},
+    mesh_vertices: []MeshVertex = &.{},
+    mesh_indices: []u16 = &.{},
+    draw_vertices: []RecordedDrawVertices = &.{},
 
     pub fn deinit(self: *DisplayListAux, gpa: std.mem.Allocator) void {
         for (self.fill_path_grads) |*fg| fg.path.release();
         for (self.stroke_paths) |*sp| sp.path.release();
         for (self.stroke_path_grads) |*sg| sg.path.release();
+        for (self.draw_vertices) |*dv| {
+            if (dv.texture) |*t| t.release();
+        }
         if (self.color_filters.len > 0) gpa.free(self.color_filters);
         if (self.rrect_diffs.len > 0) gpa.free(self.rrect_diffs);
         if (self.radial_grads.len > 0) gpa.free(self.radial_grads);
@@ -1614,6 +1655,9 @@ pub const DisplayListAux = struct {
         if (self.stroke_path_grads.len > 0) gpa.free(self.stroke_path_grads);
         if (self.paint_spans.len > 0) gpa.free(self.paint_spans);
         if (self.external_textures.len > 0) gpa.free(self.external_textures);
+        if (self.mesh_vertices.len > 0) gpa.free(self.mesh_vertices);
+        if (self.mesh_indices.len > 0) gpa.free(self.mesh_indices);
+        if (self.draw_vertices.len > 0) gpa.free(self.draw_vertices);
         self.* = .{};
     }
 };
@@ -1682,6 +1726,7 @@ pub const RecordedOp = union(enum) {
         span_len: u32 = 0,
     },
     draw_external_texture: u32,
+    draw_vertices: u32,
     draw_display_list: struct { child: DisplayList, bounds: geom.Rect, offset: geom.Point, opacity: f32 },
 };
 
@@ -2485,6 +2530,9 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
             stroke_path_grads: std.ArrayListUnmanaged(RecordedStrokePathGrad) = .empty,
             paint_spans: std.ArrayListUnmanaged(PaintSpan) = .empty,
             external_textures: std.ArrayListUnmanaged(ExternalTextureCommand) = .empty,
+            mesh_vertices: std.ArrayListUnmanaged(MeshVertex) = .empty,
+            mesh_indices: std.ArrayListUnmanaged(u16) = .empty,
+            draw_vertices: std.ArrayListUnmanaged(RecordedDrawVertices) = .empty,
             hooks: *const CanvasHooks = default_hooks,
 
             pub fn initWithHooks(gpa: std.mem.Allocator, cull_bounds: geom.Rect, hooks: *const CanvasHooks) Self {
@@ -2500,6 +2548,9 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                 for (self.fill_path_grads.items) |*fg| fg.path.release();
                 for (self.stroke_paths.items) |*sp| sp.path.release();
                 for (self.stroke_path_grads.items) |*sg| sg.path.release();
+                for (self.draw_vertices.items) |*dv| {
+                    if (dv.texture) |*t| t.release();
+                }
                 self.color_filters.deinit(self.gpa);
                 self.rrect_diffs.deinit(self.gpa);
                 self.radial_grads.deinit(self.gpa);
@@ -2510,6 +2561,9 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                 self.stroke_path_grads.deinit(self.gpa);
                 self.paint_spans.deinit(self.gpa);
                 self.external_textures.deinit(self.gpa);
+                self.mesh_vertices.deinit(self.gpa);
+                self.mesh_indices.deinit(self.gpa);
+                self.draw_vertices.deinit(self.gpa);
                 self.dash_intervals.deinit(self.gpa);
                 self.grad_stops.deinit(self.gpa);
                 self.ops.deinit(self.gpa);
@@ -3038,6 +3092,100 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                 try self.ops.append(self.gpa, .{ .draw_external_texture = idx });
             }
 
+            pub fn drawVertices(
+                self: *Self,
+                vertices: []const MeshVertex,
+                indices: ?[]const u16,
+                opts: DrawVerticesOptions,
+            ) !void {
+                if (vertices.len < 3) return;
+                if (vertices.len > 65535) return error.InvalidVertices;
+                if (indices) |idxs| {
+                    if (idxs.len < 3) return;
+                    if (idxs.len % 3 != 0) return error.InvalidVertices;
+                    for (idxs) |idx| {
+                        if (idx >= vertices.len) return error.InvalidVertices;
+                    }
+                } else {
+                    if (vertices.len % 3 != 0) return error.InvalidVertices;
+                }
+                if (opts.texture) |t| {
+                    if (!t.valid()) return;
+                }
+
+                var min_x: f32 = std.math.inf(f32);
+                var min_y: f32 = std.math.inf(f32);
+                var max_x: f32 = -std.math.inf(f32);
+                var max_y: f32 = -std.math.inf(f32);
+                if (indices) |idxs| {
+                    var i: usize = 0;
+                    while (i < idxs.len) : (i += 3) {
+                        const v0 = vertices[idxs[i]].pos;
+                        const v1 = vertices[idxs[i + 1]].pos;
+                        const v2 = vertices[idxs[i + 2]].pos;
+                        if (!std.math.isFinite(v0.x) or !std.math.isFinite(v0.y) or
+                            !std.math.isFinite(v1.x) or !std.math.isFinite(v1.y) or
+                            !std.math.isFinite(v2.x) or !std.math.isFinite(v2.y)) continue;
+                        min_x = @min(min_x, @min(v0.x, @min(v1.x, v2.x)));
+                        min_y = @min(min_y, @min(v0.y, @min(v1.y, v2.y)));
+                        max_x = @max(max_x, @max(v0.x, @max(v1.x, v2.x)));
+                        max_y = @max(max_y, @max(v0.y, @max(v1.y, v2.y)));
+                    }
+                } else {
+                    var i: usize = 0;
+                    while (i < vertices.len) : (i += 3) {
+                        const v0 = vertices[i].pos;
+                        const v1 = vertices[i + 1].pos;
+                        const v2 = vertices[i + 2].pos;
+                        if (!std.math.isFinite(v0.x) or !std.math.isFinite(v0.y) or
+                            !std.math.isFinite(v1.x) or !std.math.isFinite(v1.y) or
+                            !std.math.isFinite(v2.x) or !std.math.isFinite(v2.y)) continue;
+                        min_x = @min(min_x, @min(v0.x, @min(v1.x, v2.x)));
+                        min_y = @min(min_y, @min(v0.y, @min(v1.y, v2.y)));
+                        max_x = @max(max_x, @max(v0.x, @max(v1.x, v2.x)));
+                        max_y = @max(max_y, @max(v0.y, @max(v1.y, v2.y)));
+                    }
+                }
+                if (!std.math.isFinite(min_x) or !std.math.isFinite(min_y) or
+                    !std.math.isFinite(max_x) or !std.math.isFinite(max_y)) return;
+                const local_bounds: geom.Rect = .{
+                    .x = min_x,
+                    .y = min_y,
+                    .w = max_x - min_x,
+                    .h = max_y - min_y,
+                };
+                if (!local_bounds.isValid()) return;
+
+                const old_verts_len = self.mesh_vertices.items.len;
+                errdefer self.mesh_vertices.items.len = old_verts_len;
+                const old_indices_len = self.mesh_indices.items.len;
+                errdefer self.mesh_indices.items.len = old_indices_len;
+                const old_dv_len = self.draw_vertices.items.len;
+                errdefer self.draw_vertices.items.len = old_dv_len;
+
+                try self.mesh_vertices.appendSlice(self.gpa, vertices);
+                if (indices) |idxs| {
+                    try self.mesh_indices.appendSlice(self.gpa, idxs);
+                }
+
+                var retained_tex: ?Texture = if (opts.texture) |t| t.retain() else null;
+                errdefer if (retained_tex) |*t| t.release();
+
+                const dv_idx: u32 = @intCast(old_dv_len);
+                try self.draw_vertices.append(self.gpa, .{
+                    .texture = retained_tex,
+                    .verts_off = @intCast(old_verts_len),
+                    .verts_len = @intCast(vertices.len),
+                    .indices_off = @intCast(old_indices_len),
+                    .indices_len = if (indices) |idxs| @intCast(idxs.len) else 0,
+                    .bounds = local_bounds,
+                    .sampling = opts.sampling,
+                    .premultiplied_alpha = opts.premultiplied_alpha,
+                    .dark_color = opts.dark_color,
+                });
+                try self.ops.append(self.gpa, .{ .draw_vertices = dv_idx });
+            }
+
             pub fn drawDisplayList(self: *Self, child: DisplayList, offset: geom.Point, opacity: f32) !void {
                 if (!child.valid() or opacity <= 0.001) return;
                 var retained = child.retain();
@@ -3128,6 +3276,24 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                     &.{};
                 errdefer if (owned_exts.len > 0) self.gpa.free(owned_exts);
 
+                const owned_mesh_verts: []MeshVertex = if (self.mesh_vertices.items.len > 0)
+                    try self.gpa.dupe(MeshVertex, self.mesh_vertices.items)
+                else
+                    &.{};
+                errdefer if (owned_mesh_verts.len > 0) self.gpa.free(owned_mesh_verts);
+
+                const owned_mesh_indices: []u16 = if (self.mesh_indices.items.len > 0)
+                    try self.gpa.dupe(u16, self.mesh_indices.items)
+                else
+                    &.{};
+                errdefer if (owned_mesh_indices.len > 0) self.gpa.free(owned_mesh_indices);
+
+                const owned_draw_verts: []RecordedDrawVertices = if (self.draw_vertices.items.len > 0)
+                    try self.gpa.dupe(RecordedDrawVertices, self.draw_vertices.items)
+                else
+                    &.{};
+                errdefer if (owned_draw_verts.len > 0) self.gpa.free(owned_draw_verts);
+
                 const owned_aux: DisplayListAux = .{
                     .color_filters = owned_cfs,
                     .rrect_diffs = owned_diffs,
@@ -3139,6 +3305,9 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                     .stroke_path_grads = owned_spgs,
                     .paint_spans = owned_pspans,
                     .external_textures = owned_exts,
+                    .mesh_vertices = owned_mesh_verts,
+                    .mesh_indices = owned_mesh_indices,
+                    .draw_vertices = owned_draw_verts,
                 };
 
                 var native_dl: ?*anyopaque = null;
@@ -3163,6 +3332,9 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                 self.stroke_path_grads.clearRetainingCapacity();
                 self.paint_spans.clearRetainingCapacity();
                 self.external_textures.clearRetainingCapacity();
+                self.mesh_vertices.clearRetainingCapacity();
+                self.mesh_indices.clearRetainingCapacity();
+                self.draw_vertices.clearRetainingCapacity();
 
                 inner.* = .{
                     .gpa = self.gpa,
@@ -3728,4 +3900,132 @@ test "Issue #45 IR ops (FillRule, setTransform/resetTransform, saveDepth/restore
         break;
     }
     try std.testing.expect(saw_ok);
+}
+
+test "Recorder drawVertices: indexed/non-indexed, bounds, validation, NaN tolerance, and OOM zero-leak" {
+    const gpa = std.testing.allocator;
+    const vp = geom.Rect{ .x = 0, .y = 0, .w = 200, .h = 200 };
+    const px = [_]u8{ 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255 };
+    var tex = Texture.createFromRgba(gpa, &px, 2, 2).?;
+    defer tex.release();
+
+    // 1. Validation & no-op guards
+    {
+        var rec = Recorder.init(gpa, vp);
+        defer rec.deinit();
+
+        const v2 = [_]MeshVertex{
+            .{ .pos = .{ .x = 0, .y = 0 } },
+            .{ .pos = .{ .x = 10, .y = 0 } },
+        };
+        const v3 = [_]MeshVertex{
+            .{ .pos = .{ .x = 10, .y = 20 }, .uv = .{ .x = 0, .y = 0 }, .color = geom.Color.rgba(1, 0, 0, 1) },
+            .{ .pos = .{ .x = 50, .y = 20 }, .uv = .{ .x = 1, .y = 0 }, .color = geom.Color.rgba(0, 1, 0, 1) },
+            .{ .pos = .{ .x = 30, .y = 70 }, .uv = .{ .x = 0.5, .y = 1 }, .color = geom.Color.rgba(0, 0, 1, 1) },
+        };
+        const v4 = [_]MeshVertex{
+            .{ .pos = .{ .x = 0, .y = 0 } },
+            .{ .pos = .{ .x = 10, .y = 0 } },
+            .{ .pos = .{ .x = 10, .y = 10 } },
+            .{ .pos = .{ .x = 0, .y = 10 } },
+        };
+
+        // < 3 vertices -> silent no-op
+        try rec.drawVertices(&v2, null, .{});
+        try std.testing.expectEqual(@as(usize, 0), rec.ops.items.len);
+
+        // indexed < 3 indices -> silent no-op
+        const idx2 = [_]u16{ 0, 1 };
+        try rec.drawVertices(&v4, &idx2, .{});
+        try std.testing.expectEqual(@as(usize, 0), rec.ops.items.len);
+
+        // invalid texture -> silent no-op
+        try rec.drawVertices(&v3, null, .{ .texture = Texture{} });
+        try std.testing.expectEqual(@as(usize, 0), rec.ops.items.len);
+
+        // non-indexed % 3 != 0 -> error.InvalidVertices
+        try std.testing.expectError(error.InvalidVertices, rec.drawVertices(&v4, null, .{}));
+
+        // indexed % 3 != 0 -> error.InvalidVertices
+        const idx4 = [_]u16{ 0, 1, 2, 3 };
+        try std.testing.expectError(error.InvalidVertices, rec.drawVertices(&v4, &idx4, .{}));
+
+        // indexed OOB -> error.InvalidVertices
+        const idx_oob = [_]u16{ 0, 1, 4 };
+        try std.testing.expectError(error.InvalidVertices, rec.drawVertices(&v4, &idx_oob, .{}));
+
+        // > 65535 vertices -> error.InvalidVertices
+        const big_verts = try gpa.alloc(MeshVertex, 65538);
+        defer gpa.free(big_verts);
+        @memset(big_verts, .{ .pos = .{ .x = 0, .y = 0 } });
+        try std.testing.expectError(error.InvalidVertices, rec.drawVertices(big_verts, null, .{}));
+        try std.testing.expectEqual(@as(usize, 0), rec.ops.items.len);
+
+        // Valid non-indexed + NaN/Inf tolerance (finite bounds preserved)
+        const v_nan = [_]MeshVertex{
+            .{ .pos = .{ .x = 10, .y = 20 } },
+            .{ .pos = .{ .x = 50, .y = 20 } },
+            .{ .pos = .{ .x = 30, .y = 70 } },
+            .{ .pos = .{ .x = std.math.nan(f32), .y = 0 } },
+            .{ .pos = .{ .x = std.math.inf(f32), .y = 0 } },
+            .{ .pos = .{ .x = 0, .y = 0 } },
+        };
+        try rec.drawVertices(&v_nan, null, .{ .texture = tex, .premultiplied_alpha = true, .dark_color = geom.Color.rgba(0.2, 0.4, 0.6, 1) });
+
+        // Valid indexed quad
+        const idx_quad = [_]u16{ 0, 1, 2, 0, 2, 3 };
+        try rec.drawVertices(&v4, &idx_quad, .{});
+
+        var dl = try rec.finish();
+        defer dl.release();
+        const aux = &dl.inner.?.aux;
+        try std.testing.expectEqual(@as(usize, 2), aux.draw_vertices.len);
+        const dv0 = aux.draw_vertices[0];
+        try std.testing.expectEqual(@as(u32, 0), dv0.verts_off);
+        try std.testing.expectEqual(@as(u32, 6), dv0.verts_len);
+        try std.testing.expectEqual(@as(u32, 0), dv0.indices_len);
+        try std.testing.expect(dv0.texture != null);
+        try std.testing.expect(dv0.premultiplied_alpha);
+        try std.testing.expect(dv0.dark_color != null);
+        try std.testing.expectApproxEqAbs(@as(f32, 10.0), dv0.bounds.x, 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 20.0), dv0.bounds.y, 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 40.0), dv0.bounds.w, 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 50.0), dv0.bounds.h, 1e-4);
+
+        const dv1 = aux.draw_vertices[1];
+        try std.testing.expectEqual(@as(u32, 6), dv1.verts_off);
+        try std.testing.expectEqual(@as(u32, 4), dv1.verts_len);
+        try std.testing.expectEqual(@as(u32, 0), dv1.indices_off);
+        try std.testing.expectEqual(@as(u32, 6), dv1.indices_len);
+        try std.testing.expect(dv1.texture == null);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), dv1.bounds.x, 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), dv1.bounds.y, 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 10.0), dv1.bounds.w, 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 10.0), dv1.bounds.h, 1e-4);
+    }
+    try std.testing.expectEqual(@as(u32, 1), tex.inner.?.refs.load(.acquire));
+
+    // 2. FailingAllocator OOM zero-leak sweep (including Texture refcount rollback)
+    const v_quad = [_]MeshVertex{
+        .{ .pos = .{ .x = 0, .y = 0 }, .uv = .{ .x = 0, .y = 0 } },
+        .{ .pos = .{ .x = 20, .y = 0 }, .uv = .{ .x = 1, .y = 0 } },
+        .{ .pos = .{ .x = 20, .y = 20 }, .uv = .{ .x = 1, .y = 1 } },
+        .{ .pos = .{ .x = 0, .y = 20 }, .uv = .{ .x = 0, .y = 1 } },
+    };
+    const idx_quad = [_]u16{ 0, 1, 2, 0, 2, 3 };
+    var saw_ok = false;
+    var fail_idx: usize = 0;
+    while (fail_idx < 64) : (fail_idx += 1) {
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
+        const fa = failing.allocator();
+        var rec = Recorder.init(fa, vp);
+        defer rec.deinit();
+        rec.drawVertices(&v_quad, &idx_quad, .{ .texture = tex, .dark_color = geom.Color.rgba(0.1, 0.2, 0.3, 1) }) catch continue;
+        var dl = rec.finish() catch continue;
+        defer dl.release();
+        saw_ok = true;
+        break;
+    }
+    try std.testing.expect(saw_ok);
+    try std.testing.expectEqual(@as(u32, 1), tex.inner.?.refs.load(.acquire));
 }

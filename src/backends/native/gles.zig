@@ -445,10 +445,29 @@ const kNative2DFsBody: [:0]const u8 =
     \\    } else {
     \\      geom_cov = 1.0;
     \\      vec4 raw = texture(u_tex0, v_uv * u_tex_uv_scale);
-    \\      vec3 rgb = ((prim_flags & 128) != 0 && u_linear_mode > 0)
-    \\        ? max(vec3(0.0), zrDecodeSrgbToBacking(raw.rgb, u_linear_mode))
-    \\        : raw.rgb;
-    \\      vec4 c = vec4(rgb * raw.a, raw.a);
+    \\      vec4 c;
+    \\      if ((prim_flags & 64) != 0) {
+    \\        c = raw;
+    \\        if ((prim_flags & 128) != 0 && u_linear_mode > 0) {
+    \\          float a = clamp(c.a, 0.0, 1.0);
+    \\          vec3 u = (a > 1e-5)
+    \\            ? max(vec3(0.0), zrDecodeSrgbToBacking(clamp(c.rgb / a, vec3(0.0), vec3(1.0)), u_linear_mode))
+    \\            : vec3(0.0);
+    \\          c = vec4(u * a, a);
+    \\        }
+    \\      } else {
+    \\        vec3 rgb = ((prim_flags & 128) != 0 && u_linear_mode > 0)
+    \\          ? max(vec3(0.0), zrDecodeSrgbToBacking(raw.rgb, u_linear_mode))
+    \\          : raw.rgb;
+    \\        c = vec4(rgb * raw.a, raw.a);
+    \\      }
+    \\      if ((prim_flags & 16) != 0) {
+    \\        if ((prim_flags & 32) != 0) {
+    \\          c = vec4(c.rgb * v_color.rgb + max(c.a - c.rgb, vec3(0.0)) * prim_color0.rgb * v_color.a, c.a * v_color.a);
+    \\        } else {
+    \\          c = c * v_color;
+    \\        }
+    \\      }
     \\      if (((prim_flags >> 2) & 3) != 0) {
     \\        vec4 r0 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 1, prow), 0));
     \\        vec4 r1 = uintBitsToFloat(texelFetch(u_prim_tex, ivec2(pbase + 2, prow), 0));
