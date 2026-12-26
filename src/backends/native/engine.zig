@@ -2393,6 +2393,100 @@ pub const Engine = struct {
         return res;
     }
 
+    pub fn presentCaps(_: *const Engine) compositor.PresentCaps {
+        return compositor.PresentCaps.basic_overlay;
+    }
+
+    fn stageExternalAlphaHook(
+        raw: *anyopaque,
+        frame: ext.ExternalFrame,
+        cmd: canvas.ExternalTextureCommand,
+        pipeline: geom.ColorPipeline,
+    ) ?n2d.StagedExternalSlice {
+        const self: *Engine = @ptrCast(@alignCast(raw));
+        if (frame.width == 0 or frame.height == 0 or cmd.alpha_layout == .none) return null;
+        const rects = cmd.alpha_layout.resolveRects(cmd.rgb_rect_norm, cmd.alpha_rect_norm);
+        const out_sz = color_conv.computeAlphaOutputSize(frame.width, frame.height, cmd.alpha_layout, rects.rgb);
+        if (out_sz.w == 0 or out_sz.h == 0) return null;
+
+        const want_f16 = pipeline.useLinearBacking();
+        const bpp: usize = if (want_f16) 8 else 4;
+        const px = std.math.mul(usize, out_sz.w, out_sz.h) catch return null;
+        const byte_len = std.math.mul(usize, px, bpp) catch return null;
+        const dst = self.gpa.alloc(u8, byte_len) catch return null;
+
+        var ok = false;
+        switch (frame.buffer) {
+            .cpu => |cpu| {
+                ok = if (want_f16)
+                    color_conv.stageCpuPlanesWithAlphaToPremulRgba16f(cpu, frame.color_space, pipeline, frame.width, frame.height, cmd.alpha_layout, rects.rgb, rects.alpha, out_sz.w, out_sz.h, dst)
+                else
+                    color_conv.stageCpuPlanesWithAlphaToPremulRgba(cpu, frame.color_space, pipeline, frame.width, frame.height, cmd.alpha_layout, rects.rgb, rects.alpha, out_sz.w, out_sz.h, dst);
+            },
+            .iosurface => |ios| {
+                if (comptime enable_metal) {
+                    var locked: metal_ffi.ZrLockedIosurface = .{};
+                    if (metal_ffi.zrIosurfaceLockPlanes(ios.surface, &locked) != 0) {
+                        defer metal_ffi.zrIosurfaceUnlockPlanes(ios.surface);
+                        if (locked.plane0) |p0| {
+                            const len0 = @as(usize, locked.stride0) * @as(usize, locked.height);
+                            var planes: [2][]const u8 = .{ p0[0..len0], &.{} };
+                            var valid_planes = true;
+                            if (locked.plane_count >= 2) {
+                                if (locked.plane1) |p1| {
+                                    const uv_h = (locked.height + 1) / 2;
+                                    planes[1] = p1[0 .. @as(usize, locked.stride1) * @as(usize, uv_h)];
+                                } else valid_planes = false;
+                            }
+                            if (valid_planes) {
+                                const cpu = ext.CpuPlanes{
+                                    .format = ios.format,
+                                    .planes = planes,
+                                    .strides = .{ locked.stride0, locked.stride1 },
+                                };
+                                ok = if (want_f16)
+                                    color_conv.stageCpuPlanesWithAlphaToPremulRgba16f(cpu, frame.color_space, pipeline, locked.width, locked.height, cmd.alpha_layout, rects.rgb, rects.alpha, out_sz.w, out_sz.h, dst)
+                                else
+                                    color_conv.stageCpuPlanesWithAlphaToPremulRgba(cpu, frame.color_space, pipeline, locked.width, locked.height, cmd.alpha_layout, rects.rgb, rects.alpha, out_sz.w, out_sz.h, dst);
+                            }
+                        }
+                    }
+                }
+            },
+            .dxgi_shared, .dmabuf, .ahardware_buffer => {
+                if (stageExternalSubHook(raw, frame, .{ .x = 0, .y = 0, .w = frame.width, .h = frame.height }, pipeline)) |full| {
+                    ok = color_conv.combineStagedRgbaWithAlphaToPremul(
+                        full.bytes,
+                        full.width,
+                        full.height,
+                        full.format == 1,
+                        cmd.alpha_layout,
+                        rects.rgb,
+                        rects.alpha,
+                        out_sz.w,
+                        out_sz.h,
+                        dst,
+                    );
+                }
+            },
+        }
+
+        if (!ok) {
+            self.gpa.free(dst);
+            return null;
+        }
+        self.staged_blobs.append(self.gpa, dst) catch {
+            self.gpa.free(dst);
+            return null;
+        };
+        return .{
+            .bytes = dst,
+            .width = out_sz.w,
+            .height = out_sz.h,
+            .format = if (want_f16) 1 else 0,
+        };
+    }
+
     fn stageExternalHook(raw: *anyopaque, frame: ext.ExternalFrame) ?[]const u8 {
         const self: *Engine = @ptrCast(@alignCast(raw));
         if (frame.width == 0 or frame.height == 0) return null;
@@ -2687,6 +2781,7 @@ pub const Engine = struct {
             .ensureTexture = Engine.ensureTextureHook,
             .stageExternalRgba = Engine.stageExternalHook,
             .stageExternalSubRect = Engine.stageExternalSubHook,
+            .stageExternalAlpha = Engine.stageExternalAlphaHook,
         };
 
         if (self.glyph_atlas.full_hit) {
@@ -2842,7 +2937,7 @@ pub const Engine = struct {
         switch (self.driver) {
             .metal => {
                 if (comptime !enable_metal) return false;
-                if (metal_quad_count == 0) return false;
+                if (metal_quad_count == 0 and !plan.overlay_removed_present) return false;
                 const layer_ptr: ?*anyopaque = if (target == .metal_layer) target.metal_layer else null;
                 const test_ptr: ?*anyopaque = if (target == .metal_offscreen) target.metal_offscreen else null;
                 return metal_ffi.zrMetalPresentVideoOnly(
@@ -2857,7 +2952,7 @@ pub const Engine = struct {
             },
             .gles => |*g| {
                 const reg = ext_reg orelse return false;
-                if (!plan.hasAnyUnderlayQuads()) return false;
+                if (!plan.hasAnyUnderlayQuads() and !plan.hasAnyOverlayQuads() and !plan.overlay_removed_present) return false;
                 const ok = g.video.compositePresentWithPipelineVao(
                     g.gl_procs,
                     g.egl_procs,
@@ -2882,7 +2977,7 @@ pub const Engine = struct {
             },
             .d3d11 => |*dr| {
                 const reg = ext_reg orelse return false;
-                if (!plan.hasAnyUnderlayQuads()) return false;
+                if (!plan.hasAnyUnderlayQuads() and !plan.hasAnyOverlayQuads() and !plan.overlay_removed_present) return false;
                 const bsrv = slot.backing.d3d11.backing.srv orelse return false;
                 const is_f16 = slot.backing.d3d11.backing.fmt == nd3d.DXGI_FORMAT_R16G16B16A16_FLOAT;
                 return dr.compositePresentWithPipeline(
@@ -2902,7 +2997,7 @@ pub const Engine = struct {
             },
             .vulkan => |*v| {
                 const reg = ext_reg orelse return false;
-                if (!plan.hasAnyUnderlayQuads()) return false;
+                if (!plan.hasAnyUnderlayQuads() and !plan.hasAnyOverlayQuads() and !plan.overlay_removed_present) return false;
                 return v.renderer.compositePresentWithPipeline(
                     self.gpa,
                     reg,
@@ -2920,7 +3015,7 @@ pub const Engine = struct {
             },
             .software => |*sw| {
                 const reg = ext_reg orelse return false;
-                if (!plan.hasAnyUnderlayQuads()) return false;
+                if (!plan.hasAnyUnderlayQuads() and !plan.hasAnyOverlayQuads() and !plan.overlay_removed_present) return false;
                 return sw.compositePresentWithPipeline(
                     reg,
                     slot.window_id,
@@ -3068,7 +3163,7 @@ pub const Engine = struct {
                 )) return false;
                 self.glyph_atlas.clearDirty();
 
-                if (ext_reg != null and plan.hasAnyUnderlayQuads()) {
+                if (ext_reg != null and plan.hasAnyPresentQuads()) {
                     const ok = g.video.compositePresentWithPipelineVao(
                         g.gl_procs,
                         g.egl_procs,
@@ -3191,7 +3286,7 @@ pub const Engine = struct {
 
                 const backing_srv = d3b.backing.srv orelse return false;
                 const is_f16 = d3b.backing.fmt == nd3d.DXGI_FORMAT_R16G16B16A16_FLOAT;
-                if (ext_reg != null and plan.hasAnyUnderlayQuads()) {
+                if (ext_reg != null and plan.hasAnyPresentQuads()) {
                     return dr.compositePresentWithPipeline(
                         ext_reg.?,
                         slot.window_id,
@@ -3246,7 +3341,7 @@ pub const Engine = struct {
 
                 const bview = vkb.backing.view;
                 if (bview == 0) return false;
-                if (ext_reg != null and plan.hasAnyUnderlayQuads()) {
+                if (ext_reg != null and plan.hasAnyPresentQuads()) {
                     return v.renderer.compositePresentWithPipeline(
                         self.gpa,
                         ext_reg.?,
@@ -3294,7 +3389,7 @@ pub const Engine = struct {
                 )) return false;
                 self.glyph_atlas.clearDirty();
 
-                if (ext_reg != null and plan.hasAnyUnderlayQuads()) {
+                if (ext_reg != null and plan.hasAnyPresentQuads()) {
                     return sw.compositePresentWithPipeline(
                         ext_reg.?,
                         slot.window_id,

@@ -12,7 +12,7 @@ const scheduler = @import("../core/scheduler.zig");
 const color = @import("../core/color.zig");
 
 pub const is_apple_metal = builtin.target.os.tag == .macos or builtin.target.os.tag == .ios;
-pub const MAX_VIDEO_QUADS: usize = compositor.MAX_PRESENT_UNDERLAY_SLOTS * compositor.MAX_UNDERLAY_CLIPS;
+pub const MAX_VIDEO_QUADS: usize = compositor.MAX_PRESENT_UNDERLAY_SLOTS * compositor.MAX_UNDERLAY_CLIPS + compositor.MAX_PRESENT_OVERLAY_SLOTS;
 
 pub const ZrMetalCopyRegion = extern struct {
     src_x: c_int = 0,
@@ -65,11 +65,17 @@ pub const ZrMetalVideoQuad = extern struct {
     stream_id: u64 = 0,
     buffer_key: u64 = 0,
     now_ns: u64 = 0,
+    alpha_layout: c_int = 0,
+    blend_mode: c_int = 0,
+    is_overlay: c_int = 0,
+    _pad_alpha: c_int = 0,
+    rgb_rect: [4]f32 = .{ 0, 0, 1, 1 },
+    alpha_rect: [4]f32 = .{ 0, 0, 1, 1 },
 };
 
 comptime {
     if (@sizeOf(*anyopaque) == 8) {
-        std.debug.assert(@sizeOf(ZrMetalVideoQuad) == 160);
+        std.debug.assert(@sizeOf(ZrMetalVideoQuad) == 208);
     }
 }
 
@@ -313,8 +319,9 @@ pub fn collectMetalQuadsWithPipelineAt(
     var count: usize = 0;
 
     for (slots) |*es| {
+        const is_overlay = es.mode == .present_overlay;
         const uclips = es.underlayClips();
-        if (uclips.len == 0) continue;
+        if (!is_overlay and uclips.len == 0) continue;
         if (count >= out_quads.len) break;
         const acq = reg.acquireForPresent(es.cmd.stream, window_id, frame_seq) orelse continue;
         const frame = acq.frame;
@@ -370,9 +377,19 @@ pub fn collectMetalQuadsWithPipelineAt(
             else => continue,
         }
 
-        for (uclips) |uclip| {
-            if (count >= out_quads.len) break;
+        if (is_overlay) {
+            const rects = es.cmd.alpha_layout.resolveRects(es.cmd.rgb_rect_norm, es.cmd.alpha_rect_norm);
             var q = base;
+            q.alpha_layout = @intCast(@backingInt(es.cmd.alpha_layout));
+            q.blend_mode = switch (es.cmd.blend_mode) {
+                .plus => 1,
+                .screen => 2,
+                else => 0,
+            };
+            q.is_overlay = 1;
+            q.rgb_rect = .{ rects.rgb.x, rects.rgb.y, rects.rgb.w, rects.rgb.h };
+            q.alpha_rect = .{ rects.alpha.x, rects.alpha.y, rects.alpha.w, rects.alpha.h };
+            const uclip = es.clip_rrect;
             q.clip_x = uclip.rect.x * scale;
             q.clip_y = uclip.rect.y * scale;
             q.clip_w = uclip.rect.w * scale;
@@ -385,6 +402,23 @@ pub fn collectMetalQuadsWithPipelineAt(
             };
             out_quads[count] = q;
             count += 1;
+        } else {
+            for (uclips) |uclip| {
+                if (count >= out_quads.len) break;
+                var q = base;
+                q.clip_x = uclip.rect.x * scale;
+                q.clip_y = uclip.rect.y * scale;
+                q.clip_w = uclip.rect.w * scale;
+                q.clip_h = uclip.rect.h * scale;
+                q.radii = .{
+                    uclip.radii.top_left * scale,
+                    uclip.radii.top_right * scale,
+                    uclip.radii.bottom_right * scale,
+                    uclip.radii.bottom_left * scale,
+                };
+                out_quads[count] = q;
+                count += 1;
+            }
         }
     }
     return count;

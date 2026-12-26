@@ -8,19 +8,13 @@ layout(location = 0) out vec4 out_color;
 
 layout(push_constant) uniform VideoPush {
     vec2 viewport;
-    int mode;
-    int color_matrix;
+    uint flags0;
+    uint flags1;
     vec4 dst_rect;
     vec4 clip_rect;
     vec4 radii;
-    int full_range;
-    int rotation;
-    int mirror_x;
-    int backing_linear;
-    int src_primaries;
-    int src_transfer;
-    int dst_primaries;
-    int dst_transfer;
+    vec4 rgb_rect;
+    vec4 alpha_rect;
     float sdr_white_nits;
     float max_headroom;
     float p010_scale;
@@ -172,15 +166,27 @@ float zrRRectSdf(vec2 p, vec4 rect, vec4 radii) {
 }
 
 void main() {
-    if (pc.mode == 2) {
+    int mode = int(pc.flags0 & 7u);
+    int color_matrix = int((pc.flags0 >> 3) & 3u);
+    int full_range = int((pc.flags0 >> 5) & 1u);
+    int rotation = int((pc.flags0 >> 6) & 3u);
+    int mirror_x = int((pc.flags0 >> 8) & 1u);
+    int backing_linear = int((pc.flags0 >> 9) & 1u);
+    int alpha_layout = int((pc.flags0 >> 10) & 7u);
+    int src_primaries = int(pc.flags1 & 7u);
+    int src_transfer = int((pc.flags1 >> 3) & 7u);
+    int dst_primaries = int((pc.flags1 >> 6) & 7u);
+    int dst_transfer = int((pc.flags1 >> 9) & 7u);
+
+    if (mode == 2) {
         vec4 c = texture(u_tex0, v_uv);
-        if (pc.backing_linear != 0 && pc.dst_transfer != 1) {
+        if (backing_linear != 0 && dst_transfer != 1) {
             float a = clamp(c.a, 0.0, 1.0);
             if (a <= 1e-5) {
                 out_color = vec4(0.0);
             } else {
                 vec3 s_lin = max(vec3(0.0), c.rgb / a);
-                vec3 enc = clamp(zrEncodeTransfer(s_lin, pc.dst_transfer, pc.sdr_white_nits), vec3(0.0), vec3(1.0));
+                vec3 enc = clamp(zrEncodeTransfer(s_lin, dst_transfer, pc.sdr_white_nits), vec3(0.0), vec3(1.0));
                 out_color = vec4(enc * a, a);
             }
             return;
@@ -196,15 +202,42 @@ void main() {
     }
 
     vec2 uv = v_uv;
-    if (pc.mirror_x != 0) uv.x = 1.0 - uv.x;
-    if (pc.rotation == 1) uv = vec2(uv.y, 1.0 - uv.x);
-    else if (pc.rotation == 2) uv = vec2(1.0 - uv.x, 1.0 - uv.y);
-    else if (pc.rotation == 3) uv = vec2(1.0 - uv.y, uv.x);
+    if (mirror_x != 0) uv.x = 1.0 - uv.x;
+    if (rotation == 1) uv = vec2(uv.y, 1.0 - uv.x);
+    else if (rotation == 2) uv = vec2(1.0 - uv.x, 1.0 - uv.y);
+    else if (rotation == 3) uv = vec2(1.0 - uv.y, uv.x);
 
-    if (pc.mode == 1) {
-        vec4 c = texture(u_tex0, uv);
-        vec3 mapped = zrMapVideoColor(c.rgb, pc.src_primaries, pc.src_transfer, pc.dst_primaries, pc.dst_transfer, pc.sdr_white_nits, pc.max_headroom);
-        float a = clamp(c.a, 0.0, 1.0) * cov;
+    bool is_split = (alpha_layout >= 1 && alpha_layout <= 4);
+    vec2 tsz = max(vec2(textureSize(u_tex0, 0)), vec2(1.0));
+    vec2 uv_rgb = uv;
+    vec2 uv_chroma = uv;
+    vec2 uv_a = uv;
+    if (is_split) {
+        vec2 h0 = min(vec2(0.5) / tsz, pc.rgb_rect.zw * 0.5);
+        vec2 hc = min(vec2(1.0) / tsz, pc.rgb_rect.zw * 0.5);
+        vec2 ha = min(vec2(0.5) / tsz, pc.alpha_rect.zw * 0.5);
+        uv_rgb = clamp(pc.rgb_rect.xy + uv * pc.rgb_rect.zw, pc.rgb_rect.xy + h0, pc.rgb_rect.xy + pc.rgb_rect.zw - h0);
+        uv_chroma = clamp(pc.rgb_rect.xy + uv * pc.rgb_rect.zw, pc.rgb_rect.xy + hc, pc.rgb_rect.xy + pc.rgb_rect.zw - hc);
+        uv_a = clamp(pc.alpha_rect.xy + uv * pc.alpha_rect.zw, pc.alpha_rect.xy + ha, pc.alpha_rect.xy + pc.alpha_rect.zw - ha);
+    }
+
+    if (mode == 1) {
+        vec4 c = texture(u_tex0, uv_rgb);
+        if (alpha_layout == 5) {
+            float a_in = clamp(c.a, 0.0, 1.0);
+            if (src_primaries <= 1 && dst_primaries <= 1 && src_transfer == 0 && dst_transfer == 0 && pc.max_headroom <= 1.001) {
+                out_color = vec4(c.rgb * cov, a_in * cov);
+                return;
+            }
+            vec3 straight = (a_in > 1e-5) ? (c.rgb / a_in) : vec3(0.0);
+            vec3 mapped_pm = zrMapVideoColor(straight, src_primaries, src_transfer, dst_primaries, dst_transfer, pc.sdr_white_nits, pc.max_headroom);
+            float a_pm = a_in * cov;
+            out_color = vec4(mapped_pm * a_pm, a_pm);
+            return;
+        }
+        vec3 mapped = zrMapVideoColor(c.rgb, src_primaries, src_transfer, dst_primaries, dst_transfer, pc.sdr_white_nits, pc.max_headroom);
+        float a_src = is_split ? texture(u_tex0, uv_a).r : c.a;
+        float a = clamp(a_src, 0.0, 1.0) * cov;
         out_color = vec4(mapped * a, a);
         return;
     }
@@ -212,29 +245,39 @@ void main() {
     float y_val = 0.0;
     float cb = 0.0;
     float cr = 0.0;
-    if (pc.mode == 3) {
-        float y10 = texture(u_tex0, uv).r * pc.p010_scale;
-        vec2 uv10 = texture(u_tex1, uv).rg * pc.p010_scale;
-        y_val = (pc.full_range != 0) ? (y10 / 1023.0) : ((y10 - 64.0) / 876.0);
-        cb = (pc.full_range != 0) ? ((uv10.x - 512.0) / 1023.0) : ((uv10.x - 512.0) / 896.0);
-        cr = (pc.full_range != 0) ? ((uv10.y - 512.0) / 1023.0) : ((uv10.y - 512.0) / 896.0);
+    float alpha_sample = 1.0;
+    if (mode == 3) {
+        float y10 = texture(u_tex0, uv_rgb).r * pc.p010_scale;
+        vec2 uv10 = texture(u_tex1, uv_chroma).rg * pc.p010_scale;
+        y_val = (full_range != 0) ? (y10 / 1023.0) : ((y10 - 64.0) / 876.0);
+        cb = (full_range != 0) ? ((uv10.x - 512.0) / 1023.0) : ((uv10.x - 512.0) / 896.0);
+        cr = (full_range != 0) ? ((uv10.y - 512.0) / 1023.0) : ((uv10.y - 512.0) / 896.0);
+        if (is_split) {
+            float a10 = texture(u_tex0, uv_a).r * pc.p010_scale;
+            alpha_sample = clamp((full_range != 0) ? (a10 / 1023.0) : ((a10 - 64.0) / 876.0), 0.0, 1.0);
+        }
     } else {
-        float y_raw = texture(u_tex0, uv).r;
-        vec2 uv_raw = texture(u_tex1, uv).rg;
-        y_val = (pc.full_range != 0) ? y_raw : ((y_raw - (16.0 / 255.0)) * (255.0 / 219.0));
-        cb = (pc.full_range != 0) ? (uv_raw.x - (128.0 / 255.0)) : ((uv_raw.x - (128.0 / 255.0)) * (255.0 / 224.0));
-        cr = (pc.full_range != 0) ? (uv_raw.y - (128.0 / 255.0)) : ((uv_raw.y - (128.0 / 255.0)) * (255.0 / 224.0));
+        float y_raw = texture(u_tex0, uv_rgb).r;
+        vec2 uv_raw = texture(u_tex1, uv_chroma).rg;
+        y_val = (full_range != 0) ? y_raw : ((y_raw - (16.0 / 255.0)) * (255.0 / 219.0));
+        cb = (full_range != 0) ? (uv_raw.x - (128.0 / 255.0)) : ((uv_raw.x - (128.0 / 255.0)) * (255.0 / 224.0));
+        cr = (full_range != 0) ? (uv_raw.y - (128.0 / 255.0)) : ((uv_raw.y - (128.0 / 255.0)) * (255.0 / 224.0));
+        if (is_split) {
+            float a_raw = texture(u_tex0, uv_a).r;
+            alpha_sample = clamp((full_range != 0) ? a_raw : ((a_raw - (16.0 / 255.0)) * (255.0 / 219.0)), 0.0, 1.0);
+        }
     }
 
     vec3 rgb;
-    if (pc.color_matrix == 1) {
+    if (color_matrix == 1) {
         rgb = vec3(y_val + 1.402 * cr, y_val - 0.344136 * cb - 0.714136 * cr, y_val + 1.772 * cb);
-    } else if (pc.color_matrix == 2) {
+    } else if (color_matrix == 2) {
         rgb = vec3(y_val + 1.4746 * cr, y_val - 0.164553 * cb - 0.571353 * cr, y_val + 1.8814 * cb);
     } else {
         rgb = vec3(y_val + 1.5748 * cr, y_val - 0.187324 * cb - 0.468124 * cr, y_val + 1.8556 * cb);
     }
     rgb = clamp(rgb, vec3(0.0), vec3(1.0));
-    vec3 mapped_yuv = zrMapVideoColor(rgb, pc.src_primaries, pc.src_transfer, pc.dst_primaries, pc.dst_transfer, pc.sdr_white_nits, pc.max_headroom);
-    out_color = vec4(mapped_yuv * cov, cov);
+    vec3 mapped_yuv = zrMapVideoColor(rgb, src_primaries, src_transfer, dst_primaries, dst_transfer, pc.sdr_white_nits, pc.max_headroom);
+    float final_a = alpha_sample * cov;
+    out_color = vec4(mapped_yuv * final_a, final_a);
 }

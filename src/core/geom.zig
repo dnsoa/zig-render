@@ -724,6 +724,96 @@ pub const Sampling = enum(u8) {
     linear,
 };
 
+pub const ExternalAlphaLayout = enum(u8) {
+    /// Opaque external video (default, zero regression).
+    none = 0,
+    /// Side-by-side: left half RGB, right half Alpha (Y/Luma or R channel).
+    rgb_left_alpha_right = 1,
+    /// Side-by-side: left half Alpha, right half RGB (common VAP / PAG layout).
+    alpha_left_rgb_right = 2,
+    /// Top-bottom: top half RGB, bottom half Alpha.
+    rgb_top_alpha_bottom = 3,
+    /// Top-bottom: top half Alpha, bottom half RGB.
+    alpha_top_rgb_bottom = 4,
+    /// Frame carries premultiplied alpha (e.g. HEVC-with-Alpha BGRA / CPU premul RGBA).
+    premul_rgba = 5,
+    /// Frame carries straight (non-premultiplied) alpha.
+    straight_rgba = 6,
+
+    pub inline fn isSplit(self: ExternalAlphaLayout) bool {
+        return switch (self) {
+            .rgb_left_alpha_right,
+            .alpha_left_rgb_right,
+            .rgb_top_alpha_bottom,
+            .alpha_top_rgb_bottom,
+            => true,
+            .none, .premul_rgba, .straight_rgba => false,
+        };
+    }
+
+    pub const ResolvedRects = struct { rgb: Rect, alpha: Rect };
+
+    pub fn resolveRects(
+        self: ExternalAlphaLayout,
+        rgb_norm: ?Rect,
+        alpha_norm: ?Rect,
+    ) ResolvedRects {
+        const unit = Rect{ .x = 0, .y = 0, .w = 1, .h = 1 };
+        switch (self) {
+            .none => return .{ .rgb = unit, .alpha = unit },
+            .premul_rgba, .straight_rgba => {
+                std.debug.assert(rgb_norm == null and alpha_norm == null);
+                return .{ .rgb = unit, .alpha = unit };
+            },
+            .rgb_left_alpha_right,
+            .alpha_left_rgb_right,
+            .rgb_top_alpha_bottom,
+            .alpha_top_rgb_bottom,
+            => {
+                std.debug.assert((rgb_norm == null) == (alpha_norm == null));
+                if (rgb_norm != null and alpha_norm != null) {
+                    const cr = clampUnitRect(rgb_norm.?);
+                    const ca = clampUnitRect(alpha_norm.?);
+                    if (cr.w > 0 and cr.h > 0 and ca.w > 0 and ca.h > 0) {
+                        return .{ .rgb = cr, .alpha = ca };
+                    }
+                }
+                return switch (self) {
+                    .rgb_left_alpha_right => .{
+                        .rgb = .{ .x = 0, .y = 0, .w = 0.5, .h = 1 },
+                        .alpha = .{ .x = 0.5, .y = 0, .w = 0.5, .h = 1 },
+                    },
+                    .alpha_left_rgb_right => .{
+                        .rgb = .{ .x = 0.5, .y = 0, .w = 0.5, .h = 1 },
+                        .alpha = .{ .x = 0, .y = 0, .w = 0.5, .h = 1 },
+                    },
+                    .rgb_top_alpha_bottom => .{
+                        .rgb = .{ .x = 0, .y = 0, .w = 1, .h = 0.5 },
+                        .alpha = .{ .x = 0, .y = 0.5, .w = 1, .h = 0.5 },
+                    },
+                    .alpha_top_rgb_bottom => .{
+                        .rgb = .{ .x = 0, .y = 0.5, .w = 1, .h = 0.5 },
+                        .alpha = .{ .x = 0, .y = 0, .w = 1, .h = 0.5 },
+                    },
+                    else => unreachable,
+                };
+            },
+        }
+    }
+
+    fn clampUnitRect(r: Rect) Rect {
+        if (!std.math.isFinite(r.x) or !std.math.isFinite(r.y) or !std.math.isFinite(r.w) or !std.math.isFinite(r.h)) {
+            return .{};
+        }
+        const x0 = std.math.clamp(r.x, 0.0, 1.0);
+        const y0 = std.math.clamp(r.y, 0.0, 1.0);
+        const x1 = std.math.clamp(r.x + r.w, 0.0, 1.0);
+        const y1 = std.math.clamp(r.y + r.h, 0.0, 1.0);
+        if (x1 <= x0 or y1 <= y0) return .{};
+        return .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 };
+    }
+};
+
 pub const Rotation = enum(u16) {
     r0 = 0,
     r90 = 90,

@@ -504,6 +504,13 @@ pub const BackendHooks = struct {
         sub: color_mod.SubRect,
         pipeline: geom.ColorPipeline,
     ) ?StagedExternalSlice = null,
+    /// Optional alpha-aware inline staging hook returning **premultiplied** RGBA8/RGBA16F.
+    stageExternalAlpha: ?*const fn (
+        ctx: *anyopaque,
+        frame: ext.ExternalFrame,
+        cmd: canvas.ExternalTextureCommand,
+        pipeline: geom.ColorPipeline,
+    ) ?StagedExternalSlice = null,
 };
 
 // ---- Frame Command Compiler (`CompositePlan` + `DisplayList` -> GPU Buffers) -
@@ -924,6 +931,7 @@ pub const FrameCompiler = struct {
                         .present_underlay => {
                             try self.emitRRectFill(.{ .rect = es.cmd.dst }, geom.Color.rgba(0, 0, 0, 1), .dst_out);
                         },
+                        .present_overlay => {},
                         .inline_dl => {
                             if (ext_reg) |reg| {
                                 if (reg.acquireForPresent(es.cmd.stream, window_id, frame_seq)) |acq| {
@@ -1975,7 +1983,8 @@ pub const FrameCompiler = struct {
                         glyph_atlas,
                     );
                 },
-                .draw_external_texture => |ec| {
+                .draw_external_texture => |ec_idx| {
+                    const ec = inner.aux.external_textures[ec_idx];
                     if (ext_reg) |reg| {
                         if (reg.acquireForPresent(ec.stream, window_id, frame_seq)) |acq| {
                             try self.emitInlineExternalFrame(acq.frame, ec, null, hooks);
@@ -4150,6 +4159,15 @@ pub const FrameCompiler = struct {
         sub_dst_opt: ?geom.Rect,
         hooks: BackendHooks,
     ) !void {
+        const is_alpha = cmd.alpha_layout != .none;
+        const saved_blend = self.curState().blend_mode;
+        if (is_alpha) {
+            self.curState().blend_mode = cmd.blend_mode;
+        }
+        defer if (is_alpha) {
+            self.curState().blend_mode = saved_blend;
+        };
+
         const cur = self.curState().*;
         if (cur.scissor[2] <= 0 or cur.scissor[3] <= 0 or !cmd.dst.isValid()) return;
         const eff_blend = BlendKind.fromBlendMode(cur.blend_mode);
@@ -4166,7 +4184,7 @@ pub const FrameCompiler = struct {
             frame.width,
             frame.height,
             cmd.dst,
-            sub_dst_opt,
+            if (is_alpha) null else sub_dst_opt,
             rot_q,
             cmd.mirror_x,
         ) orelse return;
@@ -4180,7 +4198,18 @@ pub const FrameCompiler = struct {
 
         var trans_desc: TransientTexDesc = undefined;
         var uvs = crop.full_uvs;
-        if (hooks.stageExternalSubRect) |stage_sub| {
+        if (is_alpha) {
+            const stage_alpha = hooks.stageExternalAlpha orelse return;
+            const staged = stage_alpha(hooks.ctx, frame, cmd, self.color_pipeline) orelse return;
+            const bpp: u32 = if (staged.format == 1) 8 else 4;
+            trans_desc = .{
+                .rgba_ptr = staged.bytes.ptr,
+                .width = staged.width,
+                .height = staged.height,
+                .stride = staged.width * bpp,
+                .format = staged.format,
+            };
+        } else if (hooks.stageExternalSubRect) |stage_sub| {
             const staged = stage_sub(hooks.ctx, frame, crop.sub, self.color_pipeline) orelse return;
             const bpp: u32 = if (staged.format == 1) 8 else 4;
             trans_desc = .{
@@ -4217,7 +4246,8 @@ pub const FrameCompiler = struct {
                 .kind = @backingInt(PrimKind.tex_rgba),
                 .clip_idx = st.clip_idx,
                 .px_scale = 1.0,
-                .flags = if (trans_desc.format == 0 and self.color_pipeline.useLinearBacking()) 128 else 0,
+                .flags = (if (is_alpha) @as(i32, 1) else 0) |
+                    (if (trans_desc.format == 0 and self.color_pipeline.useLinearBacking()) @as(i32, 128) else 0),
                 .color0 = .{ 1, 1, 1, std.math.clamp(cur.opacity, 0.0, 1.0) },
             };
             encodeColorFilterInPrim(&prim, cur.color_filter, self.color_pipeline);

@@ -7764,6 +7764,512 @@ test "T6: Native Vulkan 1.1+ GPU streaming texture pool (.static exclusion, 32-f
     try runStreamingPoolContractOnDriver(gpa, &engine, offscreen.presentTarget(), Reader.read, &offscreen, false);
 }
 
+fn fillSplitNv12(
+    y: []u8,
+    uv: []u8,
+    w: usize,
+    h: usize,
+    layout: geom.ExternalAlphaLayout,
+    rgb_y: u8,
+    rgb_cb: u8,
+    rgb_cr: u8,
+    alpha_y_hi: u8,
+    alpha_y_lo: u8,
+) void {
+    // Fill RGB and Alpha halves with a sharp boundary; Alpha half has left/top = lo, right/bottom = hi.
+    for (0..h) |yy| {
+        for (0..w) |xx| {
+            const is_rgb = switch (layout) {
+                .rgb_left_alpha_right => xx < w / 2,
+                .alpha_left_rgb_right => xx >= w / 2,
+                .rgb_top_alpha_bottom => yy < h / 2,
+                .alpha_top_rgb_bottom => yy >= h / 2,
+                else => true,
+            };
+            if (is_rgb) {
+                y[yy * w + xx] = rgb_y;
+            } else {
+                const sub_hi = switch (layout) {
+                    .rgb_left_alpha_right => xx >= (w * 3) / 4,
+                    .alpha_left_rgb_right => xx >= w / 4,
+                    .rgb_top_alpha_bottom => yy >= (h * 3) / 4,
+                    .alpha_top_rgb_bottom => yy >= h / 4,
+                    else => true,
+                };
+                y[yy * w + xx] = if (sub_hi) alpha_y_hi else alpha_y_lo;
+            }
+        }
+    }
+    const uv_w = w / 2;
+    const uv_h = h / 2;
+    for (0..uv_h) |uy| {
+        for (0..uv_w) |ux| {
+            const xx = ux * 2;
+            const yy = uy * 2;
+            const is_rgb = switch (layout) {
+                .rgb_left_alpha_right => xx < w / 2,
+                .alpha_left_rgb_right => xx >= w / 2,
+                .rgb_top_alpha_bottom => yy < h / 2,
+                .alpha_top_rgb_bottom => yy >= h / 2,
+                else => true,
+            };
+            const off = uy * w + ux * 2;
+            if (is_rgb) {
+                uv[off] = rgb_cb;
+                uv[off + 1] = rgb_cr;
+            } else {
+                // Distinct bright blue chroma in alpha half to catch any UV seam bleed into RGB half.
+                uv[off] = 240;
+                uv[off + 1] = 110;
+            }
+        }
+    }
+}
+
+test "Wave 0: present_overlay alpha-split (4 layouts + premul/straight + custom VAP + blend modes + zero seam bleed + video_only_frames + inline_dl) & SW vs Metal parity" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const W: u32 = 160;
+    const H: u32 = 96;
+    const vp = geom.Rect{ .x = 0, .y = 0, .w = @floatFromInt(W), .h = @floatFromInt(H) };
+    const fx_box = geom.Rect{ .x = 16, .y = 16, .w = 128, .h = 64 };
+    const bg_col = geom.Color.rgba(64.0 / 255.0, 64.0 / 255.0, 96.0 / 255.0, 1.0);
+    const bg_px = [4]u8{ 0x40, 0x40, 0x60, 0xFF };
+
+    var bg_rec = canvas.Recorder.init(gpa, vp);
+    defer bg_rec.deinit();
+    try bg_rec.fillRect(vp, bg_col);
+    var bg_dl = try bg_rec.finish();
+    defer bg_dl.release();
+
+    var sw_engine = try Engine.init(gpa, io, .software);
+    defer sw_engine.deinit();
+    var sw_out = try nsw.SwOffscreenTarget.init(gpa, W, H);
+    defer sw_out.deinit();
+
+    var metal_engine: ?Engine = null;
+    var metal_out: OffscreenTarget = .{};
+    defer {
+        metal_out.deinit();
+        if (metal_engine) |*e| e.deinit();
+    }
+    var metal_rb: []u8 = &.{};
+    defer if (metal_rb.len > 0) gpa.free(metal_rb);
+    if (comptime is_apple_metal) {
+        metal_engine = try Engine.init(gpa, io, .metal);
+        metal_out = try OffscreenTarget.initMetal(W, H);
+        metal_rb = try gpa.alloc(u8, W * H * 4);
+    }
+
+    const NoOp = struct {
+        fn rel(_: ?*anyopaque) callconv(.c) void {}
+    };
+
+    const split_layouts = [_]geom.ExternalAlphaLayout{
+        .rgb_left_alpha_right,
+        .alpha_left_rgb_right,
+        .rgb_top_alpha_bottom,
+        .alpha_top_rgb_bottom,
+    };
+
+    // 1. All 4 split layouts on NV12 limited range + zero seam bleed + SW vs Metal parity.
+    var seq: u64 = 1;
+    for (split_layouts, 0..) |layout, idx| {
+        const FW: usize = 64;
+        const FH: usize = 32;
+        var y_buf: [FW * FH]u8 = undefined;
+        var uv_buf: [FW * (FH / 2)]u8 = undefined;
+        // BT.709 limited-range pure red: Y=63, Cb=102, Cr=240; alpha lo=16 (0.0), hi=235 (1.0).
+        fillSplitNv12(&y_buf, &uv_buf, FW, FH, layout, 63, 102, 240, 235, 16);
+
+        var sw_reg = ext.ExternalTextureRegistry.init(gpa, io);
+        defer sw_reg.deinit();
+        const sw_stream = try sw_reg.register();
+        try std.testing.expect(sw_reg.publish(sw_stream, .{
+            .width = FW,
+            .height = FH,
+            .color_space = .{ .matrix = .bt709, .range = .limited },
+            .buffer = .{ .cpu = .{ .format = .nv12, .planes = .{ &y_buf, &uv_buf }, .strides = .{ FW, FW } } },
+            .release = NoOp.rel,
+        }));
+
+        var tree: compositor.LayerTree = .{};
+        defer tree.deinit(gpa);
+        var tracker: compositor.DamageTracker = .{};
+        defer tracker.deinit(gpa);
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = bg_dl, .local_bounds = vp, .dl_gen = 1 });
+        _ = try tree.addExternalTexture(gpa, root, 2, .{
+            .cmd = .{ .stream = sw_stream, .dst = fx_box, .alpha_layout = layout },
+            .frame_gen = sw_reg.frameGen(sw_stream),
+        });
+        const dmg = try tracker.compute(gpa, &tree, vp);
+        var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
+        defer plan.deinit(gpa);
+        try std.testing.expectEqual(compositor.ExternalCompositeMode.present_overlay, plan.external_slots[0].mode);
+
+        const wid: u32 = 900 + @as(u32, @intCast(idx));
+        try std.testing.expect(sw_engine.presentPlan(wid, sw_out.presentTarget(), W, H, seq, &plan, &sw_reg));
+        sw_reg.onFramePresented(wid, seq);
+        const sw_buf = sw_out.pixels();
+
+        // Check transparent vs opaque regions and zero blue chroma bleed at the split edge.
+        const is_lr = (layout == .rgb_left_alpha_right or layout == .alpha_left_rgb_right);
+        const p_trans = if (is_lr) pixelAt(sw_buf, W, 32, 48) else pixelAt(sw_buf, W, 80, 28);
+        const p_opaq = if (is_lr) pixelAt(sw_buf, W, 128, 48) else pixelAt(sw_buf, W, 80, 68);
+        const p_edge = if (is_lr) pixelAt(sw_buf, W, 140, 48) else pixelAt(sw_buf, W, 80, 76);
+        try expectColorNear(p_trans, bg_px, 4);
+        try expectColorNear(p_opaq, .{ 255, 0, 0, 255 }, 6);
+        try std.testing.expect(p_edge[2] <= 8); // zero blue seam bleed
+
+        if (metal_engine) |*me| {
+            var ios = try TestIosurface.initNv12(FW, FH, &y_buf, FW, &uv_buf, FW);
+            defer ios.deinit();
+            var m_reg = ext.ExternalTextureRegistry.init(gpa, io);
+            defer m_reg.deinit();
+            const m_stream = try m_reg.register();
+            try std.testing.expect(m_reg.publish(m_stream, .{
+                .width = FW,
+                .height = FH,
+                .color_space = .{ .matrix = .bt709, .range = .limited },
+                .buffer = .{ .iosurface = .{ .surface = ios.handle.?, .format = .nv12 } },
+                .release = NoOp.rel,
+            }));
+            var m_tree: compositor.LayerTree = .{};
+            defer m_tree.deinit(gpa);
+            var m_tracker: compositor.DamageTracker = .{};
+            defer m_tracker.deinit(gpa);
+            const m_root = try m_tree.addRoot(gpa);
+            _ = try m_tree.addDisplayList(gpa, m_root, 1, .{ .dl = bg_dl, .local_bounds = vp, .dl_gen = 1 });
+            _ = try m_tree.addExternalTexture(gpa, m_root, 2, .{
+                .cmd = .{ .stream = m_stream, .dst = fx_box, .alpha_layout = layout },
+                .frame_gen = m_reg.frameGen(m_stream),
+            });
+            const m_dmg = try m_tracker.compute(gpa, &m_tree, vp);
+            var m_plan = try compositor.CompositePlan.build(gpa, &m_tree, m_dmg, vp, 1.0);
+            defer m_plan.deinit(gpa);
+            try std.testing.expect(me.presentPlan(wid, metal_out.presentTarget(), W, H, seq, &m_plan, &m_reg));
+            m_reg.onFramePresented(wid, seq);
+            try std.testing.expect(metal_out.readRgba(metal_rb));
+            const pts = [_]struct { name: []const u8, x: u32, y: u32 }{
+                .{ .name = "bg", .x = 4, .y = 4 },
+                .{ .name = "trans", .x = if (is_lr) 32 else 80, .y = if (is_lr) 48 else 28 },
+                .{ .name = "opaq", .x = if (is_lr) 128 else 80, .y = if (is_lr) 48 else 68 },
+                .{ .name = "edge", .x = if (is_lr) 140 else 80, .y = if (is_lr) 48 else 76 },
+            };
+            for (pts) |pt| {
+                try expectGoldenBackendParity("Apple Metal", @tagName(layout), pt.name, pt.x, pt.y, pixelAt(sw_buf, W, pt.x, pt.y), pixelAt(metal_rb, W, pt.x, pt.y), 4);
+            }
+        }
+        seq += 1;
+    }
+
+    // 2. Custom VAP rects (non-50/50 split with padded border).
+    {
+        const FW: usize = 64;
+        const FH: usize = 32;
+        var y_buf: [FW * FH]u8 = @splat(16);
+        var uv_buf: [FW * (FH / 2)]u8 = @splat(128);
+        // RGB inside [0.0..0.375] (cols 0..23): green (Y=173, Cb=42, Cr=26)
+        // Alpha inside [0.5..0.75] (cols 32..47): opaque (Y=235)
+        for (0..FH) |yy| {
+            for (0..24) |xx| y_buf[yy * FW + xx] = 173;
+            for (32..48) |xx| y_buf[yy * FW + xx] = 235;
+        }
+        for (0..(FH / 2)) |uy| {
+            for (0..12) |ux| {
+                uv_buf[uy * FW + ux * 2] = 42;
+                uv_buf[uy * FW + ux * 2 + 1] = 26;
+            }
+        }
+        const rgb_r = geom.Rect{ .x = 0.0, .y = 0.0, .w = 0.375, .h = 1.0 };
+        const alpha_r = geom.Rect{ .x = 0.5, .y = 0.0, .w = 0.25, .h = 1.0 };
+
+        var sw_reg = ext.ExternalTextureRegistry.init(gpa, io);
+        defer sw_reg.deinit();
+        const s = try sw_reg.register();
+        try std.testing.expect(sw_reg.publish(s, .{
+            .width = FW,
+            .height = FH,
+            .color_space = .{ .matrix = .bt709, .range = .limited },
+            .buffer = .{ .cpu = .{ .format = .nv12, .planes = .{ &y_buf, &uv_buf }, .strides = .{ FW, FW } } },
+            .release = NoOp.rel,
+        }));
+        var tree: compositor.LayerTree = .{};
+        defer tree.deinit(gpa);
+        var tracker: compositor.DamageTracker = .{};
+        defer tracker.deinit(gpa);
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = bg_dl, .local_bounds = vp, .dl_gen = 1 });
+        _ = try tree.addExternalTexture(gpa, root, 2, .{
+            .cmd = .{ .stream = s, .dst = fx_box, .alpha_layout = .rgb_left_alpha_right, .rgb_rect_norm = rgb_r, .alpha_rect_norm = alpha_r },
+            .frame_gen = sw_reg.frameGen(s),
+        });
+        const dmg = try tracker.compute(gpa, &tree, vp);
+        var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
+        defer plan.deinit(gpa);
+        try std.testing.expect(sw_engine.presentPlan(910, sw_out.presentTarget(), W, H, seq, &plan, &sw_reg));
+        sw_reg.onFramePresented(910, seq);
+        try expectColorNear(pixelAt(sw_out.pixels(), W, 80, 48), .{ 0, 255, 0, 255 }, 6);
+        seq += 1;
+    }
+
+    // 3. premul_rgba & straight_rgba + blend modes (.source_over, .plus, .screen) + SW vs Metal parity.
+    const alpha_modes = [_]struct {
+        layout: geom.ExternalAlphaLayout,
+        blend: geom.BlendMode,
+        bgra: [4]u8, // [B, G, R, A]
+        expect_px: [4]u8,
+    }{
+        // premul_rgba: R=128, G=64, B=0, A=128 over bg=(64,64,96)
+        .{ .layout = .premul_rgba, .blend = .source_over, .bgra = .{ 0, 64, 128, 128 }, .expect_px = .{ 160, 96, 48, 255 } },
+        // straight_rgba: R=128, G=64, B=0, A=128 -> premul=(64,32,0,128) over bg=(64,64,96)
+        .{ .layout = .straight_rgba, .blend = .source_over, .bgra = .{ 0, 64, 128, 128 }, .expect_px = .{ 96, 64, 48, 255 } },
+        // plus: premul (100, 80, 40, 128) + bg (64, 64, 96) = (164, 144, 136)
+        .{ .layout = .premul_rgba, .blend = .plus, .bgra = .{ 40, 80, 100, 128 }, .expect_px = .{ 164, 144, 136, 255 } },
+        // screen: src=(128,128,0,128), dst=(64,64,96) -> src + dst - src*dst/255
+        .{ .layout = .premul_rgba, .blend = .screen, .bgra = .{ 0, 128, 128, 128 }, .expect_px = .{ 160, 160, 96, 255 } },
+    };
+    for (alpha_modes, 0..) |tc, idx| {
+        const FW: usize = 32;
+        const FH: usize = 32;
+        var bgra_buf: [FW * FH * 4]u8 = undefined;
+        var off: usize = 0;
+        while (off < bgra_buf.len) : (off += 4) {
+            bgra_buf[off] = tc.bgra[0];
+            bgra_buf[off + 1] = tc.bgra[1];
+            bgra_buf[off + 2] = tc.bgra[2];
+            bgra_buf[off + 3] = tc.bgra[3];
+        }
+        var sw_reg = ext.ExternalTextureRegistry.init(gpa, io);
+        defer sw_reg.deinit();
+        const s = try sw_reg.register();
+        try std.testing.expect(sw_reg.publish(s, .{
+            .width = FW,
+            .height = FH,
+            .buffer = .{ .cpu = .{ .format = .bgra8, .planes = .{ &bgra_buf, &.{} }, .strides = .{ FW * 4, 0 } } },
+            .release = NoOp.rel,
+        }));
+        var tree: compositor.LayerTree = .{};
+        defer tree.deinit(gpa);
+        var tracker: compositor.DamageTracker = .{};
+        defer tracker.deinit(gpa);
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = bg_dl, .local_bounds = vp, .dl_gen = 1 });
+        _ = try tree.addExternalTexture(gpa, root, 2, .{
+            .cmd = .{ .stream = s, .dst = fx_box, .alpha_layout = tc.layout, .blend_mode = tc.blend },
+            .frame_gen = sw_reg.frameGen(s),
+        });
+        const dmg = try tracker.compute(gpa, &tree, vp);
+        var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
+        defer plan.deinit(gpa);
+        try std.testing.expectEqual(compositor.ExternalCompositeMode.present_overlay, plan.external_slots[0].mode);
+        const wid: u32 = 920 + @as(u32, @intCast(idx));
+        try std.testing.expect(sw_engine.presentPlan(wid, sw_out.presentTarget(), W, H, seq, &plan, &sw_reg));
+        sw_reg.onFramePresented(wid, seq);
+        const sw_px = pixelAt(sw_out.pixels(), W, 80, 48);
+        try expectColorNear(sw_px, tc.expect_px, 4);
+
+        if (metal_engine) |*me| {
+            var ios = try TestIosurface.initBgra(FW, FH, &bgra_buf, FW * 4);
+            defer ios.deinit();
+            var m_reg = ext.ExternalTextureRegistry.init(gpa, io);
+            defer m_reg.deinit();
+            const ms = try m_reg.register();
+            try std.testing.expect(m_reg.publish(ms, .{
+                .width = FW,
+                .height = FH,
+                .buffer = .{ .iosurface = .{ .surface = ios.handle.?, .format = .bgra8 } },
+                .release = NoOp.rel,
+            }));
+            var m_tree: compositor.LayerTree = .{};
+            defer m_tree.deinit(gpa);
+            var m_tracker: compositor.DamageTracker = .{};
+            defer m_tracker.deinit(gpa);
+            const m_root = try m_tree.addRoot(gpa);
+            _ = try m_tree.addDisplayList(gpa, m_root, 1, .{ .dl = bg_dl, .local_bounds = vp, .dl_gen = 1 });
+            _ = try m_tree.addExternalTexture(gpa, m_root, 2, .{
+                .cmd = .{ .stream = ms, .dst = fx_box, .alpha_layout = tc.layout, .blend_mode = tc.blend },
+                .frame_gen = m_reg.frameGen(ms),
+            });
+            const m_dmg = try m_tracker.compute(gpa, &m_tree, vp);
+            var m_plan = try compositor.CompositePlan.build(gpa, &m_tree, m_dmg, vp, 1.0);
+            defer m_plan.deinit(gpa);
+            try std.testing.expect(me.presentPlan(wid, metal_out.presentTarget(), W, H, seq, &m_plan, &m_reg));
+            m_reg.onFramePresented(wid, seq);
+            try std.testing.expect(metal_out.readRgba(metal_rb));
+            try expectGoldenBackendParity("Apple Metal", @tagName(tc.blend), @tagName(tc.layout), 80, 48, sw_px, pixelAt(metal_rb, W, 80, 48), 4);
+        }
+        seq += 1;
+    }
+
+    // 4. video_only_frames increment on overlay frame swap + overlay removal clears back to UI backing.
+    {
+        const FW: usize = 32;
+        const FH: usize = 32;
+        var green_buf: [FW * FH * 4]u8 = undefined;
+        var red_buf: [FW * FH * 4]u8 = undefined;
+        var off: usize = 0;
+        while (off < green_buf.len) : (off += 4) {
+            green_buf[off] = 0;
+            green_buf[off + 1] = 255;
+            green_buf[off + 2] = 0;
+            green_buf[off + 3] = 255;
+            red_buf[off] = 0;
+            red_buf[off + 1] = 0;
+            red_buf[off + 2] = 255;
+            red_buf[off + 3] = 255;
+        }
+        var sw_reg = ext.ExternalTextureRegistry.init(gpa, io);
+        defer sw_reg.deinit();
+        const s = try sw_reg.register();
+        var tree: compositor.LayerTree = .{};
+        defer tree.deinit(gpa);
+        var tracker: compositor.DamageTracker = .{};
+        defer tracker.deinit(gpa);
+        var plan: compositor.CompositePlan = .{};
+        defer plan.deinit(gpa);
+
+        const vo_before = sw_engine.video_only_frames;
+        // Frame 1: seed green overlay
+        try std.testing.expect(sw_reg.publish(s, .{
+            .width = FW,
+            .height = FH,
+            .buffer = .{ .cpu = .{ .format = .bgra8, .planes = .{ &green_buf, &.{} }, .strides = .{ FW * 4, 0 } } },
+            .release = NoOp.rel,
+        }));
+        tree.clear();
+        var root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = bg_dl, .local_bounds = vp, .dl_gen = 1 });
+        _ = try tree.addExternalTexture(gpa, root, 2, .{
+            .cmd = .{ .stream = s, .dst = fx_box, .alpha_layout = .premul_rgba },
+            .frame_gen = sw_reg.frameGen(s),
+        });
+        var dmg = try tracker.compute(gpa, &tree, vp);
+        try plan.buildInto(gpa, &tree, dmg, vp, 1.0);
+        try std.testing.expect(sw_engine.presentPlan(950, sw_out.presentTarget(), W, H, seq, &plan, &sw_reg));
+        sw_reg.onFramePresented(950, seq);
+        seq += 1;
+        try expectColorNear(pixelAt(sw_out.pixels(), W, 80, 48), .{ 0, 255, 0, 255 }, 4);
+
+        // Frame 2: swap overlay to red -> video_only_frames increments
+        try std.testing.expect(sw_reg.publish(s, .{
+            .width = FW,
+            .height = FH,
+            .buffer = .{ .cpu = .{ .format = .bgra8, .planes = .{ &red_buf, &.{} }, .strides = .{ FW * 4, 0 } } },
+            .release = NoOp.rel,
+        }));
+        tree.clear();
+        root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = bg_dl, .local_bounds = vp, .dl_gen = 1 });
+        _ = try tree.addExternalTexture(gpa, root, 2, .{
+            .cmd = .{ .stream = s, .dst = fx_box, .alpha_layout = .premul_rgba },
+            .frame_gen = sw_reg.frameGen(s),
+        });
+        dmg = try tracker.compute(gpa, &tree, vp);
+        try plan.buildInto(gpa, &tree, dmg, vp, 1.0);
+        try std.testing.expect(plan.canSkipUiRaster());
+        try std.testing.expect(sw_engine.presentPlan(950, sw_out.presentTarget(), W, H, seq, &plan, &sw_reg));
+        sw_reg.onFramePresented(950, seq);
+        seq += 1;
+        try std.testing.expectEqual(vo_before + 1, sw_engine.video_only_frames);
+        try expectColorNear(pixelAt(sw_out.pixels(), W, 80, 48), .{ 255, 0, 0, 255 }, 4);
+
+        // Frame 3: remove overlay -> overlay_removed_present restores background
+        tree.clear();
+        root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = bg_dl, .local_bounds = vp, .dl_gen = 1 });
+        dmg = try tracker.compute(gpa, &tree, vp);
+        try plan.buildInto(gpa, &tree, dmg, vp, 1.0);
+        try std.testing.expect(plan.overlay_removed_present);
+        try std.testing.expect(sw_engine.presentPlan(950, sw_out.presentTarget(), W, H, seq, &plan, &sw_reg));
+        sw_reg.onFramePresented(950, seq);
+        seq += 1;
+        try expectColorNear(pixelAt(sw_out.pixels(), W, 80, 48), bg_px, 4);
+    }
+
+    // 5. .inline_dl fallback: upper overlapping translucent UI over alpha-split video + SW vs Metal parity.
+    {
+        const FW: usize = 64;
+        const FH: usize = 32;
+        var y_buf: [FW * FH]u8 = undefined;
+        var uv_buf: [FW * (FH / 2)]u8 = undefined;
+        fillSplitNv12(&y_buf, &uv_buf, FW, FH, .alpha_left_rgb_right, 63, 102, 240, 235, 16);
+
+        const hud_rect = geom.Rect{ .x = 64, .y = 24, .w = 96, .h = 48 };
+        var hud_rec = canvas.Recorder.init(gpa, hud_rect);
+        defer hud_rec.deinit();
+        try hud_rec.fillRect(hud_rect, geom.Color.rgba(1.0, 1.0, 1.0, 0.5));
+        var hud_dl = try hud_rec.finish();
+        defer hud_dl.release();
+
+        var sw_reg = ext.ExternalTextureRegistry.init(gpa, io);
+        defer sw_reg.deinit();
+        const s = try sw_reg.register();
+        try std.testing.expect(sw_reg.publish(s, .{
+            .width = FW,
+            .height = FH,
+            .color_space = .{ .matrix = .bt709, .range = .limited },
+            .buffer = .{ .cpu = .{ .format = .nv12, .planes = .{ &y_buf, &uv_buf }, .strides = .{ FW, FW } } },
+            .release = NoOp.rel,
+        }));
+        var tree: compositor.LayerTree = .{};
+        defer tree.deinit(gpa);
+        var tracker: compositor.DamageTracker = .{};
+        defer tracker.deinit(gpa);
+        const root = try tree.addRoot(gpa);
+        _ = try tree.addDisplayList(gpa, root, 1, .{ .dl = bg_dl, .local_bounds = vp, .dl_gen = 1 });
+        _ = try tree.addExternalTexture(gpa, root, 2, .{
+            .cmd = .{ .stream = s, .dst = fx_box, .alpha_layout = .alpha_left_rgb_right },
+            .frame_gen = sw_reg.frameGen(s),
+        });
+        _ = try tree.addDisplayList(gpa, root, 3, .{ .dl = hud_dl, .local_bounds = hud_rect, .dl_gen = 1 });
+        const dmg = try tracker.compute(gpa, &tree, vp);
+        var plan = try compositor.CompositePlan.build(gpa, &tree, dmg, vp, 1.0);
+        defer plan.deinit(gpa);
+        try std.testing.expectEqual(compositor.ExternalCompositeMode.inline_dl, plan.external_slots[0].mode);
+        try std.testing.expect(sw_engine.presentPlan(960, sw_out.presentTarget(), W, H, seq, &plan, &sw_reg));
+        sw_reg.onFramePresented(960, seq);
+        const sw_buf = sw_out.pixels();
+        // Inside opaque video + 50% white HUD: ~(255, 128, 128)
+        try expectColorNear(pixelAt(sw_buf, W, 120, 48), .{ 255, 128, 128, 255 }, 8);
+
+        if (metal_engine) |*me| {
+            var ios = try TestIosurface.initNv12(FW, FH, &y_buf, FW, &uv_buf, FW);
+            defer ios.deinit();
+            var m_reg = ext.ExternalTextureRegistry.init(gpa, io);
+            defer m_reg.deinit();
+            const ms = try m_reg.register();
+            try std.testing.expect(m_reg.publish(ms, .{
+                .width = FW,
+                .height = FH,
+                .color_space = .{ .matrix = .bt709, .range = .limited },
+                .buffer = .{ .iosurface = .{ .surface = ios.handle.?, .format = .nv12 } },
+                .release = NoOp.rel,
+            }));
+            var m_tree: compositor.LayerTree = .{};
+            defer m_tree.deinit(gpa);
+            var m_tracker: compositor.DamageTracker = .{};
+            defer m_tracker.deinit(gpa);
+            const m_root = try m_tree.addRoot(gpa);
+            _ = try m_tree.addDisplayList(gpa, m_root, 1, .{ .dl = bg_dl, .local_bounds = vp, .dl_gen = 1 });
+            _ = try m_tree.addExternalTexture(gpa, m_root, 2, .{
+                .cmd = .{ .stream = ms, .dst = fx_box, .alpha_layout = .alpha_left_rgb_right },
+                .frame_gen = m_reg.frameGen(ms),
+            });
+            _ = try m_tree.addDisplayList(gpa, m_root, 3, .{ .dl = hud_dl, .local_bounds = hud_rect, .dl_gen = 1 });
+            const m_dmg = try m_tracker.compute(gpa, &m_tree, vp);
+            var m_plan = try compositor.CompositePlan.build(gpa, &m_tree, m_dmg, vp, 1.0);
+            defer m_plan.deinit(gpa);
+            try std.testing.expect(me.presentPlan(960, metal_out.presentTarget(), W, H, seq, &m_plan, &m_reg));
+            m_reg.onFramePresented(960, seq);
+            try std.testing.expect(metal_out.readRgba(metal_rb));
+            try expectGoldenBackendParity("Apple Metal", "inline_dl", "hud_over_red", 120, 48, pixelAt(sw_buf, W, 120, 48), pixelAt(metal_rb, W, 120, 48), 4);
+            try expectGoldenBackendParity("Apple Metal", "inline_dl", "trans_area", 32, 48, pixelAt(sw_buf, W, 32, 48), pixelAt(metal_rb, W, 32, 48), 4);
+        }
+    }
+}
+
 test {
     _ = @import("complex_text_e2e_test.zig");
 }

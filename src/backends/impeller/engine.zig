@@ -1229,6 +1229,80 @@ fn rotationQuarters(rot: geom.Rotation) u2 {
     };
 }
 
+fn stageExternalAlphaAsImpellerTexture(
+    ctx: imp.ImpellerContext,
+    frame: ext.ExternalFrame,
+    cmd: canvas.ExternalTextureCommand,
+    out_w: *u32,
+    out_h: *u32,
+) imp.ImpellerTexture {
+    if (frame.width == 0 or frame.height == 0 or cmd.alpha_layout == .none) return null;
+    const rects = cmd.alpha_layout.resolveRects(cmd.rgb_rect_norm, cmd.alpha_rect_norm);
+    const out_sz = color_conv.computeAlphaOutputSize(frame.width, frame.height, cmd.alpha_layout, rects.rgb);
+    if (out_sz.w == 0 or out_sz.h == 0) return null;
+    const px = std.math.mul(usize, out_sz.w, out_sz.h) catch return null;
+    const byte_len = std.math.mul(usize, px, 4) catch return null;
+    const blob_raw = malloc(byte_len) orelse return null;
+    const dst: []u8 = @as([*]u8, @ptrCast(blob_raw))[0..byte_len];
+    const sdr_pipe: geom.ColorPipeline = .{};
+
+    var ok = false;
+    switch (frame.buffer) {
+        .cpu => |cpu| {
+            ok = color_conv.stageCpuPlanesWithAlphaToPremulRgba(cpu, frame.color_space, sdr_pipe, frame.width, frame.height, cmd.alpha_layout, rects.rgb, rects.alpha, out_sz.w, out_sz.h, dst);
+        },
+        .iosurface => |ios| {
+            if (comptime is_apple_metal) {
+                var locked: metal_ffi.ZrLockedIosurface = .{};
+                if (metal_ffi.zrIosurfaceLockPlanes(ios.surface, &locked) != 0) {
+                    defer metal_ffi.zrIosurfaceUnlockPlanes(ios.surface);
+                    if (locked.plane0) |p0| {
+                        const len0 = @as(usize, locked.stride0) * @as(usize, locked.height);
+                        var planes: [2][]const u8 = .{ p0[0..len0], &.{} };
+                        var valid = true;
+                        if (locked.plane_count >= 2) {
+                            if (locked.plane1) |p1| {
+                                const uv_h = (locked.height + 1) / 2;
+                                planes[1] = p1[0 .. @as(usize, locked.stride1) * @as(usize, uv_h)];
+                            } else valid = false;
+                        }
+                        if (valid) {
+                            const cpu = ext.CpuPlanes{
+                                .format = ios.format,
+                                .planes = planes,
+                                .strides = .{ locked.stride0, locked.stride1 },
+                            };
+                            ok = color_conv.stageCpuPlanesWithAlphaToPremulRgba(cpu, frame.color_space, sdr_pipe, locked.width, locked.height, cmd.alpha_layout, rects.rgb, rects.alpha, out_sz.w, out_sz.h, dst);
+                        }
+                    }
+                }
+            }
+        },
+        .dxgi_shared, .dmabuf, .ahardware_buffer => {},
+    }
+    if (!ok) {
+        free(blob_raw);
+        return null;
+    }
+    const desc = imp.ImpellerTextureDescriptor{
+        .pixel_format = imp.kImpellerPixelFormatRGBA8888,
+        .size = .{ .width = @intCast(out_sz.w), .height = @intCast(out_sz.h) },
+        .mip_count = 1,
+    };
+    const mapping = imp.ImpellerMapping{
+        .data = dst.ptr,
+        .length = byte_len,
+        .on_release = freeMallocBlob,
+    };
+    const tex = imp.ImpellerTextureCreateWithContentsNew(ctx, &desc, &mapping, blob_raw) orelse {
+        free(blob_raw);
+        return null;
+    };
+    out_w.* = out_sz.w;
+    out_h.* = out_sz.h;
+    return tex;
+}
+
 fn drawInlineExternalTextureSub(
     b: imp.ImpellerDisplayListBuilder,
     ctx: imp.ImpellerContext,
@@ -1238,24 +1312,45 @@ fn drawInlineExternalTextureSub(
     paint: imp.ImpellerPaint,
 ) void {
     if (!cmd.dst.isValid() or frame.width == 0 or frame.height == 0) return;
-    const crop = color_conv.computeCroppedExternalSubRect(
-        frame.width,
-        frame.height,
-        cmd.dst,
-        sub_dst_opt,
-        rotationQuarters(cmd.rotation),
-        cmd.mirror_x,
-    ) orelse return;
+    const is_alpha = cmd.alpha_layout != .none;
+    var tex_w = frame.width;
+    var tex_h = frame.height;
+    var tex: imp.ImpellerTexture = null;
+    var src: imp.ImpellerRect = undefined;
+    var sub_x: u32 = 0;
+    var sub_y: u32 = 0;
+    var crop_draw_dst = cmd.dst;
 
-    const tex = stageExternalSubRectAsImpellerTexture(ctx, frame, crop.sub) orelse return;
+    if (is_alpha) {
+        tex = stageExternalAlphaAsImpellerTexture(ctx, frame, cmd, &tex_w, &tex_h) orelse return;
+        src = .{ .x = 0, .y = 0, .width = @floatFromInt(tex_w), .height = @floatFromInt(tex_h) };
+    } else {
+        const crop = color_conv.computeCroppedExternalSubRect(
+            frame.width,
+            frame.height,
+            cmd.dst,
+            sub_dst_opt,
+            rotationQuarters(cmd.rotation),
+            cmd.mirror_x,
+        ) orelse return;
+        tex = stageExternalSubRectAsImpellerTexture(ctx, frame, crop.sub) orelse return;
+        src = .{ .x = 0, .y = 0, .width = @floatFromInt(crop.sub.w), .height = @floatFromInt(crop.sub.h) };
+        sub_x = crop.sub.x;
+        sub_y = crop.sub.y;
+        crop_draw_dst = crop.draw_dst;
+    }
     defer imp.ImpellerTextureRelease(tex);
 
-    var src = imp.ImpellerRect{
-        .x = 0,
-        .y = 0,
-        .width = @floatFromInt(crop.sub.w),
-        .height = @floatFromInt(crop.sub.h),
-    };
+    var alpha_paint: imp.ImpellerPaint = null;
+    if (is_alpha and paint == null) {
+        alpha_paint = imp.ImpellerPaintNew();
+        if (alpha_paint) |ap| {
+            imp.ImpellerPaintSetBlendMode(ap, toImpBlendMode(cmd.blend_mode));
+        }
+    }
+    defer if (alpha_paint) |ap| imp.ImpellerPaintRelease(ap);
+    const draw_paint: imp.ImpellerPaint = if (paint != null) paint else alpha_paint;
+
     const sampling: imp.ImpellerTextureSampling = if (cmd.sampling == .nearest)
         imp.kImpellerTextureSamplingNearestNeighbor
     else
@@ -1264,8 +1359,8 @@ fn drawInlineExternalTextureSub(
     imp.ImpellerDisplayListBuilderSave(b);
     defer imp.ImpellerDisplayListBuilderRestore(b);
 
-    if (sub_dst_opt != null) {
-        var clip_r = toImpRect(crop.draw_dst);
+    if (!is_alpha and sub_dst_opt != null) {
+        var clip_r = toImpRect(crop_draw_dst);
         imp.ImpellerDisplayListBuilderClipRect(b, &clip_r, imp.kImpellerClipOperationIntersect);
     }
 
@@ -1279,15 +1374,15 @@ fn drawInlineExternalTextureSub(
     const swapped = cmd.rotation == .r90 or cmd.rotation == .r270;
     const local_w = if (swapped) cmd.dst.h else cmd.dst.w;
     const local_h = if (swapped) cmd.dst.w else cmd.dst.h;
-    const sx_scale = local_w / @as(f32, @floatFromInt(frame.width));
-    const sy_scale = local_h / @as(f32, @floatFromInt(frame.height));
+    const sx_scale = local_w / @as(f32, @floatFromInt(tex_w));
+    const sy_scale = local_h / @as(f32, @floatFromInt(tex_h));
     var local_dst = imp.ImpellerRect{
-        .x = -local_w * 0.5 + @as(f32, @floatFromInt(crop.sub.x)) * sx_scale,
-        .y = -local_h * 0.5 + @as(f32, @floatFromInt(crop.sub.y)) * sy_scale,
-        .width = @as(f32, @floatFromInt(crop.sub.w)) * sx_scale,
-        .height = @as(f32, @floatFromInt(crop.sub.h)) * sy_scale,
+        .x = -local_w * 0.5 + @as(f32, @floatFromInt(sub_x)) * sx_scale,
+        .y = -local_h * 0.5 + @as(f32, @floatFromInt(sub_y)) * sy_scale,
+        .width = src.width * sx_scale,
+        .height = src.height * sy_scale,
     };
-    imp.ImpellerDisplayListBuilderDrawTextureRect(b, tex, &src, &local_dst, sampling, paint);
+    imp.ImpellerDisplayListBuilderDrawTextureRect(b, tex, &src, &local_dst, sampling, draw_paint);
 }
 
 fn drawInlineExternalTexture(
@@ -2038,7 +2133,8 @@ fn buildImpellerDisplayList(
                     imp.ImpellerDisplayListBuilderDrawParagraph(b, np, &pt);
                 }
             },
-            .draw_external_texture => |ec| {
+            .draw_external_texture => |ec_idx| {
+                const ec = aux.external_textures[ec_idx];
                 if (ctx != null and ext_reg != null) {
                     if (ext_reg.?.acquireForPresent(ec.stream, window_id, frame_seq)) |acq| {
                         const p = makeStyledPaint(cur_state);
@@ -3016,6 +3112,7 @@ pub const Engine = struct {
                         .present_underlay => {
                             punchHoleOnBuilder(b, .{ .rect = es.cmd.dst });
                         },
+                        .present_overlay => {},
                         .inline_dl => {
                             if (ext_reg) |reg| {
                                 if (reg.acquireForPresent(es.cmd.stream, window_id, frame_seq)) |acq| {
@@ -3091,6 +3188,10 @@ pub const Engine = struct {
         return imp.ImpellerDisplayListBuilderCreateDisplayListNew(b);
     }
 
+    pub fn presentCaps(_: *const Engine) compositor.PresentCaps {
+        return compositor.PresentCaps.basic_overlay;
+    }
+
     pub const collectMetalQuads = metal_ffi.collectMetalQuads;
 
     fn presentMetalLocked(
@@ -3140,8 +3241,8 @@ pub const Engine = struct {
         );
         const quads_ptr: ?[*]const ZrMetalVideoQuad = if (quad_count > 0) &quads else null;
 
-        // Zero-Impeller fast path: static UI + new external video frame.
-        if (plan.canSkipUiRaster() and backing_valid and quad_count > 0) {
+        // Zero-Impeller fast path: static UI + new external video frame (or removed overlay).
+        if (plan.canSkipUiRaster() and backing_valid and (quad_count > 0 or plan.overlay_removed_present)) {
             if (zrMetalPresentVideoOnly(mb, layer_ptr, test_dest_ptr, phys_w, phys_h, &quads, @intCast(quad_count)) != 0) {
                 slot.last_color_pipeline = pipe;
                 slot.has_last_pipeline = true;
@@ -3251,7 +3352,7 @@ pub const Engine = struct {
     ) bool {
         gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, target_fbo);
         defer gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, target_fbo);
-        if (ext_reg != null and plan.hasAnyUnderlayQuads()) {
+        if (ext_reg != null and plan.hasAnyPresentQuads()) {
             return self.gles_video.compositePresentWithPipeline(
                 gl,
                 self.egl_procs,
@@ -3318,7 +3419,7 @@ pub const Engine = struct {
         const backing_valid = slot.gl.valid and slot.gl.full_w == phys_w and slot.gl.full_h == phys_h and slot.gl.backing_gl_tex != 0;
 
         // Zero-Impeller fast path: static UI + new external video frame.
-        if (plan.canSkipUiRaster() and backing_valid and ext_reg != null and plan.hasAnyUnderlayQuads()) {
+        if (plan.canSkipUiRaster() and backing_valid and ext_reg != null and (plan.hasAnyPresentQuads() or plan.overlay_removed_present)) {
             gl.bindFramebuffer(GlProcs.GL_FRAMEBUFFER, target_fbo);
             if (self.gles_video.compositePresentWithPipeline(
                 gl,

@@ -3,8 +3,8 @@
 
 layout(push_constant) uniform VideoPush {
     vec2 viewport;
-    int mode;
-    int color_matrix;
+    uint flags0;
+    uint flags1;
     vec4 dst_rect;
 } pc;
 

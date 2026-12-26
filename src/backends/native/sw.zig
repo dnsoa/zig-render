@@ -2091,7 +2091,35 @@ const PreparedSwQuad = struct {
     rotation: geom.Rotation,
     mirror_x: bool,
     nearest: bool,
+    alpha_layout: geom.ExternalAlphaLayout = .none,
+    rgb_rect: geom.Rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 },
+    alpha_rect: geom.Rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 },
+    blend_mode: geom.BlendMode = .source_over,
+    is_overlay: bool = false,
 };
+
+inline fn blendOverlayPremul(dst: Vec4f, src: Vec4f, mode: geom.BlendMode, headroom: f32) Vec4f {
+    const out = switch (mode) {
+        .plus => dst + src,
+        .screen => blk: {
+            const sa = std.math.clamp(src[3], 0.0, 1.0);
+            const inv_sa: Vec4f = @splat(1.0 - sa);
+            const inv_sc = Vec4f{ 1.0 - @min(src[0], 1.0), 1.0 - @min(src[1], 1.0), 1.0 - @min(src[2], 1.0), 1.0 - sa };
+            break :blk Vec4f{
+                src[0] + dst[0] * inv_sc[0],
+                src[1] + dst[1] * inv_sc[1],
+                src[2] + dst[2] * inv_sc[2],
+                sa + dst[3] * inv_sa[3],
+            };
+        },
+        else => return blendVec4Premul(dst, src, headroom),
+    };
+    const hi: Vec4f = @splat(headroom);
+    const lo: Vec4f = @splat(0.0);
+    var res = @min(hi, @max(lo, out));
+    res[3] = std.math.clamp(out[3], 0.0, 1.0);
+    return res;
+}
 
 inline fn writeTargetPixel(
     dst_row_ptr: [*]u8,
@@ -2168,7 +2196,7 @@ fn compositeSoftwarePresent(
     if (out.pixels.len < min_buf_len) return false;
 
     const scale = if (std.math.isFinite(paint_scale) and paint_scale > 0) paint_scale else 1.0;
-    var quads: [compositor.MAX_PRESENT_UNDERLAY_SLOTS]PreparedSwQuad = undefined;
+    var quads: [compositor.MAX_PRESENT_UNDERLAY_SLOTS + compositor.MAX_PRESENT_OVERLAY_SLOTS]PreparedSwQuad = undefined;
     var quad_n: usize = 0;
     var vx0: i32 = full_w;
     var vy0: i32 = full_h;
@@ -2177,7 +2205,8 @@ fn compositeSoftwarePresent(
 
     if (!backing_only and reg_opt != null) {
         for (slots) |slot| {
-            if (!slot.hasUnderlayQuads()) continue;
+            const is_overlay = slot.mode == .present_overlay;
+            if (!is_overlay and !slot.hasUnderlayQuads()) continue;
             if (quad_n >= quads.len) break;
             const acq = reg_opt.?.acquireForPresent(slot.cmd.stream, window_id, present_seq) orelse continue;
             const frame = acq.frame;
@@ -2229,7 +2258,14 @@ fn compositeSoftwarePresent(
             };
             if (dr[2] <= 1e-4 or dr[3] <= 1e-4) continue;
 
-            for (slot.underlayClips()) |clip_rr| {
+            const single_overlay = [_]geom.RRect{slot.clip_rrect};
+            const clip_slice = if (is_overlay) single_overlay[0..] else slot.underlayClips();
+            const resolved: geom.ExternalAlphaLayout.ResolvedRects = if (is_overlay)
+                slot.cmd.alpha_layout.resolveRects(slot.cmd.rgb_rect_norm, slot.cmd.alpha_rect_norm)
+            else
+                .{ .rgb = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .alpha = .{ .x = 0, .y = 0, .w = 1, .h = 1 } };
+
+            for (clip_slice) |clip_rr| {
                 if (quad_n >= quads.len) break;
                 const cr = [4]f32{
                     clip_rr.rect.x * scale,
@@ -2265,6 +2301,11 @@ fn compositeSoftwarePresent(
                     .rotation = slot.cmd.rotation,
                     .mirror_x = slot.cmd.mirror_x,
                     .nearest = slot.cmd.sampling == .nearest,
+                    .alpha_layout = if (is_overlay) slot.cmd.alpha_layout else .none,
+                    .rgb_rect = resolved.rgb,
+                    .alpha_rect = resolved.alpha,
+                    .blend_mode = if (is_overlay) slot.cmd.blend_mode else .source_over,
+                    .is_overlay = is_overlay,
                 };
                 quad_n += 1;
             }
@@ -2318,31 +2359,38 @@ fn compositeSoftwarePresent(
             const fx = @as(f32, @floatFromInt(ix)) + 0.5;
             var acc: Vec4f = @splat(0.0);
 
-            for (quads[0..quad_n]) |*q| {
-                if (ix < q.box[0] or ix >= q.box[2] or iy < q.box[1] or iy >= q.box[3]) continue;
-                const cov = std.math.clamp(0.5 - rrectSdfScalar(fx, fy, q.clip_rect, q.radii), 0.0, 1.0);
-                if (cov <= 0.0) continue;
+            inline for (0..2) |pass| {
+                if (pass == 1) {
+                    const ui = loadPixel(b_row_ptr, @intCast(ix), back_is_f16);
+                    acc = blendVec4Premul(acc, ui, work_headroom);
+                }
+                for (quads[0..quad_n]) |*q| {
+                    if ((pass == 0 and q.is_overlay) or (pass == 1 and !q.is_overlay)) continue;
+                    if (ix < q.box[0] or ix >= q.box[2] or iy < q.box[1] or iy >= q.box[3]) continue;
+                    const cov = std.math.clamp(0.5 - rrectSdfScalar(fx, fy, q.clip_rect, q.radii), 0.0, 1.0);
+                    if (cov <= 0.0) continue;
 
-                var tu = (fx - q.dst_rect[0]) / q.dst_rect[2];
-                const tv = (fy - q.dst_rect[1]) / q.dst_rect[3];
-                if (tu < 0.0 or tu > 1.0 or tv < 0.0 or tv > 1.0) continue;
-                if (q.mirror_x) tu = 1.0 - tu;
+                    var tu = (fx - q.dst_rect[0]) / q.dst_rect[2];
+                    const tv = (fy - q.dst_rect[1]) / q.dst_rect[3];
+                    if (tu < 0.0 or tu > 1.0 or tv < 0.0 or tv > 1.0) continue;
+                    if (q.mirror_x) tu = 1.0 - tu;
 
-                const uv: [2]f32 = switch (q.rotation) {
-                    .r0 => .{ tu, tv },
-                    .r90 => .{ tv, 1.0 - tu },
-                    .r180 => .{ 1.0 - tu, 1.0 - tv },
-                    .r270 => .{ 1.0 - tv, tu },
-                };
+                    const uv: [2]f32 = switch (q.rotation) {
+                        .r0 => .{ tu, tv },
+                        .r90 => .{ tv, 1.0 - tu },
+                        .r180 => .{ 1.0 - tu, 1.0 - tv },
+                        .r270 => .{ 1.0 - tv, tu },
+                    };
 
-                const pm_vid = sampleExternalQuadPremul(q, uv[0], uv[1], cov, pipeline, !back_is_f16);
-                acc = blendVec4Premul(acc, pm_vid, work_headroom);
+                    const pm_vid = sampleExternalQuadPremul(q, uv[0], uv[1], cov, pipeline, !back_is_f16);
+                    acc = if (pass == 1)
+                        blendOverlayPremul(acc, pm_vid, q.blend_mode, work_headroom)
+                    else
+                        blendVec4Premul(acc, pm_vid, work_headroom);
+                }
             }
 
-            const px_x: usize = @intCast(ix);
-            const ui = loadPixel(b_row_ptr, px_x, back_is_f16);
-            acc = blendVec4Premul(acc, ui, work_headroom);
-            writeTargetPixel(d_row_ptr, px_x, acc, back_is_f16, pipeline, out.format);
+            writeTargetPixel(d_row_ptr, @intCast(ix), acc, back_is_f16, pipeline, out.format);
         }
     }
     return true;
@@ -2359,6 +2407,10 @@ inline fn sampleExternalQuadPremul(
     const w = q.frame.width;
     const h = q.frame.height;
     const cs = q.frame.color_space;
+    const is_split = q.alpha_layout.isSplit();
+    const uv_rgb = if (is_split) color_conv.clampSplitUv(u, v, q.rgb_rect, w, h, 0.5) else [2]f32{ u, v };
+    const uv_chroma = if (is_split) color_conv.clampSplitUv(u, v, q.rgb_rect, w, h, 1.0) else uv_rgb;
+    const uv_a = if (is_split) color_conv.clampSplitUv(u, v, q.alpha_rect, w, h, 0.5) else uv_rgb;
     var raw_rgb: [3]f32 = .{ 0, 0, 0 };
     var raw_a: f32 = 1.0;
 
@@ -2366,38 +2418,42 @@ inline fn sampleExternalQuadPremul(
         .rgba8 => {
             const s0: u32 = if (q.cpu.strides[0] >= w * 4) q.cpu.strides[0] else w * 4;
             const tv = TexView{ .ptr = q.cpu.planes[0].ptr, .w = w, .h = h, .stride = s0 };
-            const c = sampleTexRgba(tv, u, v, q.nearest);
+            const c = sampleTexRgba(tv, uv_rgb[0], uv_rgb[1], q.nearest);
             raw_rgb = .{ c[0], c[1], c[2] };
-            raw_a = c[3];
+            raw_a = if (is_split) sampleTexRgba(tv, uv_a[0], uv_a[1], q.nearest)[0] else c[3];
         },
         .bgra8 => {
             const s0: u32 = if (q.cpu.strides[0] >= w * 4) q.cpu.strides[0] else w * 4;
             const tv = TexView{ .ptr = q.cpu.planes[0].ptr, .w = w, .h = h, .stride = s0 };
-            const c = sampleTexRgba(tv, u, v, q.nearest);
+            const c = sampleTexRgba(tv, uv_rgb[0], uv_rgb[1], q.nearest);
             raw_rgb = .{ c[2], c[1], c[0] };
-            raw_a = c[3];
+            raw_a = if (is_split) sampleTexRgba(tv, uv_a[0], uv_a[1], q.nearest)[2] else c[3];
         },
         .rgba16f => {
             const min_s0 = w * 8;
             const s0: u32 = if (q.cpu.strides[0] >= min_s0) q.cpu.strides[0] else min_s0;
             const tv = TexView{ .ptr = q.cpu.planes[0].ptr, .w = w, .h = h, .stride = s0, .is_f16 = true };
-            const c = sampleTexRgba(tv, u, v, q.nearest);
+            const c = sampleTexRgba(tv, uv_rgb[0], uv_rgb[1], q.nearest);
             raw_rgb = .{ c[0], c[1], c[2] };
-            raw_a = std.math.clamp(c[3], 0.0, 1.0);
+            raw_a = std.math.clamp(if (is_split) sampleTexRgba(tv, uv_a[0], uv_a[1], q.nearest)[0] else c[3], 0.0, 1.0);
         },
         .nv12 => {
             const s0: u32 = if (q.cpu.strides[0] >= w) q.cpu.strides[0] else w;
             const uv_w: u32 = (w + 1) / 2;
             const uv_h: u32 = (h + 1) / 2;
             const s1: u32 = if (q.cpu.strides[1] >= uv_w * 2) q.cpu.strides[1] else uv_w * 2;
-            const y_raw = samplePlaneR8(q.cpu.planes[0].ptr, w, h, s0, u, v, q.nearest);
-            const uv_raw = samplePlaneRg8(q.cpu.planes[1].ptr, uv_w, uv_h, s1, u, v, q.nearest);
+            const y_raw = samplePlaneR8(q.cpu.planes[0].ptr, w, h, s0, uv_rgb[0], uv_rgb[1], q.nearest);
+            const uv_raw = samplePlaneRg8(q.cpu.planes[1].ptr, uv_w, uv_h, s1, uv_chroma[0], uv_chroma[1], q.nearest);
             const full_range = cs.range == .full;
 
             const y_val: f32 = if (!full_range) (y_raw - (16.0 / 255.0)) * (255.0 / 219.0) else y_raw;
             const cb: f32 = if (!full_range) (uv_raw[0] - (128.0 / 255.0)) * (255.0 / 224.0) else (uv_raw[0] - (128.0 / 255.0));
             const cr: f32 = if (!full_range) (uv_raw[1] - (128.0 / 255.0)) * (255.0 / 224.0) else (uv_raw[1] - (128.0 / 255.0));
             raw_rgb = color_conv.yuvToNonlinearRgb(y_val, cb, cr, cs.matrix);
+            if (is_split) {
+                const a_raw = samplePlaneR8(q.cpu.planes[0].ptr, w, h, s0, uv_a[0], uv_a[1], q.nearest);
+                raw_a = std.math.clamp(if (!full_range) (a_raw - (16.0 / 255.0)) * (255.0 / 219.0) else a_raw, 0.0, 1.0);
+            }
         },
         .p010 => {
             const min_s0 = w * 2;
@@ -2406,19 +2462,36 @@ inline fn sampleExternalQuadPremul(
             const uv_h: u32 = (h + 1) / 2;
             const min_s1 = uv_w * 4;
             const s1: u32 = if (q.cpu.strides[1] >= min_s1) q.cpu.strides[1] else min_s1;
-            const y10 = samplePlaneP010Y(q.cpu.planes[0].ptr, w, h, s0, u, v, q.nearest);
-            const uv10 = samplePlaneP010Uv(q.cpu.planes[1].ptr, uv_w, uv_h, s1, u, v, q.nearest);
+            const y10 = samplePlaneP010Y(q.cpu.planes[0].ptr, w, h, s0, uv_rgb[0], uv_rgb[1], q.nearest);
+            const uv10 = samplePlaneP010Uv(q.cpu.planes[1].ptr, uv_w, uv_h, s1, uv_chroma[0], uv_chroma[1], q.nearest);
             const full_range = cs.range == .full;
 
             const y_val: f32 = if (!full_range) (y10 - 64.0) * (1.0 / 876.0) else (y10 * (1.0 / 1023.0));
             const cb: f32 = if (!full_range) (uv10[0] - 512.0) * (1.0 / 896.0) else ((uv10[0] - 512.0) * (1.0 / 1023.0));
             const cr: f32 = if (!full_range) (uv10[1] - 512.0) * (1.0 / 896.0) else ((uv10[1] - 512.0) * (1.0 / 1023.0));
             raw_rgb = color_conv.yuvToNonlinearRgb(y_val, cb, cr, cs.matrix);
+            if (is_split) {
+                const a10 = samplePlaneP010Y(q.cpu.planes[0].ptr, w, h, s0, uv_a[0], uv_a[1], q.nearest);
+                raw_a = std.math.clamp(if (!full_range) (a10 - 64.0) * (1.0 / 876.0) else (a10 * (1.0 / 1023.0)), 0.0, 1.0);
+            }
         },
     }
 
+    if (q.alpha_layout == .premul_rgba) {
+        const a_in = std.math.clamp(raw_a, 0.0, 1.0);
+        const src_is_709 = cs.primaries == .bt709 or cs.primaries == .bt601;
+        const dst_is_709 = pipeline.primaries == .bt709 or pipeline.primaries == .bt601;
+        if (encode_output and src_is_709 and dst_is_709 and cs.transfer == .srgb and pipeline.transfer == .srgb and pipeline.max_headroom <= 1.001) {
+            return .{ raw_rgb[0] * cov, raw_rgb[1] * cov, raw_rgb[2] * cov, a_in * cov };
+        }
+        const straight: [3]f32 = if (a_in > 1e-5) .{ raw_rgb[0] / a_in, raw_rgb[1] / a_in, raw_rgb[2] / a_in } else .{ 0, 0, 0 };
+        const mapped = color_conv.mapColorToPipeline(straight, cs, pipeline, encode_output);
+        const a = a_in * cov;
+        return .{ mapped[0] * a, mapped[1] * a, mapped[2] * a, a };
+    }
+
     const mapped = color_conv.mapColorToPipeline(raw_rgb, cs, pipeline, encode_output);
-    const a = raw_a * cov;
+    const a = std.math.clamp(raw_a, 0.0, 1.0) * cov;
     return .{ mapped[0] * a, mapped[1] * a, mapped[2] * a, a };
 }
 
@@ -2546,6 +2619,46 @@ pub const SwPresenter = struct {
 
     fn ensureTexHook(_: *anyopaque, _: canvas.Texture) ?*anyopaque {
         return null;
+    }
+
+    fn stageExtAlphaHook(
+        raw: *anyopaque,
+        frame: ext.ExternalFrame,
+        cmd: canvas.ExternalTextureCommand,
+        pipeline: geom.ColorPipeline,
+    ) ?n2d.StagedExternalSlice {
+        const self: *SwPresenter = @ptrCast(@alignCast(raw));
+        if (frame.width == 0 or frame.height == 0 or cmd.alpha_layout == .none) return null;
+        const cpu = switch (frame.buffer) {
+            .cpu => |c| c,
+            else => return null,
+        };
+        const rects = cmd.alpha_layout.resolveRects(cmd.rgb_rect_norm, cmd.alpha_rect_norm);
+        const out_sz = color_conv.computeAlphaOutputSize(frame.width, frame.height, cmd.alpha_layout, rects.rgb);
+        if (out_sz.w == 0 or out_sz.h == 0) return null;
+        const want_f16 = pipeline.useLinearBacking();
+        const bpp: usize = if (want_f16) 8 else 4;
+        const px = std.math.mul(usize, out_sz.w, out_sz.h) catch return null;
+        const byte_len = std.math.mul(usize, px, bpp) catch return null;
+        const dst = self.gpa.alloc(u8, byte_len) catch return null;
+        const ok = if (want_f16)
+            color_conv.stageCpuPlanesWithAlphaToPremulRgba16f(cpu, frame.color_space, pipeline, frame.width, frame.height, cmd.alpha_layout, rects.rgb, rects.alpha, out_sz.w, out_sz.h, dst)
+        else
+            color_conv.stageCpuPlanesWithAlphaToPremulRgba(cpu, frame.color_space, pipeline, frame.width, frame.height, cmd.alpha_layout, rects.rgb, rects.alpha, out_sz.w, out_sz.h, dst);
+        if (!ok) {
+            self.gpa.free(dst);
+            return null;
+        }
+        self.staged_blobs.append(self.gpa, dst) catch {
+            self.gpa.free(dst);
+            return null;
+        };
+        return .{
+            .bytes = dst,
+            .width = out_sz.w,
+            .height = out_sz.h,
+            .format = if (want_f16) 1 else 0,
+        };
     }
 
     fn stageExtHook(raw: *anyopaque, frame: ext.ExternalFrame) ?[]const u8 {
@@ -2711,7 +2824,7 @@ pub const SwPresenter = struct {
         plan: *const compositor.CompositePlan,
         ext_reg: ?*ext.ExternalTextureRegistry,
     ) bool {
-        if (ext_reg != null and plan.hasAnyUnderlayQuads()) {
+        if (ext_reg != null and plan.hasAnyPresentQuads()) {
             return self.renderer.compositePresentWithPipeline(
                 ext_reg.?,
                 window_id,
@@ -2772,7 +2885,7 @@ pub const SwPresenter = struct {
         const want_f16 = plan.color_pipeline.useLinearBacking();
         const backing_valid = slot.backing.isValidForFormat(phys_w, phys_h, want_f16);
 
-        if (plan.canSkipUiRaster() and backing_valid and ext_reg != null and plan.hasAnyUnderlayQuads()) {
+        if (plan.canSkipUiRaster() and backing_valid and ext_reg != null and (plan.hasAnyPresentQuads() or plan.overlay_removed_present)) {
             if (self.renderer.compositePresentWithPipeline(
                 ext_reg.?,
                 window_id,
@@ -2799,6 +2912,7 @@ pub const SwPresenter = struct {
             .ensureTexture = SwPresenter.ensureTexHook,
             .stageExternalRgba = SwPresenter.stageExtHook,
             .stageExternalSubRect = SwPresenter.stageExtSubHook,
+            .stageExternalAlpha = SwPresenter.stageExtAlphaHook,
         };
         if (self.glyph_atlas.full_hit) self.glyph_atlas.reset();
         self.glyph_atlas.beginFrame();

@@ -89,6 +89,13 @@ pub const ExternalTextureCommand = struct {
     rotation: geom.Rotation = .r0,
     mirror_x: bool = false,
     sampling: geom.Sampling = .linear,
+    /// Transparent channel layout; `.none` uses the existing opaque underlay path.
+    alpha_layout: geom.ExternalAlphaLayout = .none,
+    /// Optional normalized UV rects `[0..1]` for non-50/50 VAP `vapc` / macroblock-aligned PAG frames.
+    rgb_rect_norm: ?geom.Rect = null,
+    alpha_rect_norm: ?geom.Rect = null,
+    /// Blend mode used when compositing transparent external textures (`.source_over`, `.plus`, `.screen`).
+    blend_mode: geom.BlendMode = .source_over,
 };
 
 pub const BoxShadow = struct {
@@ -1591,6 +1598,7 @@ pub const DisplayListAux = struct {
     stroke_paths: []RecordedStrokePath = &.{},
     stroke_path_grads: []RecordedStrokePathGrad = &.{},
     paint_spans: []PaintSpan = &.{},
+    external_textures: []ExternalTextureCommand = &.{},
 
     pub fn deinit(self: *DisplayListAux, gpa: std.mem.Allocator) void {
         for (self.fill_path_grads) |*fg| fg.path.release();
@@ -1605,6 +1613,7 @@ pub const DisplayListAux = struct {
         if (self.stroke_paths.len > 0) gpa.free(self.stroke_paths);
         if (self.stroke_path_grads.len > 0) gpa.free(self.stroke_path_grads);
         if (self.paint_spans.len > 0) gpa.free(self.paint_spans);
+        if (self.external_textures.len > 0) gpa.free(self.external_textures);
         self.* = .{};
     }
 };
@@ -1672,7 +1681,7 @@ pub const RecordedOp = union(enum) {
         span_start: u32 = 0,
         span_len: u32 = 0,
     },
-    draw_external_texture: ExternalTextureCommand,
+    draw_external_texture: u32,
     draw_display_list: struct { child: DisplayList, bounds: geom.Rect, offset: geom.Point, opacity: f32 },
 };
 
@@ -2475,6 +2484,7 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
             stroke_paths: std.ArrayListUnmanaged(RecordedStrokePath) = .empty,
             stroke_path_grads: std.ArrayListUnmanaged(RecordedStrokePathGrad) = .empty,
             paint_spans: std.ArrayListUnmanaged(PaintSpan) = .empty,
+            external_textures: std.ArrayListUnmanaged(ExternalTextureCommand) = .empty,
             hooks: *const CanvasHooks = default_hooks,
 
             pub fn initWithHooks(gpa: std.mem.Allocator, cull_bounds: geom.Rect, hooks: *const CanvasHooks) Self {
@@ -2499,6 +2509,7 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                 self.stroke_paths.deinit(self.gpa);
                 self.stroke_path_grads.deinit(self.gpa);
                 self.paint_spans.deinit(self.gpa);
+                self.external_textures.deinit(self.gpa);
                 self.dash_intervals.deinit(self.gpa);
                 self.grad_stops.deinit(self.gpa);
                 self.ops.deinit(self.gpa);
@@ -3020,7 +3031,11 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
             }
 
             pub fn drawExternalTexture(self: *Self, cmd: ExternalTextureCommand) !void {
-                try self.ops.append(self.gpa, .{ .draw_external_texture = cmd });
+                const old_len = self.external_textures.items.len;
+                errdefer self.external_textures.items.len = old_len;
+                const idx: u32 = @intCast(old_len);
+                try self.external_textures.append(self.gpa, cmd);
+                try self.ops.append(self.gpa, .{ .draw_external_texture = idx });
             }
 
             pub fn drawDisplayList(self: *Self, child: DisplayList, offset: geom.Point, opacity: f32) !void {
@@ -3107,6 +3122,12 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                     &.{};
                 errdefer if (owned_pspans.len > 0) self.gpa.free(owned_pspans);
 
+                const owned_exts: []ExternalTextureCommand = if (self.external_textures.items.len > 0)
+                    try self.gpa.dupe(ExternalTextureCommand, self.external_textures.items)
+                else
+                    &.{};
+                errdefer if (owned_exts.len > 0) self.gpa.free(owned_exts);
+
                 const owned_aux: DisplayListAux = .{
                     .color_filters = owned_cfs,
                     .rrect_diffs = owned_diffs,
@@ -3117,6 +3138,7 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                     .stroke_paths = owned_sps,
                     .stroke_path_grads = owned_spgs,
                     .paint_spans = owned_pspans,
+                    .external_textures = owned_exts,
                 };
 
                 var native_dl: ?*anyopaque = null;
@@ -3140,6 +3162,7 @@ pub fn BoundBuilders(comptime default_hooks: *const CanvasHooks, comptime eager_
                 self.stroke_paths.clearRetainingCapacity();
                 self.stroke_path_grads.clearRetainingCapacity();
                 self.paint_spans.clearRetainingCapacity();
+                self.external_textures.clearRetainingCapacity();
 
                 inner.* = .{
                     .gpa = self.gpa,
